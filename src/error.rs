@@ -1,11 +1,23 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
+use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Code {
 	UnknownArgument(String),
 	MissingListenerValue,
 	InvalidListenerAddress,
+	LoggerNotSync,
+	LogDirNotFound,
+	LogFilePermissionDenied,
+	LogFileIsDirectory,
+	/// An I/O failure we didn't map to a specific code. Seeing this means the
+	/// mapping should probably get a new, more precise code.
+	UnknownIOError {
+		kind: io::ErrorKind,
+		/// The raw OS error code, when the error came from the OS.
+		errno: Option<i32>,
+	},
 }
 
 impl fmt::Display for Code {
@@ -16,6 +28,20 @@ impl fmt::Display for Code {
 			Code::InvalidListenerAddress => {
 				f.write_str("--listener expects an address like 0.0.0.0:3737")
 			}
+			Code::LoggerNotSync => f.write_str(
+				"logger is not sync; create it with LogConfig { sync: true } to share it",
+			),
+			Code::LogDirNotFound => f.write_str("log file directory does not exist"),
+			Code::LogFilePermissionDenied => f.write_str("permission denied opening log file"),
+			Code::LogFileIsDirectory => f.write_str("log file path is a directory"),
+			Code::UnknownIOError {
+				errno: Some(errno), ..
+			} => write!(
+				f,
+				"unknown I/O error: {}",
+				io::Error::from_raw_os_error(*errno)
+			),
+			Code::UnknownIOError { kind, errno: None } => write!(f, "unknown I/O error: {kind}"),
 		}
 	}
 }
@@ -85,5 +111,25 @@ mod tests {
 		if e.backtrace().status() == BacktraceStatus::Captured {
 			assert!(e.backtrace().to_string().contains("open_config"));
 		}
+	}
+
+	#[test]
+	fn unknown_io_error_shows_os_error_or_kind() {
+		let with_errno = Code::UnknownIOError {
+			kind: io::ErrorKind::Other,
+			errno: Some(24),
+		};
+		// The OS's description of error 24 differs by platform.
+		let text = with_errno.to_string();
+		assert!(text.starts_with("unknown I/O error: ") && text.ends_with("(os error 24)"));
+
+		let without_errno = Code::UnknownIOError {
+			kind: io::ErrorKind::InvalidInput,
+			errno: None,
+		};
+		assert_eq!(
+			without_errno.to_string(),
+			format!("unknown I/O error: {}", io::ErrorKind::InvalidInput)
+		);
 	}
 }
