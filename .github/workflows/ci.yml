@@ -58,20 +58,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path target/llvm-cov/lcov.info
           cargo llvm-cov report --json --summary-only --output-path target/llvm-cov/summary.json
       - name: Coverage summary
-        # Markdown table, shown in this log and on the run's Summary page.
-        run: |
-          jq -r --arg root "$PWD/" '
-            def cell: if .count == 0 then "–" else "\(.percent * 100 | round / 100)% (\(.covered)/\(.count))" end;
-            .data[0] as $d
-            | "## Coverage",
-              "",
-              "| File | Lines | Functions | Regions |",
-              "|:--|--:|--:|--:|",
-              ($d.files[] | "| `\(.filename | ltrimstr($root))` | \(.summary.lines | cell) | \(.summary.functions | cell) | \(.summary.regions | cell) |"),
-              "| **Total** | **\($d.totals.lines | cell)** | **\($d.totals.functions | cell)** | **\($d.totals.regions | cell)** |",
-              "",
-              "Line-by-line HTML report: download the `coverage` artifact below and open `html/index.html`."
-          ' target/llvm-cov/summary.json | tee -a "$GITHUB_STEP_SUMMARY"
+        run: jq -r --arg root "$PWD/" -f .github/coverage-table.jq target/llvm-cov/summary.json
       - uses: actions/upload-artifact@v7
         with:
           name: coverage
