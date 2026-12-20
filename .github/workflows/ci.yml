@@ -63,6 +63,22 @@ jobs:
           qemu-riscv64 --version
       - run: cargo test --locked --target riscv64gc-unknown-linux-gnu
 
+  lint:
+    name: lint (fmt + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy (warnings are errors)
+        # Run even if formatting failed, so one push reports both.
+        if: success() || failure()
+        run: cargo clippy --all-targets --locked -- -D warnings
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest

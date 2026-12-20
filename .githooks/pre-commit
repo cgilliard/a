@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Formats staged Rust files with rustfmt (which reads rustfmt.toml) and
+# re-stages them before each commit.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+
+# Keep in sync with `edition` in Cargo.toml. Run directly (not via cargo fmt),
+# rustfmt defaults to the 2015 edition.
+EDITION=2024
+
+status=0
+while IFS= read -r -d '' f; do
+	if ! git diff --quiet -- "$f"; then
+		# The file also has unstaged changes. Formatting it and running
+		# `git add` would sweep those into this commit, so only check the
+		# staged version. (Compare output rather than using --check: on stdin,
+		# rustfmt --check exits 0 even when the code isn't formatted.)
+		if ! cmp -s <(git show ":$f") <(git show ":$f" | rustfmt --edition "$EDITION" 2>/dev/null); then
+			echo "pre-commit: $f is not formatted and also has unstaged changes." >&2
+			echo "            Run 'cargo fmt' and stage it, or stash the unstaged part." >&2
+			status=1
+		fi
+		continue
+	fi
+	rustfmt --edition "$EDITION" "$f"
+	git add -- "$f"
+done < <(git diff --cached --name-only -z --diff-filter=ACMR -- '*.rs')
+
+exit "$status"
