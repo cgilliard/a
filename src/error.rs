@@ -111,10 +111,84 @@ mod tests {
 		let e = open_config();
 		assert_eq!(e.code(), &Code::MissingListenerValue);
 		assert_eq!(e.to_string(), "--listener requires a value");
-		// Only checked when backtraces are enabled (RUST_LIB_BACKTRACE=1).
-		if e.backtrace().status() == BacktraceStatus::Captured {
-			assert!(e.backtrace().to_string().contains("open_config"));
+		// The call site is only recorded when backtraces are enabled
+		// (RUST_LIB_BACKTRACE=1 or RUST_BACKTRACE=1, as in CI).
+		assert!(
+			e.backtrace().status() != BacktraceStatus::Captured
+				|| e.backtrace().to_string().contains("open_config")
+		);
+	}
+
+	#[test]
+	fn every_code_has_a_message() {
+		let cases = [
+			(
+				Code::UnknownArgument("--bogus".into()),
+				"unknown argument '--bogus'",
+			),
+			(Code::MissingListenerValue, "--listener requires a value"),
+			(
+				Code::InvalidListenerAddress,
+				"--listener expects an address like 0.0.0.0:3737",
+			),
+			(
+				Code::LoggerNotSync,
+				"logger is not sync; create it with LogConfig { sync: true } to share it",
+			),
+			(Code::LogDirNotFound, "log file directory does not exist"),
+			(
+				Code::LogFilePermissionDenied,
+				"permission denied opening log file",
+			),
+			(Code::LogFileIsDirectory, "log file path is a directory"),
+			(
+				Code::LogRotatePermissionDenied,
+				"permission denied renaming log file to rotate it",
+			),
+		];
+		for (code, message) in cases {
+			// Stops compiling when a code is added, as a reminder to list it
+			// above. UnknownIOError has its own test below.
+			match code {
+				Code::UnknownArgument(_)
+				| Code::MissingListenerValue
+				| Code::InvalidListenerAddress
+				| Code::LoggerNotSync
+				| Code::LogDirNotFound
+				| Code::LogFilePermissionDenied
+				| Code::LogFileIsDirectory
+				| Code::LogRotatePermissionDenied
+				| Code::UnknownIOError { .. } => {}
+			}
+			assert_eq!(code.to_string(), message);
+			// An Error displays as its code.
+			assert_eq!(Error::new(code).to_string(), message);
 		}
+	}
+
+	#[test]
+	fn debug_without_a_backtrace_is_just_the_code() {
+		let e = Error {
+			code: Code::LogDirNotFound,
+			backtrace: Backtrace::disabled(),
+		};
+		assert_eq!(format!("{e:?}"), "LogDirNotFound");
+	}
+
+	#[inline(never)]
+	fn rotate_log() -> Error {
+		Error {
+			code: Code::LoggerNotSync,
+			backtrace: Backtrace::force_capture(),
+		}
+	}
+
+	#[test]
+	fn debug_with_a_backtrace_appends_it() {
+		let debug = format!("{:?}", rotate_log());
+		let (code, backtrace) = debug.split_once("\n\nStack backtrace:\n").unwrap();
+		assert_eq!(code, "LoggerNotSync");
+		assert!(backtrace.contains("rotate_log"), "{backtrace}");
 	}
 
 	#[test]
