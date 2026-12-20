@@ -1,20 +1,22 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Code {
-	PermissionDenied,
-	FileNotFound,
-	UnknownIOError,
+	UnknownArgument(String),
+	MissingListenerValue,
+	InvalidListenerAddress,
 }
 
 impl fmt::Display for Code {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str(match self {
-			Code::PermissionDenied => "permission denied",
-			Code::FileNotFound => "file not found",
-			Code::UnknownIOError => "unknown I/O error",
-		})
+		match self {
+			Code::UnknownArgument(arg) => write!(f, "unknown argument '{arg}'"),
+			Code::MissingListenerValue => f.write_str("--listener requires a value"),
+			Code::InvalidListenerAddress => {
+				f.write_str("--listener expects an address like 0.0.0.0:3737")
+			}
+		}
 	}
 }
 
@@ -36,8 +38,8 @@ impl Error {
 		}
 	}
 
-	pub fn code(&self) -> Code {
-		self.code
+	pub fn code(&self) -> &Code {
+		&self.code
 	}
 
 	pub fn backtrace(&self) -> &Backtrace {
@@ -71,14 +73,14 @@ mod tests {
 
 	#[inline(never)]
 	fn open_config() -> Error {
-		Error::new(Code::PermissionDenied)
+		Error::new(Code::MissingListenerValue)
 	}
 
 	#[test]
 	fn new_records_code_and_call_site() {
 		let e = open_config();
-		assert_eq!(e.code(), Code::PermissionDenied);
-		assert_eq!(e.to_string(), "permission denied");
+		assert_eq!(e.code(), &Code::MissingListenerValue);
+		assert_eq!(e.to_string(), "--listener requires a value");
 		// Only checked when backtraces are enabled (RUST_LIB_BACKTRACE=1).
 		if e.backtrace().status() == BacktraceStatus::Captured {
 			assert!(e.backtrace().to_string().contains("open_config"));

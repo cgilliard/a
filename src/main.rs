@@ -1,16 +1,26 @@
+use std::process::ExitCode;
 use tabminer::config::NodeConfig;
 use tabminer::server::Server;
 
-fn main() -> i32 {
+fn main() -> ExitCode {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let config = match NodeConfig::try_parse(&args) {
 		Ok(c) => c,
 		Err(e) => {
-            eprintln!("{:?}", e);
-			return -1;
+			eprintln!("error: {e}");
+			eprintln!("run 'tabminer --help' for usage");
+			return ExitCode::FAILURE;
 		}
 	};
+	if config.help {
+		println!("{}", NodeConfig::USAGE);
+		return ExitCode::SUCCESS;
+	}
+	if config.version {
+		println!("{}", NodeConfig::VERSION);
+		return ExitCode::SUCCESS;
+	}
 	let s = Server::new(config);
 	s.start();
-	0
+	ExitCode::SUCCESS
 }
