@@ -40,6 +40,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
 
+  # No hosted riscv64 runners, so cross-compile on x64 and run each test
+  # binary under QEMU user-mode emulation.
+  test-riscv64:
+    name: test (linux-riscv64, qemu)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      # -L points QEMU at the riscv64 glibc and dynamic loader.
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64 -L /usr/riscv64-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install riscv64 cross toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+          qemu-riscv64 --version
+      - run: cargo test --locked --target riscv64gc-unknown-linux-gnu
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest
