@@ -9,7 +9,9 @@ impl Server {
 		Self { config }
 	}
 
-    pub fn start(&self) {
-        if self.config.debug { println!("debug on"); }
-    }
+	pub fn start(&self) {
+		if self.config.debug {
+			println!("debug on");
+		}
+	}
 }
