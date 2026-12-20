@@ -11,6 +11,7 @@ pub enum Code {
 	LogDirNotFound,
 	LogFilePermissionDenied,
 	LogFileIsDirectory,
+	LogRotatePermissionDenied,
 	/// An I/O failure we didn't map to a specific code. Seeing this means the
 	/// mapping should probably get a new, more precise code.
 	UnknownIOError {
@@ -34,6 +35,9 @@ impl fmt::Display for Code {
 			Code::LogDirNotFound => f.write_str("log file directory does not exist"),
 			Code::LogFilePermissionDenied => f.write_str("permission denied opening log file"),
 			Code::LogFileIsDirectory => f.write_str("log file path is a directory"),
+			Code::LogRotatePermissionDenied => {
+				f.write_str("permission denied renaming log file to rotate it")
+			}
 			Code::UnknownIOError {
 				errno: Some(errno), ..
 			} => write!(

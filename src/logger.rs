@@ -1,11 +1,12 @@
 use crate::error::{Code, Error};
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Options for a [`Logger`].
 #[derive(Clone, Debug)]
@@ -16,6 +17,19 @@ pub struct LogConfig {
 	pub sync: bool,
 	/// File to append to, created if it doesn't exist. `None` logs to stdout.
 	pub path: Option<PathBuf>,
+	/// Rotate the log file once this long has passed since the logger was
+	/// created, and after that since the last rotation. Ignored when logging
+	/// to stdout.
+	pub max_age: Duration,
+	/// Rotate the log file before a line would make it larger than this many
+	/// bytes. A single line longer than this still goes into the file whole.
+	/// Ignored when logging to stdout.
+	pub max_size: u64,
+}
+
+impl LogConfig {
+	pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+	pub const DEFAULT_MAX_SIZE: u64 = 1024 * 1024;
 }
 
 impl Default for LogConfig {
@@ -23,24 +37,203 @@ impl Default for LogConfig {
 		Self {
 			sync: true,
 			path: None,
+			max_age: Self::DEFAULT_MAX_AGE,
+			max_size: Self::DEFAULT_MAX_SIZE,
 		}
 	}
 }
 
 type Writer = Box<dyn Write + Send>;
 
+/// The log output that isn't stderr.
+enum Main {
+	File(LogFile),
+	/// Stdout, or a test buffer. Never rotated.
+	Other(Writer),
+}
+
 /// Where lines go: the log output (file or stdout), plus stderr for
 /// `log_all`.
 struct Writers {
-	main: Writer,
+	main: Main,
 	stderr: Writer,
 }
 
 impl Writers {
 	fn write(&mut self, line: &[u8], also_stderr: bool) {
-		write_line(self.main.as_mut(), line);
+		match &mut self.main {
+			Main::File(file) => {
+				if let Err(e) = file.rotate_if_due(line.len()) {
+					// Rare path, so allocating here is fine.
+					let msg = format!(
+						"[{}] log rotation failed: {e}\n",
+						Timestamp(SystemTime::now())
+					);
+					file.write(msg.as_bytes());
+					write_line(self.stderr.as_mut(), msg.as_bytes());
+					file.retry_rotation_later();
+				}
+				file.write(line);
+			}
+			Main::Other(out) => write_line(out.as_mut(), line),
+		}
 		if also_stderr {
 			write_line(self.stderr.as_mut(), line);
+		}
+	}
+}
+
+/// A log file that rotates by size and age. Rotation renames the file, e.g.
+/// `request.log` to `request.<UTC time of rotation>.log`, and starts a new
+/// file at `path`.
+struct LogFile {
+	file: File,
+	path: PathBuf,
+	archive: ArchiveName,
+	max_size: u64,
+	max_age: Duration,
+	/// Bytes in the current file.
+	size: u64,
+	/// When the logger was created, or the last rotation.
+	started: Instant,
+}
+
+impl LogFile {
+	fn open(path: PathBuf, max_size: u64, max_age: Duration) -> Result<Self, Error> {
+		let file = open_log_file(&path)?;
+		// An existing file is appended to, and counts toward max_size.
+		let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+		let archive = ArchiveName::new(&path);
+		Ok(Self {
+			file,
+			path,
+			archive,
+			max_size,
+			max_age,
+			size,
+			started: Instant::now(),
+		})
+	}
+
+	/// The normal path: one write system call, no allocation, no locks.
+	fn write(&mut self, line: &[u8]) {
+		write_line(&mut self.file, line);
+		self.size += line.len() as u64;
+	}
+
+	/// Rotates first if writing `next_line_len` more bytes would go over
+	/// `max_size`, or `max_age` has passed since the logger was created or
+	/// last rotated. An empty file is never rotated, so there are no empty
+	/// archives.
+	fn rotate_if_due(&mut self, next_line_len: usize) -> Result<(), Error> {
+		let due = self.size > 0
+			&& (self.size + next_line_len as u64 > self.max_size
+				|| self.started.elapsed() >= self.max_age);
+		if !due {
+			return Ok(());
+		}
+		self.rotate()?;
+		self.restart_limits();
+		Ok(())
+	}
+
+	/// After a failed rotation, keep writing to the current file and try again
+	/// after another `max_size` bytes or `max_age`, rather than on every line.
+	fn retry_rotation_later(&mut self) {
+		self.restart_limits();
+	}
+
+	fn restart_limits(&mut self) {
+		self.size = 0;
+		self.started = Instant::now();
+	}
+
+	/// A few system calls: `stat` per archive name tried, `rename`, `open`,
+	/// `close`. Our code doesn't allocate unless rotation fails. On Unix, std
+	/// passes paths shorter than 384 bytes to those calls from the stack, so
+	/// rotation is allocation-free. On Windows, std converts every path to
+	/// UTF-16 in a heap buffer, so each of those calls allocates inside std.
+	fn rotate(&mut self) -> Result<(), Error> {
+		let archive = self.archive.set(SystemTime::now());
+		match fs::rename(&self.path, archive) {
+			Ok(()) => {}
+			// Someone removed the file; just start a new one.
+			Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+			Err(e) => {
+				return Err(Error::new(match e.kind() {
+					io::ErrorKind::PermissionDenied => Code::LogRotatePermissionDenied,
+					kind => Code::UnknownIOError {
+						kind,
+						errno: e.raw_os_error(),
+					},
+				}));
+			}
+		}
+		// If this fails, we keep writing to the old file under its new name.
+		self.file = open_log_file(&self.path)?;
+		Ok(())
+	}
+}
+
+/// Room for what an archive name adds to the log path:
+/// `.YYYY-MM-DD_HH-MM-SS-mmm` (24 bytes) plus a `.N` collision counter (at
+/// most 11 bytes).
+const ARCHIVE_SUFFIX_BYTES: usize = 48;
+
+/// Builds archive names in a reusable buffer, so rotating doesn't allocate.
+struct ArchiveName {
+	/// The log path without its extension, e.g. `/var/log/request`.
+	base: PathBuf,
+	/// The extension without its dot, e.g. `log`, if there is one.
+	ext: Option<OsString>,
+	/// The latest name. Created with room for the longest possible name.
+	path: PathBuf,
+}
+
+impl ArchiveName {
+	/// Allocates once, up front.
+	fn new(log_path: &Path) -> Self {
+		Self {
+			base: log_path.with_extension(""),
+			ext: log_path
+				.extension()
+				.filter(|ext| !ext.is_empty())
+				.map(OsStr::to_os_string),
+			path: PathBuf::with_capacity(log_path.as_os_str().len() + ARCHIVE_SUFFIX_BYTES),
+		}
+	}
+
+	/// Returns `<base>.YYYY-MM-DD_HH-MM-SS-mmm.<ext>` (UTC, no `:` so it's
+	/// valid on Windows), e.g. `request.2026-12-18_05-24-55-993.log`. If that
+	/// name is taken, adds `.1`, `.2`, ... before the extension. Doesn't
+	/// allocate.
+	fn set(&mut self, now: SystemTime) -> &Path {
+		let t = DateTime::from(now);
+		let mut stamp: LineBuf<ARCHIVE_SUFFIX_BYTES> = LineBuf::new();
+		let _ = write!(
+			stamp,
+			".{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}",
+			t.year, t.month, t.day, t.hour, t.minute, t.second, t.millis
+		);
+		let mut n: u32 = 0;
+		loop {
+			let name = self.path.as_mut_os_string();
+			name.clear();
+			name.push(&self.base);
+			name.push(stamp.as_str());
+			if n > 0 {
+				let mut counter: LineBuf<ARCHIVE_SUFFIX_BYTES> = LineBuf::new();
+				let _ = write!(counter, ".{n}");
+				name.push(counter.as_str());
+			}
+			if let Some(ext) = &self.ext {
+				name.push(".");
+				name.push(ext);
+			}
+			if !self.path.exists() {
+				return &self.path;
+			}
+			n += 1;
 		}
 	}
 }
@@ -68,18 +261,14 @@ impl Logger {
 	/// Fails if the log file can't be opened: `LogDirNotFound`,
 	/// `LogFilePermissionDenied`, `LogFileIsDirectory`, or `UnknownIOError`.
 	pub fn new(config: LogConfig) -> Result<Self, Error> {
-		let main: Writer = match &config.path {
-			Some(path) => Box::new(open_log_file(path)?),
-			None => Box::new(io::stdout()),
+		let main = match config.path {
+			Some(path) => Main::File(LogFile::open(path, config.max_size, config.max_age)?),
+			None => Main::Other(Box::new(io::stdout())),
 		};
-		Ok(Self::with_writers(
-			config.sync,
-			main,
-			Box::new(io::stderr()),
-		))
+		Ok(Self::with_main(config.sync, main, Box::new(io::stderr())))
 	}
 
-	fn with_writers(sync: bool, main: Writer, stderr: Writer) -> Self {
+	fn with_main(sync: bool, main: Main, stderr: Writer) -> Self {
 		let writers = Writers { main, stderr };
 		let out = if sync {
 			Output::Shared(Arc::new(Mutex::new(writers)))
@@ -130,7 +319,7 @@ impl Logger {
 	}
 
 	fn write(&mut self, time: SystemTime, msg: impl fmt::Display, also_stderr: bool) {
-		let mut line = LineBuf::new();
+		let mut line: LineBuf = LineBuf::new();
 		// Writing into a LineBuf never fails. If `msg`'s Display impl returns
 		// an error, the line is cut short at that point.
 		let _ = writeln!(line, "[{}] {msg}", Timestamp(time));
@@ -150,20 +339,21 @@ impl Logger {
 /// moves to the heap, so it's still logged in full.
 const LINE_STACK_BYTES: usize = 8 * 1024;
 
-/// One log line, built in a stack buffer so formatting doesn't allocate.
-struct LineBuf {
+/// Text built in an `N`-byte stack buffer, so formatting doesn't allocate.
+/// Used for log lines (the default size) and archive file names.
+struct LineBuf<const N: usize = LINE_STACK_BYTES> {
 	/// Left uninitialized rather than zeroed on every log call. Only
 	/// `stack[..len]` has been written, and only that part is ever read.
-	stack: [MaybeUninit<u8>; LINE_STACK_BYTES],
+	stack: [MaybeUninit<u8>; N],
 	len: usize,
-	/// Holds the whole line once it outgrows `stack`.
+	/// Holds the whole text once it outgrows `stack`.
 	heap: Option<Vec<u8>>,
 }
 
-impl LineBuf {
+impl<const N: usize> LineBuf<N> {
 	fn new() -> Self {
 		Self {
-			stack: [MaybeUninit::uninit(); LINE_STACK_BYTES],
+			stack: [MaybeUninit::uninit(); N],
 			len: 0,
 			heap: None,
 		}
@@ -176,6 +366,11 @@ impl LineBuf {
 		}
 	}
 
+	fn as_str(&self) -> &str {
+		// Only whole `&str`s are ever written, so this is always valid UTF-8.
+		std::str::from_utf8(self.as_bytes()).unwrap_or_default()
+	}
+
 	fn stack_bytes(&self) -> &[u8] {
 		// SAFETY: `write_str` is the only code that changes `len`, and it
 		// writes every byte of `stack[old_len..new_len]` before raising `len`
@@ -184,12 +379,12 @@ impl LineBuf {
 	}
 }
 
-impl fmt::Write for LineBuf {
+impl<const N: usize> fmt::Write for LineBuf<N> {
 	fn write_str(&mut self, s: &str) -> fmt::Result {
 		let s = s.as_bytes();
 		if let Some(heap) = &mut self.heap {
 			heap.extend_from_slice(s);
-		} else if self.len + s.len() <= LINE_STACK_BYTES {
+		} else if self.len + s.len() <= N {
 			self.stack[self.len..self.len + s.len()].write_copy_of_slice(s);
 			self.len += s.len();
 		} else {
@@ -232,19 +427,42 @@ struct Timestamp(SystemTime);
 
 impl fmt::Display for Timestamp {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let t = DateTime::from(self.0);
+		write!(
+			f,
+			"{:04}-{:02}-{:02} {:02}:{:02}:{:02}:{:03}",
+			t.year, t.month, t.day, t.hour, t.minute, t.second, t.millis
+		)
+	}
+}
+
+/// A UTC calendar date and time, split into fields.
+struct DateTime {
+	year: u64,
+	month: u64,
+	day: u64,
+	hour: u64,
+	minute: u64,
+	second: u64,
+	millis: u32,
+}
+
+impl From<SystemTime> for DateTime {
+	fn from(t: SystemTime) -> Self {
 		// A clock set before 1970 is clamped to the epoch.
-		let since_epoch = self.0.duration_since(UNIX_EPOCH).unwrap_or_default();
+		let since_epoch = t.duration_since(UNIX_EPOCH).unwrap_or_default();
 		let secs = since_epoch.as_secs();
 		let (year, month, day) = civil_from_days(secs / 86_400);
 		let rem = secs % 86_400;
-		write!(
-			f,
-			"{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}:{:03}",
-			rem / 3600,
-			rem % 3600 / 60,
-			rem % 60,
-			since_epoch.subsec_millis(),
-		)
+		Self {
+			year,
+			month,
+			day,
+			hour: rem / 3600,
+			minute: rem % 3600 / 60,
+			second: rem % 60,
+			millis: since_epoch.subsec_millis(),
+		}
 	}
 }
 
@@ -300,7 +518,11 @@ mod tests {
 	fn to_buffers(sync: bool) -> (Logger, Buffer, Buffer) {
 		let main = Buffer::default();
 		let stderr = Buffer::default();
-		let logger = Logger::with_writers(sync, Box::new(main.clone()), Box::new(stderr.clone()));
+		let logger = Logger::with_main(
+			sync,
+			Main::Other(Box::new(main.clone())),
+			Box::new(stderr.clone()),
+		);
 		(logger, main, stderr)
 	}
 
@@ -378,7 +600,11 @@ mod tests {
 	/// A logger that discards everything, so only the logger's own
 	/// allocations are counted.
 	fn to_sink(sync: bool) -> Logger {
-		Logger::with_writers(sync, Box::new(io::sink()), Box::new(io::sink()))
+		Logger::with_main(
+			sync,
+			Main::Other(Box::new(io::sink())),
+			Box::new(io::sink()),
+		)
 	}
 
 	#[test]
@@ -404,6 +630,8 @@ mod tests {
 		let config = LogConfig::default();
 		assert!(config.sync);
 		assert_eq!(config.path, None);
+		assert_eq!(config.max_age, Duration::from_secs(3600));
+		assert_eq!(config.max_size, 1024 * 1024);
 		assert!(Logger::new(config).is_ok());
 	}
 
@@ -539,6 +767,7 @@ mod tests {
 			let config = LogConfig {
 				sync,
 				path: Some(path.clone()),
+				..LogConfig::default()
 			};
 			let mut logger = Logger::new(config).unwrap();
 			logger.log_at(at(0, 0), format_args!("sync={sync}"));
@@ -629,5 +858,299 @@ mod tests {
 				"len={len}"
 			);
 		}
+	}
+
+	// Rotation. Every test line is "[1970-01-01 00:00:00:000] line N\n",
+	// 33 bytes for N < 10.
+
+	const LINE_LEN: u64 = 33;
+	const HOUR: Duration = Duration::from_secs(3600);
+
+	fn file_logger(path: &Path, sync: bool, max_size: u64, max_age: Duration) -> Logger {
+		Logger::new(LogConfig {
+			sync,
+			path: Some(path.to_path_buf()),
+			max_size,
+			max_age,
+		})
+		.unwrap()
+	}
+
+	fn log_line(logger: &mut Logger, n: u32) {
+		logger.log_at(at(0, 0), format_args!("line {n}"));
+	}
+
+	fn lines(ns: &[u32]) -> String {
+		ns.iter()
+			.map(|n| format!("[1970-01-01 00:00:00:000] line {n}\n"))
+			.collect()
+	}
+
+	/// Rotated files in `dir` (everything but `node.log`), oldest first.
+	fn archives(dir: &Path) -> Vec<PathBuf> {
+		let mut found: Vec<PathBuf> = fs::read_dir(dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.filter(|p| p.file_name().unwrap() != "node.log")
+			.collect();
+		// `node.<time>.log`, then `node.<time>.1.log`, `node.<time>.2.log`, ...
+		found.sort_by_key(|p| {
+			let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+			match stem.rsplit_once('.') {
+				Some((time, n)) if n.bytes().all(|b| b.is_ascii_digit()) => {
+					(time.to_owned(), n.parse::<u32>().unwrap())
+				}
+				_ => (stem, 0),
+			}
+		});
+		found
+	}
+
+	fn read(path: &Path) -> String {
+		fs::read_to_string(path).unwrap()
+	}
+
+	#[test]
+	fn archive_names_keep_the_extension_and_never_collide() {
+		let dir = temp_dir("archive_names");
+		let t = at(1_797_571_495, 993);
+		let mut name = ArchiveName::new(&dir.join("request.log"));
+		let first = name.set(t).to_path_buf();
+		assert_eq!(first, dir.join("request.2026-12-18_05-24-55-993.log"));
+		fs::write(&first, "").unwrap();
+		// Taken: the counter goes before the extension.
+		let second = name.set(t).to_path_buf();
+		assert_eq!(second, dir.join("request.2026-12-18_05-24-55-993.1.log"));
+		fs::write(&second, "").unwrap();
+		assert_eq!(
+			name.set(t),
+			dir.join("request.2026-12-18_05-24-55-993.2.log")
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn archive_names_for_other_file_names() {
+		let t = at(1_797_571_495, 993);
+		let dir = temp_dir("archive_names_other");
+		let cases = [
+			("node", "node.2026-12-18_05-24-55-993"), // no extension
+			("app.tar.log", "app.tar.2026-12-18_05-24-55-993.log"), // only the last
+			(".log", ".log.2026-12-18_05-24-55-993"), // hidden file, no extension
+			("node.", "node.2026-12-18_05-24-55-993"), // empty extension
+		];
+		for (log, archive) in cases {
+			assert_eq!(
+				ArchiveName::new(&dir.join(log)).set(t),
+				dir.join(archive),
+				"{log}"
+			);
+		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	// Unix only: on Windows, std allocates when converting paths to UTF-16 for
+	// the rename/open/stat calls.
+	#[cfg(unix)]
+	#[test]
+	fn rotation_does_not_allocate() {
+		let dir = temp_dir("rotation_does_not_allocate");
+		let path = dir.join("node.log");
+		// With max_age zero, every line after the first rotates. Lines land in
+		// the same millisecond, so archive names collide and need counters too.
+		let mut logger = file_logger(&path, false, u64::MAX, Duration::ZERO);
+		log_line(&mut logger, 0);
+		let n = allocations_during(|| {
+			for i in 1..=20 {
+				log_line(&mut logger, i);
+			}
+		});
+		assert_eq!(n, 0);
+		assert_eq!(archives(&dir).len(), 20);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn rotates_before_exceeding_max_size() {
+		for sync in [true, false] {
+			let dir = temp_dir(&format!("rotates_by_size_{sync}"));
+			let path = dir.join("node.log");
+			let mut logger = file_logger(&path, sync, 2 * LINE_LEN + 4, HOUR);
+			for n in 1..=3 {
+				log_line(&mut logger, n);
+			}
+			let archived = archives(&dir);
+			assert_eq!(archived.len(), 1, "sync={sync}");
+			assert_eq!(read(&archived[0]), lines(&[1, 2]));
+			assert_eq!(read(&path), lines(&[3]));
+			let _ = fs::remove_dir_all(dir);
+		}
+	}
+
+	#[test]
+	fn a_line_longer_than_max_size_still_goes_in_whole() {
+		let dir = temp_dir("oversized_line");
+		let path = dir.join("node.log");
+		let mut logger = file_logger(&path, false, 10, HOUR);
+		log_line(&mut logger, 1); // into the empty file, no rotation
+		log_line(&mut logger, 2); // rotates first
+		let archived = archives(&dir);
+		assert_eq!(archived.len(), 1);
+		assert_eq!(read(&archived[0]), lines(&[1]));
+		assert_eq!(read(&path), lines(&[2]));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn an_existing_file_counts_toward_max_size() {
+		let dir = temp_dir("existing_file_size");
+		let path = dir.join("node.log");
+		fs::write(&path, "x".repeat(LINE_LEN as usize)).unwrap();
+		let mut logger = file_logger(&path, false, LINE_LEN + 4, HOUR);
+		log_line(&mut logger, 1);
+		let archived = archives(&dir);
+		assert_eq!(archived.len(), 1);
+		assert_eq!(read(&archived[0]), "x".repeat(LINE_LEN as usize));
+		assert_eq!(read(&path), lines(&[1]));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn rotates_once_max_age_has_passed() {
+		let dir = temp_dir("rotates_by_age");
+		let path = dir.join("node.log");
+		// With max_age zero, every line after the first finds the file too old.
+		let mut logger = file_logger(&path, false, u64::MAX, Duration::ZERO);
+		for n in 1..=3 {
+			log_line(&mut logger, n);
+		}
+		let archived = archives(&dir);
+		assert_eq!(archived.len(), 2);
+		assert_eq!(read(&archived[0]), lines(&[1]));
+		assert_eq!(read(&archived[1]), lines(&[2]));
+		assert_eq!(read(&path), lines(&[3]));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn age_restarts_after_each_rotation() {
+		let dir = temp_dir("age_restarts");
+		let path = dir.join("node.log");
+		let max_age = Duration::from_millis(500);
+		let mut logger = file_logger(&path, false, u64::MAX, max_age);
+		log_line(&mut logger, 1);
+		thread::sleep(max_age + Duration::from_millis(100));
+		log_line(&mut logger, 2); // too old: rotates, restarting the clock
+		log_line(&mut logger, 3); // right after the rotation: no rotation
+		let archived = archives(&dir);
+		assert_eq!(archived.len(), 1);
+		assert_eq!(read(&archived[0]), lines(&[1]));
+		assert_eq!(read(&path), lines(&[2, 3]));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn sync_clones_rotate_without_losing_or_mixing_lines() {
+		let dir = temp_dir("sync_rotation");
+		let path = dir.join("node.log");
+		let logger = file_logger(&path, true, 1000, HOUR);
+		let handles: Vec<_> = (0..8)
+			.map(|t| {
+				let mut logger = logger.try_clone().unwrap();
+				thread::spawn(move || {
+					for i in 0..50 {
+						logger.log(format_args!("thread {t} line {i}"));
+					}
+				})
+			})
+			.collect();
+		for h in handles {
+			h.join().unwrap();
+		}
+		let mut files = archives(&dir);
+		assert!(!files.is_empty());
+		files.push(path);
+		let mut total = 0;
+		for file in &files {
+			let contents = read(file);
+			assert!(contents.len() as u64 <= 1000, "{file:?} is over max_size");
+			for line in contents.lines() {
+				assert!(line.starts_with('[') && line[24..].starts_with("] thread "));
+				total += 1;
+			}
+		}
+		assert_eq!(total, 400);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn file_logging_does_not_allocate() {
+		let dir = temp_dir("file_logging_does_not_allocate");
+		for sync in [true, false] {
+			let mut logger = file_logger(&dir.join("node.log"), sync, u64::MAX, HOUR);
+			logger.log("warm up");
+			let n = allocations_during(|| {
+				for i in 0..100 {
+					logger.log(format_args!("request {i}"));
+				}
+			});
+			assert_eq!(n, 0, "sync={sync}");
+		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	// Windows can't reuse the name of a deleted file that's still open.
+	#[cfg(unix)]
+	#[test]
+	fn a_deleted_log_file_is_recreated_at_rotation() {
+		let dir = temp_dir("deleted_log_file");
+		let path = dir.join("node.log");
+		let mut logger = file_logger(&path, false, LINE_LEN + 4, HOUR);
+		log_line(&mut logger, 1);
+		fs::remove_file(&path).unwrap();
+		log_line(&mut logger, 2); // rotation finds nothing to rename
+		assert!(archives(&dir).is_empty());
+		assert_eq!(read(&path), lines(&[2]));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_failed_rotation_is_reported_and_logging_continues() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = temp_dir("failed_rotation");
+		let path = dir.join("node.log");
+		let stderr = Buffer::default();
+		// Room for three lines.
+		let file = LogFile::open(path.clone(), 3 * LINE_LEN + 4, HOUR).unwrap();
+		let mut logger = Logger::with_main(false, Main::File(file), Box::new(stderr.clone()));
+		// Without write permission on the directory, the rename fails.
+		fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+		for n in 1..=7 {
+			log_line(&mut logger, n);
+		}
+		fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+		if !archives(&dir).is_empty() {
+			// Running as root, which ignores directory permissions.
+			let _ = fs::remove_dir_all(dir);
+			return;
+		}
+		let failure = "log rotation failed: permission denied renaming log file to rotate it";
+		let contents = read(&path);
+		let got: Vec<&str> = contents.lines().collect();
+		// Line 4 triggers a failed rotation. The retry waits for another three
+		// lines' worth (the failure message itself doesn't count), so line 7
+		// triggers the next attempt.
+		let expected = [
+			"] line 1", "] line 2", "] line 3", failure, "] line 4", "] line 5", "] line 6",
+			failure, "] line 7",
+		];
+		assert_eq!(got.len(), expected.len(), "{contents}");
+		for (line, want) in got.iter().zip(expected) {
+			assert!(line.ends_with(want), "{line:?} should end with {want:?}");
+		}
+		assert_eq!(stderr.contents().lines().count(), 2);
+		assert!(stderr.contents().lines().all(|l| l.ends_with(failure)));
+		let _ = fs::remove_dir_all(dir);
 	}
 }
