@@ -630,7 +630,12 @@ from the address book.
   connected or not, and the rest of `--max-outbound-peers` isn't all taken
   by connections, dials and seeds. The timer tells from the stat counts, which need
   no lock, and dials at most one address a tick. Having found nothing to
-  dial, it waits 10 seconds (`DIAL_IDLE`) before looking again.
+  dial, it waits 10 seconds (`DIAL_IDLE`) before looking again, so it
+  doesn't take the lock each second to find nothing; unless addresses
+  arrive meanwhile (a `PEERS` or `ANNOUNCE` adding to the book, counted in
+  the stat counts), when it looks at the next tick. So a new node dials
+  the addresses its first `PEERS` brings within a second, not up to 10
+  seconds later.
 - **Which:** anchors first, each once. Then the best of 16 random positions
   in the book (random numbers drawn before locking): tried before untried,
   then fewer failures, then the most recently seen. Skipped: addresses
@@ -838,8 +843,10 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
   the last batch if any are (Bitcoin's average is 30 seconds too), to 2
   random connected peers (random numbers drawn before locking). Each gets
   one `ANNOUNCE` with the batch, less any address that came from it or is
-  its own. The queue's length is kept in the stat counts, so until a batch
-  is due the timer takes no lock.
+  its own; so the 2 are picked only among the peers that leaves something
+  for (a batch of just one node's own address never goes back to that
+  node, which would waste one of the 2). The queue's length is kept in the
+  stat counts, so until a batch is due the timer takes no lock.
 - **Receiving:** from any connected peer, inbound too (a node's own
   address comes from it),
   carrying our challenge, with at most 10 addresses. Each peer has an
@@ -942,12 +949,19 @@ named on the command line with `@<file>`:
   ready! [Started in N ms]". On stderr, `WARNING` is red unless the
   `NO_COLOR` environment variable is set (see <https://no-color.org>); the
   file always gets plain text.
+- **After "Server is ready!", nothing goes to stderr without `--debug`**
+  (**Decided**): every message the running node writes uses `log` (the main
+  log only), unless it's a debug message. No test checks this (unit tests
+  throw stderr away, and capturing it would slow them), so it's kept by
+  review: a new message uses `log` unless it's behind `--debug`.
 - **Nothing an attacker sends can write to disk without limit**
   (**Decided**): the request log only has lines for senders whose address
   is proven, and their rates are limited (see
   [Liveness](#liveness-ping-and-pong)). Without `--debug`, the main log only
   gets error lines (a failed send or receive), each kind at most once a
-  minute, with a count of the ones held back. Deleting old archives is left
+  minute, with a count of the ones held back, and a line when our address
+  becomes known or changes (which takes two of the peers we chose
+  agreeing). Deleting old archives is left
   to the operator (e.g. a cron job): archive names sort by time, and the
   write rate is bounded.
 - **The request log** (`src/request_log.rs`) has a line for each packet the

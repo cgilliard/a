@@ -320,7 +320,10 @@ impl Server {
 	/// and at most one `sendto` for a reply. No allocation.
 	pub fn run(&mut self) {
 		// Logged before the timer starts, so it always directly follows the
-		// startup configuration in the main log.
+		// startup configuration in the main log. The last line for stderr:
+		// from here on, without --debug, everything uses `log` (the main log
+		// only). No test checks that (tests throw stderr away); see "What
+		// goes where" in docs/protocol.md.
 		self.logger.log_all(format_args!(
 			"Server is ready! [Started in {}ms]",
 			self.started.elapsed().as_millis()

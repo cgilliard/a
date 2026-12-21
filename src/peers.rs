@@ -304,6 +304,30 @@ pub enum Cookie {
 	Echoed(bool),
 }
 
+/// The addresses in `batch` (each with where it came from) for peer `to`:
+/// all but those that came from it, or are its own. Returns how many, put
+/// at the start of `out`.
+pub fn addresses_for(
+	to: SocketAddrV4,
+	batch: &[(SocketAddrV4, SocketAddrV4)],
+	out: &mut [SocketAddrV4; MAX_ANNOUNCED],
+) -> usize {
+	let mut n = 0;
+	for &announced in batch.iter().take(MAX_ANNOUNCED) {
+		if gets(to, announced) {
+			out[n] = announced.0;
+			n += 1;
+		}
+	}
+	n
+}
+
+/// Whether peer `to` is sent `addr`, which came from `source`: not if it's
+/// `to`'s own, or `to` sent it.
+fn gets(to: SocketAddrV4, (addr, source): (SocketAddrV4, SocketAddrV4)) -> bool {
+	addr != to && source != to
+}
+
 /// Our address, as our peers see it (or as `--external` says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OurAddress {
@@ -1230,6 +1254,7 @@ impl Peers {
 				added += 1;
 			}
 		}
+		self.stats.learned(added);
 		let our_address = self.observed(*from, seen);
 		Ok(PeersTaken { added, our_address })
 	}
@@ -1354,6 +1379,7 @@ impl Peers {
 				queue_announcement(&mut self.announce, &self.stats, addr, *from);
 			}
 		}
+		self.stats.learned(announced.new);
 		Ok(announced)
 	}
 
@@ -1361,7 +1387,10 @@ impl Peers {
 	/// addresses, oldest first, into `batch` (each with where it came from),
 	/// and picks two connected peers to send them to, with the random numbers
 	/// `picks` (drawn before locking), into `to` (each with its challenge).
-	/// With no connected peers, the batch goes nowhere.
+	/// Only peers the batch has something for are picked (see
+	/// `addresses_for`): one that sent every address in it, or whose own
+	/// they are, would be sent nothing. With no such peer, the batch goes
+	/// nowhere.
 	pub fn take_announcements(
 		&mut self,
 		picks: [u32; 2],
@@ -1373,17 +1402,20 @@ impl Peers {
 		let n = self.announce.len().min(MAX_ANNOUNCED);
 		batch.extend(self.announce.drain(..n));
 		self.stats.set_queued_announcements(self.announce.len());
-		let c = self.stats.connections();
-		let connected = c.inbound + c.outbound;
-		if connected == 0 {
+		let batch = &batch[..];
+		let candidates = || {
+			self.map.iter().filter(|&(&addr, p)| {
+				p.state == State::Connected && batch.iter().any(|&a| gets(addr, a))
+			})
+		};
+		let count = candidates().count();
+		if count == 0 {
 			return;
 		}
-		// Two different positions among the connected peers.
-		let first = picks[0] as usize % connected;
-		let second =
-			(connected > 1).then(|| (first + 1 + picks[1] as usize % (connected - 1)) % connected);
-		let peers = self.map.iter().filter(|(_, p)| p.state == State::Connected);
-		for (i, (&addr, peer)) in peers.enumerate() {
+		// Two different positions among them.
+		let first = picks[0] as usize % count;
+		let second = (count > 1).then(|| (first + 1 + picks[1] as usize % (count - 1)) % count);
+		for (i, (&addr, peer)) in candidates().enumerate() {
 			if i == first || Some(i) == second {
 				to.push((addr, peer.their_id));
 			}
@@ -3251,12 +3283,14 @@ mod tests {
 					.map(|t| t.added),
 				Err("not an answer to our GET_PEERS")
 			);
-			// B is already in the book: two new.
+			// B is already in the book: two new, counted for the dialer.
+			assert_eq!(a.stats.addresses_learned(), 0);
 			assert_eq!(
 				a.on_peers(&B, B_ID, ELSEWHERE, list.into_iter(), now)
 					.map(|t| t.added),
 				Ok(2)
 			);
+			assert_eq!(a.stats.addresses_learned(), 2);
 			let c = a.address_book().get(&C).unwrap();
 			assert!(!c.tried && !c.anchor && c.last_success == 0);
 			// One answer per request.
@@ -3383,6 +3417,48 @@ mod tests {
 				b.on_announce(&C, B_ID, list(1, 1).into_iter(), now),
 				Err("not connected")
 			);
+		}
+
+		#[test]
+		fn a_batch_goes_only_to_peers_it_has_something_for() {
+			let now = Instant::now();
+			let mut b = table(&[], now);
+			let x = public(198, 51, 100, 1, 3737);
+			let y = public(198, 51, 100, 2, 3737);
+			let z = public(198, 51, 100, 3, 3737);
+			for p in [x, y, z] {
+				connect_stranger(&mut b, p, now);
+			}
+			let (mut batch, mut to) = (Vec::new(), Vec::new());
+			let recipients = |to: &[(SocketAddrV4, [u8; 16])]| {
+				let mut got: Vec<_> = to.iter().map(|t| t.0).collect();
+				got.sort();
+				got
+			};
+			// x's own address, from x: never to x, whatever the picks.
+			for first in 0..3 {
+				for second in 0..2 {
+					queue_announcement(&mut b.announce, &b.stats, x, x);
+					b.take_announcements([first, second], &mut batch, &mut to);
+					assert_eq!(batch, [(x, x)]);
+					assert_eq!(recipients(&to), [y, z], "{first} {second}");
+				}
+			}
+			// z's own, passed on by y: only x is left to tell.
+			queue_announcement(&mut b.announce, &b.stats, z, y);
+			b.take_announcements([1, 1], &mut batch, &mut to);
+			assert_eq!(recipients(&to), [x]);
+			// One that's something for everyone: any two.
+			queue_announcement(&mut b.announce, &b.stats, addr(1), addr(2));
+			b.take_announcements([2, 0], &mut batch, &mut to);
+			assert_eq!(recipients(&to).len(), 2);
+			// Nobody it's for: taken, and goes nowhere.
+			let mut one = table(&[], now);
+			connect_stranger(&mut one, x, now);
+			queue_announcement(&mut one.announce, &one.stats, x, x);
+			one.take_announcements([0, 0], &mut batch, &mut to);
+			assert_eq!((batch.len(), to.len()), (1, 0));
+			assert_eq!(one.stats.queued_announcements(), 0);
 		}
 
 		#[test]
@@ -3527,6 +3603,7 @@ mod tests {
 			// An inbound peer advertises itself, and passes on another.
 			let got = b.on_announce(&x, B_ID, [x, addr(1)].into_iter(), now);
 			assert_eq!(got.unwrap().new, 2);
+			assert_eq!(b.stats.addresses_learned(), 2);
 			// Its own address, where it's connected from: tried, but not an
 			// anchor (we didn't connect to it). The other: untried.
 			let vouched = b.address_book().get(&x).unwrap();

@@ -78,6 +78,10 @@ pub struct Counters {
 	/// Peer table: addresses waiting to be announced. Not in the stat log:
 	/// the timer reads it, without the lock, to see whether a batch is due.
 	queued_announcements: AtomicUsize,
+	/// Peer table: addresses added to the address book from `PEERS` and
+	/// `ANNOUNCE`s, ever. Not in the stat log: the timer reads it, without
+	/// the lock, so the dialer looks again as soon as there's something new.
+	learned: AtomicU64,
 	/// Peer table: connected strangers. This and the next two are how many
 	/// there are now, not totals. Only the table's methods change them, with
 	/// its lock held, so they never race, and a plain load and store is
@@ -149,6 +153,18 @@ impl Counters {
 
 	pub fn queued_announcements(&self) -> usize {
 		self.queued_announcements.load(Relaxed)
+	}
+
+	/// Peer table, with its lock held: `n` addresses were added to the
+	/// address book from a `PEERS` or an `ANNOUNCE`.
+	pub fn learned(&self, n: usize) {
+		bump(&self.learned, n as u64);
+	}
+
+	/// How many addresses were ever added to the address book from `PEERS`
+	/// and `ANNOUNCE`s: when it changes, there may be something new to dial.
+	pub fn addresses_learned(&self) -> u64 {
+		self.learned.load(Relaxed)
 	}
 
 	/// Peer table, at startup: the fixed peers, all to be introduced to.
