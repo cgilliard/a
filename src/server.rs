@@ -191,8 +191,10 @@ fn unknown_io_error(e: &io::Error) -> Error {
 	})
 }
 
-/// Unix truncates an oversized packet to fit the buffer (caught by the size
-/// check). Windows instead fails the receive with WSAEMSGSIZE.
+/// A packet too big even for the reader's `MAX_PACKET_SIZE + 1` buffer: Unix
+/// truncates it to fit (so the size check catches it), while Windows fails the
+/// receive with WSAEMSGSIZE, and std returns that as an error without the
+/// sender's address.
 fn is_message_too_long(e: &io::Error) -> bool {
 	const WSAEMSGSIZE: i32 = 10040;
 	cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE)
@@ -394,16 +396,21 @@ mod tests {
 			SocketAddr::V6(_) => unreachable!(),
 		};
 		client.send_to(b"hello", addr).unwrap();
+		// Fits the reader's MAX_PACKET_SIZE + 1 buffer, so on every platform it
+		// arrives normally and the size check drops it.
 		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
+		// Doesn't fit: Unix truncates it to the buffer, so it's dropped the
+		// same way; Windows fails the receive with WSAEMSGSIZE instead, and
+		// std doesn't pass on the sender with the error.
+		client.send_to(&[0u8; 9000], addr).unwrap();
 		let counters = Arc::clone(&server.counters);
-		wait_until("2 packets", || {
-			counters.packets() + counters.oversized() == 2
+		wait_until("3 packets", || {
+			counters.packets() + counters.oversized() == 3
 		});
 		server.stop();
 		let log = fs::read_to_string(dir.join("node.log")).unwrap();
 		let lines: Vec<&str> = log.lines().map(|l| &l[26..]).collect();
-		// Windows reports oversized packets without the sender.
-		let oversized_from = if cfg!(windows) {
+		let too_big_for_buffer_from = if cfg!(windows) {
 			"an unknown sender".to_string()
 		} else {
 			from.to_string()
@@ -413,7 +420,8 @@ mod tests {
 			[
 				format!("listening on udp://{addr}"),
 				format!("received 5 bytes from {from}"),
-				format!("dropped oversized packet from {oversized_from}"),
+				format!("dropped oversized packet from {from}"),
+				format!("dropped oversized packet from {too_big_for_buffer_from}"),
 				"stopped".to_string(),
 			]
 		);
