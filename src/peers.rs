@@ -34,30 +34,41 @@ pub const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// sends a `PING` this often, on a fixed schedule from connecting, whatever
 /// it hears in between. The other side (the ponger) only answers, unless a
 /// `PING` is overdue (see `PROBE_AFTER`). That's one packet each way per
-/// round: the `PING` tells the ponger the pinger is
-/// still there, and the `PONG` tells the pinger the ponger is. Bitcoin Core
-/// also pings every 2 minutes.
-pub const PING_AFTER: Duration = Duration::from_secs(2 * 60);
+/// round: the `PING` tells the ponger the pinger is still there, and the
+/// `PONG` tells the pinger the ponger is.
+///
+/// 25 seconds keeps NAT mappings alive. A NAT forgets a quiet UDP mapping,
+/// often after 30 seconds to 2 minutes, and then nothing reaches the node
+/// behind it, not even a block. Each side sends a packet every round, so its
+/// mapping stays fresh. (WireGuard recommends 25-second keepalives for the
+/// same reason. Bitcoin Core pings every 2 minutes, but over TCP, whose NAT
+/// mappings last hours.)
+pub const PING_AFTER: Duration = Duration::from_secs(25);
 
 /// The ponger, having had no `PING` for this long (since the last one, or
 /// the handshake), sends one itself: a probe. A pinger that has forgotten us
 /// (it restarted, say, or never got our final HELLO) answers with a `RESET`,
 /// so we find out within this long instead of `DEAD_AFTER`. A live pinger
-/// drops it, as not from the pinger, and its next `PING` follows. A minute
+/// drops it, as not from the pinger, and its next `PING` follows. A bit
 /// more than `PING_AFTER`, for network delay and the timer's ticks.
-pub const PROBE_AFTER: Duration = Duration::from_secs(3 * 60);
+pub const PROBE_AFTER: Duration = Duration::from_secs(40);
 
-/// The shortest time between two `PING`s we accept from a peer: the pinger
-/// sends one every `PING_AFTER`, so this leaves room for jitter. Anything
-/// sooner is dropped unanswered, so a connected peer can't make us answer or
-/// log packets as fast as it can send them. Also the shortest time between
-/// two restarts of a peer that go in the request log: every restart is
-/// accepted, but more than one a minute isn't logged.
-pub const MIN_REPEAT: Duration = Duration::from_secs(60);
+/// The shortest time between two `PING`s we accept from a peer: half of
+/// `PING_AFTER`, leaving room for jitter. Anything sooner is dropped
+/// unanswered, so a connected peer can't make us answer or log packets as
+/// fast as it can send them.
+pub const MIN_PING_GAP: Duration = Duration::from_secs(PING_AFTER.as_secs() / 2);
+
+/// The shortest time between two restarts of a peer that go in the request
+/// log. Every restart is accepted, since dropping one would leave the two
+/// sides disagreeing about the peer's challenge, but more than one a minute
+/// isn't logged.
+pub const RESTART_LOG_GAP: Duration = Duration::from_secs(60);
 
 /// A connected peer we haven't heard from for this long is dropped (a seed
-/// is introduced to again): about ten missed `PING`s or `PONG`s. Bitcoin
-/// Core's timeout is also 20 minutes.
+/// is introduced to again): nearly 50 missed rounds, so lost packets or an
+/// outage of a few minutes don't drop it. Bitcoin Core's timeout is also 20
+/// minutes.
 pub const DEAD_AFTER: Duration = Duration::from_secs(20 * 60);
 
 /// The connection limits (see `NodeConfig`).
@@ -129,10 +140,10 @@ struct Peer {
 	/// answered with `PONG`s, so only the pinger has any.
 	round_trip: Option<RoundTrip>,
 	/// Connected, and we're the ponger: the last `PING` we accepted. The
-	/// next must come at least `MIN_REPEAT` later.
+	/// next must come at least `MIN_PING_GAP` later.
 	last_ping_in: Option<Instant>,
 	/// Connected: the last restart (a HELLO with a new challenge) that went
-	/// in the request log. Another is logged only `MIN_REPEAT` later.
+	/// in the request log. Another is logged only `RESTART_LOG_GAP` later.
 	last_hello_in: Option<Instant>,
 	/// Connected: when we last answered an introduction from this peer. A
 	/// peer that restarted introduces itself again, and only within
@@ -198,7 +209,7 @@ pub enum HelloEvent {
 	Connected,
 	/// From a connected peer that restarted: echoing our challenge, with a
 	/// new challenge of its own. Always accepted, since it's proven, but
-	/// `log` is false for one within `MIN_REPEAT` of the last one logged, so
+	/// `log` is false for one within `RESTART_LOG_GAP` of the last one logged, so
 	/// a connected peer can't make us log lines as fast as it can restart.
 	Restarted { log: bool },
 	/// Ignored, for this reason.
@@ -443,7 +454,7 @@ impl Peers {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
-				let log = !too_soon(peer.last_hello_in, now);
+				let log = !too_soon(peer.last_hello_in, now, RESTART_LOG_GAP);
 				if log {
 					peer.last_hello_in = Some(now);
 				}
@@ -514,7 +525,7 @@ impl Peers {
 	///   challenge was lost). It accepts the `RESET` only if it repeats the
 	///   ID it sent, so a forged `PING` gets one the peer ignores.
 	/// - Otherwise it must come from the pinger (its challenge is the smaller
-	///   one), at least `MIN_REPEAT` after the last one. It counts as hearing
+	///   one), at least `MIN_PING_GAP` after the last one. It counts as hearing
 	///   from the peer, and the answer is a `PONG`.
 	pub fn on_ping(
 		&mut self,
@@ -533,7 +544,7 @@ impl Peers {
 		if peer.we_ping() {
 			return Err("not the pinger");
 		}
-		if too_soon(peer.last_ping_in, now) {
+		if too_soon(peer.last_ping_in, now, MIN_PING_GAP) {
 			return Err("too soon");
 		}
 		peer.last_heard = now;
@@ -735,9 +746,9 @@ fn slash_16(ip: Ipv4Addr) -> [u8; 2] {
 	[a, b]
 }
 
-/// Whether `last` was less than `MIN_REPEAT` before `now`.
-fn too_soon(last: Option<Instant>, now: Instant) -> bool {
-	last.is_some_and(|t| now.saturating_duration_since(t) < MIN_REPEAT)
+/// Whether `last` was less than `gap` before `now`.
+fn too_soon(last: Option<Instant>, now: Instant, gap: Duration) -> bool {
+	last.is_some_and(|t| now.saturating_duration_since(t) < gap)
 }
 
 /// Moves a seed between introducing and connected, keeping the counts right
@@ -1259,7 +1270,7 @@ mod tests {
 	}
 
 	#[test]
-	fn only_the_pinger_may_ping_and_at_most_once_a_minute() {
+	fn only_the_pinger_may_ping_and_not_too_often() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
@@ -1267,10 +1278,10 @@ mod tests {
 		// A is the pinger, so a PING from B is dropped, even with the right
 		// challenge.
 		assert_eq!(a.on_ping(&B, A_ID, now), Err("not the pinger"));
-		// B takes A's PINGs at most once per MIN_REPEAT; the first is fine.
+		// B takes A's PINGs at most once per MIN_PING_GAP; the first is fine.
 		assert_eq!(b.on_ping(&A, B_ID, now), Ok(PingReply::Pong));
 		assert_eq!(b.on_ping(&A, B_ID, now + secs(1)), Err("too soon"));
-		let next = now + MIN_REPEAT;
+		let next = now + MIN_PING_GAP;
 		assert_eq!(b.on_ping(&A, B_ID, next - secs(1)), Err("too soon"));
 		assert_eq!(b.on_ping(&A, B_ID, next), Ok(PingReply::Pong));
 		// A dropped PING doesn't count as hearing from A.
@@ -1308,14 +1319,14 @@ mod tests {
 	}
 
 	#[test]
-	fn the_smaller_challenge_pings_every_2_minutes_and_the_other_only_answers() {
+	fn the_smaller_challenge_pings_every_25_seconds_and_the_other_only_answers() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
 		// A's challenge is smaller, so A is the pinger. Every second for ten
-		// minutes, with each PING answered: A pings exactly at 2, 4, 6, 8
-		// and 10 minutes, and B never does.
+		// minutes, with each PING answered: A pings exactly every 25
+		// seconds, and B never does.
 		let mut pinged_at = Vec::new();
 		for s in 1..=600 {
 			let t = now + secs(s);
@@ -1335,7 +1346,8 @@ mod tests {
 				pinged_at.push(s);
 			}
 		}
-		assert_eq!(pinged_at, [120, 240, 360, 480, 600]);
+		let every_25: Vec<u64> = (1..=24).map(|n| n * 25).collect();
+		assert_eq!(pinged_at, every_25);
 	}
 
 	#[test]
@@ -1353,8 +1365,8 @@ mod tests {
 		// A late PONG, and a restarted B's introduction and HELLO, don't
 		// move A's schedule: hearing from B mustn't stop A pinging, or B
 		// would stop hearing from A.
-		a.on_pong(&B, B_ID, NONCE, now + secs(150)).unwrap();
-		let t = now + secs(200);
+		a.on_pong(&B, B_ID, NONCE, now + secs(30)).unwrap();
+		let t = now + secs(40);
 		a.on_hello(B, [9; 16], NO_ECHO, NO_COOKIE, t);
 		let restarted = a.on_hello(B, [9; 16], A_ID, NO_COOKIE, t);
 		assert_eq!(restarted.event, HelloEvent::Restarted { log: true });
@@ -1406,7 +1418,7 @@ mod tests {
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		// No PINGs arrive from A. B, the ponger, probes every 3 minutes from
+		// No PINGs arrive from A. B, the ponger, probes every 40 seconds from
 		// the handshake, then drops A, a stranger to it, after 20 minutes.
 		let mut probed_at = Vec::new();
 		for s in 1..DEAD_AFTER.as_secs() {
@@ -1423,7 +1435,8 @@ mod tests {
 				probed_at.push(s);
 			}
 		}
-		assert_eq!(probed_at, [180, 360, 540, 720, 900, 1080]);
+		let every_40: Vec<u64> = (1..=29).map(|n| n * 40).collect();
+		assert_eq!(probed_at, every_40);
 		assert!(b.is_connected(&A));
 		assert_eq!(
 			due(&mut b, now + DEAD_AFTER),
@@ -1528,7 +1541,7 @@ mod tests {
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		// B is the ponger. Its first probe is 3 minutes after the handshake,
+		// B is the ponger. Its first probe is 40 seconds after the handshake,
 		// if no PING has come.
 		assert_eq!(due(&mut b, now + PROBE_AFTER - secs(1)), []);
 		let t = now + PROBE_AFTER;
@@ -1541,7 +1554,7 @@ mod tests {
 		// A, alive, drops it: B isn't the pinger. No answer.
 		assert_eq!(a.on_ping(&B, A_ID, t), Err("not the pinger"));
 		// A's PING arrives: the probe is moot, so a RESET is no longer
-		// accepted, and the next probe is 3 minutes after this PING.
+		// accepted, and the next probe is 40 seconds after this PING.
 		let t = t + secs(10);
 		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Pong));
 		assert_eq!(b.on_reset(&A, A_ID, t), Err("no PING waiting for it"));
@@ -1798,7 +1811,7 @@ mod tests {
 		);
 		let logged = HelloEvent::Restarted { log: true };
 		assert_eq!(restart(&mut b, 7, now).event, logged);
-		// Another within MIN_REPEAT is accepted too (dropping it would leave
+		// Another within RESTART_LOG_GAP is accepted too (dropping it would leave
 		// B with A's old challenge), but not logged.
 		let t = now + secs(59);
 		assert_eq!(
@@ -1806,10 +1819,10 @@ mod tests {
 			HelloEvent::Restarted { log: false }
 		);
 		assert_eq!(b.map[&A].their_id, [8; 16]);
-		// MIN_REPEAT after the last one logged, logged again.
-		assert_eq!(restart(&mut b, 6, now + MIN_REPEAT).event, logged);
+		// RESTART_LOG_GAP after the last one logged, logged again.
+		assert_eq!(restart(&mut b, 6, now + RESTART_LOG_GAP).event, logged);
 		// The introduction counts only for HANDSHAKE_TIME.
-		let t = now + MIN_REPEAT * 3;
+		let t = now + RESTART_LOG_GAP * 3;
 		b.on_hello(A, [9; 16], NO_ECHO, NO_COOKIE, t);
 		assert_eq!(
 			b.on_hello(A, [9; 16], B_ID, NO_COOKIE, t + HANDSHAKE_TIME),

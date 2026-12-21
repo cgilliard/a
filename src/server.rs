@@ -383,7 +383,7 @@ impl Server {
 	/// its header and its nonce, so an answer is never bigger than it.
 	///
 	/// - From the pinger of a connected pair, carrying our challenge, at most
-	///   once per `MIN_REPEAT`: a PONG repeating its ID and nonce, the same
+	///   once per `MIN_PING_GAP`: a PONG repeating its ID and nonce, the same
 	///   size.
 	/// - From an address we have no entry for, or from a connected peer but
 	///   not carrying our challenge (its view of the connection is out of

@@ -157,7 +157,7 @@ any state:
 
 | Value | Type | Packets | Handled by | Purpose |
 |---:|---|---|---|---|
-| 1 | `PING` | 1, exactly 30 bytes | Timer thread sends; reader replies with `PONG` or `RESET` | Every 2 minutes, from the side of each connected pair with the smaller challenge, and from the other side as a probe when one is overdue; see [Liveness](#liveness-ping-and-pong). Carries the receiver's challenge as its ID, then an 8-byte random nonce. Answered with a `PONG` for connected peers, a `RESET` for addresses we have no entry for. *(Implemented.)* |
+| 1 | `PING` | 1, exactly 30 bytes | Timer thread sends; reader replies with `PONG` or `RESET` | Every 25 seconds, from the side of each connected pair with the smaller challenge, and from the other side as a probe when one is overdue; see [Liveness](#liveness-ping-and-pong). Carries the receiver's challenge as its ID, then an 8-byte random nonce. Answered with a `PONG` for connected peers, a `RESET` for addresses we have no entry for. *(Implemented.)* |
 | 2 | `PONG` | 1, exactly 30 bytes | Reader | Reply to `PING`, repeating its ID and nonce: the same size, so never bigger. The pinger records its round trip. *(Implemented.)* |
 | 3 | `HELLO` | 1, exactly 38 bytes | Reader answers; timer thread sends introductions | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello). *(Implemented.)* |
 | 4 | `GET_PEERS` | 1, padded to 1,400 bytes | Reader, replies with `PEERS` | Ask a connected peer for addresses of other peers |
@@ -285,7 +285,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   - Introductions are resent after 1, 2, 4, ... seconds, up to once a minute.
   - Answers are **never resent**, so a forged introduction gets exactly one
     packet back. A stranger's cookie is good for 30 to 60 seconds.
-  - `PING`s every 2 minutes and dropping after 20 minutes of silence: see
+  - `PING`s every 25 seconds and dropping after 20 minutes of silence: see
     [Liveness](#liveness-ping-and-pong).
 - **Persistence** (**Decided**): the peer table lives in memory for now;
   saving it comes later with the data store.
@@ -294,10 +294,25 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 
 ### Liveness (PING and PONG)
 
-**Decided, implemented** (`src/peers.rs`). Bitcoin Core's numbers: a `PING`
-every **2 minutes**, and a peer not heard from for **20 minutes** is dropped.
-We don't need fast failure detection, and a long interval keeps the load
-low: with 256 peers, about 4 packets a second.
+**Decided, implemented** (`src/peers.rs`). A `PING` every **25 seconds**
+(`PING_AFTER`), and a peer not heard from for **20 minutes** is dropped
+(`DEAD_AFTER`, Bitcoin Core's timeout).
+
+- **Why 25 seconds: NAT.** A NAT forgets a quiet UDP mapping, often after 30
+  seconds to 2 minutes (RFC 4787 asks for at least 2 minutes; Linux-based
+  routers use 30 seconds until traffic has gone both ways, then 2 minutes),
+  and then nothing reaches the node behind it: not a `PING`, and not a block
+  or transaction a peer relays to it. Each side of a connection sends one
+  packet per round, so a round under the shortest common timeout keeps every
+  mapping fresh, whichever side pings. 25 seconds is the usual choice
+  (WireGuard's recommended keepalive). Bitcoin Core pings every 2 minutes,
+  but over TCP, whose NAT mappings last hours. (Changed from 2 minutes.)
+- **The cost is small:** with 256 peers, about 20 packets a second (around
+  1.2 KB/s), and a request log line per peer per round, roughly 65 MB a day,
+  which rotation bounds.
+- **Failure detection stays slow on purpose:** 20 minutes is nearly 50
+  missed rounds, so lost packets or an outage of a few minutes don't drop a
+  peer. Restarts don't wait for it (see `RESET` below).
 
 - **One side pings, the other only answers** (except for a probe, below).
   Of each connected pair, the
@@ -308,7 +323,7 @@ low: with 256 peers, about 4 packets a second.
   gone: the `PING` tells the ponger the pinger is still there, and the `PONG`
   tells the pinger the ponger is. Each side drops the other after 20 minutes
   of silence (a seed is introduced to again).
-- **A fixed schedule:** the pinger sends a `PING` every 2 minutes from the
+- **A fixed schedule:** the pinger sends a `PING` every 25 seconds from the
   handshake, whatever it hears in between. Otherwise, once blocks and
   transactions flow, traffic from the ponger could keep the pinger from
   pinging, and the ponger, hearing nothing, would drop it.
@@ -321,13 +336,13 @@ low: with 256 peers, about 4 packets a second.
 - **Per-peer limits** (**Decided**): the protocol's own rates are enforced,
   so even a connected peer can't make us answer or log packets as fast as it
   can send them:
-  - a `PING` is accepted only from the pinger, and at least a minute after
-    the last one (`MIN_REPEAT`; the pinger sends one every 2 minutes);
+  - a `PING` is accepted only from the pinger, and at least 12 seconds after
+    the last one (`MIN_PING_GAP`, half the interval);
   - a `PONG` is accepted only while one of our `PING`s is waiting for it,
     and only repeating that `PING`'s nonce: one `PONG` per `PING`. A new
     `PING` replaces one still waiting, so a late `PONG` to an older one is
     dropped;
-  - a restart is request-logged at most once a minute (`MIN_REPEAT`),
+  - a restart is request-logged at most once a minute (`RESTART_LOG_GAP`),
     though every one is accepted.
 
   Anything else is dropped unanswered and unlogged. Measured: a connected
@@ -361,15 +376,15 @@ low: with 256 peers, about 4 packets a second.
     (it introduces itself, and the restart rule in
     [Connecting](#connecting-hello) applies). But the peers that connected
     *to* it would each keep a dead connection for 20 minutes. With `RESET`,
-    those that are its pinger find out at their next `PING`, within 2
-    minutes, and the others at their probe, within 3.
+    those that are its pinger find out at their next `PING`, within 25
+    seconds, and the others at their probe, within 40.
 - **The ponger's probe** (**Decided, implemented**). A `RESET` only answers
   a `PING`, and the ponger normally sends none, so when the side that forgot
   the connection is the pinger (or the pinger never got our final HELLO),
-  nothing would prompt a `RESET`. So if the ponger has had no `PING` for 3
-  minutes (`PROBE_AFTER`: the 2-minute schedule plus a minute for delays),
+  nothing would prompt a `RESET`. So if the ponger has had no `PING` for 40
+  seconds (`PROBE_AFTER`: the 25-second schedule plus room for delays),
   counting from the last `PING` or the handshake, it sends one itself, and
-  again every 3 minutes while none comes:
+  again every 40 seconds while none comes:
   - a peer that forgot us answers with a `RESET`, and we reconnect as above;
   - a live pinger drops it as not from the pinger, and its next `PING`
     follows, which clears the probe;
@@ -384,8 +399,9 @@ low: with 256 peers, about 4 packets a second.
   which side pings, which side restarts and whether it comes back as the
   pinger, one restart or two (30 or 90 seconds apart), at two points in the
   `PING` schedule, and with a final HELLO or a `RESET` lost. Every case
-  agrees again within 3 minutes of the last restart, or 6 when a packet is
-  lost (one more round), plus a few seconds for the handshake. A node that
+  agrees again within 40 seconds of the last restart (`PROBE_AFTER`), or
+  80 when a packet is lost (one more round), plus a few seconds for the
+  handshake. A node that
   has the other as a seed reconnects within seconds, however often it
   restarts. Before the `RESET` for an out-of-date ID and accepting every
   restart, 20 of these cases took 20 minutes or never recovered.
@@ -410,7 +426,7 @@ low: with 256 peers, about 4 packets a second.
 second and does the timed work itself, rather than waking the reader:
 
 - it resends introductions that got no answer;
-- it sends `PING`s every 2 minutes to the peers it's the pinger for, and
+- it sends `PING`s every 25 seconds to the peers it's the pinger for, and
   probes the others when their `PING` is overdue;
 - it drops peers that stopped answering, and introduces the node to seeds
   again.
@@ -817,7 +833,7 @@ types are dropped until implemented).
 |---|---|
 | **Filling the inbound slots** | **Possible**; see below. |
 | Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). |
-| Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 2 lines a minute per peer, under 1 KB/s with every slot taken by bots), and main-log errors are throttled. |
+| Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 5 lines a minute per peer, about 2 KB/s with every slot taken by bots), and main-log errors are throttled. |
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Filling the request-log queue | Not possible at a few entries a second. |
@@ -825,7 +841,7 @@ types are dropped until implemented).
 
 **The remaining gap: inbound slot exhaustion.** A bot that completes the
 handshake from a real address keeps its slot by showing minimal life: one
-`PING` every 2 minutes if it's the pinger, answering ours if we are, or
+`PING` every 25 seconds if it's the pinger, answering ours if we are, or
 reconnecting after being dropped for 20 minutes of silence. The per-address
 limits (2 per IP, 8 per /16) mean filling the 240 inbound slots takes
 addresses in at least 30 /16 networks, which any real botnet has. The
@@ -905,7 +921,8 @@ and correctness comes from always being able to recover from that.
 | `RESET`: sent for a `PING` from an address with no entry; a connected peer's `RESET` drops the connection, and a seed is introduced to again | done |
 | `PING` nonce (8 random bytes, from a pool the timer fills before locking) that the `PONG` must repeat; `PING` and `PONG` exactly 30 bytes | done |
 | Round trips recorded from `PONG`s (latest and smallest, pinger only) | done |
-| Ponger's probe: a `PING` when the pinger's is 3 minutes overdue, so a pinger that forgot us answers with a `RESET` | done |
+| Ponger's probe: a `PING` when the pinger's is overdue (40 seconds after the last), so a pinger that forgot us answers with a `RESET` | done |
+| `PING` every 25 seconds, to keep NAT mappings alive (was 2 minutes) | done |
 | `RESET` for a connected peer's `PING` without our challenge (its view is out of date); every proven restart accepted, request-logged once a minute; restart simulation test (160 cases) | done |
 | `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
 | Logs: main, request and stat configured (path, max age, max size, `--logs-dir`, `--data-dir` with Bitcoin-style defaults); the main log is sync and shared by the reader and timer; startup configuration logged; debug lines to the file and stderr | done |
@@ -965,8 +982,8 @@ and correctness comes from always being able to recover from that.
       rarely (ISP reassignment, router reboot, mobile networks), and then
       it's simply a new peer; the old entry times out. Not handled
       specially.
-    - **Idle timeouts may matter more:** NATs drop a UDP mapping after a
-      quiet spell, often 30 seconds to 2 minutes (RFC 4787 asks for at
-      least 2). A node behind NAT that is the ponger sends nothing between
-      `PING`s, so its mapping can lapse and the pinger's next `PING` is
-      dropped at its router. To discuss with NAT traversal.
+    - **Idle timeouts:** NATs drop a quiet UDP mapping, often after 30
+      seconds to 2 minutes. Handled: `PING`s every 25 seconds keep every
+      connection's mappings fresh (see
+      [Liveness](#liveness-ping-and-pong)). Still open: reaching a node
+      behind NAT that hasn't connected out to us first.
