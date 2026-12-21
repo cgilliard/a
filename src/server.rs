@@ -1,11 +1,12 @@
 use crate::config::{NodeConfig, Paths};
 use crate::error::{Code, Error};
 use crate::logger::{Logger, UtcTime};
-use crate::packet::{self, Header, HeaderError, MAX_PACKET_SIZE, NO_ECHO, Type};
+use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
 use crate::peers::{HelloEvent, Peers};
 use crate::platform;
 use crate::rand::Rng;
-use crate::request_log::{Entry, RequestLog};
+use crate::request::Request;
+use crate::request_log::RequestLog;
 use crate::timer::Timer;
 use crate::units::{Count, Size, Span};
 use std::fmt;
@@ -316,7 +317,7 @@ impl Server {
 			}
 		};
 		match handled {
-			Ok(()) => self.log_request(&request),
+			Ok(()) => self.requests.push(request.log_entry()),
 			Err(reason) => self.dropped(&request, reason),
 		}
 	}
@@ -379,17 +380,6 @@ impl Server {
 		self.send(packet, kind, request.from);
 	}
 
-	/// Hands the request-log thread an entry for a packet we acted on. Its
-	/// latency runs from when the reader woke up with the packet to now.
-	fn log_request(&mut self, request: &Request) {
-		self.requests.push(Entry {
-			from: request.from,
-			kind: request.header.kind,
-			response: request.response,
-			latency: request.start.elapsed(),
-		});
-	}
-
 	fn send(&mut self, packet: &[u8], kind: Type, to: SocketAddrV4) {
 		match self.socket.send_to(packet, to) {
 			Ok(_) => {
@@ -432,35 +422,6 @@ impl Server {
 				self.logger.log(format_args!("receive failed: {error}"));
 			}
 		}
-	}
-}
-
-/// One packet the reader is handling, once its header has been checked:
-/// what arrived, and what the reader did about it. It lives only while the
-/// packet is handled; what the request log needs is copied into a
-/// `request_log::Entry` at the end.
-struct Request<'a> {
-	packet: &'a [u8],
-	from: SocketAddrV4,
-	header: Header,
-	/// When the reader woke up with the packet: the start of the request
-	/// log's latency, and the time used for the peer table.
-	start: Instant,
-	/// What we sent back, if anything (set by `Server::reply`).
-	response: Option<Type>,
-}
-
-impl<'a> Request<'a> {
-	/// The request for a packet that arrived at `start`, if its header is
-	/// valid.
-	fn parse(packet: &'a [u8], from: SocketAddrV4, start: Instant) -> Result<Self, HeaderError> {
-		Ok(Self {
-			packet,
-			from,
-			header: Header::parse(packet)?,
-			start,
-			response: None,
-		})
 	}
 }
 

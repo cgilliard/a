@@ -6,6 +6,7 @@ pub mod packet;
 pub mod peers;
 pub mod platform;
 pub mod rand;
+pub mod request;
 pub mod request_log;
 pub mod server;
 pub mod timer;

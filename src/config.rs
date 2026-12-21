@@ -145,7 +145,8 @@ options:
 	/// `docs/protocol.md`, "Connecting (HELLO)".
 	pub const DEFAULT_MAX_PEERS: usize = 256;
 
-	/// Entries are 24 bytes, so this is 192 KiB.
+	/// Each queue slot is 32 bytes (a 24-byte entry plus the channel's
+	/// counter), so this is 256 KiB.
 	pub const DEFAULT_REQUEST_LOG_QUEUE: usize = 8192;
 
 	/// The largest `--request-log-queue`.

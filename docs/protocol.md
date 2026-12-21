@@ -373,9 +373,18 @@ needs it. Until then the reader drops both types.
     queue (`--request-log-queue`, default 8,192) without waiting. If the
     queue is full, the entry is dropped and the reader counts it; the count
     will go to the stat log.
+  - **The request-log thread polls** (**Decided**): every 100 ms it writes
+    everything queued, then sleeps for the rest of the 100 ms. It never
+    waits on the queue, so the reader never has to wake it: handing over an
+    entry is a few atomic operations, with no lock and no system call
+    (measured: no `futex` calls in any thread over 1,000 answered `PING`s).
+    The cost is that lines are written up to 100 ms late, and the thread
+    wakes 10 times a second even when idle. The queue must hold 100 ms of
+    entries, so the default 8,192 covers up to about 80,000 a second.
   - The line is stamped when the request-log thread writes it, not when the
     packet arrived.
-  - Entries are 24 bytes, so the default queue is 192 KiB. Later, a rare
+  - Entries are 24 bytes (32 per queue slot, with the channel's counter),
+    so the default queue is 256 KiB. Later, a rare
     entry that needs a whole packet (e.g. a block, about once every 10
     minutes) can carry it in a heap allocation made for just that entry, so
     the queue's slots stay small.
