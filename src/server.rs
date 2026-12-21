@@ -210,31 +210,38 @@ impl Server {
 			));
 		}
 		// Strangers may only say HELLO; everything else needs a connection.
-		if header.kind == Type::Hello {
-			self.on_hello(packet, header.id, from);
-			return;
-		}
 		// Each lock is released at the end of its statement, before any send.
-		let connected = self.peers.lock().unwrap().is_connected(&from);
-		if !connected {
-			self.dropped(header.kind, from, "not connected");
-			return;
-		}
 		match header.kind {
-			// A header-only PONG carrying the PING's ID, so the sender can
-			// match it up. At 22 bytes it's never bigger than the PING.
+			Type::Hello => self.on_hello(packet, header.id, from),
 			Type::Ping => {
-				let pong = Header::single(Type::Pong, header.id).to_bytes();
-				self.send(&pong, Type::Pong, from);
+				let now = Instant::now();
+				let checked = self.peers.lock().unwrap().on_ping(&from, header.id, now);
+				match checked {
+					// A header-only PONG with the PING's ID, so the sender can
+					// match it up. At 22 bytes it's never bigger than the PING.
+					Ok(()) => {
+						let pong = Header::single(Type::Pong, header.id).to_bytes();
+						self.send(&pong, Type::Pong, from);
+					}
+					Err(reason) => self.dropped(Type::Ping, from, reason),
+				}
 			}
 			Type::Pong => {
 				let now = Instant::now();
-				let counted = self.peers.lock().unwrap().on_pong(&from, header.id, now);
-				if !counted {
-					self.dropped(Type::Pong, from, "not an answer to our PING");
+				let checked = self.peers.lock().unwrap().on_pong(&from, header.id, now);
+				if let Err(reason) = checked {
+					self.dropped(Type::Pong, from, reason);
 				}
 			}
-			kind => self.dropped(kind, from, "not handled yet"),
+			kind => {
+				let connected = self.peers.lock().unwrap().is_connected(&from);
+				let reason = if connected {
+					"not handled yet"
+				} else {
+					"not connected"
+				};
+				self.dropped(kind, from, reason);
+			}
 		}
 	}
 
@@ -497,8 +504,9 @@ mod tests {
 	}
 
 	/// Connects `client` to the running server with the three HELLOs, as a
-	/// peer would.
-	fn connect(client: &UdpSocket, server: &Running) {
+	/// peer would. Returns the server's challenge, which `client`'s `PING`s
+	/// must carry.
+	fn connect(client: &UdpSocket, server: &Running) -> [u8; 16] {
 		let id = [0xC1; 16];
 		let server_id = introduce(client, server.addr, id);
 		client
@@ -506,6 +514,7 @@ mod tests {
 			.unwrap();
 		let me = address_of(client);
 		wait_until("connected", || server.is_connected(me));
+		server_id
 	}
 
 	#[test]
@@ -604,8 +613,10 @@ mod tests {
 		client.send_to(b"hello", addr).unwrap();
 		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
 		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
-		connect(&client, &server);
-		client.send_to(&packet(Type::Ping, [3; 16]), addr).unwrap();
+		let server_id = connect(&client, &server);
+		client
+			.send_to(&packet(Type::Ping, server_id), addr)
+			.unwrap();
 		next_reply(&client);
 		// Just over the limit, and far over it (9,000 bytes still fits macOS's
 		// default maximum UDP send size of 9,216).
@@ -711,11 +722,12 @@ mod tests {
 		let final_hello = packet::hello([1; 16], server_id);
 		server.on_packet(&final_hello, peer_addr);
 		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
-		let ping = packet(Type::Ping, [2; 16]);
+		let ping = packet(Type::Ping, server_id);
 		let intro = packet::hello([3; 16], NO_ECHO);
 		let n = allocations_during(|| {
 			for _ in 0..100 {
 				server.on_packet(&ping, peer_addr); // answered with a PONG
+				server.on_packet(&packet(Type::Ping, [8; 16]), peer_addr); // wrong ID
 				server.on_packet(&final_hello, peer_addr); // already connected
 				server.on_packet(&intro, peer_addr); // answered
 				server.on_packet(&packet(Type::Pong, [9; 16]), peer_addr); // unexpected
@@ -736,8 +748,7 @@ mod tests {
 		let dir = temp_dir("ping");
 		let server = spawn(bind(&dir, false));
 		let client = client();
-		connect(&client, &server);
-		let id = [7; 16];
+		let id = connect(&client, &server);
 		// A PING with some payload; the PONG is still header-only.
 		let mut ping = packet(Type::Ping, id).to_vec();
 		ping.extend_from_slice(&[0xAB; 100]);
@@ -763,12 +774,13 @@ mod tests {
 		let dir = temp_dir("no_reply");
 		let server = spawn(bind(&dir, false));
 		let client = client();
-		connect(&client, &server);
-		let mut bad_count = packet(Type::Ping, [3; 16]);
+		let server_id = connect(&client, &server);
+		let mut bad_count = packet(Type::Ping, server_id);
 		bad_count[21] = 2; // a PING must have count 1
 		for packet in [
 			&b"hello"[..],
 			&bad_count,
+			&packet(Type::Ping, [3; 16]), // not the server's challenge
 			&packet(Type::Pong, [4; 16]),
 			&packet(Type::Hello, [5; 16]),
 			&packet(Type::GetPeers, [6; 16]),
@@ -778,10 +790,10 @@ mod tests {
 		// The reader handles packets in order, so if any of the above had been
 		// answered, that reply would arrive before this PING's PONG.
 		client
-			.send_to(&packet(Type::Ping, [9; 16]), server.addr)
+			.send_to(&packet(Type::Ping, server_id), server.addr)
 			.unwrap();
 		let (reply, _, _) = next_reply(&client);
-		assert_eq!((reply.kind, reply.id), (Type::Pong, [9; 16]));
+		assert_eq!((reply.kind, reply.id), (Type::Pong, server_id));
 		let counters = Arc::clone(&server.counters);
 		assert_eq!(counters.invalid(), 2);
 		server.stop();

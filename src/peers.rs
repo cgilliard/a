@@ -6,6 +6,12 @@
 //! logging or random numbers, so the lock is never held for long. Callers
 //! send whatever a call returns after unlocking. The current time is passed
 //! in, so tests can use a made-up clock.
+//!
+//! Each side of a connection has a random challenge for the other: the ID of
+//! its HELLOs. Once connected, both sides know both challenges, and nobody
+//! else does (unless they're on the path). So every packet between two peers
+//! proves who sent it by carrying the receiver's challenge: a HELLO echoes
+//! it, a `PING` carries it, and a `PONG` repeats the `PING`'s.
 
 use crate::packet::NO_ECHO;
 use std::collections::HashMap;
@@ -20,22 +26,27 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Introductions are resent after 1, 2, 4, ... seconds, up to this.
 pub const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
-/// A connected peer we haven't heard from for this long gets a `PING`, and
-/// another each time this passes without an answer.
-pub const PING_AFTER: Duration = Duration::from_secs(15);
+/// Of each connected pair, the side whose challenge is smaller (the pinger)
+/// sends a `PING` this often, on a fixed schedule from connecting, whatever
+/// it hears in between. The other side (the ponger) only answers. That's one
+/// packet each way per round: the `PING` tells the ponger the pinger is
+/// still there, and the `PONG` tells the pinger the ponger is. Bitcoin Core
+/// also pings every 2 minutes.
+pub const PING_AFTER: Duration = Duration::from_secs(2 * 60);
 
 /// A connected peer we haven't heard from for this long is dropped (a seed
-/// is introduced to again). Three unanswered `PING`s.
-pub const DEAD_AFTER: Duration = Duration::from_secs(60);
+/// is introduced to again): about ten missed `PING`s or `PONG`s. Bitcoin
+/// Core's timeout is also 20 minutes.
+pub const DEAD_AFTER: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-	/// We sent an introduction and wait for an answer echoing our ID.
+	/// We sent an introduction and wait for an answer echoing our challenge.
 	Introducing,
 	/// We answered their introduction and wait for their final HELLO echoing
-	/// our ID.
+	/// our challenge.
 	Answered,
-	/// Each side has echoed the other's ID, so both addresses are real.
+	/// Each side has echoed the other's challenge, so both addresses are real.
 	Connected,
 }
 
@@ -44,25 +55,37 @@ struct Peer {
 	/// Given with `--peer`: introduced to until it answers, and again
 	/// whenever it drops. Never forgotten.
 	seed: bool,
-	/// Our random challenge to this peer, chosen when the entry is created. A
-	/// HELLO answering us must echo it, and a `PONG` must carry it (our
-	/// `PING`s use it as their ID).
-	id: [u8; 16],
-	/// When `state` began.
-	since: Instant,
-	/// The last proof that the peer is there: completing the handshake, or a
-	/// `PONG` carrying our ID.
-	last_verified: Instant,
-	/// The last introduction or `PING` sent in this state.
+	/// Our random challenge to this peer, chosen when the entry is created:
+	/// the ID of our HELLOs. A HELLO answering ours must echo it, and the
+	/// peer's `PING`s must carry it.
+	our_id: [u8; 16],
+	/// The peer's challenge to us: the ID of its HELLOs. Our `PING`s carry
+	/// it, so the `PONG`s answering them do too. Before we're connected, it's
+	/// the last introduction we answered (`NO_ECHO` if none), so we know
+	/// whether we've already echoed it.
+	their_id: [u8; 16],
+	/// When we last heard from the peer: the introduction we answered, or,
+	/// once connected, the last packet that proved it was the peer.
+	last_heard: Instant,
+	/// The last introduction sent while introducing, or once connected, the
+	/// last `PING` (starting at the handshake).
 	last_sent: Option<Instant>,
 	/// Introductions sent in this state, for the backoff.
 	attempts: u32,
 }
 
+impl Peer {
+	/// Whether we're the side that pings. Both sides know both challenges, so
+	/// they agree with no extra state: the side whose challenge is smaller.
+	fn we_ping(&self) -> bool {
+		self.our_id < self.their_id
+	}
+}
+
 /// What the reader does after a HELLO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HelloOutcome {
-	/// A HELLO to send back: our ID and the echo.
+	/// A HELLO to send back: our challenge, and the echo.
 	pub reply: Option<([u8; 16], [u8; 16])>,
 	pub event: HelloEvent,
 }
@@ -74,7 +97,7 @@ pub enum HelloEvent {
 	Answered,
 	/// The handshake completed.
 	Connected,
-	/// A repeat of a final HELLO from a connected peer.
+	/// From a connected peer, echoing our challenge: changes nothing.
 	AlreadyConnected,
 	/// Ignored, for this reason.
 	Dropped(&'static str),
@@ -83,15 +106,10 @@ pub enum HelloEvent {
 /// A packet the timer thread sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Due {
-	/// An introduction: a HELLO with this ID and `NO_ECHO`.
-	Hello {
-		to: SocketAddrV4,
-		id: [u8; 16],
-	},
-	Ping {
-		to: SocketAddrV4,
-		id: [u8; 16],
-	},
+	/// An introduction: a HELLO with our challenge and `NO_ECHO`.
+	Hello { to: SocketAddrV4, id: [u8; 16] },
+	/// A `PING` carrying the peer's challenge.
+	Ping { to: SocketAddrV4, id: [u8; 16] },
 }
 
 pub struct Peers {
@@ -110,7 +128,7 @@ pub struct Peers {
 
 impl Peers {
 	/// A table allowing `max_peers` connected peers, with the `--peer`
-	/// addresses (each with a random ID) waiting to be introduced to.
+	/// addresses (each with a random challenge) waiting to be introduced to.
 	///
 	/// Allocates once, here. The map gets room for twice `max_entries`: std's
 	/// `HashMap` reorganizes in place, without allocating, as long as it's at
@@ -122,15 +140,15 @@ impl Peers {
 	) -> Self {
 		let max_entries = max_peers + max_peers.max(seeds.len());
 		let mut map = HashMap::with_capacity(2 * max_entries);
-		for (addr, id) in seeds {
+		for (addr, our_id) in seeds {
 			map.insert(
 				addr,
 				Peer {
 					state: State::Introducing,
 					seed: true,
-					id,
-					since: now,
-					last_verified: now,
+					our_id,
+					their_id: NO_ECHO,
+					last_heard: now,
 					last_sent: None,
 					attempts: 0,
 				},
@@ -161,16 +179,18 @@ impl Peers {
 	}
 
 	/// Handles a HELLO from `from` carrying `id` and `echo`. `fresh_id` is a
-	/// new random ID, used if this starts a new entry.
+	/// new random challenge, used if this starts a new entry.
 	///
 	/// - An introduction (`echo` is `NO_ECHO`) is answered with a HELLO
-	///   echoing `id`. It never changes an existing entry, so a forged one
-	///   can't disconnect a peer or stall a handshake; from a stranger, it
+	///   echoing `id`. It never changes an existing entry's state, so a forged
+	///   one can't disconnect a peer or stall a handshake; from a stranger, it
 	///   starts an `Answered` entry, if there's room.
-	/// - A HELLO echoing our ID proves the sender's address. It completes the
-	///   handshake, if there's room. If we were introducing, the HELLO is the
-	///   answer to our introduction and also carries a challenge for us, so we
-	///   send the final HELLO echoing it.
+	/// - A HELLO echoing our challenge proves the sender's address, and its
+	///   `id` is the sender's challenge. It completes the handshake, if
+	///   there's room. If we were introducing ourselves, this HELLO is the
+	///   answer, and we send the final HELLO echoing its `id`, unless we
+	///   already have: when both sides introduce themselves at once, each
+	///   answer to the other's introduction already echoes it.
 	/// - Anything else is dropped.
 	pub fn on_hello(
 		&mut self,
@@ -181,8 +201,11 @@ impl Peers {
 		now: Instant,
 	) -> HelloOutcome {
 		if echo == NO_ECHO {
-			if let Some(peer) = self.map.get(&from) {
-				return outcome(Some((peer.id, id)), HelloEvent::Answered);
+			if let Some(peer) = self.map.get_mut(&from) {
+				if peer.state == State::Introducing {
+					peer.their_id = id;
+				}
+				return outcome(Some((peer.our_id, id)), HelloEvent::Answered);
 			}
 			if self.handshaking >= self.max_peers {
 				return dropped("too many handshakes");
@@ -192,9 +215,9 @@ impl Peers {
 				Peer {
 					state: State::Answered,
 					seed: false,
-					id: fresh_id,
-					since: now,
-					last_verified: now,
+					our_id: fresh_id,
+					their_id: id,
+					last_heard: now,
 					last_sent: None,
 					attempts: 0,
 				},
@@ -205,12 +228,14 @@ impl Peers {
 		let Some(peer) = self.map.get_mut(&from) else {
 			return dropped("unexpected answer");
 		};
-		if echo != peer.id {
+		if echo != peer.our_id {
 			return dropped("echo doesn't match");
 		}
 		match peer.state {
 			State::Connected => {
-				peer.last_verified = now;
+				// A peer that restarted has a new challenge.
+				peer.their_id = id;
+				peer.last_heard = now;
 				outcome(None, HelloEvent::AlreadyConnected)
 			}
 			State::Answered | State::Introducing if self.connected >= self.max_peers => {
@@ -222,7 +247,8 @@ impl Peers {
 				dropped("too many peers")
 			}
 			State::Answered | State::Introducing => {
-				let introducing = peer.state == State::Introducing;
+				let owe_final = peer.state == State::Introducing && peer.their_id != id;
+				peer.their_id = id;
 				move_to(
 					peer,
 					State::Connected,
@@ -230,21 +256,50 @@ impl Peers {
 					&mut self.connected,
 					&mut self.handshaking,
 				);
-				let reply = introducing.then_some((peer.id, id));
+				let reply = owe_final.then_some((peer.our_id, id));
 				outcome(reply, HelloEvent::Connected)
 			}
 		}
 	}
 
-	/// Handles a `PONG`: if it's from a connected peer and carries our ID, the
-	/// peer is still there. Returns whether it counted.
-	pub fn on_pong(&mut self, from: &SocketAddrV4, id: [u8; 16], now: Instant) -> bool {
-		match self.map.get_mut(from) {
-			Some(peer) if peer.state == State::Connected && peer.id == id => {
-				peer.last_verified = now;
-				true
-			}
-			_ => false,
+	/// Handles a `PING`: it must come from a connected peer and carry our
+	/// challenge. It counts as hearing from the peer; the caller answers with
+	/// a `PONG` carrying the same ID. Returns why not, if not.
+	pub fn on_ping(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		now: Instant,
+	) -> Result<(), &'static str> {
+		let peer = self.connected_peer(from)?;
+		if id != peer.our_id {
+			return Err("wrong ID");
+		}
+		peer.last_heard = now;
+		Ok(())
+	}
+
+	/// Handles a `PONG`: it must come from a connected peer and carry the ID
+	/// of our `PING`s to it, the peer's challenge. It counts as hearing from
+	/// the peer. Returns why not, if not.
+	pub fn on_pong(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		now: Instant,
+	) -> Result<(), &'static str> {
+		let peer = self.connected_peer(from)?;
+		if id != peer.their_id {
+			return Err("not an answer to our PING");
+		}
+		peer.last_heard = now;
+		Ok(())
+	}
+
+	fn connected_peer(&mut self, addr: &SocketAddrV4) -> Result<&mut Peer, &'static str> {
+		match self.map.get_mut(addr) {
+			Some(peer) if peer.state == State::Connected => Ok(peer),
+			_ => Err("not connected"),
 		}
 	}
 
@@ -263,38 +318,48 @@ impl Peers {
 					.last_sent
 					.is_none_or(|t| now.saturating_duration_since(t) >= wait)
 				{
-					out.push(Due::Hello { to, id: peer.id });
+					out.push(Due::Hello {
+						to,
+						id: peer.our_id,
+					});
 					peer.last_sent = Some(now);
 					peer.attempts = peer.attempts.saturating_add(1);
 				}
 				true
 			}
 			// Never a seed: seeds are always in the table, and introductions
-			// don't change existing entries.
+			// don't change existing entries' states.
 			State::Answered => {
-				let expired = now.saturating_duration_since(peer.since) >= HANDSHAKE_TIMEOUT;
+				let waited = now.saturating_duration_since(peer.last_heard);
+				let expired = waited >= HANDSHAKE_TIMEOUT;
 				if expired {
 					*handshaking -= 1;
 				}
 				!expired
 			}
 			State::Connected => {
-				let quiet = now.saturating_duration_since(peer.last_verified);
+				let quiet = now.saturating_duration_since(peer.last_heard);
 				if quiet >= DEAD_AFTER {
 					if !peer.seed {
 						*connected -= 1;
 						return false;
 					}
 					move_to(peer, State::Introducing, now, connected, handshaking);
-					out.push(Due::Hello { to, id: peer.id });
+					out.push(Due::Hello {
+						to,
+						id: peer.our_id,
+					});
 					peer.last_sent = Some(now);
 					peer.attempts = 1;
-				} else if quiet >= PING_AFTER
+				} else if peer.we_ping()
 					&& peer
 						.last_sent
 						.is_none_or(|t| now.saturating_duration_since(t) >= PING_AFTER)
 				{
-					out.push(Due::Ping { to, id: peer.id });
+					out.push(Due::Ping {
+						to,
+						id: peer.their_id,
+					});
 					peer.last_sent = Some(now);
 				}
 				true
@@ -333,11 +398,13 @@ fn move_to(
 		_ => *handshaking += 1,
 	}
 	peer.state = state;
-	peer.since = now;
-	peer.last_sent = None;
 	peer.attempts = 0;
 	if state == State::Connected {
-		peer.last_verified = now;
+		peer.last_heard = now;
+		// The PING schedule starts at the handshake.
+		peer.last_sent = Some(now);
+	} else {
+		peer.last_sent = None;
 	}
 }
 
@@ -359,6 +426,12 @@ mod tests {
 	const B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 3737);
 	const C: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), 3737);
 
+	/// The challenges in the tests: A's to B, and B's to A.
+	const A_ID: [u8; 16] = [1; 16];
+	const B_ID: [u8; 16] = [2; 16];
+	/// A fresh ID that shouldn't be used.
+	const UNUSED: [u8; 16] = [0xFF; 16];
+
 	fn secs(s: u64) -> Duration {
 		Duration::from_secs(s)
 	}
@@ -377,26 +450,26 @@ mod tests {
 		outcome(Some(reply), HelloEvent::Answered)
 	}
 
-	/// Connects `a` (with `b` as a seed, ID `a_id`) and `b` (ID `b_id` for
-	/// `a`) with the three HELLOs, checking each step.
-	fn handshake(a: &mut Peers, b: &mut Peers, a_id: [u8; 16], b_id: [u8; 16], now: Instant) {
+	/// Connects `a` (with B as a seed, challenge `A_ID`) and `b` (which
+	/// picks `B_ID` for A) with the three HELLOs, checking each step.
+	fn handshake(a: &mut Peers, b: &mut Peers, now: Instant) {
 		// Other seeds may be introduced to as well, in any order.
-		assert!(due(a, now).contains(&Due::Hello { to: B, id: a_id }));
-		// 1. A → B: introduction. B answers with its own ID, echoing A's.
+		assert!(due(a, now).contains(&Due::Hello { to: B, id: A_ID }));
+		// 1. A → B: introduction. B answers with its challenge, echoing A's.
 		assert_eq!(
-			b.on_hello(A, a_id, NO_ECHO, b_id, now),
-			answered((b_id, a_id))
+			b.on_hello(A, A_ID, NO_ECHO, B_ID, now),
+			answered((B_ID, A_ID))
 		);
 		assert_eq!(b.state(&A), Some(State::Answered));
 		// 2. B → A: the answer proves B's address; A sends the final HELLO.
 		assert_eq!(
-			a.on_hello(B, b_id, a_id, [0xFF; 16], now),
-			outcome(Some((a_id, b_id)), HelloEvent::Connected)
+			a.on_hello(B, B_ID, A_ID, UNUSED, now),
+			outcome(Some((A_ID, B_ID)), HelloEvent::Connected)
 		);
 		assert!(a.is_connected(&B));
 		// 3. A → B: the final HELLO proves A's address. No reply.
 		assert_eq!(
-			b.on_hello(A, a_id, b_id, [0xFF; 16], now),
+			b.on_hello(A, A_ID, B_ID, UNUSED, now),
 			outcome(None, HelloEvent::Connected)
 		);
 		assert!(b.is_connected(&A));
@@ -405,89 +478,110 @@ mod tests {
 	#[test]
 	fn three_hellos_connect_both_sides() {
 		let now = Instant::now();
-		let mut a = table(8, &[(B, [1; 16])], now);
+		let mut a = table(8, &[(B, A_ID)], now);
 		let mut b = table(8, &[], now);
 		assert_eq!(a.counts(), (0, 1));
-		handshake(&mut a, &mut b, [1; 16], [2; 16], now);
+		handshake(&mut a, &mut b, now);
 		assert_eq!(a.counts(), (1, 0));
 		assert_eq!(b.counts(), (1, 0));
 		// A repeated final HELLO changes nothing.
 		assert_eq!(
-			b.on_hello(A, [1; 16], [2; 16], [0xFF; 16], now),
+			b.on_hello(A, A_ID, B_ID, UNUSED, now),
 			outcome(None, HelloEvent::AlreadyConnected)
 		);
 	}
 
 	#[test]
-	fn both_sides_introducing_at_once_also_connects() {
+	fn crossing_introductions_connect_with_four_hellos() {
 		let now = Instant::now();
-		let mut a = table(8, &[(B, [1; 16])], now);
-		let mut b = table(8, &[(A, [2; 16])], now);
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[(A, B_ID)], now);
 		// The introductions cross; each is answered, without changing state.
 		assert_eq!(
-			b.on_hello(A, [1; 16], NO_ECHO, [0xFF; 16], now),
-			answered(([2; 16], [1; 16]))
+			b.on_hello(A, A_ID, NO_ECHO, UNUSED, now),
+			answered((B_ID, A_ID))
 		);
 		assert_eq!(
-			a.on_hello(B, [2; 16], NO_ECHO, [0xFF; 16], now),
-			answered(([1; 16], [2; 16]))
+			a.on_hello(B, B_ID, NO_ECHO, UNUSED, now),
+			answered((A_ID, B_ID))
 		);
 		assert_eq!(a.state(&B), Some(State::Introducing));
-		// Each answer completes one side, which sends a final HELLO.
-		let a_final = a.on_hello(B, [2; 16], [1; 16], [0xFF; 16], now);
+		// Each answer completes one side. Each side has already echoed the
+		// other's challenge in its own answer, so no final HELLOs.
 		assert_eq!(
-			a_final,
-			outcome(Some(([1; 16], [2; 16])), HelloEvent::Connected)
-		);
-		let b_final = b.on_hello(A, [1; 16], [2; 16], [0xFF; 16], now);
-		assert_eq!(
-			b_final,
-			outcome(Some(([2; 16], [1; 16])), HelloEvent::Connected)
-		);
-		// The final HELLOs arrive at peers that are already connected.
-		assert_eq!(
-			a.on_hello(B, [2; 16], [1; 16], [0xFF; 16], now).event,
-			HelloEvent::AlreadyConnected
+			a.on_hello(B, B_ID, A_ID, UNUSED, now),
+			outcome(None, HelloEvent::Connected)
 		);
 		assert_eq!(
-			b.on_hello(A, [1; 16], [2; 16], [0xFF; 16], now).event,
-			HelloEvent::AlreadyConnected
+			b.on_hello(A, A_ID, B_ID, UNUSED, now),
+			outcome(None, HelloEvent::Connected)
 		);
 		assert_eq!((a.counts(), b.counts()), ((1, 0), (1, 0)));
 	}
 
 	#[test]
+	fn crossing_introductions_survive_a_lost_answer() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[(A, B_ID)], now);
+		b.on_hello(A, A_ID, NO_ECHO, UNUSED, now);
+		a.on_hello(B, B_ID, NO_ECHO, UNUSED, now);
+		// B's answer reaches A, but A's answer to B is lost.
+		a.on_hello(B, B_ID, A_ID, UNUSED, now);
+		assert!(a.is_connected(&B));
+		assert_eq!(b.state(&A), Some(State::Introducing));
+		// B introduces itself again; connected A answers, which completes B.
+		let resent = due(&mut b, now + secs(1));
+		assert_eq!(resent, [Due::Hello { to: A, id: B_ID }]);
+		assert_eq!(
+			a.on_hello(B, B_ID, NO_ECHO, UNUSED, now),
+			answered((A_ID, B_ID))
+		);
+		assert_eq!(
+			b.on_hello(A, A_ID, B_ID, UNUSED, now),
+			outcome(None, HelloEvent::Connected)
+		);
+	}
+
+	#[test]
 	fn forged_introductions_change_nothing() {
 		let now = Instant::now();
-		let mut a = table(8, &[(B, [1; 16]), (C, [3; 16])], now);
+		let mut a = table(8, &[(B, A_ID), (C, [3; 16])], now);
 		let mut b = table(8, &[], now);
-		handshake(&mut a, &mut b, [1; 16], [2; 16], now);
+		handshake(&mut a, &mut b, now);
 		// Someone claiming to be B, or C, introduces themselves to A. The
 		// answers go to the real B and C, and nothing else changes.
 		assert_eq!(
-			a.on_hello(B, [9; 16], NO_ECHO, [0xFF; 16], now),
-			answered(([1; 16], [9; 16]))
+			a.on_hello(B, [9; 16], NO_ECHO, UNUSED, now),
+			answered((A_ID, [9; 16]))
 		);
 		assert_eq!(
-			a.on_hello(C, [9; 16], NO_ECHO, [0xFF; 16], now),
+			a.on_hello(C, [9; 16], NO_ECHO, UNUSED, now),
 			answered(([3; 16], [9; 16]))
 		);
 		assert!(a.is_connected(&B));
 		assert_eq!(a.state(&C), Some(State::Introducing));
 		assert_eq!(a.counts(), (1, 1));
+		// B's challenge is unchanged: our PINGs still carry it.
+		assert!(a.on_pong(&B, B_ID, now).is_ok());
+		// When the real C answers, A still owes it the final HELLO.
+		assert_eq!(
+			a.on_hello(C, [4; 16], [3; 16], UNUSED, now),
+			outcome(Some(([3; 16], [4; 16])), HelloEvent::Connected)
+		);
 	}
 
 	#[test]
-	fn answers_that_dont_echo_our_id_are_dropped() {
+	fn answers_that_dont_echo_our_challenge_are_dropped() {
 		let now = Instant::now();
-		let mut a = table(8, &[(B, [1; 16])], now);
+		let mut a = table(8, &[(B, A_ID)], now);
 		// From a stranger, or with the wrong echo.
 		assert_eq!(
-			a.on_hello(C, [5; 16], [1; 16], [0xFF; 16], now),
+			a.on_hello(C, [5; 16], A_ID, UNUSED, now),
 			dropped("unexpected answer")
 		);
 		assert_eq!(
-			a.on_hello(B, [5; 16], [7; 16], [0xFF; 16], now),
+			a.on_hello(B, [5; 16], [7; 16], UNUSED, now),
 			dropped("echo doesn't match")
 		);
 		assert_eq!(a.state(&B), Some(State::Introducing));
@@ -499,41 +593,25 @@ mod tests {
 		let now = Instant::now();
 		let mut b = table(2, &[], now);
 		let stranger = |n: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, 1, n), 3737);
+		let event = |b: &mut Peers, n: u8, echo| {
+			b.on_hello(stranger(n), [n; 16], echo, [n + 10; 16], now)
+				.event
+		};
+		assert_eq!(event(&mut b, 1, NO_ECHO), HelloEvent::Answered);
+		assert_eq!(event(&mut b, 2, NO_ECHO), HelloEvent::Answered);
 		assert_eq!(
-			b.on_hello(stranger(1), [1; 16], NO_ECHO, [11; 16], now)
-				.event,
-			HelloEvent::Answered
-		);
-		assert_eq!(
-			b.on_hello(stranger(2), [2; 16], NO_ECHO, [12; 16], now)
-				.event,
-			HelloEvent::Answered
-		);
-		assert_eq!(
-			b.on_hello(stranger(3), [3; 16], NO_ECHO, [13; 16], now),
-			dropped("too many handshakes")
+			event(&mut b, 3, NO_ECHO),
+			HelloEvent::Dropped("too many handshakes")
 		);
 		// Two complete; that's max_peers connections.
-		assert_eq!(
-			b.on_hello(stranger(1), [1; 16], [11; 16], [0xFF; 16], now)
-				.event,
-			HelloEvent::Connected
-		);
-		assert_eq!(
-			b.on_hello(stranger(2), [2; 16], [12; 16], [0xFF; 16], now)
-				.event,
-			HelloEvent::Connected
-		);
+		assert_eq!(event(&mut b, 1, [11; 16]), HelloEvent::Connected);
+		assert_eq!(event(&mut b, 2, [12; 16]), HelloEvent::Connected);
 		assert_eq!(b.counts(), (2, 0));
 		// A third can start, but not complete: it's forgotten.
+		assert_eq!(event(&mut b, 3, NO_ECHO), HelloEvent::Answered);
 		assert_eq!(
-			b.on_hello(stranger(3), [3; 16], NO_ECHO, [13; 16], now)
-				.event,
-			HelloEvent::Answered
-		);
-		assert_eq!(
-			b.on_hello(stranger(3), [3; 16], [13; 16], [0xFF; 16], now),
-			dropped("too many peers")
+			event(&mut b, 3, [13; 16]),
+			HelloEvent::Dropped("too many peers")
 		);
 		assert_eq!(b.state(&stranger(3)), None);
 		assert_eq!(b.counts(), (2, 0));
@@ -542,12 +620,12 @@ mod tests {
 	#[test]
 	fn a_seed_waits_for_room_instead_of_being_forgotten() {
 		let now = Instant::now();
-		let mut a = table(1, &[(B, [1; 16]), (C, [3; 16])], now);
+		let mut a = table(1, &[(B, A_ID), (C, [3; 16])], now);
 		let mut b = table(8, &[], now);
-		handshake(&mut a, &mut b, [1; 16], [2; 16], now);
+		handshake(&mut a, &mut b, now);
 		// C answers, but A is full: C stays a seed to retry.
 		assert_eq!(
-			a.on_hello(C, [4; 16], [3; 16], [0xFF; 16], now),
+			a.on_hello(C, [4; 16], [3; 16], UNUSED, now),
 			dropped("too many peers")
 		);
 		assert_eq!(a.state(&C), Some(State::Introducing));
@@ -557,7 +635,7 @@ mod tests {
 	fn answered_handshakes_expire_and_are_never_resent() {
 		let now = Instant::now();
 		let mut b = table(8, &[], now);
-		b.on_hello(A, [1; 16], NO_ECHO, [2; 16], now);
+		b.on_hello(A, A_ID, NO_ECHO, B_ID, now);
 		assert_eq!(due(&mut b, now + secs(4)), []);
 		assert_eq!(b.state(&A), Some(State::Answered));
 		assert_eq!(due(&mut b, now + HANDSHAKE_TIMEOUT), []);
@@ -568,8 +646,7 @@ mod tests {
 	#[test]
 	fn introductions_back_off_to_once_a_minute() {
 		let start = Instant::now();
-		let mut a = table(8, &[(B, [1; 16])], start);
-		let intro = [Due::Hello { to: B, id: [1; 16] }];
+		let mut a = table(8, &[(B, A_ID)], start);
 		// Sent at once, then 1, 2, 4, 8, 16, 32, 60, 60 seconds apart.
 		let mut sent_at = Vec::new();
 		for t in 0..=250 {
@@ -578,48 +655,143 @@ mod tests {
 			}
 		}
 		assert_eq!(sent_at, [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]);
-		assert_eq!(due(&mut a, start + secs(303)), intro);
+		assert_eq!(
+			due(&mut a, start + secs(303)),
+			[Due::Hello { to: B, id: A_ID }]
+		);
 	}
 
 	#[test]
-	fn quiet_peers_are_pinged_then_dropped() {
+	fn pings_carry_the_receivers_challenge() {
 		let now = Instant::now();
-		let mut a = table(8, &[(B, [1; 16])], now);
+		let mut a = table(8, &[(B, A_ID)], now);
 		let mut b = table(8, &[], now);
-		handshake(&mut a, &mut b, [1; 16], [2; 16], now);
-		let ping_b = [Due::Ping { to: B, id: [1; 16] }];
-		let ping_a = [Due::Ping { to: A, id: [2; 16] }];
-		assert_eq!(due(&mut a, now + secs(14)), []);
-		assert_eq!(due(&mut a, now + secs(15)), ping_b);
-		assert_eq!(due(&mut a, now + secs(16)), []);
-		// A PONG with our ID refreshes it; others don't.
-		assert!(!a.on_pong(&B, [9; 16], now + secs(16)));
-		assert!(!a.on_pong(&C, [1; 16], now + secs(16)));
-		assert!(a.on_pong(&B, [1; 16], now + secs(16)));
-		assert_eq!(due(&mut a, now + secs(30)), []);
-		assert_eq!(due(&mut a, now + secs(31)), ping_b);
-		assert_eq!(due(&mut a, now + secs(46)), ping_b);
-		assert_eq!(due(&mut a, now + secs(61)), ping_b);
-		// 60 s without an answer: B, a seed, is introduced to again.
+		handshake(&mut a, &mut b, now);
+		// A's PING to B carries B's challenge, and B accepts it; the PONG
+		// repeats it, and A accepts that.
 		assert_eq!(
-			due(&mut a, now + secs(76)),
-			[Due::Hello { to: B, id: [1; 16] }]
+			due(&mut a, now + PING_AFTER),
+			[Due::Ping { to: B, id: B_ID }]
+		);
+		assert_eq!(b.on_ping(&A, B_ID, now), Ok(()));
+		assert_eq!(a.on_pong(&B, B_ID, now), Ok(()));
+		// A PING the other way would carry A's challenge. B never sends one,
+		// but A still answers it.
+		assert_eq!(a.on_ping(&B, A_ID, now), Ok(()));
+		// Anything else is rejected.
+		assert_eq!(b.on_ping(&A, A_ID, now), Err("wrong ID"));
+		assert_eq!(a.on_pong(&B, A_ID, now), Err("not an answer to our PING"));
+		assert_eq!(a.on_ping(&C, A_ID, now), Err("not connected"));
+		assert_eq!(a.on_pong(&C, B_ID, now), Err("not connected"));
+	}
+
+	#[test]
+	fn the_smaller_challenge_pings_every_2_minutes_and_the_other_only_answers() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		// A's challenge is smaller, so A is the pinger. Every second for ten
+		// minutes, with each PING answered: A pings exactly at 2, 4, 6, 8
+		// and 10 minutes, and B never does.
+		let mut pinged_at = Vec::new();
+		for s in 1..=600 {
+			let t = now + secs(s);
+			let a_sent = due(&mut a, t);
+			assert_eq!(due(&mut b, t), [], "B at {s} s");
+			if !a_sent.is_empty() {
+				assert_eq!(a_sent, [Due::Ping { to: B, id: B_ID }]);
+				b.on_ping(&A, B_ID, t).unwrap();
+				a.on_pong(&B, B_ID, t).unwrap();
+				pinged_at.push(s);
+			}
+		}
+		assert_eq!(pinged_at, [120, 240, 360, 480, 600]);
+	}
+
+	#[test]
+	fn the_pinger_keeps_its_schedule_whatever_it_hears() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		let ping_b = [Due::Ping { to: B, id: B_ID }];
+		assert_eq!(due(&mut a, now + PING_AFTER), ping_b);
+		// A late PONG, and a PING from B, don't move A's schedule: hearing
+		// from B mustn't stop A pinging, or B would stop hearing from A.
+		a.on_pong(&B, B_ID, now + secs(150)).unwrap();
+		a.on_ping(&B, A_ID, now + secs(200)).unwrap();
+		assert_eq!(due(&mut a, now + PING_AFTER * 2 - secs(1)), []);
+		assert_eq!(due(&mut a, now + PING_AFTER * 2), ping_b);
+	}
+
+	#[test]
+	fn an_unanswered_pinger_drops_the_peer_after_20_minutes() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		let ping_b = [Due::Ping { to: B, id: B_ID }];
+		for n in 1..10 {
+			assert_eq!(due(&mut a, now + PING_AFTER * n), ping_b, "PING {n}");
+		}
+		assert_eq!(a.state(&B), Some(State::Connected));
+		// 20 minutes without a PONG: B, a seed, is introduced to again.
+		assert_eq!(
+			due(&mut a, now + DEAD_AFTER),
+			[Due::Hello { to: B, id: A_ID }]
 		);
 		assert_eq!(a.state(&B), Some(State::Introducing));
 		assert_eq!(a.counts(), (0, 1));
-		// A, a stranger to B, is just dropped.
-		assert_eq!(due(&mut b, now + secs(15)), ping_a);
-		assert_eq!(due(&mut b, now + secs(60)), []);
+	}
+
+	#[test]
+	fn a_ponger_drops_a_silent_pinger_after_20_minutes() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		// No PINGs arrive from A. B, the ponger, sends nothing, and drops A,
+		// a stranger to it, after 20 minutes.
+		for n in 1..10 {
+			assert_eq!(due(&mut b, now + PING_AFTER * n), [], "minute {}", 2 * n);
+		}
+		assert!(b.is_connected(&A));
+		assert_eq!(due(&mut b, now + DEAD_AFTER), []);
 		assert_eq!(b.state(&A), None);
 		assert_eq!(b.counts(), (0, 0));
 	}
 
 	#[test]
-	fn pongs_only_count_from_connected_peers() {
+	fn a_restarted_peer_reconnects_with_its_new_challenge() {
 		let now = Instant::now();
-		let mut a = table(8, &[(B, [1; 16])], now);
-		// B is still being introduced to.
-		assert!(!a.on_pong(&B, [1; 16], now));
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		// A restarts: same address, new table, new challenge.
+		let new_a_id = [7; 16];
+		let mut a = table(8, &[(B, new_a_id)], now);
+		due(&mut a, now);
+		// B is still connected, so it answers without changing state.
+		assert_eq!(
+			b.on_hello(A, new_a_id, NO_ECHO, UNUSED, now),
+			answered((B_ID, new_a_id))
+		);
+		let final_hello = a.on_hello(B, B_ID, new_a_id, UNUSED, now);
+		assert_eq!(final_hello.reply, Some((new_a_id, B_ID)));
+		assert_eq!(
+			b.on_hello(A, new_a_id, B_ID, UNUSED, now).event,
+			HelloEvent::AlreadyConnected
+		);
+		// B's PINGs now carry A's new challenge. It's bigger than B's, so B
+		// is now the side that pings first.
+		assert_eq!(
+			due(&mut b, now + PING_AFTER),
+			[Due::Ping {
+				to: A,
+				id: new_a_id
+			}]
+		);
 	}
 
 	#[test]
@@ -642,7 +814,7 @@ mod tests {
 			// Many rounds of strangers filling the table, half connecting,
 			// then everything expiring: lots of inserts and removals.
 			for round in 0..50u32 {
-				let t = now + secs(u64::from(round) * 100);
+				let t = now + (DEAD_AFTER + PING_AFTER) * round;
 				for i in 0..20 {
 					let addr = stranger(round * 20 + i);
 					let fresh = [i as u8 + 1; 16];
@@ -650,12 +822,13 @@ mod tests {
 					if i % 2 == 0 {
 						peers.on_hello(addr, [7; 16], fresh, [0; 16], t);
 					}
-					peers.on_pong(&addr, fresh, t);
+					let _ = peers.on_ping(&addr, fresh, t);
+					let _ = peers.on_pong(&addr, [7; 16], t);
 				}
 				out.clear();
-				peers.due(t + secs(15), &mut out);
+				peers.due(t + PING_AFTER, &mut out);
 				out.clear();
-				peers.due(t + secs(61), &mut out);
+				peers.due(t + DEAD_AFTER, &mut out);
 			}
 		});
 		assert_eq!(n, 0);

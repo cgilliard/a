@@ -157,8 +157,8 @@ any state:
 
 | Value | Type | Packets | Handled by | Purpose |
 |---:|---|---|---|---|
-| 1 | `PING` | 1 | Timer thread sends; reader replies with `PONG` | Is a connected peer still there? Only answered for connected peers. *(Implemented.)* |
-| 2 | `PONG` | 1 | Reader | Reply to `PING`: header only (22 bytes), with the `PING`'s ID so the sender can match it. Never bigger than the `PING`. Counts only if it carries our challenge. *(Implemented.)* |
+| 1 | `PING` | 1 | Timer thread sends; reader replies with `PONG` | Every 2 minutes, from the side of each connected pair with the smaller challenge; see [Liveness](#liveness-ping-and-pong). Carries the receiver's challenge. Only answered for connected peers. *(Implemented.)* |
+| 2 | `PONG` | 1 | Reader | Reply to `PING`: header only (22 bytes), repeating the `PING`'s ID. Never bigger than the `PING`. *(Implemented.)* |
 | 3 | `HELLO` | 1, exactly 38 bytes | Reader answers; timer thread sends introductions | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello). *(Implemented.)* |
 | 4 | `GET_PEERS` | 1, padded to 1,400 bytes | Reader, replies with `PEERS` | Ask a connected peer for addresses of other peers |
 | 5 | `PEERS` | 1 | Reader | Up to 229 peer addresses |
@@ -190,17 +190,20 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   see the other side's challenge. Someone on the path still can, which is the
   same limit as everything else (see [Security](#security-model)).
 - **Challenges:** each side picks one random 16-byte ID per peer, when the
-  peer's table entry is created, and uses it for every HELLO and `PING` it
-  sends that peer (**Proposed**). Resent introductions keep the same ID, so a
-  late answer to an earlier one still counts, and the timer thread never
-  needs random numbers while holding the table's lock.
+  peer's table entry is created, as the ID of every HELLO it sends that peer
+  (**Proposed**). Resent introductions keep the same ID, so a late answer to
+  an earlier one still counts, and the timer thread never needs random
+  numbers while holding the table's lock. Once connected, both sides know
+  both challenges and nobody else does (unless they're on the path), so
+  `PING`s carry the receiver's challenge too: see
+  [Liveness](#liveness-ping-and-pong).
 - **Connected** means each side has echoed the other's challenge. **Strangers
   may only send HELLO** (**Proposed**, changed from "HELLO and `PING`");
   anything else from an address that isn't connected is dropped. That gives
   `PING`/`PONG` a clear meaning: a `PONG` says "you're still my peer". If one
-  side forgets the other (a restart, a lost final HELLO), the other side's
-  `PING`s go unanswered and it drops the connection, instead of believing in
-  a connection only it has.
+  side forgets the other (a restart, a lost final HELLO), the other side
+  stops hearing from it and drops the connection, instead of believing in a
+  connection only it has.
 - **Rules for an incoming HELLO** (**Proposed**):
   - An **introduction** always gets an answer echoing its ID, but **never
     changes an existing entry**. Otherwise anyone could forge one with a
@@ -209,9 +212,11 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   - A HELLO **echoing our challenge** proves the sender's address and
     completes the handshake, if fewer than `max_peers` peers are connected.
     If we sent the introduction, that HELLO is the answer, which carries a
-    challenge for us, so we send the final HELLO. When both sides introduce
-    themselves at once, the introductions cross, each gets answered, and both
-    sides connect.
+    challenge for us, so we send the final HELLO, unless we've already
+    echoed that challenge. That happens when both sides introduce themselves
+    at once: the introductions cross, each side's answer to the other's
+    introduction echoes the other's challenge, and both sides connect with
+    four HELLOs instead of six.
   - A HELLO echoing anything else is dropped.
 - **Who to connect to** (**Decided, implemented**): seed peers from a
   repeatable `-p, --peer <ip:port>` option (IPv4 only, like `--listener`).
@@ -231,16 +236,38 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   - Answers are **never resent**, so a forged introduction gets exactly one
     packet back. An answered introduction whose final HELLO doesn't arrive
     within **5 seconds** is forgotten.
-  - A connected peer not heard from for **15 seconds** gets a `PING`, and
-    another every 15 seconds without an answer. Only a `PONG` carrying our
-    challenge (or a HELLO echoing it) counts as hearing from it, since
-    anything else could be forged.
-  - After **60 seconds** without hearing from it, the peer is dropped, and a
-    seed is introduced to again.
+  - `PING`s every 2 minutes and dropping after 20 minutes of silence: see
+    [Liveness](#liveness-ping-and-pong).
 - **Persistence** (**Decided**): the peer table lives in memory for now;
   saving it comes later with the data store.
 - **Open**: what else HELLO carries, such as the sender's chain tip, so peers
   can decide whether they need to sync.
+
+### Liveness (PING and PONG)
+
+**Decided, implemented** (`src/peers.rs`). Bitcoin Core's numbers: a `PING`
+every **2 minutes**, and a peer not heard from for **20 minutes** is dropped.
+We don't need fast failure detection, and a long interval keeps the load
+low: with 256 peers, about 4 packets a second.
+
+- **One side pings, the other only answers.** Of each connected pair, the
+  side whose challenge is smaller is the pinger. Both sides know both
+  challenges, so they agree without any extra state or messages, and their
+  `PING`s never cross.
+- **One packet each way per round**, so both sides notice when the other is
+  gone: the `PING` tells the ponger the pinger is still there, and the `PONG`
+  tells the pinger the ponger is. Each side drops the other after 20 minutes
+  of silence (a seed is introduced to again).
+- **A fixed schedule:** the pinger sends a `PING` every 2 minutes from the
+  handshake, whatever it hears in between. Otherwise, once blocks and
+  transactions flow, traffic from the ponger could keep the pinger from
+  pinging, and the ponger, hearing nothing, would drop it.
+- **Unforgeable:** a `PING` carries the receiver's challenge, and the `PONG`
+  repeats it. Only these, and HELLOs echoing our challenge, count as hearing
+  from a peer, since nobody off the path can produce them.
+- **Known cost:** with UDP there's no connection reset, so if a peer
+  restarts and forgets us (and we aren't its seed), we only notice after 20
+  minutes. See the open questions.
 
 ### Timer thread
 
@@ -248,7 +275,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 second and does the timed work itself, rather than waking the reader:
 
 - it resends introductions that got no answer;
-- it sends `PING`s to connected peers that have gone quiet;
+- it sends `PING`s every 2 minutes to the peers it's the pinger for;
 - it forgets half-finished handshakes that expired;
 - it drops peers that stopped answering, and introduces the node to seeds
   again.
@@ -577,8 +604,11 @@ and correctness comes from always being able to recover from that.
    introductions can fill the half-finished handshake limit for 5 seconds at
    a time, blocking new inbound connections (not existing ones, and not the
    node's own introductions); TCP solves the same problem with SYN cookies.
-   Also, when a final HELLO is lost, the side that sent it only notices
-   after 60 seconds of unanswered `PING`s; a quicker check may be worth it.
+   Also, if a peer restarts and forgets us (or our final HELLO is lost), we
+   only notice after 20 minutes of silence. A possible fix: a node that gets
+   a `PING` from someone it doesn't know replies with a short "I don't know
+   you" message repeating the `PING`'s ID, which nobody off the path could
+   forge since the ID is the challenge it once picked.
    (Decided: the peer limit, 256 by default, and the timing in
    [Connecting](#connecting-hello), which is Proposed.)
    - **Peer exchange**: how many addresses `PEERS` sends and which ones, and
