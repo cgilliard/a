@@ -1,3 +1,4 @@
+pub mod address_book;
 pub mod blake3;
 pub mod config;
 pub mod cookie;

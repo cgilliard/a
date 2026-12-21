@@ -16,7 +16,12 @@
 //! A stranger gets no entry until it completes the handshake. Our challenge
 //! to it is a cookie (see `cookie`), which the reader makes and checks before
 //! taking the lock, so forged introductions take no room here.
+//!
+//! The table also owns the address book (see `address_book`), so it's kept
+//! up to date under the same lock: every completed handshake adds or
+//! refreshes an address, and our outbound connections are its anchors.
 
+use crate::address_book::{AddressBook, MAX_ADDRESSES};
 use crate::packet::{NO_ECHO, NONCE_SIZE};
 use crate::stats::Counters;
 use std::collections::HashMap;
@@ -312,6 +317,9 @@ pub struct Peers {
 	max_entries: usize,
 	/// Inbound connections per IP and per /16, for their limits.
 	inbound_counts: InboundCounts,
+	/// Every address we know, connected or not: saved to the peers file and
+	/// loaded from it at startup.
+	book: AddressBook,
 }
 
 /// Inbound connections per IP address and per /16 network, kept up to date
@@ -398,6 +406,7 @@ impl Peers {
 			stats: Arc::clone(stats),
 			max_entries,
 			inbound_counts: InboundCounts::new(limits.max_inbound()),
+			book: AddressBook::new(MAX_ADDRESSES, now),
 		}
 	}
 
@@ -486,6 +495,7 @@ impl Peers {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
+				self.book.connected(from, peer.seed, now);
 				let log = !too_soon(peer.last_hello_in, now, RESTART_LOG_GAP);
 				if log {
 					peer.last_hello_in = Some(now);
@@ -500,7 +510,14 @@ impl Peers {
 			State::Introducing => {
 				let owe_final = peer.their_id != id;
 				peer.their_id = id;
-				move_to(peer, State::Connected, now, &self.stats);
+				move_to(
+					peer,
+					from,
+					State::Connected,
+					now,
+					&self.stats,
+					&mut self.book,
+				);
 				let reply = owe_final.then_some((peer.our_id, id));
 				outcome(reply, HelloEvent::Connected)
 			}
@@ -533,6 +550,7 @@ impl Peers {
 		let peer = Peer::new(State::Connected, false, our_id, their_id, now);
 		self.map.insert(from, peer);
 		self.stats.inbound_connected();
+		self.book.connected(from, false, now);
 		self.inbound_counts.add(ip);
 		outcome(None, HelloEvent::Connected)
 	}
@@ -644,7 +662,14 @@ impl Peers {
 		if peer.seed {
 			// Starts afresh with no introduction sent yet, so one is due at
 			// once.
-			move_to(peer, State::Introducing, now, &self.stats);
+			move_to(
+				peer,
+				*from,
+				State::Introducing,
+				now,
+				&self.stats,
+				&mut self.book,
+			);
 			return Ok(true);
 		}
 		self.map.remove(from);
@@ -678,6 +703,7 @@ impl Peers {
 	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>, nonces: &mut Vec<[u8; NONCE_SIZE]>) {
 		let stats = &self.stats;
 		let inbound_counts = &mut self.inbound_counts;
+		let book = &mut self.book;
 		self.map.retain(|&to, peer| match peer.state {
 			State::Introducing => {
 				let wait = retry_interval(peer.attempts);
@@ -705,7 +731,7 @@ impl Peers {
 						drop_inbound(stats, inbound_counts, *to.ip());
 						return false;
 					}
-					move_to(peer, State::Introducing, now, stats);
+					move_to(peer, to, State::Introducing, now, stats, book);
 					out.push(Due::Hello {
 						to,
 						id: peer.our_id,
@@ -735,6 +761,34 @@ impl Peers {
 				true
 			}
 		});
+	}
+
+	pub fn address_book(&self) -> &AddressBook {
+		&self.book
+	}
+
+	/// For loading the peers file at startup.
+	pub fn address_book_mut(&mut self) -> &mut AddressBook {
+		&mut self.book
+	}
+
+	/// The timer's, every `--peers-write-interval`: brings connected peers'
+	/// last-seen times up to date, then, if the address book changed (or
+	/// `force`, after a failed write), encodes it into `out` for writing and
+	/// returns true. Takes longer than the rest of this table's work, a scan
+	/// of every peer and every address, but only once an interval, like the
+	/// timer's own pass.
+	pub fn encode_addresses(&mut self, force: bool, out: &mut Vec<u8>) -> bool {
+		for (addr, peer) in &self.map {
+			if peer.state == State::Connected {
+				self.book.seen(addr, peer.last_heard);
+			}
+		}
+		if !force && !self.book.changed() {
+			return false;
+		}
+		self.book.encode(out);
+		true
 	}
 
 	/// Connections: (inbound, outbound, seeds being introduced to), as the
@@ -772,12 +826,25 @@ fn too_soon(last: Option<Instant>, now: Instant, gap: Duration) -> bool {
 	last.is_some_and(|t| now.saturating_duration_since(t) < gap)
 }
 
-/// Moves a seed between introducing and connected, keeping the counts right
-/// and starting the new state afresh.
-fn move_to(peer: &mut Peer, state: State, now: Instant, stats: &Counters) {
+/// Moves the seed at `addr` between introducing and connected, keeping the
+/// counts and the address book right, and starting the new state afresh.
+fn move_to(
+	peer: &mut Peer,
+	addr: SocketAddrV4,
+	state: State,
+	now: Instant,
+	stats: &Counters,
+	book: &mut AddressBook,
+) {
 	match state {
-		State::Connected => stats.seed_connected(),
-		State::Introducing => stats.seed_disconnected(),
+		State::Connected => {
+			stats.seed_connected();
+			book.connected(addr, true, now);
+		}
+		State::Introducing => {
+			stats.seed_disconnected();
+			book.disconnected(&addr);
+		}
 	}
 	// While introducing, `their_id` is the last introduction we answered:
 	// none yet, after a drop. Keeping the old challenge there would make an
@@ -810,6 +877,7 @@ fn dropped(reason: &'static str) -> HelloOutcome {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::address_book::{HEADER_SIZE, RECORD_SIZE, SEEN_STEP};
 	use crate::test_support::allocations_during;
 
 	const A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 3737);
@@ -889,6 +957,63 @@ mod tests {
 			outcome(None, HelloEvent::Connected)
 		);
 		assert!(b.is_connected(&A));
+	}
+
+	#[test]
+	fn handshakes_fill_the_address_book_and_connected_seeds_are_anchors() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		// A seed comes from the config, and gets in once it answers.
+		assert!(a.address_book().is_empty());
+		handshake(&mut a, &mut b, now);
+		// A connected out to B: an anchor. B has an inbound peer.
+		let seed = a.address_book().get(&B).unwrap();
+		assert!(seed.tried && seed.anchor);
+		let inbound = b.address_book().get(&A).unwrap();
+		assert!(inbound.tried && !inbound.anchor);
+		// Both go quiet. A drops B and introduces itself again: B is
+		// remembered, but no longer an anchor. B removes A, and remembers it.
+		let t = now + DEAD_AFTER;
+		assert!(due(&mut a, t).contains(&Due::Dropped {
+			peer: B,
+			seed: true
+		}));
+		let seed = a.address_book().get(&B).unwrap();
+		assert!(seed.tried && !seed.anchor);
+		due(&mut b, t);
+		assert_eq!(b.state(&A), None);
+		assert!(b.address_book().get(&A).is_some());
+	}
+
+	#[test]
+	fn the_address_book_is_encoded_only_when_it_changed() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		let mut out = Vec::new();
+		assert!(!a.encode_addresses(false, &mut out));
+		// Forced (after a failed write), even so: an empty book.
+		assert!(a.encode_addresses(true, &mut out));
+		assert_eq!(out.len(), HEADER_SIZE);
+		handshake(&mut a, &mut b, now);
+		assert!(a.encode_addresses(false, &mut out));
+		assert_eq!(out.len(), HEADER_SIZE + RECORD_SIZE);
+		assert!(!a.encode_addresses(false, &mut out));
+		// A (the pinger, with the smaller challenge) hears from B with each
+		// PONG. Its last-seen time only moves once it's SEEN_STEP behind.
+		let pong = |a: &mut Peers, t| {
+			assert!(matches!(due(a, t)[..], [Due::Ping { .. }]));
+			a.on_pong(&B, B_ID, NONCE, t).unwrap();
+		};
+		pong(&mut a, now + PING_AFTER);
+		assert!(!a.encode_addresses(false, &mut out));
+		let t = now + SEEN_STEP;
+		pong(&mut a, t);
+		assert!(a.encode_addresses(false, &mut out));
+		let last_seen = a.address_book().get(&B).unwrap().last_seen;
+		let last_success = a.address_book().get(&B).unwrap().last_success;
+		assert_eq!(last_seen - last_success, SEEN_STEP.as_secs());
 	}
 
 	#[test]
@@ -1727,6 +1852,7 @@ mod tests {
 		assert_eq!(a.on_reset(&B, B_ID, t), Ok(true));
 		assert_eq!(a.state(&B), Some(State::Introducing));
 		assert_eq!(a.counts(), (0, 0, 1));
+		assert!(!a.address_book().get(&B).unwrap().anchor);
 		// The timer introduces A again at its next tick, and the three HELLOs
 		// reconnect them, with a new cookie from B.
 		let t = t + secs(1);
@@ -1745,6 +1871,8 @@ mod tests {
 			outcome(None, HelloEvent::Connected)
 		);
 		assert!(a.is_connected(&B) && b.is_connected(&A));
+		// Connected out again: an anchor again.
+		assert!(a.address_book().get(&B).unwrap().anchor);
 	}
 
 	#[test]
@@ -1792,6 +1920,31 @@ mod tests {
 		// The ponger never sends a PING, so it never accepts a RESET.
 		assert_eq!(b.on_reset(&A, A_ID, t), Err("no PING waiting for it"));
 		assert!(a.is_connected(&B) && b.is_connected(&A));
+	}
+
+	#[test]
+	fn a_restarted_peer_is_up_to_date_in_the_address_book() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		let before = *b.address_book().get(&A).unwrap();
+		// A restarts 90 seconds later and completes a new handshake.
+		let t = now + secs(90);
+		let new_a_id = [7; 16];
+		assert_eq!(
+			b.on_hello(A, new_a_id, NO_ECHO, NO_COOKIE, t),
+			answered((B_ID, new_a_id))
+		);
+		assert_eq!(
+			b.on_hello(A, new_a_id, B_ID, NO_COOKIE, t).event,
+			HelloEvent::Restarted { log: true }
+		);
+		let after = b.address_book().get(&A).unwrap();
+		assert_eq!(after.last_success, before.last_success + 90);
+		assert_eq!(after.last_seen, before.last_seen + 90);
+		// Still inbound, so not an anchor.
+		assert!(!after.anchor);
 	}
 
 	#[test]

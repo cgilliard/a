@@ -3,7 +3,7 @@ use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
 use crate::units::{parse_duration, parse_size};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
@@ -74,6 +74,9 @@ pub struct NodeConfig {
 	pub stat_log: LogOptions,
 	/// `--stat-log-interval`: how often the stat log gets a line.
 	pub stat_log_interval: Duration,
+	/// `--peers-write-interval`: how often the address book is written to
+	/// the peers file, if it changed.
+	pub peers_write_interval: Duration,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -99,6 +102,7 @@ impl Default for NodeConfig {
 			request_log_queue: Self::DEFAULT_REQUEST_LOG_QUEUE,
 			stat_log: LogOptions::default(),
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
+			peers_write_interval: Self::DEFAULT_PEERS_WRITE_INTERVAL,
 			help: false,
 			version: false,
 			config_files: Vec::new(),
@@ -123,6 +127,7 @@ enum Opt {
 	Log(LogName, LogOption),
 	RequestLogQueue,
 	StatLogInterval,
+	PeersWriteInterval,
 }
 
 impl Opt {
@@ -142,7 +147,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 22] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 23] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -193,6 +198,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 22] = [
 		log(LogName::Stat, LogOption::MaxSize),
 	),
 	("--stat-log-interval", None, Opt::StatLogInterval),
+	("--peers-write-interval", None, Opt::PeersWriteInterval),
 ];
 
 const fn log(name: LogName, option: LogOption) -> Opt {
@@ -295,6 +301,10 @@ options:
       --stat-log-max-size <size>
       --stat-log-interval <time>  how often the stat log gets a line, with a summary
                                   every 6 (default 10s)
+      --peers-write-interval <time>
+                                  how often the address book is saved to
+                                  <data dir>/state/peers.dat, if it changed
+                                  (default 1m)
   -h, --help                      print this help and exit
   -V, --version                   print the version and exit";
 
@@ -321,6 +331,10 @@ options:
 
 	/// A stat log line every 10 seconds, so a summary every minute.
 	pub const DEFAULT_STAT_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+	/// The address book is written at most once a minute (Bitcoin writes
+	/// its peers.dat every 15 minutes), and only if it changed.
+	pub const DEFAULT_PEERS_WRITE_INTERVAL: Duration = Duration::from_secs(60);
 
 	/// Name and version from Cargo.toml, e.g. "tabminer 0.1.0".
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
@@ -504,6 +518,9 @@ options:
 				};
 			}
 			Opt::StatLogInterval => self.stat_log_interval = duration_value(value, flag)?,
+			Opt::PeersWriteInterval => {
+				self.peers_write_interval = duration_value(value, flag)?;
+			}
 		}
 		Ok(())
 	}
@@ -553,22 +570,28 @@ options:
 			let path = self.log(name).path.clone();
 			path.unwrap_or_else(|| logs_dir.join(name.file_name()))
 		};
+		let state_dir = data_dir.join(STATE_DIR);
 		Ok(Paths {
 			main_log: log(LogName::Main),
 			request_log: log(LogName::Request),
 			stat_log: log(LogName::Stat),
+			peers_file: state_dir.join(PEERS_FILE),
+			state_dir,
 			data_dir,
 			logs_dir,
 		})
 	}
 
 	/// Gets the filesystem ready for `paths`: creates the data directory if
-	/// it doesn't exist; checks that `--logs-dir`, if given, exists; and
-	/// checks each log's path isn't a directory and its directory exists.
-	/// Opening the log files is left to the loggers, so this creates no
-	/// files.
-	pub fn prepare(&self, paths: &Paths) -> Result<(), Error> {
+	/// it doesn't exist and takes its lock (see `DataDirLock`), then creates
+	/// the state directory in it; checks that `--logs-dir`, if given,
+	/// exists; and checks each log's path isn't a directory and its
+	/// directory exists. Opening the log files is left to the loggers, so
+	/// the only file this creates is the lock file.
+	pub fn prepare(&self, paths: &Paths) -> Result<DataDirLock, Error> {
 		create_data_dir(&paths.data_dir)?;
+		let lock = DataDirLock::take(&paths.data_dir)?;
+		create_state_dir(&paths.state_dir)?;
 		if self.logs_dir.is_some() {
 			if !paths.logs_dir.exists() {
 				return Err(Error::new(Code::LogsDirNotFound));
@@ -588,7 +611,7 @@ options:
 				return Err(Error::new(Code::LogDirNotFound(name)));
 			}
 		}
-		Ok(())
+		Ok(lock)
 	}
 
 	/// The main log's logger configuration. It's sync, so any thread can
@@ -626,6 +649,12 @@ options:
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
 	pub data_dir: PathBuf,
+	/// `<data dir>/state`: one file per kind of state (so far, the peers
+	/// file), apart from the wallet, so each can be backed up or replaced
+	/// on its own.
+	pub state_dir: PathBuf,
+	/// `<data dir>/state/peers.dat`: the address book.
+	pub peers_file: PathBuf,
 	/// `--logs-dir`, or the data directory.
 	pub logs_dir: PathBuf,
 	pub main_log: PathBuf,
@@ -640,6 +669,52 @@ impl Paths {
 			LogName::Request => &self.request_log,
 			LogName::Stat => &self.stat_log,
 		}
+	}
+}
+
+/// The state directory's name in the data directory.
+pub const STATE_DIR: &str = "state";
+/// The peers file's name in the state directory.
+pub const PEERS_FILE: &str = "peers.dat";
+/// The lock file's name in the data directory.
+pub const LOCK_FILE: &str = ".lock";
+
+/// The data directory's lock, held for as long as this exists: a second
+/// node given the same data directory fails to start (`DataDirInUse`)
+/// instead of overwriting this one's state. It's an OS lock on
+/// `<data dir>/.lock` (std's `File::try_lock`), so it goes away with the
+/// process, however that ends; the empty file stays.
+#[must_use = "the data directory is locked only while this exists"]
+pub struct DataDirLock {
+	_file: File,
+}
+
+impl DataDirLock {
+	fn take(data_dir: &Path) -> Result<Self, Error> {
+		let file = OpenOptions::new()
+			.create(true)
+			.truncate(false)
+			.write(true)
+			.open(data_dir.join(LOCK_FILE))
+			.map_err(|e| data_dir_error(&e))?;
+		match file.try_lock() {
+			Ok(()) => Ok(Self { _file: file }),
+			Err(TryLockError::WouldBlock) => Err(Error::new(Code::DataDirInUse)),
+			Err(TryLockError::Error(e)) => Err(data_dir_error(&e)),
+		}
+	}
+}
+
+/// Creates the state directory in the (existing) data directory, unless it
+/// exists.
+fn create_state_dir(dir: &Path) -> Result<(), Error> {
+	if dir.exists() && !dir.is_dir() {
+		return Err(Error::new(Code::StateDirNotADirectory));
+	}
+	match fs::create_dir(dir) {
+		Ok(()) => Ok(()),
+		Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+		Err(e) => Err(data_dir_error(&e)),
 	}
 }
 
@@ -1000,6 +1075,7 @@ mod tests {
 			"--data-dir",
 			"--logs-dir",
 			"--stat-log-interval",
+			"--peers-write-interval",
 		];
 		let log_flags: Vec<&str> = OPTIONS
 			.iter()
@@ -1040,6 +1116,8 @@ mod tests {
 		assert_eq!(got.main_log, p("/home/u/.tabminer/main.log"));
 		assert_eq!(got.request_log, p("/home/u/.tabminer/request.log"));
 		assert_eq!(got.stat_log, p("/home/u/.tabminer/stat.log"));
+		assert_eq!(got.state_dir, p("/home/u/.tabminer/state"));
+		assert_eq!(got.peers_file, p("/home/u/.tabminer/state/peers.dat"));
 		// --data-dir beats the default.
 		let got = paths(&["--data-dir", "/data"], Some("/home/u/.tabminer")).unwrap();
 		assert_eq!(
@@ -1051,6 +1129,8 @@ mod tests {
 		assert_eq!(got.data_dir, p("/data"));
 		assert_eq!(got.logs_dir, p("/logs"));
 		assert_eq!(got.stat_log, p("/logs/stat.log"));
+		// The state stays in the data directory.
+		assert_eq!(got.peers_file, p("/data/state/peers.dat"));
 		// A log's own path beats both, and only for that log. Relative paths
 		// stay relative (to the current directory).
 		let args = [
@@ -1111,6 +1191,23 @@ mod tests {
 			assert_eq!(
 				parse_err(&["--max-inbound-per-16", bad]),
 				Code::InvalidMaxInboundPer16
+			);
+		}
+	}
+
+	#[test]
+	fn peers_write_interval() {
+		let interval = |args: &[&str]| parse(args).unwrap().peers_write_interval;
+		assert_eq!(interval(&[]), Duration::from_secs(60));
+		assert_eq!(
+			interval(&["--peers-write-interval", "15m"]),
+			Duration::from_secs(15 * 60)
+		);
+		for bad in ["0s", "soon", "10ms"] {
+			assert_eq!(
+				parse_err(&["--peers-write-interval", bad]),
+				Code::InvalidDuration("--peers-write-interval"),
+				"{bad:?}"
 			);
 		}
 	}
@@ -1189,7 +1286,8 @@ mod tests {
 		fn prepare(dir: &Path, args: &[&str]) -> Result<(), Error> {
 			let config = parse(args).unwrap();
 			let paths = config.paths(Some(dir.join("default-data")))?;
-			config.prepare(&paths)
+			// The lock is let go at once.
+			config.prepare(&paths).map(drop)
 		}
 
 		fn err(dir: &Path, args: &[&str]) -> Code {
@@ -1197,18 +1295,57 @@ mod tests {
 		}
 
 		#[test]
-		fn creates_the_data_directory_but_no_files() {
+		fn creates_the_data_and_state_directories_and_only_the_lock_file() {
 			let dir = temp_dir("prepare_creates");
 			prepare(&dir, &[]).unwrap();
 			let data = dir.join("default-data");
 			assert!(data.is_dir());
-			assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+			let mut names: Vec<_> = fs::read_dir(&data)
+				.unwrap()
+				.map(|e| e.unwrap().file_name())
+				.collect();
+			names.sort();
+			assert_eq!(names, [LOCK_FILE, STATE_DIR]);
+			assert!(data.join(STATE_DIR).is_dir());
+			assert_eq!(fs::read_dir(data.join(STATE_DIR)).unwrap().count(), 0);
 			// Including missing parents, and an existing directory is fine.
 			let nested = dir.join("a").join("b");
 			let nested = nested.to_str().unwrap();
 			prepare(&dir, &["--data-dir", nested]).unwrap();
 			prepare(&dir, &["--data-dir", nested]).unwrap();
 			assert!(Path::new(nested).is_dir());
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn the_data_directory_is_locked_while_in_use() {
+			let dir = temp_dir("prepare_lock");
+			let config = parse(&[]).unwrap();
+			let paths = config.paths(Some(dir.join("data"))).unwrap();
+			let lock = config.prepare(&paths).unwrap();
+			// A second node, while the first runs.
+			assert_eq!(
+				config.prepare(&paths).err().unwrap().code(),
+				&Code::DataDirInUse
+			);
+			// Once the first is gone (in a node, the process ending), it's
+			// free, though the lock file stays.
+			drop(lock);
+			assert!(dir.join("data").join(LOCK_FILE).exists());
+			let _lock = config.prepare(&paths).unwrap();
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn a_state_directory_path_taken_by_a_file_is_an_error() {
+			let dir = temp_dir("prepare_state_file");
+			fs::create_dir(dir.join("data")).unwrap();
+			fs::write(dir.join("data").join(STATE_DIR), "x").unwrap();
+			let data = dir.join("data");
+			assert_eq!(
+				err(&dir, &["--data-dir", data.to_str().unwrap()]),
+				Code::StateDirNotADirectory
+			);
 			let _ = fs::remove_dir_all(dir);
 		}
 

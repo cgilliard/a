@@ -1,8 +1,71 @@
 use crate::logger::LogName;
+use crate::units::Count;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 use std::io;
 use std::path::Path;
+
+/// What's wrong with the peers file; see `Code::PeersFile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeersFileProblem {
+	/// It doesn't start with the peers file's magic bytes.
+	NotAPeersFile,
+	/// A format version this build can't read.
+	UnsupportedVersion(u32),
+	/// Records of this size, not the format's.
+	WrongRecordSize(u32),
+	/// Reserved header bytes aren't zero.
+	BadHeader,
+	/// Shorter than its header, or not as long as its record count says.
+	WrongLength,
+	/// More addresses than the address book holds.
+	TooManyAddresses(u32),
+	/// The contents don't match the checksum.
+	BadChecksum,
+	/// This record (counting from 0) is invalid: unknown flags, reserved
+	/// bytes that aren't zero, no address or port, or an address already
+	/// listed.
+	BadRecord(u32),
+	IsDirectory,
+	PermissionDenied,
+	/// Writing it: the disk is full.
+	DiskFull,
+}
+
+impl PeersFileProblem {
+	/// The file was read, but what it holds is invalid, as opposed to a
+	/// problem reading or writing it.
+	pub fn is_invalid_contents(self) -> bool {
+		!matches!(
+			self,
+			Self::IsDirectory | Self::PermissionDenied | Self::DiskFull
+		)
+	}
+}
+
+impl fmt::Display for PeersFileProblem {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::NotAPeersFile => f.write_str("not a tabminer peers file"),
+			Self::UnsupportedVersion(v) => {
+				write!(f, "format version {v}, which this tabminer can't read")
+			}
+			Self::WrongRecordSize(n) => write!(f, "records of {n} bytes, not the format's"),
+			Self::BadHeader => f.write_str("reserved header bytes aren't zero"),
+			Self::WrongLength => f.write_str("its length doesn't match its record count"),
+			Self::TooManyAddresses(n) => write!(
+				f,
+				"{} addresses, more than the address book holds",
+				Count(u64::from(*n))
+			),
+			Self::BadChecksum => f.write_str("its checksum doesn't match: the file is damaged"),
+			Self::BadRecord(i) => write!(f, "record {i} is invalid"),
+			Self::IsDirectory => f.write_str("it's a directory"),
+			Self::PermissionDenied => f.write_str("permission denied"),
+			Self::DiskFull => f.write_str("the disk is full"),
+		}
+	}
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Code {
@@ -55,8 +118,21 @@ pub enum Code {
 	DataDirUnknown,
 	/// Something that isn't a directory has the data directory's path.
 	DataDirNotADirectory,
-	/// Not allowed to create the data directory.
+	/// Not allowed to create the data directory, or something in it (the
+	/// lock file, the state directory).
 	DataDirPermissionDenied,
+	/// Another node holds the data directory's lock: two nodes sharing one
+	/// would overwrite each other's state.
+	DataDirInUse,
+	/// Something that isn't a directory has the state directory's path
+	/// (`<data dir>/state`).
+	StateDirNotADirectory,
+	/// The peers file (`<data dir>/state/peers.dat`, the address book) at
+	/// `path` can't be read or written, or what it holds is invalid.
+	PeersFile {
+		path: Box<Path>,
+		problem: PeersFileProblem,
+	},
 	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
 	/// created.
 	LogsDirNotFound,
@@ -154,7 +230,22 @@ impl fmt::Display for Code {
 				f.write_str("data directory path exists but isn't a directory")
 			}
 			Code::DataDirPermissionDenied => {
-				f.write_str("permission denied creating the data directory")
+				f.write_str("permission denied creating the data directory or a file in it")
+			}
+			Code::DataDirInUse => {
+				f.write_str("the data directory is in use by another tabminer node")
+			}
+			Code::StateDirNotADirectory => {
+				f.write_str("the data directory's state path exists but isn't a directory")
+			}
+			Code::PeersFile { path, problem } => {
+				write!(f, "peers file '{}': {problem}", path.display())?;
+				if problem.is_invalid_contents() {
+					f.write_str(
+						"; move it out of the way (rename or delete it) to start with an empty address book",
+					)?;
+				}
+				Ok(())
 			}
 			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
 			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
@@ -372,7 +463,29 @@ mod tests {
 			),
 			(
 				Code::DataDirPermissionDenied,
-				"permission denied creating the data directory",
+				"permission denied creating the data directory or a file in it",
+			),
+			(
+				Code::DataDirInUse,
+				"the data directory is in use by another tabminer node",
+			),
+			(
+				Code::StateDirNotADirectory,
+				"the data directory's state path exists but isn't a directory",
+			),
+			(
+				Code::PeersFile {
+					path: Path::new("peers.dat").into(),
+					problem: PeersFileProblem::BadChecksum,
+				},
+				"peers file 'peers.dat': its checksum doesn't match: the file is damaged; move it out of the way (rename or delete it) to start with an empty address book",
+			),
+			(
+				Code::PeersFile {
+					path: Path::new("peers.dat").into(),
+					problem: PeersFileProblem::DiskFull,
+				},
+				"peers file 'peers.dat': the disk is full",
 			),
 			(Code::LogsDirNotFound, "--logs-dir directory does not exist"),
 			(
@@ -446,6 +559,9 @@ mod tests {
 				| Code::DataDirUnknown
 				| Code::DataDirNotADirectory
 				| Code::DataDirPermissionDenied
+				| Code::DataDirInUse
+				| Code::StateDirNotADirectory
+				| Code::PeersFile { .. }
 				| Code::LogsDirNotFound
 				| Code::LogsDirNotADirectory
 				| Code::LoggerNotSync
@@ -487,6 +603,63 @@ mod tests {
 		let (code, backtrace) = debug.split_once("\n\nStack backtrace:\n").unwrap();
 		assert_eq!(code, "LoggerNotSync");
 		assert!(backtrace.contains("rotate_log"), "{backtrace}");
+	}
+
+	#[test]
+	fn every_peers_file_problem_has_a_message() {
+		use PeersFileProblem::*;
+		// (problem, message, whether it's about the contents)
+		let cases = [
+			(NotAPeersFile, "not a tabminer peers file", true),
+			(
+				UnsupportedVersion(2),
+				"format version 2, which this tabminer can't read",
+				true,
+			),
+			(
+				WrongRecordSize(32),
+				"records of 32 bytes, not the format's",
+				true,
+			),
+			(BadHeader, "reserved header bytes aren't zero", true),
+			(
+				WrongLength,
+				"its length doesn't match its record count",
+				true,
+			),
+			(
+				TooManyAddresses(70_000),
+				"70,000 addresses, more than the address book holds",
+				true,
+			),
+			(
+				BadChecksum,
+				"its checksum doesn't match: the file is damaged",
+				true,
+			),
+			(BadRecord(3), "record 3 is invalid", true),
+			(IsDirectory, "it's a directory", false),
+			(PermissionDenied, "permission denied", false),
+			(DiskFull, "the disk is full", false),
+		];
+		for (problem, message, contents) in cases {
+			// Stops compiling when a problem is added, as a reminder.
+			match problem {
+				NotAPeersFile
+				| UnsupportedVersion(_)
+				| WrongRecordSize(_)
+				| BadHeader
+				| WrongLength
+				| TooManyAddresses(_)
+				| BadChecksum
+				| BadRecord(_)
+				| IsDirectory
+				| PermissionDenied
+				| DiskFull => {}
+			}
+			assert_eq!(problem.to_string(), message);
+			assert_eq!(problem.is_invalid_contents(), contents, "{problem:?}");
+		}
 	}
 
 	#[test]

@@ -287,8 +287,9 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     packet back. A stranger's cookie is good for 30 to 60 seconds.
   - `PING`s every 25 seconds and dropping after 20 minutes of silence: see
     [Liveness](#liveness-ping-and-pong).
-- **Persistence** (**Decided**): the peer table lives in memory for now;
-  saving it comes later with the data store.
+- **Persistence** (**Decided**): connections live in memory only and
+  aren't resumed after a restart. The addresses we know are kept in the
+  [address book](#address-book-peersdat), saved in `state/peers.dat`.
 - **Open**: what else HELLO carries, such as the sender's chain tip, so peers
   can decide whether they need to sync.
 
@@ -491,16 +492,107 @@ The timer sends through its own copy of the listening socket (`try_clone`),
 so its packets come from the node's real address and port, where the replies
 must go.
 
+**Saving the address book:** each tick is a list of jobs, each a function
+taking the lock for itself: first the connections (the pass above), then
+the address book. Every `--peers-write-interval`, if the book changed, the
+timer locks, encodes it into its buffer (a scan of every peer and every
+address, about the cost of the pass above), unlocks, then writes the peers
+file: a few system calls and one sync to disk, with no lock held. In the
+ticks between, the book's job takes no lock at all. See [Address
+book](#address-book-peersdat).
+
 **Logging:** the timer writes to the main log, which is sync (shared behind a
 lock), through its own clone of the logger. Failed sends are logged (file
 only, at most once a minute; see [Logs](#logs)). With `--debug`, every packet
 it sends, every dropped peer and every expired handshake is logged too, to
 the file and stderr.
 
+### Address book (peers.dat)
+
+**Decided; storage implemented** (`src/address_book.rs`). Every peer address
+we know, connected or not, with a little history, kept across restarts in
+`<data dir>/state/peers.dat`. This is Bitcoin Core's model: its `peers.dat`
+is also the address book, not a record of connections. Connections aren't
+saved or resumed. After a restart, inbound peers come back by themselves
+(their next `PING` gets a `RESET`, and one we're a seed for introduces
+itself again), and outbound peers are chosen from the book, as well as the
+`--peer` seeds.
+
+- **What's in it:** each address (IPv4 and port) with flags, failed
+  attempts since its last success, and the times (Unix seconds) it was last
+  seen, last connected and last tried. Flags:
+  - **tried:** we completed a handshake with it. So far that's the only way
+    in, both ways: a node sends everything from its listening socket, so the
+    address an inbound peer connects from is usually where it listens. (A
+    peer behind NAT gives one that won't work later; failed attempts will
+    weed those out.) `PEERS` will add addresses we haven't tried.
+  - **anchor:** one of our outbound connections when the file was written.
+    At startup these are reconnected to first, so a restart doesn't hand an
+    attacker the chance to replace our outbound peers. Bitcoin keeps its
+    anchors in a separate `anchors.dat`; here they're a flag, so there's one
+    file.
+- **In memory:** at most 65,536 addresses (`MAX_ADDRESSES`), fixed so a file
+  from one run always fits the next. Room is allocated at startup (about 10
+  MiB of address space, touched only as it fills), so it never allocates
+  afterwards. When it's full, new addresses aren't added, for now. The peer
+  table owns it and updates it under the same lock, on rare events only: a
+  completed handshake (inbound, outbound or a restart) adds or refreshes an
+  address, and a seed connecting or dropping sets or clears its anchor flag.
+  A connected peer's last-seen time is refreshed only once it's 20 minutes
+  behind (`SEEN_STEP`), so steady connections don't rewrite the file.
+- **Writing:** the timer thread, every `--peers-write-interval` (default 1
+  minute; Bitcoin writes every 15), only if something changed or the last
+  write failed. Under the peer-table lock it encodes the book into a buffer
+  allocated at startup; then, with no lock held:
+  1. it computes the checksum;
+  2. writes `peers.dat.tmp`;
+  3. syncs it to disk (fsync);
+  4. renames it over `peers.dat`.
+
+  The rename is the commit point: `peers.dat` is always a whole file, old or
+  new, after a kill or a power cut. The fsync comes before it so a power cut
+  can't leave `peers.dat` naming a file whose contents never reached the
+  disk. A failed write (a full disk, say) leaves `peers.dat` as it was,
+  removes what's left of the temporary file, is logged (at most once a
+  minute), and is tried again at the next interval. Nothing allocates unless
+  it fails, on every platform. There's no zero-filling: the file is only as
+  big as the book (40 bytes per address, plus a 40-byte header), so a full
+  disk can only fail a write, which is harmless. Bitcoin writes its
+  `peers.dat` the same way.
+- **Reading:** at startup, after the data directory is locked. No file
+  means an empty book (the first run). A leftover `peers.dat.tmp`, from a
+  write cut short, is removed. **Anything wrong with the file stops the
+  node** (`PeersFile`, saying what): the magic, version, record size,
+  length, count or checksum, or a record with unknown flags, reserved bytes
+  that aren't zero, no address or port, or an address listed twice. A
+  damaged file may mean more is wrong, so the operator decides; the message
+  says to move the file out of the way to start with an empty book.
+  (Bitcoin also halts on a corrupt `peers.dat`.)
+- **Format** (little-endian, written by hand):
+
+  | Bytes | Header (40 bytes) | Record (40 bytes each) |
+  |---|---|---|
+  | 0..8 | magic `TABPEERS` | IPv4 address (0..4), port (4..6), flags (6: 1 tried, 2 anchor), failed attempts (7) |
+  | 8..16 | format version (1), record size (40) | last seen |
+  | 16..24 | record count, reserved (zero) | last connected |
+  | 24..32 | checksum: the first 16 bytes of BLAKE3 of the rest of the file | last tried (0 for never) |
+  | 32..40 | (checksum, continued) | reserved (zero) |
+
+- **Next: the dialer.** The timer will fill free outbound slots from the
+  book: anchors first, then the most promising addresses, recording failed
+  attempts and giving up on an address after a few. With it come the rules
+  for forgetting (an address not seen for 30 days, or failing too often
+  without ever working, as Bitcoin does) and for replacing entries when the
+  book is full.
+- **Later, with `PEERS`:** Bitcoin-style buckets, separating "new" from
+  "tried" addresses and spreading them by source network, so a stranger
+  can't fill the book with its own addresses. Until strangers can hand us
+  addresses, every entry comes from direct contact.
+
 ### Peer exchange (GET_PEERS / PEERS)
 
-**Proposed. Deferred until the data store exists**, since the address book
-needs it. Until then the reader drops both types.
+**Proposed. Deferred until the address book has a dialer.** Until then the
+reader drops both types.
 
 - A `PEERS` reply is bigger than a minimal request, which would let a forged
   request aim a larger reply at a victim. So `GET_PEERS` must be **padded to
@@ -580,6 +672,18 @@ named on the command line with `@<file>`:
   created at startup if missing. `--logs-dir`, by contrast, must already
   exist. Startup also fails if a log's path is a directory or its directory
   doesn't exist.
+- **What's in the data directory:**
+  - `.lock`: locked (std's `File::try_lock`) for as long as the node runs, so
+    a second node given the same data directory fails to start
+    (`DataDirInUse`) instead of overwriting this one's state. It's an OS
+    lock, so it goes when the process does, however that ends; the empty
+    file stays.
+  - `state/`: one file per kind of state, so each can be laid out for its
+    own access pattern: `peers.dat` (the [address
+    book](#address-book-peersdat)) now; `headers.dat`, `blocks.dat` and
+    `state_tree.dat` later.
+  - `wallet.dat` (later): apart from the state, so it's easy to back up.
+  - The logs, unless `--logs-dir` or a log's own path puts them elsewhere.
 - **What goes where:** debug messages go to the main log and stderr
   (`log_all`); other messages, like a failed send, go to the file only
   (`log`). For now nearly everything is debug; later, events like receiving a
@@ -986,7 +1090,9 @@ and correctness comes from always being able to recover from that.
   time.
 - **Nothing else needs a clean shutdown.** Log lines are written with one
   unbuffered `write` each, so a kill loses none. UDP has no connections to
-  close; peers just time out. The OS frees the socket.
+  close; peers just time out. The OS frees the socket and the data
+  directory's lock. The peers file is replaced whole, by a rename, so a kill
+  leaves the last one written; at most one interval's changes are lost.
 - **Unit tests stop the reader with a `TEST_STOP` packet.** The type and the
   check exist only under `cfg(test)`, so normal builds can't contain them. The
   test helper re-sends it until the server thread exits, since UDP can drop a
@@ -1008,6 +1114,9 @@ and correctness comes from always being able to recover from that.
 |---|---|
 | IPv4-only listener in `NodeConfig`, with `ListenerIsIpv6` error | done |
 | `NodeConfig::log`: the server creates its own logger | done |
+| Data directory: `.lock` held while running (a second node on it fails with `DataDirInUse`); `state/` created at startup | done |
+| Address book: every completed handshake (inbound and outbound) adds or refreshes an address; connected seeds are anchors; saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
+| Address book: the dialer (anchors first, then the best addresses; failed attempts; forgetting; replacing entries when full) | next |
 | Config files (`@<file>`): one option per line as on the command line, read in order, the command line overriding them; an option set twice in files is an error (except `--peer`); errors give the file and line | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
 | `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
@@ -1029,7 +1138,7 @@ and correctness comes from always being able to recover from that.
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |
 | `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
-| `GET_PEERS` / `PEERS` | with the data store |
+| `GET_PEERS` / `PEERS` | after the dialer |
 | Workers, routing | next |
 | Flood counters, budgets, bans, retransmission | later |
 | Per-chunk checks, streaming to disk | deferred |

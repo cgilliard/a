@@ -104,6 +104,17 @@ pub fn open_append(path: &Path) -> io::Result<File> {
 		.map_err(|e| open_error(e, path))
 }
 
+/// Creates `path` for writing, emptying it if it already exists, like
+/// `File::create`. Creating over a directory fails with
+/// `ErrorKind::IsADirectory` on every platform.
+pub fn create(path: &Path) -> io::Result<File> {
+	#[cfg(windows)]
+	if let Some(file) = windows::create(path) {
+		return Ok(file);
+	}
+	File::create(path).map_err(|e| open_error(e, path))
+}
+
 /// Unix reports opening a directory for writing as `IsADirectory`; Windows
 /// reports it as access denied, so look at what's there.
 fn open_error(e: io::Error, path: &Path) -> io::Error {
@@ -188,6 +199,9 @@ mod windows {
 	/// FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.
 	const SHARE_ALL: u32 = 0x0000_0007;
 	const OPEN_ALWAYS: u32 = 4;
+	// What std passes to CreateFileW for `File::create`.
+	const GENERIC_WRITE: u32 = 0x4000_0000;
+	const CREATE_ALWAYS: u32 = 2;
 	const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
 	const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 	const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -240,16 +254,24 @@ mod windows {
 	}
 
 	pub fn open_append(path: &Path) -> Option<File> {
+		create_file(path, APPEND_ACCESS, OPEN_ALWAYS)
+	}
+
+	pub fn create(path: &Path) -> Option<File> {
+		create_file(path, GENERIC_WRITE, CREATE_ALWAYS)
+	}
+
+	fn create_file(path: &Path, access: u32, disposition: u32) -> Option<File> {
 		let name = wide(path)?;
 		// SAFETY: `name` is NUL-terminated; null security attributes and
 		// template are allowed.
 		let handle = unsafe {
 			CreateFileW(
 				name.as_ptr(),
-				APPEND_ACCESS,
+				access,
 				SHARE_ALL,
 				std::ptr::null_mut(),
-				OPEN_ALWAYS,
+				disposition,
 				0,
 				std::ptr::null_mut(),
 			)
@@ -342,6 +364,27 @@ mod tests {
 	}
 
 	#[test]
+	fn create_empties_an_existing_file() {
+		let dir = temp_dir("platform_create");
+		let path = dir.join("a.dat");
+		create(&path).unwrap().write_all(b"long contents").unwrap();
+		create(&path).unwrap().write_all(b"new").unwrap();
+		assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+		// Like `open_append`: the same errors everywhere.
+		assert_eq!(
+			create(&dir).unwrap_err().kind(),
+			io::ErrorKind::IsADirectory
+		);
+		assert_eq!(
+			create(&dir.join("missing").join("a.dat"))
+				.unwrap_err()
+				.kind(),
+			io::ErrorKind::NotFound
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn open_append_errors_are_the_same_everywhere() {
 		let dir = temp_dir("platform_open_errors");
 		let kind = |path: &Path| open_append(path).unwrap_err().kind();
@@ -426,6 +469,8 @@ mod tests {
 				assert!(!exists(&b));
 				rename(&a, &b).unwrap();
 				drop(file);
+				rename(&b, &a).unwrap();
+				drop(create(&b).unwrap());
 				rename(&b, &a).unwrap();
 			}
 		});

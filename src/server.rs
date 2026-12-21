@@ -1,4 +1,5 @@
-use crate::config::{NodeConfig, Paths};
+use crate::address_book::{self, BookFile};
+use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
@@ -98,25 +99,31 @@ pub struct Server {
 	recv_errors: Throttle,
 	/// When `bind` started, for the "Started in" time.
 	started: Instant,
+	/// Held for as long as the server exists, so no other node uses its
+	/// data directory.
+	_data_dir_lock: DataDirLock,
 	#[cfg(test)]
 	counters: Arc<TestCounters>,
 }
 
 impl Server {
 	/// Sets up the server, in this order: works out where the data and logs
-	/// go and prepares those directories (see `NodeConfig::paths` and
-	/// `prepare`); opens the main log; seeds the random number generator;
-	/// binds a UDP socket to `config.listener`; and sets up the peer table
-	/// with `config.peers` to introduce itself to. Then it logs the startup
+	/// go, prepares those directories and locks the data directory (see
+	/// `NodeConfig::paths` and `prepare`); opens the main log; seeds the
+	/// random number generator; binds a UDP socket to `config.listener`; and
+	/// sets up the peer table with `config.peers` to introduce itself to and
+	/// the address book from the peers file. Then it logs the startup
 	/// configuration. The address is IPv4, so the socket is IPv4-only and can
 	/// never receive IPv6 traffic.
 	///
 	/// Fails with the directory errors (`DataDirUnknown`,
-	/// `DataDirNotADirectory`, `DataDirPermissionDenied`, `LogsDirNotFound`,
-	/// `LogsDirNotADirectory`, `LogDirNotFound`, `LogFileIsDirectory`), the
-	/// main log's (`LogFilePermissionDenied`), the random number generator's
+	/// `DataDirNotADirectory`, `DataDirPermissionDenied`, `DataDirInUse`,
+	/// `StateDirNotADirectory`, `LogsDirNotFound`, `LogsDirNotADirectory`,
+	/// `LogDirNotFound`, `LogFileIsDirectory`), the main log's
+	/// (`LogFilePermissionDenied`), the random number generator's
 	/// (`EntropySourceNotFound`, `EntropySourcePermissionDenied`,
-	/// `EntropySourceFailed`), or with `ListenerAddressInUse`,
+	/// `EntropySourceFailed`), the peers file's (`PeersFile`, for one that
+	/// can't be read or is invalid), or with `ListenerAddressInUse`,
 	/// `ListenerAddressNotAvailable`, `ListenerPermissionDenied`, or
 	/// `UnknownIOError`.
 	pub fn bind(config: &NodeConfig) -> Result<Self, Error> {
@@ -129,7 +136,7 @@ impl Server {
 		#[cfg(test)]
 		let default_data_dir = None;
 		let paths = config.paths(default_data_dir)?;
-		config.prepare(&paths)?;
+		let data_dir_lock = config.prepare(&paths)?;
 		#[cfg(not(test))]
 		let logger = Logger::new(config.main_log_config(&paths))?;
 		// Unit tests don't fill the terminal with what goes to stderr.
@@ -147,12 +154,15 @@ impl Server {
 		};
 		let seeds = config.peers.iter().map(|&addr| (addr, rng.bytes()));
 		let stats = Arc::new(Counters::default());
-		let peers = Arc::new(Mutex::new(Peers::new(
-			config.peer_limits(),
-			seeds,
+		let mut table = Peers::new(config.peer_limits(), seeds, Instant::now(), &stats);
+		let addresses_loaded = address_book::load(table.address_book_mut(), &paths.peers_file)?;
+		let book_file = BookFile::new(
+			paths.peers_file.clone(),
+			table.address_book().max_file_size(),
+			config.peers_write_interval,
 			Instant::now(),
-			&stats,
-		)));
+		);
+		let peers = Arc::new(Mutex::new(table));
 		let cookies = Cookies::new(rng.bytes(), Instant::now());
 		let timer = Timer::new(
 			socket.try_clone().map_err(|e| unknown_io_error(&e))?,
@@ -161,6 +171,7 @@ impl Server {
 			config.debug,
 			rng,
 			Arc::clone(&stats),
+			book_file,
 		);
 		let stat_log = StatLog::new(
 			Logger::new(config.stat_log_config(&paths))?,
@@ -181,16 +192,23 @@ impl Server {
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			recv_errors: Throttle::new(ERROR_INTERVAL),
 			started,
+			_data_dir_lock: data_dir_lock,
 			#[cfg(test)]
 			counters: Arc::default(),
 		};
-		server.log_startup(config, &paths, started_at);
+		server.log_startup(config, &paths, started_at, addresses_loaded);
 		Ok(server)
 	}
 
 	/// Logs the configuration, to the main log and stderr: a line saying when
 	/// startup began, then every setting, then any warnings.
-	fn log_startup(&mut self, config: &NodeConfig, paths: &Paths, started_at: SystemTime) {
+	fn log_startup(
+		&mut self,
+		config: &NodeConfig,
+		paths: &Paths,
+		started_at: SystemTime,
+		addresses_loaded: usize,
+	) {
 		let local_addr = self.local_addr;
 		let log = &mut self.logger;
 		log.log_all(format_args!(
@@ -216,6 +234,9 @@ impl Server {
 		setting("request_log_max_age", &Span(config.request_log.max_age));
 		setting("request_log_max_size", &Size(config.request_log.max_size));
 		setting("request_log_queue", &Count(config.request_log_queue as u64));
+		setting("peers_file", &Quoted(&paths.peers_file));
+		setting("peers_write_interval", &Span(config.peers_write_interval));
+		setting("addresses_loaded", &Count(addresses_loaded as u64));
 		setting("listener", &local_addr);
 		setting("peers", &List(&config.peers));
 		let limits = config.peer_limits();
@@ -621,6 +642,8 @@ fn unknown_io_error(e: &io::Error) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::address_book::{AddressBook, MAX_ADDRESSES};
+	use crate::error::PeersFileProblem;
 	use crate::logger::LogName;
 	use crate::packet::{NONCE_SIZE, PING_SIZE};
 	use crate::peers::{Due, PING_AFTER, RoundTrip, State};
@@ -1107,6 +1130,12 @@ mod tests {
 				setting("request_log_max_age", "1 hr".into()),
 				setting("request_log_max_size", "1 MiB".into()),
 				setting("request_log_queue", "8,192".into()),
+				setting(
+					"peers_file",
+					format!("'{}'", dir.join("state").join("peers.dat").display()),
+				),
+				setting("peers_write_interval", "1 min".into()),
+				setting("addresses_loaded", "0".into()),
 				setting("listener", addr.to_string()),
 				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
 				setting("max_peers", "256".into()),
@@ -1129,6 +1158,48 @@ mod tests {
 		);
 		assert!(ready.ends_with("ms]"), "{ready}");
 		assert_eq!(after.iter().filter(|l| **l == "stopped").count(), 1);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_address_book_is_loaded_at_startup() {
+		let dir = temp_dir("server_book");
+		let now = Instant::now();
+		// A peers file from an earlier run, with two addresses.
+		let mut book = AddressBook::new(MAX_ADDRESSES, now);
+		book.connected("203.0.113.5:3737".parse().unwrap(), true, now);
+		book.connected("198.51.100.7:4000".parse().unwrap(), false, now);
+		let mut file = Vec::new();
+		book.encode(&mut file);
+		address_book::seal(&mut file);
+		let path = dir.join("state").join("peers.dat");
+		fs::create_dir_all(dir.join("state")).unwrap();
+		fs::write(&path, &file).unwrap();
+		let server = bind(&dir, false);
+		assert_eq!(server.peers.lock().unwrap().address_book().len(), 2);
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(log.contains("] addresses_loaded:        2\n"), "{log}");
+		drop(server);
+		// Damaged: the node doesn't start, and says why.
+		file[50] ^= 1;
+		fs::write(&path, &file).unwrap();
+		assert_eq!(
+			bind_err(&test_config(&dir, false)),
+			Code::PeersFile {
+				path: path.into(),
+				problem: PeersFileProblem::BadChecksum,
+			}
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_second_server_on_the_same_data_directory_does_not_start() {
+		let dir = temp_dir("server_lock");
+		let first = bind(&dir, false);
+		assert_eq!(bind_err(&test_config(&dir, false)), Code::DataDirInUse);
+		drop(first);
+		bind(&dir, false);
 		let _ = fs::remove_dir_all(dir);
 	}
 

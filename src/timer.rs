@@ -14,11 +14,18 @@
 //! from the node's real address and port, where replies must go. It logs to
 //! the main log, which is sync, through its own clone of the logger.
 //!
+//! Every `--peers-write-interval` it also saves the address book, if it
+//! changed: encoded into a buffer under the lock, then written to the peers
+//! file after unlocking (see `address_book::BookFile`). That's a few system
+//! calls and a sync to disk, once an interval at most, with no lock held. In
+//! between, the address book costs the tick nothing, not even the lock.
+//!
 //! It runs as long as its server exists: it holds only a weak handle on the
 //! peer table, and exits at the first tick after the server (the table's
 //! owner) is gone. In a node, that's never, since shutdown is crash-only; in
 //! unit tests, it's soon after each test's server is dropped.
 
+use crate::address_book::BookFile;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, NO_ECHO, NONCE_SIZE, Type};
@@ -58,6 +65,10 @@ pub struct Timer {
 	nonces: Vec<[u8; NONCE_SIZE]>,
 	/// For the stat log: dropped peers, failed sends, held-back lines.
 	stats: Arc<Counters>,
+	/// Where the address book is saved, and how often.
+	book: BookFile,
+	/// Failed saves are logged at most once per `ERROR_INTERVAL`.
+	book_errors: Throttle,
 }
 
 impl Timer {
@@ -68,6 +79,7 @@ impl Timer {
 		debug: bool,
 		rng: Rng,
 		stats: Arc<Counters>,
+		book: BookFile,
 	) -> Self {
 		let max_pings = peers.lock().unwrap().max_pings();
 		Self {
@@ -80,6 +92,8 @@ impl Timer {
 			rng,
 			nonces: Vec::with_capacity(max_pings),
 			stats,
+			book,
+			book_errors: Throttle::new(ERROR_INTERVAL),
 		}
 	}
 
@@ -101,20 +115,28 @@ impl Timer {
 		}
 	}
 
-	/// One tick: lock, collect, unlock, then send and log. Returns false,
-	/// doing nothing, if the server is gone.
+	/// One tick: each of the timer's jobs, in turn. Returns false, doing
+	/// nothing, if the server is gone.
 	fn tick(&mut self, due: &mut Vec<Due>, now: Instant) -> bool {
 		// One atomic operation: a strong handle, just for this tick.
 		let Some(peers) = self.peers.upgrade() else {
 			return false;
 		};
+		self.maintain_connections(&peers, due, now);
+		self.save_address_book(&peers, now);
+		true
+	}
+
+	/// Introductions to resend, `PING`s to send (the pinger's on schedule,
+	/// the ponger's probes) and silent peers to drop: collected into `due`
+	/// under the lock, then sent and logged after unlocking.
+	fn maintain_connections(&mut self, peers: &Mutex<Peers>, due: &mut Vec<Due>, now: Instant) {
 		// Replace the nonces the last tick used, before locking.
 		while self.nonces.len() < self.nonces.capacity() {
 			self.nonces.push(self.rng.bytes());
 		}
 		due.clear();
 		peers.lock().unwrap().due(now, due, &mut self.nonces);
-		drop(peers);
 		for &item in due.iter() {
 			match item {
 				Due::Hello { to, id } => self.send(&packet::hello(id, NO_ECHO), Type::Hello, to),
@@ -133,7 +155,35 @@ impl Timer {
 				}
 			}
 		}
-		true
+	}
+
+	/// Every `--peers-write-interval`: saves the address book, if it changed
+	/// (or the last save failed). Encoded under the lock, then written after
+	/// unlocking. Until it's due, this takes no lock.
+	fn save_address_book(&mut self, peers: &Mutex<Peers>, now: Instant) {
+		if !self.book.due(now) {
+			return;
+		}
+		let force = self.book.retry();
+		let encoded = peers
+			.lock()
+			.unwrap()
+			.encode_addresses(force, self.book.buffer());
+		if encoded && let Err(e) = self.book.write() {
+			self.on_book_error(&e);
+		}
+	}
+
+	/// A failed save of the address book: logged unless throttling holds it
+	/// back (then counted as held back). The next interval tries again.
+	fn on_book_error(&mut self, e: &Error) {
+		let Some(held_back) = self.book_errors.check(Instant::now()) else {
+			self.stats.held();
+			return;
+		};
+		self.logger.log(format_args!(
+			"couldn't save the address book: {e}{held_back}"
+		));
 	}
 
 	fn send(&mut self, packet: &[u8], kind: Type, to: SocketAddrV4) {
@@ -169,6 +219,8 @@ impl Timer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::address_book::{self, AddressBook};
+	use crate::config::NodeConfig;
 	use crate::logger::LogConfig;
 	use crate::packet::{HELLO_SIZE, Header, PING_SIZE, hello_echo};
 	use crate::peers::{Cookie, Limits, PING_AFTER};
@@ -216,8 +268,15 @@ mod tests {
 		)));
 		let logger = Logger::without_stderr(config).unwrap();
 		let rng = Rng::new().unwrap();
+		let max_file_size = peers.lock().unwrap().address_book().max_file_size();
+		let book = BookFile::new(
+			dir.join("peers.dat"),
+			max_file_size,
+			NodeConfig::DEFAULT_PEERS_WRITE_INTERVAL,
+			now,
+		);
 		(
-			Timer::new(socket().0, &peers, logger, debug, rng, stats),
+			Timer::new(socket().0, &peers, logger, debug, rng, stats, book),
 			peers,
 		)
 	}
@@ -388,6 +447,89 @@ mod tests {
 			thread::sleep(Duration::from_millis(1));
 		}
 		thread.join().unwrap();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn saves_the_address_book_each_interval_if_it_changed() {
+		let dir = temp_dir("timer_saves_book");
+		let now = Instant::now();
+		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_101);
+		let (mut timer, peers) = timer(&dir, &[(seed, [1; 16])], false, now);
+		let path = dir.join("peers.dat");
+		let tmp = address_book::tmp_path(&path);
+		let interval = NodeConfig::DEFAULT_PEERS_WRITE_INTERVAL;
+		let connect = |addr: SocketAddrV4, id| {
+			let mut peers = peers.lock().unwrap();
+			peers.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+		};
+		let saved = || {
+			let mut book = AddressBook::new(8, now);
+			address_book::load(&mut book, &path).unwrap();
+			book
+		};
+		let mut due = Vec::with_capacity(16);
+		connect(seed, [1; 16]);
+		// Not until the interval is up.
+		timer.tick(&mut due, now + interval - Duration::from_secs(1));
+		assert!(!path.exists());
+		timer.tick(&mut due, now + interval);
+		assert!(saved().get(&seed).unwrap().anchor);
+		// Nothing changed by the next interval: not saved again.
+		fs::remove_file(&path).unwrap();
+		timer.tick(&mut due, now + 2 * interval);
+		assert!(!path.exists());
+		// A save that fails (something in the temporary file's way) is
+		// logged, and the file stays as it was.
+		fs::create_dir(&tmp).unwrap();
+		peers.lock().unwrap().address_book_mut().connected(
+			SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_102),
+			false,
+			now,
+		);
+		timer.tick(&mut due, now + 3 * interval);
+		assert!(!path.exists());
+		let failed = format!(
+			"couldn't save the address book: peers file '{}': it's a directory",
+			tmp.display()
+		);
+		assert_eq!(logged(&dir), std::slice::from_ref(&failed));
+		// Again at the next interval, though nothing changed; held back from
+		// the log, so it doesn't fill up, and counted.
+		timer.tick(&mut due, now + 4 * interval);
+		assert_eq!(logged(&dir), [failed]);
+		assert_eq!(timer.stats.totals().held, 1);
+		// Once the way is clear, the next interval saves it.
+		fs::remove_dir(&tmp).unwrap();
+		timer.tick(&mut due, now + 5 * interval);
+		assert_eq!(saved().len(), 2);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_address_book_takes_no_lock_until_it_is_due() {
+		let dir = temp_dir("timer_book_lock");
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[], false, now);
+		// Poisoned by a thread that panicked holding it: whoever takes the
+		// lock now panics too, so taking it can't go unnoticed.
+		let poisoner = Arc::clone(&peers);
+		let _ = thread::spawn(move || {
+			let _guard = poisoner.lock().unwrap();
+			panic!("poisoning the peer table's lock");
+		})
+		.join();
+		assert!(peers.is_poisoned());
+		// Every tick before the interval is up: no lock.
+		let interval = NodeConfig::DEFAULT_PEERS_WRITE_INTERVAL;
+		for s in 0..interval.as_secs() {
+			timer.save_address_book(&peers, now + Duration::from_secs(s));
+		}
+		// Once it's due, it locks.
+		let save = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			timer.save_address_book(&peers, now + interval);
+		}));
+		assert!(save.is_err());
 		let _ = fs::remove_dir_all(dir);
 	}
 
