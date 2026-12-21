@@ -209,6 +209,63 @@ pub struct Peers {
 	introducing: usize,
 	/// The most entries there can be: every seed, plus the inbound limit.
 	max_entries: usize,
+	/// Inbound connections per IP and per /16, for their limits.
+	inbound_counts: InboundCounts,
+}
+
+/// Inbound connections per IP address and per /16 network, kept up to date
+/// as strangers connect and are dropped, so checking their limits is two
+/// hash lookups however big the table is. Local addresses aren't counted,
+/// since their limits don't apply.
+struct InboundCounts {
+	per_ip: HashMap<Ipv4Addr, u32>,
+	per_16: HashMap<[u8; 2], u32>,
+}
+
+impl InboundCounts {
+	/// Room for `max_inbound` addresses in each map, reserved now, twice
+	/// over, so adding and removing never allocates (see `Peers::new`).
+	fn new(max_inbound: usize) -> Self {
+		Self {
+			per_ip: HashMap::with_capacity(2 * max_inbound),
+			per_16: HashMap::with_capacity(2 * max_inbound),
+		}
+	}
+
+	/// Inbound connections from `ip`, and from its /16.
+	fn get(&self, ip: Ipv4Addr) -> (usize, usize) {
+		let count = |n: Option<&u32>| n.map_or(0, |&n| n as usize);
+		(
+			count(self.per_ip.get(&ip)),
+			count(self.per_16.get(&slash_16(ip))),
+		)
+	}
+
+	/// A stranger at `ip` connected.
+	fn add(&mut self, ip: Ipv4Addr) {
+		if !is_local(ip) {
+			*self.per_ip.entry(ip).or_insert(0) += 1;
+			*self.per_16.entry(slash_16(ip)).or_insert(0) += 1;
+		}
+	}
+
+	/// A stranger at `ip` was dropped. A count reaching zero is removed, so
+	/// neither map holds more addresses than there are inbound connections.
+	fn remove(&mut self, ip: Ipv4Addr) {
+		if !is_local(ip) {
+			decrement(&mut self.per_ip, ip);
+			decrement(&mut self.per_16, slash_16(ip));
+		}
+	}
+}
+
+fn decrement<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, u32>, key: K) {
+	if let Some(n) = counts.get_mut(&key) {
+		*n -= 1;
+		if *n == 0 {
+			counts.remove(&key);
+		}
+	}
 }
 
 impl Peers {
@@ -238,6 +295,7 @@ impl Peers {
 			inbound: 0,
 			outbound: 0,
 			max_entries,
+			inbound_counts: InboundCounts::new(limits.max_inbound()),
 		}
 	}
 
@@ -360,7 +418,7 @@ impl Peers {
 		}
 		let ip = *from.ip();
 		if !is_local(ip) {
-			let (same_ip, same_16) = self.inbound_from(ip);
+			let (same_ip, same_16) = self.inbound_counts.get(ip);
 			if same_ip >= self.limits.max_inbound_per_ip {
 				return dropped("too many from this IP");
 			}
@@ -371,24 +429,8 @@ impl Peers {
 		let peer = Peer::new(State::Connected, false, our_id, their_id, now);
 		self.map.insert(from, peer);
 		self.inbound += 1;
+		self.inbound_counts.add(ip);
 		outcome(None, HelloEvent::Connected)
-	}
-
-	/// Inbound connections from `ip`, and from its /16. A scan of the table,
-	/// a microsecond or so, but only when a stranger completes a handshake,
-	/// which takes a round trip from a real address.
-	fn inbound_from(&self, ip: Ipv4Addr) -> (usize, usize) {
-		let net = slash_16(ip);
-		let mut counts = (0, 0);
-		for (addr, peer) in &self.map {
-			if !peer.seed && slash_16(*addr.ip()) == net {
-				counts.1 += 1;
-				if *addr.ip() == ip {
-					counts.0 += 1;
-				}
-			}
-		}
-		counts
 	}
 
 	/// Handles a `PING`: it must come from a connected peer that is the
@@ -453,6 +495,7 @@ impl Peers {
 	/// capacity.
 	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>) {
 		let inbound = &mut self.inbound;
+		let inbound_counts = &mut self.inbound_counts;
 		let outbound = &mut self.outbound;
 		let introducing = &mut self.introducing;
 		self.map.retain(|&to, peer| match peer.state {
@@ -480,6 +523,7 @@ impl Peers {
 					});
 					if !peer.seed {
 						*inbound -= 1;
+						inbound_counts.remove(*to.ip());
 						return false;
 					}
 					move_to(peer, State::Introducing, now, outbound, introducing);
@@ -920,6 +964,26 @@ mod tests {
 	}
 
 	#[test]
+	fn a_dropped_stranger_frees_its_place_in_the_limits() {
+		let now = Instant::now();
+		let mut b = table(&[], now);
+		let ip = |port| public(198, 51, 100, 1, port);
+		assert!(connected(connect_stranger(&mut b, ip(1), now)));
+		assert!(connected(connect_stranger(&mut b, ip(2), now)));
+		assert_eq!(
+			connect_stranger(&mut b, ip(3), now),
+			dropped("too many from this IP")
+		);
+		// Both go silent and are dropped; the IP's count goes back to zero.
+		due(&mut b, now + DEAD_AFTER);
+		assert_eq!(b.counts(), (0, 0, 0));
+		assert_eq!(b.inbound_counts.get(*ip(1).ip()), (0, 0));
+		let later = now + DEAD_AFTER;
+		assert!(connected(connect_stranger(&mut b, ip(3), later)));
+		assert_eq!(b.inbound_counts.get(*ip(1).ip()), (1, 1));
+	}
+
+	#[test]
 	fn local_addresses_are_not_limited_per_ip_or_network() {
 		let now = Instant::now();
 		let limits = Limits {
@@ -1256,5 +1320,10 @@ mod tests {
 		});
 		assert_eq!(n, 0);
 		assert!(out.capacity() <= peers.max_due());
+		// Every stranger was dropped in the end, so the counts are back to
+		// empty: nothing was counted twice or missed.
+		assert_eq!(peers.counts().0, 0);
+		assert!(peers.inbound_counts.per_ip.is_empty());
+		assert!(peers.inbound_counts.per_16.is_empty());
 	}
 }

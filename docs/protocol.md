@@ -357,6 +357,30 @@ the timer decides what's due. This is a deliberate, efficient use of a lock:
 - **No allocation:** the table reserves room for twice the most entries it
   can hold, at startup. std's `HashMap` reorganizes in place while it's at
   most half full, so adding and removing peers never allocates (tested).
+- **What it costs, measured** (lock, work and unlock; a full table):
+
+  | Critical section | 256 peers | 65,535 peers |
+  |---|---:|---:|
+  | Reader: `PING` or `PONG` check | 16–18 ns | 30 ns |
+  | Reader: a stranger's introduction (a lookup; nothing stored) | 27 ns | 33 ns |
+  | Reader: a stranger's final HELLO (two counter lookups for the per-address limits) | 25 ns | 52 ns |
+  | Timer: once a second, nothing due | 2.1 µs | 3.7 ms |
+  | Timer: once a second, every `PING` due at once | 11 µs | 6 ms |
+
+  - **Everything the reader does is a hash lookup**, so it barely grows with
+    the table. The per-IP and per-/16 limits use counters, updated as
+    strangers connect and are dropped, rather than counting the table each
+    time (that took 257 ns at 256 peers, and would grow with the table).
+  - **The timer's pass looks at every peer, deliberately.** It has to find
+    who is due: a `PING`, a resent introduction, or a drop for silence. An
+    index ordered by deadline would avoid the pass, but deadlines move on
+    every accepted `PING` or `PONG`, so the reader would have to update it
+    per packet: work moved into the hot path to save a once-a-second pass.
+    At the default size the pass is 2 µs. At the 65,535 maximum it's about 4
+    to 6 ms, because the table no longer fits in the CPU's caches; packets
+    wait in the OS's receive buffer meanwhile, which at that size would
+    need raising anyway. If very large tables matter, the pass could take
+    the lock for a slice of the table at a time.
 
 The timer sends through its own copy of the listening socket (`try_clone`),
 so its packets come from the node's real address and port, where the replies
