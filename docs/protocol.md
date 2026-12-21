@@ -243,8 +243,10 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     instead of six.
   - From a connected peer, a HELLO echoing our challenge with a *new*
     challenge means the peer restarted. It's accepted only within 60
-    seconds of the peer introducing itself again, and at most once a
-    minute. Without the introduction first, it's a late copy of an answer
+    seconds of the peer introducing itself again, but however often the
+    peer restarts: dropping one would leave the two sides disagreeing about
+    the peer's challenge. Only the request log is limited, to one restart
+    per peer a minute. Without the introduction first, it's a late copy of an answer
     to our own introduction (on a slow link, answers to resent
     introductions can carry different cookies), which mustn't replace the
     challenge we connected with. Repeats of the final HELLO are dropped.
@@ -324,7 +326,9 @@ low: with 256 peers, about 4 packets a second.
   - a `PONG` is accepted only while one of our `PING`s is waiting for it,
     and only repeating that `PING`'s nonce: one `PONG` per `PING`. A new
     `PING` replaces one still waiting, so a late `PONG` to an older one is
-    dropped.
+    dropped;
+  - a restart is request-logged at most once a minute (`MIN_REPEAT`),
+    though every one is accepted.
 
   Anything else is dropped unanswered and unlogged. Measured: a connected
   peer sending 400,000 packets in 1.2 seconds (introductions, valid
@@ -334,9 +338,13 @@ low: with 256 peers, about 4 packets a second.
   connection reset: when a process dies, the OS doesn't tell its peers, as
   it does for TCP. So a peer that restarts (or, later, evicts us) forgets
   the connection, while we think it's still there.
-  - **Sent** in reply to a `PING` from an address we have no entry for:
-    header only (22 bytes, smaller than the 30-byte `PING`), repeating the
-    `PING`'s ID. Not to a seed we're introducing ourselves to, since our
+  - **Sent** in reply to a `PING` from an address we have no entry for, or
+    from a connected peer but without our challenge: the sender's view of
+    the connection is out of date (it restarted, say, and the final HELLO
+    that would have told us its new challenge was lost). Header only (22
+    bytes, smaller than the 30-byte `PING`), repeating the `PING`'s ID, so
+    the sender accepts it only if it's the ID it sent: a forged `PING` gets
+    a `RESET` the real peer ignores. Not to a seed we're introducing ourselves to, since our
     introduction will reconnect us. Nothing is stored, and since anyone can
     forge a stranger's `PING`, it isn't request-logged. Being smaller than
     the `PING`, it allows reflection, as introductions do, but not
@@ -370,6 +378,17 @@ low: with 256 peers, about 4 packets a second.
 
   Probes only happen when `PING`s go missing, so normal traffic is
   unchanged.
+- **Restarts recover within minutes** (**Tested**): a test runs two nodes'
+  peer tables against each other, exchanging messages as the reader and
+  timer do, through 160 cases: which side chose the connection (or both),
+  which side pings, which side restarts and whether it comes back as the
+  pinger, one restart or two (30 or 90 seconds apart), at two points in the
+  `PING` schedule, and with a final HELLO or a `RESET` lost. Every case
+  agrees again within 3 minutes of the last restart, or 6 when a packet is
+  lost (one more round), plus a few seconds for the handshake. A node that
+  has the other as a seed reconnects within seconds, however often it
+  restarts. Before the `RESET` for an out-of-date ID and accepting every
+  restart, 20 of these cases took 20 minutes or never recovered.
 - **Round trips** (**Decided, implemented**): the pinger records each
   `PONG`'s round trip, from the tick that sent its `PING`, keeping the
   latest and the smallest since connecting (the nearest to the path's own
@@ -520,7 +539,8 @@ needs it. Until then the reader drops both types.
 - **The request log** (`src/request_log.rs`) has a line for each packet the
   reader acts on from a sender whose address is proven: a PING it answers, a
   PONG it accepts, a HELLO echoing our challenge (completing a handshake, or
-  from a peer that restarted). Introductions are answered but not logged,
+  from a peer that restarted, at most once a minute per peer), a `RESET` it
+  acts on. Introductions are answered but not logged,
   since anyone can forge one. Dropped packets (floods, bad headers,
   strangers, wrong IDs, over the per-peer limits) aren't logged. The line is `ip:port TYPE N ->
   RESPONSE LATENCY`, e.g. `127.0.0.1:3738 PING 1 -> PONG 11us`. The latency
@@ -799,7 +819,7 @@ types are dropped until implemented).
 | Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). |
 | Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 2 lines a minute per peer, under 1 KB/s with every slot taken by bots), and main-log errors are throttled. |
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
-| Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, one restart a minute); the rest is dropped unanswered. |
+| Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Cutting us off from the network (eclipse) | Not possible yet: our outbound connections go only to seeds, which have reserved slots. |
 
@@ -886,6 +906,7 @@ and correctness comes from always being able to recover from that.
 | `PING` nonce (8 random bytes, from a pool the timer fills before locking) that the `PONG` must repeat; `PING` and `PONG` exactly 30 bytes | done |
 | Round trips recorded from `PONG`s (latest and smallest, pinger only) | done |
 | Ponger's probe: a `PING` when the pinger's is 3 minutes overdue, so a pinger that forgot us answers with a `RESET` | done |
+| `RESET` for a connected peer's `PING` without our challenge (its view is out of date); every proven restart accepted, request-logged once a minute; restart simulation test (160 cases) | done |
 | `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
 | Logs: main, request and stat configured (path, max age, max size, `--logs-dir`, `--data-dir` with Bitcoin-style defaults); the main log is sync and shared by the reader and timer; startup configuration logged; debug lines to the file and stderr | done |
 | Request log: a line per packet acted on, written by its own thread from a fixed-size queue (`--request-log-queue`), drops counted | done |
@@ -937,4 +958,15 @@ and correctness comes from always being able to recover from that.
     checks its nonce, and records its round trip (decided, implemented).
     Open, for eviction: round trips for the peers we're the ponger for.
 11. **NAT traversal**: not discussed yet. Peers behind NAT can't receive
-    unsolicited packets.
+    unsolicited packets. Notes so far:
+    - **Restarts behind NAT keep their address**, normally: a NAT's mapping
+      belongs to the inside address and port, not the process, so a node
+      restarting on the same port reuses it. A public address changes
+      rarely (ISP reassignment, router reboot, mobile networks), and then
+      it's simply a new peer; the old entry times out. Not handled
+      specially.
+    - **Idle timeouts may matter more:** NATs drop a UDP mapping after a
+      quiet spell, often 30 seconds to 2 minutes (RFC 4787 asks for at
+      least 2). A node behind NAT that is the ponger sends nothing between
+      `PING`s, so its mapping can lapse and the pinger's next `PING` is
+      dropped at its router. To discuss with NAT traversal.

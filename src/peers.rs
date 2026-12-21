@@ -47,11 +47,12 @@ pub const PING_AFTER: Duration = Duration::from_secs(2 * 60);
 /// more than `PING_AFTER`, for network delay and the timer's ticks.
 pub const PROBE_AFTER: Duration = Duration::from_secs(3 * 60);
 
-/// The shortest time between two `PING`s we accept from a peer, and between
-/// two HELLOs with a new challenge (the peer restarted). The pinger sends
-/// one every `PING_AFTER`, so this leaves room for jitter. Anything sooner
-/// is dropped unanswered, so a connected peer can't make us answer or log
-/// packets as fast as it can send them.
+/// The shortest time between two `PING`s we accept from a peer: the pinger
+/// sends one every `PING_AFTER`, so this leaves room for jitter. Anything
+/// sooner is dropped unanswered, so a connected peer can't make us answer or
+/// log packets as fast as it can send them. Also the shortest time between
+/// two restarts of a peer that go in the request log: every restart is
+/// accepted, but more than one a minute isn't logged.
 pub const MIN_REPEAT: Duration = Duration::from_secs(60);
 
 /// A connected peer we haven't heard from for this long is dropped (a seed
@@ -130,8 +131,8 @@ struct Peer {
 	/// Connected, and we're the ponger: the last `PING` we accepted. The
 	/// next must come at least `MIN_REPEAT` later.
 	last_ping_in: Option<Instant>,
-	/// Connected: the last HELLO we accepted with a new challenge. The next
-	/// must come at least `MIN_REPEAT` later.
+	/// Connected: the last restart (a HELLO with a new challenge) that went
+	/// in the request log. Another is logged only `MIN_REPEAT` later.
 	last_hello_in: Option<Instant>,
 	/// Connected: when we last answered an introduction from this peer. A
 	/// peer that restarted introduces itself again, and only within
@@ -196,8 +197,10 @@ pub enum HelloEvent {
 	/// The handshake completed.
 	Connected,
 	/// From a connected peer that restarted: echoing our challenge, with a
-	/// new challenge of its own.
-	Restarted,
+	/// new challenge of its own. Always accepted, since it's proven, but
+	/// `log` is false for one within `MIN_REPEAT` of the last one logged, so
+	/// a connected peer can't make us log lines as fast as it can restart.
+	Restarted { log: bool },
 	/// Ignored, for this reason.
 	Dropped(&'static str),
 }
@@ -231,8 +234,9 @@ pub struct RoundTrip {
 pub enum PingReply {
 	/// From a connected peer: a `PONG`.
 	Pong,
-	/// From an address we have no entry for: a `RESET`, so the sender knows
-	/// the connection is gone at our end.
+	/// From an address we have no entry for, or a connected peer whose view
+	/// of the connection is out of date: a `RESET`, so the sender knows the
+	/// connection is gone at our end.
 	Reset,
 }
 
@@ -392,7 +396,8 @@ impl Peers {
 	///   introduction already echoes it.
 	/// - From a connected peer, a HELLO echoing our challenge with a new
 	///   challenge means the peer restarted. It's accepted only shortly after
-	///   the peer introduced itself, and at most once per `MIN_REPEAT`.
+	///   the peer introduced itself, however often it restarts: dropping one
+	///   would leave the two sides disagreeing about its challenge.
 	/// - Anything else is dropped.
 	pub fn on_hello(
 		&mut self,
@@ -434,13 +439,15 @@ impl Peers {
 			{
 				dropped("not after an introduction")
 			}
-			State::Connected if too_soon(peer.last_hello_in, now) => dropped("too soon"),
 			State::Connected => {
 				peer.their_id = id;
 				peer.last_heard = now;
-				peer.last_hello_in = Some(now);
 				peer.intro_answered = None;
-				outcome(None, HelloEvent::Restarted)
+				let log = !too_soon(peer.last_hello_in, now);
+				if log {
+					peer.last_hello_in = Some(now);
+				}
+				outcome(None, HelloEvent::Restarted { log })
 			}
 			// No room: the seed keeps introducing itself, and connects once
 			// there's room.
@@ -501,10 +508,14 @@ impl Peers {
 	///   say). Nothing is stored.
 	/// - From a seed we're introducing ourselves to, there's none: our
 	///   introduction will reconnect us.
-	/// - Otherwise it must come from a connected peer that is the pinger
-	///   (its challenge is the smaller one), carry our challenge, and come at
-	///   least `MIN_REPEAT` after the last one. It counts as hearing from the
-	///   peer, and the answer is a `PONG`.
+	/// - From a connected peer, but not carrying our challenge, it's a
+	///   `RESET`: the sender's view of the connection is out of date (it
+	///   restarted, say, and the final HELLO that would have told us its new
+	///   challenge was lost). It accepts the `RESET` only if it repeats the
+	///   ID it sent, so a forged `PING` gets one the peer ignores.
+	/// - Otherwise it must come from the pinger (its challenge is the smaller
+	///   one), at least `MIN_REPEAT` after the last one. It counts as hearing
+	///   from the peer, and the answer is a `PONG`.
 	pub fn on_ping(
 		&mut self,
 		from: &SocketAddrV4,
@@ -517,7 +528,7 @@ impl Peers {
 			Some(_) => return Err("not connected yet"),
 		};
 		if id != peer.our_id {
-			return Err("wrong ID");
+			return Ok(PingReply::Reset);
 		}
 		if peer.we_ping() {
 			return Err("not the pinger");
@@ -748,9 +759,17 @@ fn move_to(
 			*introducing += 1;
 		}
 	}
+	// While introducing, `their_id` is the last introduction we answered:
+	// none yet, after a drop. Keeping the old challenge there would make an
+	// answer carrying it again look like one we'd already echoed, and we'd
+	// skip the final HELLO.
+	let their_id = match state {
+		State::Connected => peer.their_id,
+		State::Introducing => NO_ECHO,
+	};
 	*peer = Peer {
 		attempts: 0,
-		..Peer::new(state, peer.seed, peer.our_id, peer.their_id, now)
+		..Peer::new(state, peer.seed, peer.our_id, their_id, now)
 	};
 }
 
@@ -1228,8 +1247,9 @@ mod tests {
 		let t = now + PING_AFTER;
 		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Pong));
 		assert_eq!(a.on_pong(&B, B_ID, NONCE, t), Ok(Duration::ZERO));
-		// Anything else is rejected.
-		assert_eq!(b.on_ping(&A, A_ID, t), Err("wrong ID"));
+		// A PING without B's challenge gets a RESET (see below); a PONG
+		// without A's PING's ID is rejected.
+		assert_eq!(b.on_ping(&A, A_ID, t), Ok(PingReply::Reset));
 		assert_eq!(
 			a.on_pong(&B, A_ID, NONCE, t),
 			Err("not an answer to our PING")
@@ -1337,7 +1357,7 @@ mod tests {
 		let t = now + secs(200);
 		a.on_hello(B, [9; 16], NO_ECHO, NO_COOKIE, t);
 		let restarted = a.on_hello(B, [9; 16], A_ID, NO_COOKIE, t);
-		assert_eq!(restarted.event, HelloEvent::Restarted);
+		assert_eq!(restarted.event, HelloEvent::Restarted { log: true });
 		assert_eq!(due(&mut a, now + PING_AFTER * 2 - secs(1)), []);
 		// On schedule, carrying B's new challenge.
 		assert_eq!(
@@ -1576,6 +1596,70 @@ mod tests {
 	}
 
 	#[test]
+	fn a_ping_with_an_out_of_date_id_gets_a_reset() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		// A restarts and introduces itself again, but its final HELLO is
+		// lost, so B still has A's old challenge, and A's new one doesn't
+		// match B's view.
+		let new_a_id = [7; 16];
+		let mut a = table(&[(B, new_a_id)], now);
+		due(&mut a, now);
+		let t = now + secs(10);
+		let answer = b.on_hello(A, new_a_id, NO_ECHO, NO_COOKIE, t);
+		a.on_hello(B, answer.reply.unwrap().0, new_a_id, NO_COOKIE, t);
+		assert!(a.is_connected(&B));
+		assert_eq!(b.map[&A].their_id, A_ID);
+		// Now each thinks it's the ponger. B's probe carries A's old
+		// challenge; A answers with a RESET repeating it, which B accepts,
+		// since it's what B sent.
+		let t = now + PROBE_AFTER;
+		let ping = due(&mut b, t);
+		let [Due::Ping { id, .. }] = ping[..] else {
+			panic!("{ping:?}")
+		};
+		assert_eq!(id, A_ID);
+		assert_eq!(a.on_ping(&B, id, t), Ok(PingReply::Reset));
+		assert_eq!(b.on_reset(&A, id, t), Ok(false));
+		assert_eq!(b.state(&A), None);
+		// A forged PING from B's address gets a RESET too, but it repeats
+		// the forger's ID, which B, still connected, ignores.
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		due(&mut b, t);
+		assert_eq!(a.on_ping(&B, [0xAB; 16], t), Ok(PingReply::Reset));
+		assert_eq!(
+			b.on_reset(&A, [0xAB; 16], t),
+			Err("not an answer to our PING")
+		);
+		assert!(a.is_connected(&B) && b.is_connected(&A));
+	}
+
+	#[test]
+	fn a_seed_dropped_back_to_introducing_is_owed_a_final_hello_again() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		// A hears nothing from B for 20 minutes and introduces itself again.
+		// B, still connected, answers with the same challenge as before. A
+		// must still send the final HELLO: it hasn't echoed B's challenge
+		// since falling back.
+		let t = now + DEAD_AFTER;
+		due(&mut a, t);
+		assert_eq!(a.state(&B), Some(State::Introducing));
+		let answer = b.on_hello(A, A_ID, NO_ECHO, NO_COOKIE, t);
+		assert_eq!(answer, answered((B_ID, A_ID)));
+		assert_eq!(
+			a.on_hello(B, B_ID, A_ID, NO_COOKIE, t),
+			outcome(Some((A_ID, B_ID)), HelloEvent::Connected)
+		);
+	}
+
+	#[test]
 	fn a_reset_reconnects_a_seed() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
@@ -1683,7 +1767,7 @@ mod tests {
 		assert_eq!(final_hello.reply, Some((new_a_id, B_ID)));
 		assert_eq!(
 			b.on_hello(A, new_a_id, B_ID, NO_COOKIE, now).event,
-			HelloEvent::Restarted
+			HelloEvent::Restarted { log: true }
 		);
 		// B's PINGs now carry A's new challenge. It's bigger than B's, so B
 		// is now the side that pings first.
@@ -1698,7 +1782,7 @@ mod tests {
 	}
 
 	#[test]
-	fn restarts_need_an_introduction_first_and_at_most_one_a_minute() {
+	fn restarts_need_an_introduction_first_and_are_logged_once_a_minute() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
@@ -1712,13 +1796,18 @@ mod tests {
 			b.on_hello(A, [7; 16], B_ID, NO_COOKIE, now),
 			dropped("not after an introduction")
 		);
-		assert_eq!(restart(&mut b, 7, now).event, HelloEvent::Restarted);
-		// Another within MIN_REPEAT is dropped; after it, accepted.
-		assert_eq!(restart(&mut b, 8, now + secs(59)), dropped("too soon"));
+		let logged = HelloEvent::Restarted { log: true };
+		assert_eq!(restart(&mut b, 7, now).event, logged);
+		// Another within MIN_REPEAT is accepted too (dropping it would leave
+		// B with A's old challenge), but not logged.
+		let t = now + secs(59);
 		assert_eq!(
-			restart(&mut b, 8, now + MIN_REPEAT).event,
-			HelloEvent::Restarted
+			restart(&mut b, 8, t).event,
+			HelloEvent::Restarted { log: false }
 		);
+		assert_eq!(b.map[&A].their_id, [8; 16]);
+		// MIN_REPEAT after the last one logged, logged again.
+		assert_eq!(restart(&mut b, 6, now + MIN_REPEAT).event, logged);
 		// The introduction counts only for HANDSHAKE_TIME.
 		let t = now + MIN_REPEAT * 3;
 		b.on_hello(A, [9; 16], NO_ECHO, NO_COOKIE, t);
@@ -1800,5 +1889,326 @@ mod tests {
 		assert_eq!(peers.counts().0, 0);
 		assert!(peers.inbound_counts.per_ip.is_empty());
 		assert!(peers.inbound_counts.per_16.is_empty());
+	}
+
+	/// Two nodes running the peer table, exchanging messages as the reader
+	/// and the timer do, through every kind of restart. This is the
+	/// guarantee that a restart never leaves a peer with a dead connection
+	/// for `DEAD_AFTER`.
+	mod restarts {
+		use super::*;
+		use std::collections::VecDeque;
+
+		/// X introduces itself to Y (Y is X's seed); in the mutual cases, Y
+		/// introduces itself to X as well.
+		const X: SocketAddrV4 = A;
+		const Y: SocketAddrV4 = B;
+		const LIMITS: Limits = Limits {
+			max_peers: 16,
+			max_outbound: 8,
+			max_inbound_per_ip: 2,
+			max_inbound_per_16: 8,
+		};
+		/// How long a restarting node is down.
+		const DOWN: u64 = 5;
+		/// Room for a new handshake after a connection is found to be gone.
+		const SLACK: Duration = Duration::from_secs(10);
+
+		/// When a node restarts (seconds after a base time), each with the
+		/// first byte of its new challenges.
+		type Restarts = &'static [(u64, u8)];
+
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum Msg {
+			Hello([u8; 16], [u8; 16]),
+			Ping([u8; 16], [u8; NONCE_SIZE]),
+			Pong([u8; 16], [u8; NONCE_SIZE]),
+			Reset([u8; 16]),
+		}
+
+		/// A packet the network loses: the first of its kind after the
+		/// (first) restart.
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum Lose {
+			Nothing,
+			/// The final HELLO of X's handshake.
+			FinalHelloFromX,
+			Reset,
+		}
+
+		struct Node {
+			addr: SocketAddrV4,
+			peers: Peers,
+			/// The first byte of all its challenges: so the test decides who
+			/// pings, since the smaller challenge does.
+			order: u8,
+		}
+
+		impl Node {
+			fn new(addr: SocketAddrV4, mutual: bool, order: u8, now: Instant) -> Self {
+				let seed = if addr == X {
+					Some(Y)
+				} else if mutual {
+					Some(X)
+				} else {
+					None
+				};
+				let seeds = seed.map(|seed| (seed, [order; 16]));
+				Self {
+					addr,
+					peers: Peers::new(LIMITS, seeds.into_iter(), now),
+					order,
+				}
+			}
+
+			/// Like the real cookie, it changes every 30 seconds and is good
+			/// for two windows, but it starts with `order`.
+			fn cookie(&self, from: SocketAddrV4, id: [u8; 16], window: u64) -> [u8; 16] {
+				let mut cookie = id;
+				cookie[0] = self.order;
+				cookie[1] ^= from.ip().octets()[3];
+				cookie[2..10].copy_from_slice(&window.to_le_bytes());
+				cookie
+			}
+
+			/// What the reader does with a packet: returns its reply.
+			fn receive(
+				&mut self,
+				from: SocketAddrV4,
+				msg: Msg,
+				now: Instant,
+				secs: u64,
+			) -> Option<Msg> {
+				match msg {
+					Msg::Hello(id, echo) => {
+						let window = secs / 30;
+						let cookie = if echo == NO_ECHO {
+							Cookie::Answer(self.cookie(from, id, window))
+						} else {
+							let good = |w| echo == self.cookie(from, id, w);
+							Cookie::Echoed(good(window) || (window > 0 && good(window - 1)))
+						};
+						let outcome = self.peers.on_hello(from, id, echo, cookie, now);
+						outcome.reply.map(|(id, echo)| Msg::Hello(id, echo))
+					}
+					Msg::Ping(id, nonce) => match self.peers.on_ping(&from, id, now) {
+						Ok(PingReply::Pong) => Some(Msg::Pong(id, nonce)),
+						Ok(PingReply::Reset) => Some(Msg::Reset(id)),
+						Err(_) => None,
+					},
+					Msg::Pong(id, nonce) => {
+						let _ = self.peers.on_pong(&from, id, nonce, now);
+						None
+					}
+					Msg::Reset(id) => {
+						let _ = self.peers.on_reset(&from, id, now);
+						None
+					}
+				}
+			}
+		}
+
+		/// Delivers packets at once, except one it may lose.
+		struct Network {
+			/// X and Y; `None` while down.
+			nodes: [Option<Node>; 2],
+			lose: Lose,
+			nonces: u64,
+		}
+
+		impl Network {
+			/// One second: each node's timer tick, then every packet and reply.
+			fn tick(&mut self, now: Instant, secs: u64) {
+				let mut queue = VecDeque::new();
+				let counter = &mut self.nonces;
+				for node in self.nodes.iter_mut().flatten() {
+					let mut nonces: Vec<[u8; NONCE_SIZE]> = (0..node.peers.max_pings())
+						.map(|_| {
+							*counter += 1;
+							counter.to_le_bytes()
+						})
+						.collect();
+					let mut due = Vec::new();
+					node.peers.due(now, &mut due, &mut nonces);
+					for item in due {
+						let msg = match item {
+							Due::Hello { to, id } => (to, Msg::Hello(id, NO_ECHO)),
+							Due::Ping { to, id, nonce } => (to, Msg::Ping(id, nonce)),
+							Due::Dropped { .. } => continue,
+						};
+						queue.push_back((node.addr, msg.0, msg.1));
+					}
+				}
+				while let Some((from, to, msg)) = queue.pop_front() {
+					if self.lost(from, msg) {
+						continue;
+					}
+					let node = self.nodes.iter_mut().flatten().find(|n| n.addr == to);
+					if let Some(reply) = node.and_then(|n| n.receive(from, msg, now, secs)) {
+						queue.push_back((to, from, reply));
+					}
+				}
+			}
+
+			fn lost(&mut self, from: SocketAddrV4, msg: Msg) -> bool {
+				let lost = match (self.lose, msg) {
+					(Lose::FinalHelloFromX, Msg::Hello(_, echo)) => from == X && echo != NO_ECHO,
+					(Lose::Reset, Msg::Reset(_)) => true,
+					_ => false,
+				};
+				if lost {
+					self.lose = Lose::Nothing;
+				}
+				lost
+			}
+
+			/// Both connected, each with the other's challenges as the other
+			/// has them.
+			fn agree(&self) -> bool {
+				let [Some(x), Some(y)] = &self.nodes else {
+					return false;
+				};
+				match (x.peers.map.get(&Y), y.peers.map.get(&X)) {
+					(Some(to_y), Some(to_x)) => {
+						to_y.state == State::Connected
+							&& to_x.state == State::Connected
+							&& to_y.their_id == to_x.our_id
+							&& to_x.their_id == to_y.our_id
+					}
+					_ => false,
+				}
+			}
+		}
+
+		/// X and Y connect; then `who` restarts at each of `restarts`
+		/// (seconds, and its new order byte), and the network loses `lose`
+		/// after the first. Returns how long after the last restart the two
+		/// agree again, if within an hour.
+		fn recovery(
+			mutual: bool,
+			orders: (u8, u8),
+			who: SocketAddrV4,
+			restarts: &[(u64, u8)],
+			lose: Lose,
+		) -> Option<Duration> {
+			let start = Instant::now();
+			let mut net = Network {
+				nodes: [
+					Some(Node::new(X, mutual, orders.0, start)),
+					Some(Node::new(Y, mutual, orders.1, start)),
+				],
+				lose: Lose::Nothing,
+				nonces: 0,
+			};
+			let i = usize::from(who == Y);
+			let (first, last) = (restarts[0].0, restarts[restarts.len() - 1].0);
+			for secs in 0..last + 3600 {
+				let now = start + Duration::from_secs(secs);
+				for &(at, order) in restarts {
+					if secs == at {
+						net.nodes[i] = None;
+					}
+					if secs == at + DOWN {
+						net.nodes[i] = Some(Node::new(who, mutual, order, now));
+					}
+				}
+				if secs == first {
+					net.lose = lose;
+				}
+				net.tick(now, secs);
+				if secs + 1 == first {
+					assert!(net.agree(), "not connected before the restart");
+				}
+				if secs > last + DOWN && net.agree() {
+					return Some(Duration::from_secs(secs - last));
+				}
+			}
+			None
+		}
+
+		#[test]
+		fn every_restart_recovers_within_minutes() {
+			// A restarting node's new order byte makes it the pinger (0x08,
+			// smaller than any other) or the ponger (0xF8).
+			let cases: [(&str, Restarts, Lose); 10] = [
+				("restarts as the pinger", &[(0, 0x08)], Lose::Nothing),
+				("restarts as the ponger", &[(0, 0xF8)], Lose::Nothing),
+				(
+					"restarts twice in 30 s",
+					&[(0, 0x08), (30, 0xF8)],
+					Lose::Nothing,
+				),
+				(
+					"restarts twice in 30 s (b)",
+					&[(0, 0xF8), (30, 0x08)],
+					Lose::Nothing,
+				),
+				(
+					"restarts twice in 90 s",
+					&[(0, 0x08), (90, 0xF8)],
+					Lose::Nothing,
+				),
+				(
+					"restarts twice in 90 s (b)",
+					&[(0, 0xF8), (90, 0x08)],
+					Lose::Nothing,
+				),
+				(
+					"restarts as the pinger, X's final HELLO lost",
+					&[(0, 0x08)],
+					Lose::FinalHelloFromX,
+				),
+				(
+					"restarts as the ponger, X's final HELLO lost",
+					&[(0, 0xF8)],
+					Lose::FinalHelloFromX,
+				),
+				(
+					"restarts as the pinger, the first RESET lost",
+					&[(0, 0x08)],
+					Lose::Reset,
+				),
+				(
+					"restarts as the ponger, the first RESET lost",
+					&[(0, 0xF8)],
+					Lose::Reset,
+				),
+			];
+			let mut checked = 0;
+			for mutual in [false, true] {
+				// X pings first, or Y does.
+				for orders in [(0x10, 0xF0), (0xF0, 0x10)] {
+					for who in [X, Y] {
+						// At two points in the PING schedule.
+						for base in [600, 661] {
+							for (what, offsets, lose) in cases {
+								let restarts: Vec<(u64, u8)> = offsets
+									.iter()
+									.map(|&(at, order)| (base + at, order))
+									.collect();
+								let took = recovery(mutual, orders, who, &restarts, lose);
+								// Found within one PING or probe, or two if a
+								// packet was lost, plus a new handshake.
+								let rounds = if lose == Lose::Nothing { 1 } else { 2 };
+								let mut limit = PROBE_AFTER * rounds + SLACK;
+								// A node with the other as its seed introduces
+								// itself again at once, however often it
+								// restarts: just a new handshake.
+								if lose == Lose::Nothing && (who == X || mutual) {
+									limit = SLACK;
+								}
+								let name = if who == X { "X" } else { "Y" };
+								assert!(
+									took.is_some_and(|t| t <= limit),
+									"{name} {what}, at {base} s, orders {orders:x?}, mutual {mutual}: took {took:?}"
+								);
+								checked += 1;
+							}
+						}
+					}
+				}
+			}
+			assert_eq!(checked, 160);
+		}
 	}
 }

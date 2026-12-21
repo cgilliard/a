@@ -371,9 +371,10 @@ impl Server {
 		}
 		// An introduction is answered, but anyone can forge one, so it
 		// doesn't go in the request log. A HELLO echoing our challenge proves
-		// its sender's address, so it does.
+		// its sender's address, so it does, except for restarts more often
+		// than once a minute.
 		Ok(match outcome.event {
-			HelloEvent::Answered => Handled::Unlogged,
+			HelloEvent::Answered | HelloEvent::Restarted { log: false } => Handled::Unlogged,
 			_ => Handled::Logged,
 		})
 	}
@@ -384,10 +385,11 @@ impl Server {
 	/// - From the pinger of a connected pair, carrying our challenge, at most
 	///   once per `MIN_REPEAT`: a PONG repeating its ID and nonce, the same
 	///   size.
-	/// - From an address we have no entry for: a header-only RESET repeating
-	///   its ID, so the sender knows the connection is gone at our end.
-	///   Anyone can forge a stranger's PING, so this one doesn't go in the
-	///   request log.
+	/// - From an address we have no entry for, or from a connected peer but
+	///   not carrying our challenge (its view of the connection is out of
+	///   date): a header-only RESET repeating its ID, so the sender knows the
+	///   connection is gone at our end. Anyone can forge such a PING, so this
+	///   one doesn't go in the request log.
 	fn on_ping(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
 		let nonce = packet::nonce(request.packet).ok_or("wrong size")?;
 		let (from, id, start) = (request.from, request.header.id, request.start);
@@ -911,13 +913,15 @@ mod tests {
 		// The introduction is answered, but not logged: anyone can forge one.
 		// Logged: the final HELLO and a PING, which prove their sender.
 		let server_id = connect(&client, &server);
-		// Dropped: a HELLO echoing the wrong ID, a PING with the wrong ID.
+		// Not logged: a HELLO echoing the wrong ID (dropped), and a PING with
+		// the wrong ID (answered with a RESET, but anyone could forge it).
 		client
 			.send_to(&packet::hello([5; 16], [6; 16]), addr)
 			.unwrap();
 		client.send_to(&ping([7; 16]), addr).unwrap();
 		client.send_to(&ping(server_id), addr).unwrap();
-		next_reply(&client);
+		assert_eq!(next_reply(&client).0.kind, Type::Reset);
+		assert_eq!(next_reply(&client).0.kind, Type::Pong);
 		let path = dir.join("request.log");
 		let lines = || {
 			let log = fs::read_to_string(&path).unwrap_or_default();
@@ -1098,7 +1102,7 @@ mod tests {
 		let n = allocations_during(|| {
 			for _ in 0..100 {
 				server.on_packet(&good_ping, peer_addr, Instant::now()); // answered with a PONG
-				server.on_packet(&ping([8; 16]), peer_addr, Instant::now()); // wrong ID
+				server.on_packet(&ping([8; 16]), peer_addr, Instant::now()); // wrong ID: a RESET
 				server.on_packet(&final_hello, peer_addr, Instant::now()); // already connected
 				server.on_packet(&intro, peer_addr, Instant::now()); // answered
 				server.on_packet(&packet::pong([9; 16], NONCE), peer_addr, Instant::now()); // unexpected
@@ -1151,7 +1155,6 @@ mod tests {
 		for packet in [
 			&b"hello"[..],
 			&bad_count,
-			&ping([3; 16]),                 // not the server's challenge
 			&packet(Type::Ping, server_id), // no nonce
 			&packet::pong([4; 16], NONCE),
 			&packet(Type::Reset, LOW_ID), // the server sent no PING
@@ -1165,6 +1168,11 @@ mod tests {
 		client.send_to(&ping(server_id), server.addr).unwrap();
 		let (reply, _, _) = next_reply(&client);
 		assert_eq!((reply.kind, reply.id), (Type::Pong, server_id));
+		// A PING without the server's challenge means our view of the
+		// connection is out of date: a RESET, repeating the PING's ID.
+		client.send_to(&ping([3; 16]), server.addr).unwrap();
+		let (reply, len, _) = next_reply(&client);
+		assert_eq!((reply.kind, reply.id, len), (Type::Reset, [3; 16], 22));
 		let counters = Arc::clone(&server.counters);
 		assert_eq!(counters.invalid(), 2);
 		server.stop();
