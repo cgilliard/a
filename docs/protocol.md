@@ -110,20 +110,28 @@ when the protocol changes.
 
 ### Random numbers
 
-**Decided.** A `rand` module with our own CSPRNG built on Blake3, using the OS
-only as an entropy source for seeding (std has no random number API).
+**Decided, implemented** (`src/rand.rs`). Our own CSPRNG built on Blake3,
+using the OS only as an entropy source for seeding (std has no random number
+API).
 
 - **Seeding:** 32 bytes from the OS when a generator is created:
   `/dev/urandom` on Unix (plain `std::fs`, no `unsafe`), `BCryptGenRandom`
-  on Windows. If the OS can't provide entropy, creating the generator fails
-  with a precise error; it never runs unseeded.
-- **Output:** Blake3 keyed extendable output.
-- **Fast key erasure** (**Proposed**): each time the generator refills, the
-  first 32 bytes of output become the new key and the old one is overwritten,
-  so reading the process's memory later can't reveal values already handed
-  out.
+  on Windows. If the OS can't provide entropy, `Rng::new` fails with a precise
+  error (`EntropySourceNotFound`, `EntropySourcePermissionDenied`, or
+  `EntropySourceFailed` with the Windows status); it never runs unseeded. The
+  first key is `derive_key("tabminer 2026-12-21 rand seed", seed)`.
+- **Output:** each refill is 512 bytes of Blake3 keyed output. The first 32
+  become the next key (**fast key erasure**: the key that produced them is
+  overwritten), and the other 480 are handed out, zeroed in the buffer as they
+  go. Reading the generator's memory later can't reveal output already handed
+  out. The erasure is best effort, since Rust doesn't guarantee that copies
+  the compiler makes along the way are cleared.
+- **Cost:** the OS is touched once (`open`, a 32-byte `read`, `close` of
+  `/dev/urandom`). After that, about 41 ns per 16-byte ID and 22 ns per `u64`
+  on the dev machine, with no system calls and no allocation.
 - **One generator per thread that needs one** (e.g. the reader has its own),
-  so no locks.
+  so no locks. `Rng` is deliberately not `Clone`, since two copies would
+  produce the same output.
 
 ### Size limits
 
@@ -480,8 +488,8 @@ and correctness comes from always being able to recover from that.
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |
 | `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
-| `rand` module: OS entropy seeding a Blake3 CSPRNG | next |
-| `HELLO` handshake, `--peer`, `max_peers`, peer tables, timer thread, unknown-sender rule | after `rand` |
+| `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
+| `HELLO` handshake, `--peer`, `max_peers`, peer tables, timer thread, unknown-sender rule | next |
 | `GET_PEERS` / `PEERS` | with the data store |
 | Workers, routing | after `HELLO` |
 | Flood counters, budgets, bans, retransmission | later |

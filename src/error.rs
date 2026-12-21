@@ -16,6 +16,13 @@ pub enum Code {
 	LogFilePermissionDenied,
 	LogFileIsDirectory,
 	LogRotatePermissionDenied,
+	/// Unix: `/dev/urandom` doesn't exist (e.g. a chroot or container without
+	/// `/dev`).
+	EntropySourceNotFound,
+	/// Unix: not allowed to read `/dev/urandom`.
+	EntropySourcePermissionDenied,
+	/// Windows: `BCryptGenRandom` failed with this NTSTATUS.
+	EntropySourceFailed(i32),
 	/// An I/O failure we didn't map to a specific code. Seeing this means the
 	/// mapping should probably get a new, more precise code.
 	UnknownIOError {
@@ -50,6 +57,15 @@ impl fmt::Display for Code {
 			Code::LogRotatePermissionDenied => {
 				f.write_str("permission denied renaming log file to rotate it")
 			}
+			Code::EntropySourceNotFound => f.write_str("entropy source /dev/urandom not found"),
+			Code::EntropySourcePermissionDenied => {
+				f.write_str("permission denied reading /dev/urandom")
+			}
+			Code::EntropySourceFailed(status) => write!(
+				f,
+				"BCryptGenRandom failed with status {:#010X}",
+				*status as u32
+			),
 			Code::UnknownIOError {
 				errno: Some(errno), ..
 			} => write!(
@@ -173,6 +189,19 @@ mod tests {
 				Code::LogRotatePermissionDenied,
 				"permission denied renaming log file to rotate it",
 			),
+			(
+				Code::EntropySourceNotFound,
+				"entropy source /dev/urandom not found",
+			),
+			(
+				Code::EntropySourcePermissionDenied,
+				"permission denied reading /dev/urandom",
+			),
+			(
+				// STATUS_INVALID_PARAMETER, as a signed NTSTATUS.
+				Code::EntropySourceFailed(0xC000_000D_u32 as i32),
+				"BCryptGenRandom failed with status 0xC000000D",
+			),
 		];
 		for (code, message) in cases {
 			// Stops compiling when a code is added, as a reminder to list it
@@ -190,6 +219,9 @@ mod tests {
 				| Code::LogFilePermissionDenied
 				| Code::LogFileIsDirectory
 				| Code::LogRotatePermissionDenied
+				| Code::EntropySourceNotFound
+				| Code::EntropySourcePermissionDenied
+				| Code::EntropySourceFailed(_)
 				| Code::UnknownIOError { .. } => {}
 			}
 			assert_eq!(code.to_string(), message);
