@@ -2,9 +2,11 @@ use crate::error::{Code, Error};
 use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
 use crate::units::{parse_duration, parse_size};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -76,6 +78,8 @@ pub struct NodeConfig {
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
 	pub version: bool,
+	/// The config files read (`@<file>`), in order. For the startup log.
+	pub config_files: Vec<PathBuf>,
 }
 
 impl Default for NodeConfig {
@@ -97,38 +101,164 @@ impl Default for NodeConfig {
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
 			help: false,
 			version: false,
+			config_files: Vec::new(),
 		}
 	}
 }
 
-/// Which of a log's options a command-line flag sets.
-#[derive(Clone, Copy)]
+/// An option, whichever of its names was used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opt {
+	Help,
+	Version,
+	Debug,
+	Listener,
+	Peer,
+	MaxPeers,
+	MaxOutboundPeers,
+	MaxInboundPerIp,
+	MaxInboundPer16,
+	DataDir,
+	LogsDir,
+	Log(LogName, LogOption),
+	RequestLogQueue,
+	StatLogInterval,
+}
+
+impl Opt {
+	/// Whether a value follows it. Only the switches have none.
+	fn takes_value(self) -> bool {
+		!matches!(self, Opt::Help | Opt::Version | Opt::Debug)
+	}
+}
+
+/// Which of a log's options a flag sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogOption {
 	Path,
 	MaxAge,
 	MaxSize,
 }
 
-/// Every log option's flag.
-const LOG_FLAGS: [(&str, LogName, LogOption); 9] = [
-	("--main-log", LogName::Main, LogOption::Path),
-	("--main-log-max-age", LogName::Main, LogOption::MaxAge),
-	("--main-log-max-size", LogName::Main, LogOption::MaxSize),
-	("--request-log", LogName::Request, LogOption::Path),
-	("--request-log-max-age", LogName::Request, LogOption::MaxAge),
+/// Every option: its long name (which errors use), its short name if it has
+/// one, and what it sets. The same on the command line and in config files.
+const OPTIONS: [(&str, Option<&str>, Opt); 22] = [
+	("--help", Some("-h"), Opt::Help),
+	("--version", Some("-V"), Opt::Version),
+	("--debug", Some("-d"), Opt::Debug),
+	("--listener", Some("-l"), Opt::Listener),
+	("--peer", Some("-p"), Opt::Peer),
+	("--max-peers", None, Opt::MaxPeers),
+	("--max-outbound-peers", None, Opt::MaxOutboundPeers),
+	("--max-inbound-per-ip", None, Opt::MaxInboundPerIp),
+	("--max-inbound-per-16", None, Opt::MaxInboundPer16),
+	("--data-dir", None, Opt::DataDir),
+	("--logs-dir", None, Opt::LogsDir),
+	("--main-log", None, log(LogName::Main, LogOption::Path)),
+	(
+		"--main-log-max-age",
+		None,
+		log(LogName::Main, LogOption::MaxAge),
+	),
+	(
+		"--main-log-max-size",
+		None,
+		log(LogName::Main, LogOption::MaxSize),
+	),
+	(
+		"--request-log",
+		None,
+		log(LogName::Request, LogOption::Path),
+	),
+	(
+		"--request-log-max-age",
+		None,
+		log(LogName::Request, LogOption::MaxAge),
+	),
 	(
 		"--request-log-max-size",
-		LogName::Request,
-		LogOption::MaxSize,
+		None,
+		log(LogName::Request, LogOption::MaxSize),
 	),
-	("--stat-log", LogName::Stat, LogOption::Path),
-	("--stat-log-max-age", LogName::Stat, LogOption::MaxAge),
-	("--stat-log-max-size", LogName::Stat, LogOption::MaxSize),
+	("--request-log-queue", None, Opt::RequestLogQueue),
+	("--stat-log", None, log(LogName::Stat, LogOption::Path)),
+	(
+		"--stat-log-max-age",
+		None,
+		log(LogName::Stat, LogOption::MaxAge),
+	),
+	(
+		"--stat-log-max-size",
+		None,
+		log(LogName::Stat, LogOption::MaxSize),
+	),
+	("--stat-log-interval", None, Opt::StatLogInterval),
 ];
+
+const fn log(name: LogName, option: LogOption) -> Opt {
+	Opt::Log(name, option)
+}
+
+/// The option `arg` names, with its long name.
+fn find_option(arg: &str) -> Option<(&'static str, Opt)> {
+	OPTIONS
+		.iter()
+		.find(|&&(long, short, _)| arg == long || short == Some(arg))
+		.map(|&(long, _, opt)| (long, opt))
+}
+
+/// Where in a config file an error was found: the file, and the line
+/// (counting from 1) unless the error is about the whole file. Kept small
+/// (24 bytes), since a `ParseError` is returned by value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+	pub path: Box<Path>,
+	pub line: Option<NonZeroUsize>,
+}
+
+/// An error in the configuration, and where it was found: `None` for the
+/// command line.
+#[derive(Debug)]
+pub struct ParseError {
+	pub error: Error,
+	pub at: Option<Location>,
+}
+
+// Under clippy's limit for an error returned by value (`result_large_err`),
+// on every platform: a `PathBuf` is bigger on Windows, hence `Box<Path>`.
+const _: () = assert!(size_of::<ParseError>() < 128);
+
+impl From<Error> for ParseError {
+	fn from(error: Error) -> Self {
+		Self { error, at: None }
+	}
+}
+
+/// The error, after its location like a compiler's: `node.conf:3: ...`, or
+/// `node.conf: ...` for the whole file.
+impl fmt::Display for ParseError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match &self.at {
+			None => {}
+			Some(Location { path, line: None }) => write!(f, "{}: ", path.display())?,
+			Some(Location {
+				path,
+				line: Some(line),
+			}) => write!(f, "{}:{line}: ", path.display())?,
+		}
+		write!(f, "{}", self.error)
+	}
+}
 
 impl NodeConfig {
 	pub const USAGE: &str = "\
-usage: tabminer [options]
+usage: tabminer [options] [@<file>...]
+
+Options can also come from config files, one per line as on the command line
+(e.g. --peer 203.0.113.5:3737); lines starting with # are comments. Each
+@<file> is read in order. An option can be set only once across the files,
+except --peer, whose values add up. Options on the command line override the
+files' (--peer adds to them).
 
 options:
   -d, --debug                     log every packet to the main log and stderr
@@ -196,110 +326,186 @@ options:
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 	/// Parses command-line arguments (without the program name); see
-	/// `USAGE`. Anything not given keeps its default; if a flag other than
-	/// `--peer` repeats, the last one wins. `--help` and `--version` stop
-	/// parsing immediately and set their field.
-	pub fn try_parse(args: &[String]) -> Result<Self, Error> {
-		let mut config = Self::default();
+	/// `USAGE`. Anything not given keeps its default.
+	///
+	/// The config files (`@<file>`) are read in order, then the command
+	/// line's options are applied over theirs, wherever the files were
+	/// named. An option other than `--peer` set twice in the files is an
+	/// error; on the command line, the last one wins. `--peer` adds up
+	/// everywhere. Relative paths, in files too, are from the current
+	/// directory. `--help` and `--version` stop parsing immediately, with
+	/// no file read, and set their field.
+	pub fn try_parse(args: &[String]) -> Result<Self, ParseError> {
+		let mut files = Vec::new();
+		let mut options = Vec::new();
 		let mut args = args.iter();
 		while let Some(arg) = args.next() {
-			match arg.as_str() {
-				"-h" | "--help" => {
-					config.help = true;
-					break;
+			if let Some(path) = arg.strip_prefix('@') {
+				if path.is_empty() {
+					return Err(Error::new(Code::ConfigFileNameMissing).into());
 				}
-				"-V" | "--version" => {
-					config.version = true;
-					break;
-				}
-				"-d" | "--debug" => config.debug = true,
-				"-l" | "--listener" => {
-					config.listener = ipv4_value(
-						args.next(),
-						"--listener",
-						Code::InvalidListenerAddress,
-						Code::ListenerIsIpv6,
-					)?;
-				}
-				"-p" | "--peer" => {
-					let peer = ipv4_value(
-						args.next(),
-						"--peer",
-						Code::InvalidPeerAddress,
-						Code::PeerIsIpv6,
-					)?;
-					if !config.peers.contains(&peer) {
-						config.peers.push(peer);
-					}
-				}
-				"--max-peers" => {
-					config.max_peers = match value(args.next(), "--max-peers")?.parse::<u16>() {
-						Ok(n) if n > 0 => usize::from(n),
-						_ => return Err(Error::new(Code::InvalidMaxPeers)),
-					};
-				}
-				"--max-outbound-peers" => {
-					config.max_outbound_peers =
-						match value(args.next(), "--max-outbound-peers")?.parse::<u16>() {
-							Ok(n) => Some(usize::from(n)),
-							_ => return Err(Error::new(Code::InvalidMaxOutboundPeers)),
-						};
-				}
-				"--max-inbound-per-ip" => {
-					config.max_inbound_per_ip =
-						match value(args.next(), "--max-inbound-per-ip")?.parse::<u16>() {
-							Ok(n) if n > 0 => usize::from(n),
-							_ => return Err(Error::new(Code::InvalidMaxInboundPerIp)),
-						};
-				}
-				"--max-inbound-per-16" => {
-					config.max_inbound_per_16 =
-						match value(args.next(), "--max-inbound-per-16")?.parse::<u16>() {
-							Ok(n) if n > 0 => usize::from(n),
-							_ => return Err(Error::new(Code::InvalidMaxInboundPer16)),
-						};
-				}
-				"--request-log-queue" => {
-					config.request_log_queue =
-						match value(args.next(), "--request-log-queue")?.parse::<usize>() {
-							Ok(n) if (1..=Self::MAX_REQUEST_LOG_QUEUE).contains(&n) => n,
-							_ => return Err(Error::new(Code::InvalidRequestLogQueue)),
-						};
-				}
-				"--stat-log-interval" => {
-					let flag = "--stat-log-interval";
-					config.stat_log_interval = parse_duration(value(args.next(), flag)?)
-						.ok_or_else(|| Error::new(Code::InvalidDuration(flag)))?;
-				}
-				"--data-dir" => config.data_dir = Some(path_value(args.next(), "--data-dir")?),
-				"--logs-dir" => config.logs_dir = Some(path_value(args.next(), "--logs-dir")?),
-				other => {
-					let Some(&(flag, name, option)) = LOG_FLAGS.iter().find(|f| f.0 == other)
-					else {
-						return Err(Error::new(Code::UnknownArgument(arg.clone())));
-					};
-					let log = config.log_mut(name);
-					match option {
-						LogOption::Path => log.path = Some(path_value(args.next(), flag)?),
-						LogOption::MaxAge => {
-							log.max_age = parse_duration(value(args.next(), flag)?)
-								.ok_or_else(|| Error::new(Code::InvalidDuration(flag)))?;
-						}
-						LogOption::MaxSize => {
-							log.max_size = parse_size(value(args.next(), flag)?)
-								.ok_or_else(|| Error::new(Code::InvalidSize(flag)))?;
-						}
-					}
-				}
+				files.push(PathBuf::from(path));
+				continue;
 			}
+			let (flag, opt) =
+				find_option(arg).ok_or_else(|| Error::new(Code::UnknownArgument(arg.clone())))?;
+			let value = if opt.takes_value() {
+				value(args.next(), flag)?
+			} else {
+				""
+			};
+			if matches!(opt, Opt::Help | Opt::Version) {
+				let mut config = Self::default();
+				config.set(flag, opt, value)?;
+				return Ok(config);
+			}
+			options.push((flag, opt, value));
 		}
+		let mut config = Self::default();
+		let mut set_by_files = Vec::new();
+		for path in &files {
+			config.read_file(path, &mut set_by_files)?;
+		}
+		for (flag, opt, value) in options {
+			config.set(flag, opt, value)?;
+		}
+		config.config_files = files;
 		if config
 			.max_outbound_peers
 			.is_some_and(|n| n > config.max_peers)
 		{
-			return Err(Error::new(Code::MaxOutboundOverMaxPeers));
+			return Err(Error::new(Code::MaxOutboundOverMaxPeers).into());
 		}
 		Ok(config)
+	}
+
+	/// Applies a config file's options: one per line, as on the command line
+	/// (`--peer 203.0.113.5:3737`), the value being the rest of the line,
+	/// without one pair of quotes around it if it has them. Blank lines and
+	/// lines starting with `#` are skipped. `set_by_files` holds where each
+	/// option other than `--peer` was set, to catch one set twice.
+	fn read_file(
+		&mut self,
+		path: &Path,
+		set_by_files: &mut Vec<(Opt, Box<Path>, usize)>,
+	) -> Result<(), ParseError> {
+		let at = |line| {
+			Some(Location {
+				path: path.into(),
+				line,
+			})
+		};
+		// Checked up front because OSes report reading a directory with
+		// different errors.
+		if path.is_dir() {
+			return Err(ParseError {
+				error: Error::new(Code::ConfigFileIsDirectory),
+				at: at(None),
+			});
+		}
+		let text = fs::read_to_string(path).map_err(|e| ParseError {
+			error: config_file_error(&e),
+			at: at(None),
+		})?;
+		// Some Windows editors start UTF-8 text with a byte order mark.
+		let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+		for (i, line) in text.lines().enumerate() {
+			let n = NonZeroUsize::MIN.saturating_add(i);
+			let fail = |code| ParseError {
+				error: Error::new(code),
+				at: at(Some(n)),
+			};
+			let line = line.trim();
+			if line.is_empty() || line.starts_with('#') {
+				continue;
+			}
+			let (word, rest) = match line.split_once(char::is_whitespace) {
+				Some((word, rest)) => (word, rest.trim_start()),
+				None => (line, ""),
+			};
+			if word.starts_with('@') {
+				return Err(fail(Code::NestedConfigFile));
+			}
+			let Some((flag, opt)) = find_option(word) else {
+				return Err(fail(Code::UnknownArgument(word.to_string())));
+			};
+			if matches!(opt, Opt::Help | Opt::Version) {
+				return Err(fail(Code::NotInConfigFile(flag)));
+			}
+			if opt.takes_value() && rest.is_empty() {
+				return Err(fail(Code::MissingValue(flag)));
+			}
+			if !opt.takes_value() && !rest.is_empty() {
+				return Err(fail(Code::UnexpectedValue(flag)));
+			}
+			if opt != Opt::Peer {
+				if let Some((_, first, line)) = set_by_files.iter().find(|s| s.0 == opt) {
+					return Err(fail(Code::DuplicateOption {
+						option: flag,
+						path: first.clone(),
+						line: *line,
+					}));
+				}
+				set_by_files.push((opt, path.into(), n.get()));
+			}
+			self.set(flag, opt, unquote(rest))
+				.map_err(|error| ParseError {
+					error,
+					at: at(Some(n)),
+				})?;
+		}
+		Ok(())
+	}
+
+	/// Sets one option from its value (`""` for a switch). `flag` is its long
+	/// name, for errors.
+	fn set(&mut self, flag: &'static str, opt: Opt, value: &str) -> Result<(), Error> {
+		match opt {
+			Opt::Help => self.help = true,
+			Opt::Version => self.version = true,
+			Opt::Debug => self.debug = true,
+			Opt::Listener => {
+				self.listener =
+					ipv4_value(value, Code::InvalidListenerAddress, Code::ListenerIsIpv6)?;
+			}
+			Opt::Peer => {
+				let peer = ipv4_value(value, Code::InvalidPeerAddress, Code::PeerIsIpv6)?;
+				if !self.peers.contains(&peer) {
+					self.peers.push(peer);
+				}
+			}
+			Opt::MaxPeers => self.max_peers = count(value, 1, Code::InvalidMaxPeers)?,
+			Opt::MaxOutboundPeers => {
+				self.max_outbound_peers = Some(count(value, 0, Code::InvalidMaxOutboundPeers)?);
+			}
+			Opt::MaxInboundPerIp => {
+				self.max_inbound_per_ip = count(value, 1, Code::InvalidMaxInboundPerIp)?;
+			}
+			Opt::MaxInboundPer16 => {
+				self.max_inbound_per_16 = count(value, 1, Code::InvalidMaxInboundPer16)?;
+			}
+			Opt::DataDir => self.data_dir = Some(path_value(value, flag)?),
+			Opt::LogsDir => self.logs_dir = Some(path_value(value, flag)?),
+			Opt::Log(name, option) => {
+				let log = self.log_mut(name);
+				match option {
+					LogOption::Path => log.path = Some(path_value(value, flag)?),
+					LogOption::MaxAge => log.max_age = duration_value(value, flag)?,
+					LogOption::MaxSize => {
+						log.max_size =
+							parse_size(value).ok_or_else(|| Error::new(Code::InvalidSize(flag)))?;
+					}
+				}
+			}
+			Opt::RequestLogQueue => {
+				self.request_log_queue = match value.parse::<usize>() {
+					Ok(n) if (1..=Self::MAX_REQUEST_LOG_QUEUE).contains(&n) => n,
+					_ => return Err(Error::new(Code::InvalidRequestLogQueue)),
+				};
+			}
+			Opt::StatLogInterval => self.stat_log_interval = duration_value(value, flag)?,
+		}
+		Ok(())
 	}
 
 	/// The connection limits for the peer table, with the outbound default
@@ -469,21 +675,15 @@ fn value<'a>(value: Option<&'a String>, option: &'static str) -> Result<&'a str,
 }
 
 /// A path option's value. An empty path counts as missing.
-fn path_value(arg: Option<&String>, option: &'static str) -> Result<PathBuf, Error> {
-	match value(arg, option)? {
+fn path_value(value: &str, option: &'static str) -> Result<PathBuf, Error> {
+	match value {
 		"" => Err(Error::new(Code::MissingValue(option))),
 		path => Ok(PathBuf::from(path)),
 	}
 }
 
 /// Parses an `ip:port` option value, which must be IPv4.
-fn ipv4_value(
-	arg: Option<&String>,
-	option: &'static str,
-	invalid: Code,
-	ipv6: Code,
-) -> Result<SocketAddrV4, Error> {
-	let value = value(arg, option)?;
+fn ipv4_value(value: &str, invalid: Code, ipv6: Code) -> Result<SocketAddrV4, Error> {
 	value.parse().map_err(|_| {
 		Error::new(if value.parse::<SocketAddrV6>().is_ok() {
 			ipv6
@@ -493,11 +693,56 @@ fn ipv4_value(
 	})
 }
 
+/// A number from `min` to 65,535, or `invalid`.
+fn count(value: &str, min: u16, invalid: Code) -> Result<usize, Error> {
+	match value.parse::<u16>() {
+		Ok(n) if n >= min => Ok(usize::from(n)),
+		_ => Err(Error::new(invalid)),
+	}
+}
+
+fn duration_value(value: &str, option: &'static str) -> Result<Duration, Error> {
+	parse_duration(value).ok_or_else(|| Error::new(Code::InvalidDuration(option)))
+}
+
+/// A config file's value without one pair of matching quotes around it, as
+/// a shell would take them off: `--data-dir "C:\Tab Miner"`. Nothing else is
+/// special: no escapes, and `#` is only a comment at the start of a line.
+fn unquote(value: &str) -> &str {
+	for quote in ['"', '\''] {
+		if let Some(inner) = value
+			.strip_prefix(quote)
+			.and_then(|v| v.strip_suffix(quote))
+		{
+			return inner;
+		}
+	}
+	value
+}
+
+fn config_file_error(e: &io::Error) -> Error {
+	Error::new(match e.kind() {
+		io::ErrorKind::NotFound => Code::ConfigFileNotFound,
+		io::ErrorKind::PermissionDenied => Code::ConfigFilePermissionDenied,
+		// What `read_to_string` reports for text that isn't UTF-8.
+		io::ErrorKind::InvalidData => Code::ConfigFileNotUtf8,
+		kind => Code::UnknownIOError {
+			kind,
+			errno: e.raw_os_error(),
+		},
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 
 	fn parse(args: &[&str]) -> Result<NodeConfig, Error> {
+		parse_at(args).map_err(|e| e.error)
+	}
+
+	/// `parse`, keeping where the error was found.
+	fn parse_at(args: &[&str]) -> Result<NodeConfig, ParseError> {
 		let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
 		NodeConfig::try_parse(&args)
 	}
@@ -699,7 +944,11 @@ mod tests {
 
 	#[test]
 	fn every_log_flag_sets_its_option() {
-		for (flag, name, option) in LOG_FLAGS {
+		let log_flags = OPTIONS.iter().filter_map(|&(flag, _, opt)| match opt {
+			Opt::Log(name, option) => Some((flag, name, option)),
+			_ => None,
+		});
+		for (flag, name, option) in log_flags {
 			let value = match option {
 				LogOption::Path => "some/where.log",
 				LogOption::MaxAge => "90m",
@@ -750,8 +999,17 @@ mod tests {
 			"--request-log-queue",
 			"--data-dir",
 			"--logs-dir",
+			"--stat-log-interval",
 		];
-		let log_flags = LOG_FLAGS.iter().map(|f| f.0);
+		let log_flags: Vec<&str> = OPTIONS
+			.iter()
+			.filter(|o| matches!(o.2, Opt::Log(..)))
+			.map(|o| o.0)
+			.collect();
+		assert_eq!(log_flags.len(), 9);
+		// Every option that takes a value is here.
+		let takes_value = OPTIONS.iter().filter(|o| o.2.takes_value()).count();
+		assert_eq!(takes_value, options.len() + log_flags.len());
 		for option in options.into_iter().chain(log_flags) {
 			assert_eq!(parse_err(&[option]), Code::MissingValue(option));
 		}
@@ -1027,6 +1285,272 @@ mod tests {
 				code(io::ErrorKind::Other),
 				Code::UnknownIOError { .. }
 			));
+		}
+	}
+
+	#[test]
+	fn every_option_is_in_the_usage() {
+		for (long, short, _) in OPTIONS {
+			assert!(NodeConfig::USAGE.contains(long), "{long}");
+			if let Some(short) = short {
+				let both = format!("{short}, {long}");
+				assert!(NodeConfig::USAGE.contains(&both), "{both}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_value_starting_with_at_is_not_a_config_file() {
+		let c = parse(&["--main-log", "@odd.log"]).unwrap();
+		assert_eq!(c.main_log.path, Some("@odd.log".into()));
+		assert!(c.config_files.is_empty());
+	}
+
+	#[test]
+	fn help_and_version_read_no_config_file() {
+		// The file doesn't exist; reading it would be an error.
+		assert!(parse(&["@missing.conf", "--help"]).unwrap().help);
+		assert!(parse(&["@missing.conf", "-V"]).unwrap().version);
+	}
+
+	mod config_files {
+		use super::*;
+		use crate::test_support::temp_dir;
+
+		/// Writes a config file in `dir`, and returns the argument that
+		/// reads it.
+		fn write(dir: &Path, name: &str, text: &str) -> String {
+			let path = dir.join(name);
+			fs::write(&path, text).unwrap();
+			format!("@{}", path.display())
+		}
+
+		/// The error `args` give, and where it was found.
+		fn failure(args: &[&str]) -> (Code, Option<Location>) {
+			let e = parse_at(args).err().expect("expected an error");
+			(e.error.code().clone(), e.at)
+		}
+
+		/// A line in a config file in `dir`; line 0 means the whole file.
+		fn at(dir: &Path, name: &str, line: usize) -> Option<Location> {
+			Some(Location {
+				path: dir.join(name).into(),
+				line: NonZeroUsize::new(line),
+			})
+		}
+
+		fn addr(s: &str) -> SocketAddrV4 {
+			s.parse().unwrap()
+		}
+
+		#[test]
+		fn a_config_file_sets_options_as_on_the_command_line() {
+			let dir = temp_dir("config_file_options");
+			let file = write(
+				&dir,
+				"node.conf",
+				"\u{feff}# A node.\r\n--listener 127.0.0.1:9000\r\n\r\n  -p 203.0.113.5:3737  \r\n--debug\n\t--data-dir \"tab miner/data\"\n--main-log-max-size \t 3M\n# --max-peers 8\n",
+			);
+			let c = parse(&[&file]).unwrap();
+			assert_eq!(c.listener, addr("127.0.0.1:9000"));
+			assert_eq!(c.peers, [addr("203.0.113.5:3737")]);
+			assert!(c.debug);
+			// The quotes come off, and a relative path stays as written:
+			// relative to the current directory, as on the command line.
+			assert_eq!(c.data_dir, Some("tab miner/data".into()));
+			assert_eq!(c.main_log.max_size, 3 << 20);
+			// Commented out.
+			assert_eq!(c.max_peers, NodeConfig::DEFAULT_MAX_PEERS);
+			assert_eq!(c.config_files, [dir.join("node.conf")]);
+			// Single quotes too, but only a matching pair.
+			let file = write(
+				&dir,
+				"quotes.conf",
+				"--main-log 'a b.log'\n--stat-log \"odd'.log\n",
+			);
+			let c = parse(&[&file]).unwrap();
+			assert_eq!(c.main_log.path, Some("a b.log".into()));
+			assert_eq!(c.stat_log.path, Some("\"odd'.log".into()));
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn the_command_line_overrides_config_files() {
+			let dir = temp_dir("config_file_override");
+			let file = write(
+				&dir,
+				"node.conf",
+				"--listener 127.0.0.1:8080\n--max-peers 8\n",
+			);
+			let file = file.as_str();
+			// Wherever the file is named.
+			for args in [
+				[file, "--listener", "127.0.0.1:8081"],
+				["--listener", "127.0.0.1:8081", file],
+			] {
+				let c = parse(&args).unwrap();
+				assert_eq!(c.listener, addr("127.0.0.1:8081"));
+				assert_eq!(c.max_peers, 8);
+			}
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn config_files_are_read_in_order_and_peers_add_up() {
+			let dir = temp_dir("config_file_order");
+			let a = write(&dir, "a.conf", "--peer 203.0.113.1:3737\n--max-peers 8\n");
+			let b = write(
+				&dir,
+				"b.conf",
+				"-p 203.0.113.2:3737\n--peer 203.0.113.1:3737\n--debug\n",
+			);
+			let c = parse(&[&b, "--peer", "203.0.113.3:3737", &a]).unwrap();
+			// b's, then a's, then the command line's, each address once.
+			assert_eq!(
+				c.peers,
+				[
+					addr("203.0.113.2:3737"),
+					addr("203.0.113.1:3737"),
+					addr("203.0.113.3:3737"),
+				]
+			);
+			assert_eq!((c.max_peers, c.debug), (8, true));
+			assert_eq!(c.config_files, [dir.join("b.conf"), dir.join("a.conf")]);
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn an_option_set_twice_in_config_files_is_an_error() {
+			let dir = temp_dir("config_file_twice");
+			let a = write(&dir, "a.conf", "-l 127.0.0.1:1\n--debug\n");
+			let b = write(&dir, "b.conf", "# b\n--listener 127.0.0.1:2\n");
+			let twice = |option, name: &str, line| Code::DuplicateOption {
+				option,
+				path: dir.join(name).into(),
+				line,
+			};
+			// In two files, under either name: the error is at the second,
+			// and says where the first is.
+			assert_eq!(
+				failure(&[&a, &b]),
+				(twice("--listener", "a.conf", 1), at(&dir, "b.conf", 2))
+			);
+			// In one file.
+			let one = write(
+				&dir,
+				"one.conf",
+				"--debug\n--listener 127.0.0.1:1\n--debug\n",
+			);
+			assert_eq!(
+				failure(&[&one]),
+				(twice("--debug", "one.conf", 1), at(&dir, "one.conf", 3))
+			);
+			// The same file twice.
+			assert_eq!(
+				failure(&[&a, &a]),
+				(twice("--listener", "a.conf", 1), at(&dir, "a.conf", 1))
+			);
+			// The command line still overrides it.
+			assert_eq!(
+				parse(&[&a, "-l", "127.0.0.1:3"]).unwrap().listener.port(),
+				3
+			);
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn errors_in_a_config_file_give_its_line() {
+			let dir = temp_dir("config_file_lines");
+			let cases = [
+				("--bogus 1", Code::UnknownArgument("--bogus".into())),
+				("--listener", Code::MissingValue("--listener")),
+				("--debug yes", Code::UnexpectedValue("--debug")),
+				("--help", Code::NotInConfigFile("--help")),
+				("-V", Code::NotInConfigFile("--version")),
+				("@more.conf", Code::NestedConfigFile),
+				("--listener nope", Code::InvalidListenerAddress),
+				// One option per line: the rest is the value.
+				(
+					"--listener 127.0.0.1:1 --debug",
+					Code::InvalidListenerAddress,
+				),
+				("--max-peers 0", Code::InvalidMaxPeers),
+				("--data-dir \"\"", Code::MissingValue("--data-dir")),
+			];
+			for (line, code) in cases {
+				let text = format!("# fine\n--max-inbound-per-ip 3\n{line}\n");
+				let file = write(&dir, "bad.conf", &text);
+				assert_eq!(failure(&[&file]), (code, at(&dir, "bad.conf", 3)), "{line}");
+			}
+			// Shown like a compiler's errors.
+			let file = write(&dir, "bad.conf", "\n--listener nope\n");
+			assert_eq!(
+				parse_at(&[&file]).err().unwrap().to_string(),
+				format!(
+					"{}:2: --listener expects an address like 0.0.0.0:3737",
+					dir.join("bad.conf").display()
+				)
+			);
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn a_config_file_that_cant_be_read_is_an_error() {
+			let dir = temp_dir("config_file_unreadable");
+			let arg = |name: &str| format!("@{}", dir.join(name).display());
+			assert_eq!(
+				failure(&[&arg("missing.conf")]),
+				(Code::ConfigFileNotFound, at(&dir, "missing.conf", 0))
+			);
+			assert_eq!(
+				parse_at(&[&arg("missing.conf")]).err().unwrap().to_string(),
+				format!(
+					"{}: config file not found",
+					dir.join("missing.conf").display()
+				)
+			);
+			fs::create_dir(dir.join("sub")).unwrap();
+			assert_eq!(
+				failure(&[&arg("sub")]),
+				(Code::ConfigFileIsDirectory, at(&dir, "sub", 0))
+			);
+			fs::write(dir.join("latin1.conf"), b"--data-dir caf\xe9\n").unwrap();
+			assert_eq!(
+				failure(&[&arg("latin1.conf")]),
+				(Code::ConfigFileNotUtf8, at(&dir, "latin1.conf", 0))
+			);
+			// `@` alone names no file.
+			assert_eq!(failure(&["@"]), (Code::ConfigFileNameMissing, None));
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn config_file_error_codes() {
+			let code = |kind| config_file_error(&io::Error::from(kind)).code().clone();
+			assert_eq!(code(io::ErrorKind::NotFound), Code::ConfigFileNotFound);
+			assert_eq!(
+				code(io::ErrorKind::PermissionDenied),
+				Code::ConfigFilePermissionDenied
+			);
+			assert_eq!(code(io::ErrorKind::InvalidData), Code::ConfigFileNotUtf8);
+			assert!(matches!(
+				code(io::ErrorKind::Other),
+				Code::UnknownIOError { .. }
+			));
+		}
+
+		#[test]
+		fn limits_are_checked_once_everything_is_read() {
+			let dir = temp_dir("config_file_limits");
+			let file = write(
+				&dir,
+				"node.conf",
+				"--max-peers 8\n--max-outbound-peers 20\n",
+			);
+			assert_eq!(failure(&[&file]), (Code::MaxOutboundOverMaxPeers, None));
+			let c = parse(&[&file, "--max-peers", "32"]).unwrap();
+			assert_eq!((c.max_peers, c.max_outbound_peers), (32, Some(20)));
+			let _ = fs::remove_dir_all(dir);
 		}
 	}
 }

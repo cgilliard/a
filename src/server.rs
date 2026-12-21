@@ -14,7 +14,7 @@ use crate::units::{Count, Size, Span};
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -202,6 +202,7 @@ impl Server {
 			let pad = SETTING_WIDTH.saturating_sub(name.len() + 1);
 			log.log_all(format_args!("{name}:{:pad$}{value}", ""));
 		};
+		setting("config_files", &QuotedList(&config.config_files));
 		setting("data_dir", &Quoted(&paths.data_dir));
 		setting("logs_dir", &Quoted(&paths.logs_dir));
 		setting("main_log", &Quoted(&paths.main_log));
@@ -559,6 +560,24 @@ struct Quoted<'a>(&'a Path);
 impl fmt::Display for Quoted<'_> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "'{}'", self.0.display())
+	}
+}
+
+/// Paths, quoted and separated by commas, or `none`.
+struct QuotedList<'a>(&'a [PathBuf]);
+
+impl fmt::Display for QuotedList<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.0.is_empty() {
+			return f.write_str("none");
+		}
+		for (i, path) in self.0.iter().enumerate() {
+			if i > 0 {
+				f.write_str(", ")?;
+			}
+			write!(f, "{}", Quoted(path))?;
+		}
+		Ok(())
 	}
 }
 
@@ -1051,6 +1070,7 @@ mod tests {
 		config.main_log.max_size = 10 << 20;
 		config.stat_log.max_age = Duration::from_secs(30 * 60);
 		config.stat_log_interval = Duration::from_secs(30);
+		config.config_files = vec!["node.conf".into(), "more peers.conf".into()];
 		let server = spawn(Server::bind(&config).unwrap());
 		let addr = server.addr;
 		server.stop();
@@ -1073,6 +1093,7 @@ mod tests {
 			middle,
 			[
 				SEPARATOR.to_string(),
+				setting("config_files", "'node.conf', 'more peers.conf'".into()),
 				setting("data_dir", format!("'{}'", dir.display())),
 				setting("logs_dir", format!("'{}'", dir.display())),
 				setting("main_log", path("main.log")),
@@ -1116,6 +1137,7 @@ mod tests {
 		let dir = temp_dir("startup_quiet");
 		Server::bind(&test_config(&dir, false)).unwrap();
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(log.contains("] config_files:            none\n"), "{log}");
 		assert!(log.contains("] peers:                   none\n"), "{log}");
 		assert!(log.contains("] debug:                   false\n"), "{log}");
 		assert!(!log.contains("WARNING"), "{log}");

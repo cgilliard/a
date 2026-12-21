@@ -2,12 +2,36 @@ use crate::logger::LogName;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 use std::io;
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Code {
 	UnknownArgument(String),
-	/// This option needs a value, but came last.
+	/// This option needs a value, but came last (or, in a config file, is
+	/// alone on its line).
 	MissingValue(&'static str),
+	/// `@` on the command line, with no config file's path after it.
+	ConfigFileNameMissing,
+	ConfigFileNotFound,
+	ConfigFilePermissionDenied,
+	/// A config file's path is a directory.
+	ConfigFileIsDirectory,
+	/// A config file isn't UTF-8 text.
+	ConfigFileNotUtf8,
+	/// A config file names another (`@<file>`); only the command line can.
+	NestedConfigFile,
+	/// This option can't be used in a config file (`--help`, `--version`).
+	NotInConfigFile(&'static str),
+	/// This option takes no value, but a config file gave it one.
+	UnexpectedValue(&'static str),
+	/// This option was already set by a config file, at `path` and `line`.
+	/// Only `--peer` can be repeated across config files. (`Box<Path>`, not
+	/// `PathBuf`, to keep `Code` small: see `config::ParseError`.)
+	DuplicateOption {
+		option: &'static str,
+		path: Box<Path>,
+		line: usize,
+	},
 	InvalidListenerAddress,
 	ListenerIsIpv6,
 	ListenerAddressInUse,
@@ -67,6 +91,25 @@ impl fmt::Display for Code {
 		match self {
 			Code::UnknownArgument(arg) => write!(f, "unknown argument '{arg}'"),
 			Code::MissingValue(option) => write!(f, "{option} requires a value"),
+			Code::ConfigFileNameMissing => {
+				f.write_str("'@' needs a config file's path after it, like @node.conf")
+			}
+			Code::ConfigFileNotFound => f.write_str("config file not found"),
+			Code::ConfigFilePermissionDenied => {
+				f.write_str("permission denied reading config file")
+			}
+			Code::ConfigFileIsDirectory => f.write_str("config file path is a directory"),
+			Code::ConfigFileNotUtf8 => f.write_str("config file isn't UTF-8 text"),
+			Code::NestedConfigFile => f.write_str(
+				"a config file can't load another; @<file> works only on the command line",
+			),
+			Code::NotInConfigFile(option) => write!(f, "{option} can't be used in a config file"),
+			Code::UnexpectedValue(option) => write!(f, "{option} doesn't take a value"),
+			Code::DuplicateOption { option, path, line } => write!(
+				f,
+				"{option} is already set at {}:{line}; only --peer can be repeated in config files",
+				path.display()
+			),
 			Code::InvalidListenerAddress => {
 				f.write_str("--listener expects an address like 0.0.0.0:3737")
 			}
@@ -226,6 +269,40 @@ mod tests {
 				"--listener requires a value",
 			),
 			(
+				Code::ConfigFileNameMissing,
+				"'@' needs a config file's path after it, like @node.conf",
+			),
+			(Code::ConfigFileNotFound, "config file not found"),
+			(
+				Code::ConfigFilePermissionDenied,
+				"permission denied reading config file",
+			),
+			(
+				Code::ConfigFileIsDirectory,
+				"config file path is a directory",
+			),
+			(Code::ConfigFileNotUtf8, "config file isn't UTF-8 text"),
+			(
+				Code::NestedConfigFile,
+				"a config file can't load another; @<file> works only on the command line",
+			),
+			(
+				Code::NotInConfigFile("--help"),
+				"--help can't be used in a config file",
+			),
+			(
+				Code::UnexpectedValue("--debug"),
+				"--debug doesn't take a value",
+			),
+			(
+				Code::DuplicateOption {
+					option: "--listener",
+					path: Path::new("base.conf").into(),
+					line: 2,
+				},
+				"--listener is already set at base.conf:2; only --peer can be repeated in config files",
+			),
+			(
 				Code::InvalidListenerAddress,
 				"--listener expects an address like 0.0.0.0:3737",
 			),
@@ -342,6 +419,15 @@ mod tests {
 			match code {
 				Code::UnknownArgument(_)
 				| Code::MissingValue(_)
+				| Code::ConfigFileNameMissing
+				| Code::ConfigFileNotFound
+				| Code::ConfigFilePermissionDenied
+				| Code::ConfigFileIsDirectory
+				| Code::ConfigFileNotUtf8
+				| Code::NestedConfigFile
+				| Code::NotInConfigFile(_)
+				| Code::UnexpectedValue(_)
+				| Code::DuplicateOption { .. }
 				| Code::InvalidListenerAddress
 				| Code::ListenerIsIpv6
 				| Code::ListenerAddressInUse

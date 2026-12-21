@@ -516,6 +516,46 @@ needs it. Until then the reader drops both types.
   an eclipse attack, is a classic problem; Bitcoin's address manager spreads
   addresses across buckets by source network to resist it.
 
+## Configuration
+
+**Decided, implemented** (`src/config.rs`). Every option is a command-line
+flag (`tabminer --help` lists them). They can also come from config files,
+named on the command line with `@<file>`:
+
+```text
+# node.conf
+--listener 0.0.0.0:8080
+--peer 203.0.113.5:3737
+--peer 198.51.100.7:3737
+--data-dir /var/lib/tabminer
+--debug
+```
+
+- **One option per line, as on the command line**, so options copy between
+  the two; short flags work too. The value is the rest of the line, so a
+  path may contain spaces, and one pair of quotes around it comes off, as
+  a shell would take them off. Nothing else is special: no escapes, and `#`
+  starts a comment only at the start of a line. Blank lines are skipped,
+  and so is a UTF-8 byte order mark.
+- **Files are read in the order named.** An option set twice across the
+  files, or twice in one, is an error that says where both are, except
+  `--peer`: peers from every file add up.
+- **The command line overrides the files**, wherever the files are named:
+  `--listener 0.0.0.0:8081` on the command line beats `--listener
+  0.0.0.0:8080` in a file. On the command line itself, a repeated option's
+  last value wins. `--peer` adds to the files' peers.
+- **Relative paths are from the current directory**, in files as on the
+  command line.
+- **Not in files:** `--help`, `--version` and `@<file>` (files can't load
+  other files). `--help` and `--version` on the command line read no file.
+- **Errors say where,** like a compiler's: `node.conf:3: --listener expects
+  an address like 0.0.0.0:3737`. The location is kept beside the error,
+  not inside its code, so `Code` stays flat.
+- **Limits are checked once everything is read,** so the command line can
+  fix a file's combination (e.g. raise `--max-peers` above a file's
+  `--max-outbound-peers`).
+- The startup log lists the files read (`config_files`).
+
 ## Logs
 
 **Decided, implemented** (`src/config.rs`, `src/logger.rs`).
@@ -968,6 +1008,7 @@ and correctness comes from always being able to recover from that.
 |---|---|
 | IPv4-only listener in `NodeConfig`, with `ListenerIsIpv6` error | done |
 | `NodeConfig::log`: the server creates its own logger | done |
+| Config files (`@<file>`): one option per line as on the command line, read in order, the command line overriding them; an option set twice in files is an error (except `--peer`); errors give the file and line | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
 | `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
 | `PING` answered with `PONG` by the reader, for connected peers only, with no allocation | done |
