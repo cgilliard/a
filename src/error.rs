@@ -16,12 +16,13 @@ pub enum Code {
 	LogFilePermissionDenied,
 	LogFileIsDirectory,
 	LogRotatePermissionDenied,
-	/// Unix: `/dev/urandom` doesn't exist (e.g. a chroot or container without
-	/// `/dev`).
+	/// The OS's random number source isn't there (on Unix, `/dev/urandom`,
+	/// e.g. in a chroot or container without `/dev`).
 	EntropySourceNotFound,
-	/// Unix: not allowed to read `/dev/urandom`.
+	/// Not allowed to read the OS's random number source.
 	EntropySourcePermissionDenied,
-	/// Windows: `BCryptGenRandom` failed with this NTSTATUS.
+	/// The OS's random number source reported a failure with this status (on
+	/// Windows, `BCryptGenRandom`'s NTSTATUS).
 	EntropySourceFailed(i32),
 	/// An I/O failure we didn't map to a specific code. Seeing this means the
 	/// mapping should probably get a new, more precise code.
@@ -57,13 +58,13 @@ impl fmt::Display for Code {
 			Code::LogRotatePermissionDenied => {
 				f.write_str("permission denied renaming log file to rotate it")
 			}
-			Code::EntropySourceNotFound => f.write_str("entropy source /dev/urandom not found"),
+			Code::EntropySourceNotFound => f.write_str("OS random number source not found"),
 			Code::EntropySourcePermissionDenied => {
-				f.write_str("permission denied reading /dev/urandom")
+				f.write_str("permission denied reading OS random number source")
 			}
 			Code::EntropySourceFailed(status) => write!(
 				f,
-				"BCryptGenRandom failed with status {:#010X}",
+				"OS random number source failed with status {:#010X}",
 				*status as u32
 			),
 			Code::UnknownIOError {
@@ -191,16 +192,16 @@ mod tests {
 			),
 			(
 				Code::EntropySourceNotFound,
-				"entropy source /dev/urandom not found",
+				"OS random number source not found",
 			),
 			(
 				Code::EntropySourcePermissionDenied,
-				"permission denied reading /dev/urandom",
+				"permission denied reading OS random number source",
 			),
 			(
 				// STATUS_INVALID_PARAMETER, as a signed NTSTATUS.
 				Code::EntropySourceFailed(0xC000_000D_u32 as i32),
-				"BCryptGenRandom failed with status 0xC000000D",
+				"OS random number source failed with status 0xC000000D",
 			),
 		];
 		for (code, message) in cases {

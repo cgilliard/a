@@ -22,7 +22,13 @@ Each decision is marked:
 - **Precise errors**: every failure maps to a specific `Code`, with
   `UnknownIOError` (keeping the OS error number) as the catch-all.
 - **Platforms**: Linux x86-64, arm64 and riscv64 (public nodes), plus macOS
-  and Windows in CI.
+  and Windows in CI. All OS-specific code lives in `src/platform.rs`, and
+  its functions give the same results on every platform: where an OS reports
+  something differently (an error kind, a status code), it's translated there
+  into one platform-independent outcome. The translations are plain
+  functions, compiled and tested on every platform. Everything else, tests
+  included, has no platform conditions, so a platform-specific problem starts
+  in `src/platform.rs`.
 
 ## Transport
 
@@ -267,7 +273,12 @@ allocates, and keeps no per-message state.
 
 1. **Receive** with a blocking `recv_from` and **no timeout**, so an idle node
    uses no CPU. With a single socket this *is* the event loop: no epoll,
-   kqueue or Windows-specific code, and no `unsafe`. *(Implemented.)*
+   kqueue or Windows-specific code, and no `unsafe`. The receive buffer is
+   64 KiB, bigger than any IPv4 UDP packet, so every packet arrives whole,
+   with its sender, on every platform, and the size check drops those over
+   1,400 bytes. (With a smaller buffer, Unix silently cuts a packet short
+   while Windows fails the receive and std loses the sender.)
+   *(Implemented.)*
 
    The reader keeps **no timers of its own** (**Decided**). Most of its
    time-based state is evaluated lazily, when a packet arrives: whether a ban
@@ -321,7 +332,7 @@ of drops.
   the core the reader is meant to have.
 - **std only reports logical CPUs** (`available_parallelism()` returns 12 on
   the dev machine), so counting physical cores needs a small per-platform
-  function:
+  function (in `src/platform.rs`):
   - Linux (all architectures): count the distinct
     `/sys/devices/system/cpu/cpu*/topology/core_cpus_list` entries. Checked on
     the dev machine: 6.
@@ -480,7 +491,7 @@ and correctness comes from always being able to recover from that.
 | IPv4-only listener in `NodeConfig`, with `ListenerIsIpv6` error | done |
 | `NodeConfig::log`: the server creates its own logger | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
-| `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes; checks every header and drops bad ones; handles Windows quirks (ICMP resets, `WSAEMSGSIZE`); logs what it receives, sends and drops with `--debug` | done |
+| `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
 | `PING` answered with `PONG` by the reader, with no allocation | done |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |

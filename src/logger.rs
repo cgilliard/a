@@ -1,7 +1,8 @@
 use crate::error::{Code, Error};
+use crate::platform;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
@@ -96,6 +97,10 @@ struct LogFile {
 	size: u64,
 	/// When the logger was created, or the last rotation.
 	started: Instant,
+	/// Unit tests only: makes every rotation fail with permission denied,
+	/// without touching the filesystem.
+	#[cfg(test)]
+	fail_rotations: bool,
 }
 
 impl LogFile {
@@ -112,6 +117,8 @@ impl LogFile {
 			max_age,
 			size,
 			started: Instant::now(),
+			#[cfg(test)]
+			fail_rotations: false,
 		})
 	}
 
@@ -149,30 +156,34 @@ impl LogFile {
 	}
 
 	/// A few system calls: `stat` per archive name tried, `rename`, `open`,
-	/// `close`. Our code doesn't allocate unless rotation fails. On Unix, std
-	/// passes paths shorter than 384 bytes to those calls from the stack, so
-	/// rotation is allocation-free. On Windows, std converts every path to
-	/// UTF-16 in a heap buffer, so each of those calls allocates inside std.
+	/// `close`. Doesn't allocate unless rotation fails, on every platform, for
+	/// paths of up to about 250 characters (see `platform`).
 	fn rotate(&mut self) -> Result<(), Error> {
+		#[cfg(test)]
+		if self.fail_rotations {
+			return Err(rotate_error(&io::ErrorKind::PermissionDenied.into()));
+		}
 		let archive = self.archive.set(SystemTime::now());
-		match fs::rename(&self.path, archive) {
+		match platform::rename(&self.path, archive) {
 			Ok(()) => {}
-			// Someone removed the file; just start a new one.
+			// Someone removed or moved the file; just start a new one.
 			Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-			Err(e) => {
-				return Err(Error::new(match e.kind() {
-					io::ErrorKind::PermissionDenied => Code::LogRotatePermissionDenied,
-					kind => Code::UnknownIOError {
-						kind,
-						errno: e.raw_os_error(),
-					},
-				}));
-			}
+			Err(e) => return Err(rotate_error(&e)),
 		}
 		// If this fails, we keep writing to the old file under its new name.
 		self.file = open_log_file(&self.path)?;
 		Ok(())
 	}
+}
+
+fn rotate_error(e: &io::Error) -> Error {
+	Error::new(match e.kind() {
+		io::ErrorKind::PermissionDenied => Code::LogRotatePermissionDenied,
+		kind => Code::UnknownIOError {
+			kind,
+			errno: e.raw_os_error(),
+		},
+	})
 }
 
 /// Room for what an archive name adds to the log path:
@@ -230,7 +241,7 @@ impl ArchiveName {
 				name.push(".");
 				name.push(ext);
 			}
-			if !self.path.exists() {
+			if !platform::exists(&self.path) {
 				return &self.path;
 			}
 			n += 1;
@@ -398,21 +409,17 @@ impl<const N: usize> fmt::Write for LineBuf<N> {
 }
 
 fn open_log_file(path: &Path) -> Result<File, Error> {
-	OpenOptions::new()
-		.create(true)
-		.append(true)
-		.open(path)
-		.map_err(|e| {
-			Error::new(match e.kind() {
-				io::ErrorKind::NotFound => Code::LogDirNotFound,
-				io::ErrorKind::PermissionDenied => Code::LogFilePermissionDenied,
-				io::ErrorKind::IsADirectory => Code::LogFileIsDirectory,
-				kind => Code::UnknownIOError {
-					kind,
-					errno: e.raw_os_error(),
-				},
-			})
+	platform::open_append(path).map_err(|e| {
+		Error::new(match e.kind() {
+			io::ErrorKind::NotFound => Code::LogDirNotFound,
+			io::ErrorKind::PermissionDenied => Code::LogFilePermissionDenied,
+			io::ErrorKind::IsADirectory => Code::LogFileIsDirectory,
+			kind => Code::UnknownIOError {
+				kind,
+				errno: e.raw_os_error(),
+			},
 		})
+	})
 }
 
 /// No `flush`: a `File` and stderr are unbuffered, and stdout flushes at each
@@ -757,13 +764,7 @@ mod tests {
 	#[test]
 	fn path_is_a_directory() {
 		let dir = temp_dir("path_is_a_directory");
-		// Windows reports opening a directory for writing as access denied.
-		let expected = if cfg!(windows) {
-			Code::LogFilePermissionDenied
-		} else {
-			Code::LogFileIsDirectory
-		};
-		assert_eq!(open_err(file_config(dir.clone())), expected);
+		assert_eq!(open_err(file_config(dir.clone())), Code::LogFileIsDirectory);
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -901,9 +902,6 @@ mod tests {
 		let _ = fs::remove_dir_all(dir);
 	}
 
-	// Unix only: on Windows, std allocates when converting paths to UTF-16 for
-	// the rename/open/stat calls.
-	#[cfg(unix)]
 	#[test]
 	fn rotation_does_not_allocate() {
 		let dir = temp_dir("rotation_does_not_allocate");
@@ -1051,42 +1049,48 @@ mod tests {
 		let _ = fs::remove_dir_all(dir);
 	}
 
-	// Windows can't reuse the name of a deleted file that's still open.
-	#[cfg(unix)]
 	#[test]
-	fn a_deleted_log_file_is_recreated_at_rotation() {
-		let dir = temp_dir("deleted_log_file");
+	fn a_log_file_moved_away_is_recreated_at_rotation() {
+		let dir = temp_dir("moved_log_file");
 		let path = dir.join("node.log");
+		let moved = dir.join("moved.log");
 		let mut logger = file_logger(&path, false, LINE_LEN + 4, HOUR);
 		log_line(&mut logger, 1);
-		fs::remove_file(&path).unwrap();
+		// Someone else moves (or deletes) the file while it's open.
+		fs::rename(&path, &moved).unwrap();
 		log_line(&mut logger, 2); // rotation finds nothing to rename
-		assert!(archives(&dir).is_empty());
+		assert_eq!(read(&moved), lines(&[1]));
 		assert_eq!(read(&path), lines(&[2]));
+		assert_eq!(archives(&dir), [moved]);
 		let _ = fs::remove_dir_all(dir);
 	}
 
-	#[cfg(unix)]
+	#[test]
+	fn rotation_error_codes() {
+		let code = |kind| rotate_error(&io::Error::from(kind)).code().clone();
+		assert_eq!(
+			code(io::ErrorKind::PermissionDenied),
+			Code::LogRotatePermissionDenied
+		);
+		assert!(matches!(
+			code(io::ErrorKind::Other),
+			Code::UnknownIOError { .. }
+		));
+	}
+
 	#[test]
 	fn a_failed_rotation_is_reported_and_logging_continues() {
-		use std::os::unix::fs::PermissionsExt;
 		let dir = temp_dir("failed_rotation");
 		let path = dir.join("node.log");
 		let stderr = Buffer::default();
 		// Room for three lines.
-		let file = LogFile::open(path.clone(), 3 * LINE_LEN + 4, HOUR).unwrap();
+		let mut file = LogFile::open(path.clone(), 3 * LINE_LEN + 4, HOUR).unwrap();
+		file.fail_rotations = true;
 		let mut logger = Logger::with_main(false, Main::File(file), Box::new(stderr.clone()));
-		// Without write permission on the directory, the rename fails.
-		fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
 		for n in 1..=7 {
 			log_line(&mut logger, n);
 		}
-		fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-		if !archives(&dir).is_empty() {
-			// Running as root, which ignores directory permissions.
-			let _ = fs::remove_dir_all(dir);
-			return;
-		}
+		assert!(archives(&dir).is_empty());
 		let failure = "log rotation failed: permission denied renaming log file to rotate it";
 		let contents = read(&path);
 		let got: Vec<&str> = contents.lines().collect();

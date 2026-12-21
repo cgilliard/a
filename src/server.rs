@@ -2,6 +2,7 @@ use crate::config::NodeConfig;
 use crate::error::{Code, Error};
 use crate::logger::Logger;
 use crate::packet::{Header, MAX_PACKET_SIZE, Type};
+use crate::platform;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 #[cfg(test)]
@@ -45,6 +46,15 @@ impl TestCounters {
 		self.invalid.load(Ordering::Relaxed)
 	}
 }
+
+/// The reader's receive buffer: bigger than any IPv4 UDP packet (at most
+/// 65,507 bytes of payload), so every packet arrives whole, with its sender,
+/// on every platform, and the size check drops the ones over
+/// `MAX_PACKET_SIZE`. A smaller buffer behaves differently per platform: Unix
+/// silently cuts the packet short, while Windows fails the receive
+/// (WSAEMSGSIZE) and std drops the sender's address. It's on the reader's
+/// stack, once.
+const RECV_BUFFER_SIZE: usize = 65_536;
 
 /// A UDP peer-to-peer server. `bind` opens the socket; `run` reads packets on
 /// the calling thread.
@@ -107,9 +117,7 @@ impl Server {
 	pub fn run(&mut self) {
 		self.logger
 			.log(format_args!("listening on udp://{}", self.local_addr));
-		// One byte more than the largest packet, so an oversized one can be
-		// told apart from one that exactly fits.
-		let mut buf = [0u8; MAX_PACKET_SIZE + 1];
+		let mut buf = [0u8; RECV_BUFFER_SIZE];
 		loop {
 			match self.socket.recv_from(&mut buf) {
 				Ok((len, SocketAddr::V4(from))) => {
@@ -196,7 +204,7 @@ impl Server {
 		}
 	}
 
-	fn on_oversized(&mut self, from: impl std::fmt::Display) {
+	fn on_oversized(&mut self, from: SocketAddrV4) {
 		#[cfg(test)]
 		self.counters.oversized.fetch_add(1, Ordering::Relaxed);
 		if self.debug {
@@ -209,11 +217,7 @@ impl Server {
 		match e.kind() {
 			// A signal interrupted the call; just read again.
 			io::ErrorKind::Interrupted => {}
-			// Windows reports an ICMP "port unreachable" for an earlier
-			// send_to as an error on the next receive. It says nothing about
-			// this socket.
-			io::ErrorKind::ConnectionReset => {}
-			_ if is_message_too_long(e) => self.on_oversized("an unknown sender"),
+			_ if platform::is_icmp_error_report(e) => {}
 			_ => {
 				let error = unknown_io_error(e);
 				self.logger.log(format_args!("receive failed: {error}"));
@@ -246,15 +250,6 @@ fn unknown_io_error(e: &io::Error) -> Error {
 		kind: e.kind(),
 		errno: e.raw_os_error(),
 	})
-}
-
-/// A packet too big even for the reader's `MAX_PACKET_SIZE + 1` buffer: Unix
-/// truncates it to fit (so the size check catches it), while Windows fails the
-/// receive with WSAEMSGSIZE, and std returns that as an error without the
-/// sender's address.
-fn is_message_too_long(e: &io::Error) -> bool {
-	const WSAEMSGSIZE: i32 = 10040;
-	cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE)
 }
 
 #[cfg(test)]
@@ -481,12 +476,9 @@ mod tests {
 		client.send_to(b"hello", addr).unwrap();
 		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
 		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
-		// Fits the reader's MAX_PACKET_SIZE + 1 buffer, so on every platform it
-		// arrives normally and the size check drops it.
+		// Just over the limit, and far over it (9,000 bytes still fits macOS's
+		// default maximum UDP send size of 9,216).
 		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
-		// Doesn't fit: Unix truncates it to the buffer, so it's dropped the
-		// same way; Windows fails the receive with WSAEMSGSIZE instead, and
-		// std doesn't pass on the sender with the error.
 		client.send_to(&[0u8; 9000], addr).unwrap();
 		let counters = Arc::clone(&server.counters);
 		wait_until("5 packets", || {
@@ -495,11 +487,6 @@ mod tests {
 		server.stop();
 		let log = fs::read_to_string(dir.join("node.log")).unwrap();
 		let lines: Vec<&str> = log.lines().map(|l| &l[26..]).collect();
-		let too_big_for_buffer_from = if cfg!(windows) {
-			"an unknown sender".to_string()
-		} else {
-			from.to_string()
-		};
 		assert_eq!(
 			lines,
 			[
@@ -510,7 +497,7 @@ mod tests {
 				format!("received HELLO (22 bytes) from {from}"),
 				format!("dropped HELLO from {from}: not handled yet"),
 				format!("dropped oversized packet from {from}"),
-				format!("dropped oversized packet from {too_big_for_buffer_from}"),
+				format!("dropped oversized packet from {from}"),
 				"stopped".to_string(),
 			]
 		);
@@ -679,17 +666,6 @@ mod tests {
 				io::ErrorKind::Other
 			)
 		);
-		let _ = fs::remove_dir_all(dir);
-	}
-
-	#[test]
-	fn windows_message_too_long_counts_as_oversized() {
-		let dir = temp_dir("msgsize");
-		let mut server = bind(&dir, false);
-		server.on_recv_error(&io::Error::from_raw_os_error(10040)); // WSAEMSGSIZE
-		let oversized = server.counters().oversized();
-		// Elsewhere 10040 is just an unknown error number, so it's logged.
-		assert_eq!(oversized, if cfg!(windows) { 1 } else { 0 });
 		let _ = fs::remove_dir_all(dir);
 	}
 

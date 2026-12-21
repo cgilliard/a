@@ -13,6 +13,7 @@
 
 use crate::blake3::{self, KEY_LEN};
 use crate::error::Error;
+use crate::platform;
 
 /// Output bytes per refill, after the `KEY_LEN` that become the next key.
 /// With the key, a refill is 512 bytes: exactly 8 Blake3 output blocks.
@@ -36,14 +37,13 @@ pub struct Rng {
 }
 
 impl Rng {
-	/// A generator seeded with 32 bytes from the OS: `/dev/urandom` on Unix,
-	/// `BCryptGenRandom` on Windows. It never runs unseeded: if the OS can't
-	/// provide entropy, this fails with `EntropySourceNotFound`,
-	/// `EntropySourcePermissionDenied`, `EntropySourceFailed` (Windows), or
-	/// `UnknownIOError`.
+	/// A generator seeded with 32 bytes from the OS (see
+	/// `platform::fill_entropy`: `/dev/urandom` on Unix, `BCryptGenRandom` on
+	/// Windows). It never runs unseeded: if the OS can't provide entropy, this
+	/// fails with that function's error.
 	pub fn new() -> Result<Self, Error> {
 		let mut seed = [0u8; 32];
-		os::fill(&mut seed)?;
+		platform::fill_entropy(&mut seed)?;
 		let rng = Self::from_seed(&seed);
 		seed.fill(0);
 		Ok(rng)
@@ -95,76 +95,6 @@ impl Rng {
 		self.pos = KEY_LEN;
 	}
 }
-
-#[cfg(unix)]
-mod os {
-	use crate::error::{Code, Error};
-	use std::fs::File;
-	use std::io::{self, Read};
-
-	/// Reads the seed from `/dev/urandom`. Plain `std::fs`, no `unsafe`.
-	pub fn fill(seed: &mut [u8; 32]) -> Result<(), Error> {
-		let mut file = File::open("/dev/urandom").map_err(|e| open_error(&e))?;
-		file.read_exact(seed).map_err(|e| unknown_io_error(&e))
-	}
-
-	pub fn open_error(e: &io::Error) -> Error {
-		match e.kind() {
-			io::ErrorKind::NotFound => Error::new(Code::EntropySourceNotFound),
-			io::ErrorKind::PermissionDenied => Error::new(Code::EntropySourcePermissionDenied),
-			_ => unknown_io_error(e),
-		}
-	}
-
-	fn unknown_io_error(e: &io::Error) -> Error {
-		Error::new(Code::UnknownIOError {
-			kind: e.kind(),
-			errno: e.raw_os_error(),
-		})
-	}
-}
-
-#[cfg(windows)]
-mod os {
-	use crate::error::{Code, Error};
-	use std::ffi::c_void;
-
-	const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-
-	#[link(name = "bcrypt")]
-	unsafe extern "system" {
-		fn BCryptGenRandom(
-			algorithm: *mut c_void,
-			buffer: *mut u8,
-			buffer_len: u32,
-			flags: u32,
-		) -> i32;
-	}
-
-	/// Reads the seed from the system RNG via `BCryptGenRandom`.
-	pub fn fill(seed: &mut [u8; 32]) -> Result<(), Error> {
-		// SAFETY: `seed` is valid for writes of its 32 bytes. A null algorithm
-		// handle with BCRYPT_USE_SYSTEM_PREFERRED_RNG is the documented way to
-		// use the system's preferred RNG.
-		let status = unsafe {
-			BCryptGenRandom(
-				std::ptr::null_mut(),
-				seed.as_mut_ptr(),
-				seed.len() as u32,
-				BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-			)
-		};
-		// STATUS_SUCCESS is 0; failures are negative NTSTATUS values.
-		if status == 0 {
-			Ok(())
-		} else {
-			Err(Error::new(Code::EntropySourceFailed(status)))
-		}
-	}
-}
-
-#[cfg(not(any(unix, windows)))]
-compile_error!("rand: no OS entropy source for this platform");
 
 #[cfg(test)]
 mod tests {
@@ -289,22 +219,5 @@ mod tests {
 		// 255 degrees of freedom: about 255 on average, and above 400 with
 		// vanishingly small probability for a uniform source.
 		assert!(chi_square < 400.0, "chi-square {chi_square}");
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn os_errors_are_specific() {
-		use crate::error::Code;
-		use std::io;
-		let code = |kind| os::open_error(&io::Error::from(kind)).code().clone();
-		assert_eq!(code(io::ErrorKind::NotFound), Code::EntropySourceNotFound);
-		assert_eq!(
-			code(io::ErrorKind::PermissionDenied),
-			Code::EntropySourcePermissionDenied
-		);
-		assert!(matches!(
-			code(io::ErrorKind::Other),
-			Code::UnknownIOError { .. }
-		));
 	}
 }
