@@ -5,6 +5,11 @@
 //! then sends and logs. Sending only copies packets into the OS's socket
 //! buffer, so it doesn't hold the thread up.
 //!
+//! Each `PING` carries a random nonce, which the `PONG` must repeat. The lock
+//! is never held while generating random numbers, so the timer keeps a pool
+//! of nonces, drawn before locking: each tick replaces the ones the last
+//! tick used.
+//!
 //! It sends through its own copy of the listening socket, so packets come
 //! from the node's real address and port, where replies must go. It logs to
 //! the main log, which is sync, through its own clone of the logger.
@@ -16,8 +21,9 @@
 
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
-use crate::packet::{self, Header, NO_ECHO, Type};
+use crate::packet::{self, NO_ECHO, NONCE_SIZE, Type};
 use crate::peers::{DEAD_AFTER, Due, Peers};
+use crate::rand::Rng;
 use crate::units::Span;
 use std::net::{SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex, Weak};
@@ -43,10 +49,22 @@ pub struct Timer {
 	/// How long to sleep between ticks: `TICK`. A field so tests can make it
 	/// shorter.
 	interval: Duration,
+	/// For the nonces.
+	rng: Rng,
+	/// Nonces for the `PING`s the next tick may send: room for as many as
+	/// one tick can send (`Peers::max_pings`), allocated here.
+	nonces: Vec<[u8; NONCE_SIZE]>,
 }
 
 impl Timer {
-	pub fn new(socket: UdpSocket, peers: &Arc<Mutex<Peers>>, logger: Logger, debug: bool) -> Self {
+	pub fn new(
+		socket: UdpSocket,
+		peers: &Arc<Mutex<Peers>>,
+		logger: Logger,
+		debug: bool,
+		rng: Rng,
+	) -> Self {
+		let max_pings = peers.lock().unwrap().max_pings();
 		Self {
 			socket,
 			peers: Arc::downgrade(peers),
@@ -54,6 +72,8 @@ impl Timer {
 			debug,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			interval: TICK,
+			rng,
+			nonces: Vec::with_capacity(max_pings),
 		}
 	}
 
@@ -82,15 +102,18 @@ impl Timer {
 		let Some(peers) = self.peers.upgrade() else {
 			return false;
 		};
+		// Replace the nonces the last tick used, before locking.
+		while self.nonces.len() < self.nonces.capacity() {
+			self.nonces.push(self.rng.bytes());
+		}
 		due.clear();
-		peers.lock().unwrap().due(now, due);
+		peers.lock().unwrap().due(now, due, &mut self.nonces);
 		drop(peers);
 		for &item in due.iter() {
 			match item {
 				Due::Hello { to, id } => self.send(&packet::hello(id, NO_ECHO), Type::Hello, to),
-				Due::Ping { to, id } => {
-					let ping = Header::single(Type::Ping, id).to_bytes();
-					self.send(&ping, Type::Ping, to);
+				Due::Ping { to, id, nonce } => {
+					self.send(&packet::ping(id, nonce), Type::Ping, to);
 				}
 				Due::Dropped { peer, seed } if self.debug => self.logger.log_all(format_args!(
 					"dropped peer {peer}: nothing heard from it in {}{}",
@@ -130,8 +153,8 @@ impl Timer {
 mod tests {
 	use super::*;
 	use crate::logger::LogConfig;
-	use crate::packet::{HELLO_SIZE, hello_echo};
-	use crate::peers::{Cookie, Limits};
+	use crate::packet::{HELLO_SIZE, Header, PING_SIZE, hello_echo};
+	use crate::peers::{Cookie, Limits, PING_AFTER};
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
 	use std::net::{Ipv4Addr, SocketAddr};
@@ -169,7 +192,8 @@ mod tests {
 		};
 		let peers = Arc::new(Mutex::new(Peers::new(LIMITS, seeds.iter().copied(), now)));
 		let logger = Logger::without_stderr(config).unwrap();
-		(Timer::new(socket().0, &peers, logger, debug), peers)
+		let rng = Rng::new().unwrap();
+		(Timer::new(socket().0, &peers, logger, debug, rng), peers)
 	}
 
 	/// The main log's lines, without timestamps.
@@ -200,6 +224,33 @@ mod tests {
 		// Not due again for another second.
 		timer.tick(&mut due, now);
 		assert!(due.is_empty());
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn pings_carry_a_fresh_nonce() {
+		let dir = temp_dir("timer_nonces");
+		let (seed, seed_addr) = socket();
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[(seed_addr, [5; 16])], false, now);
+		// The seed answers our introduction; its challenge is bigger, so we
+		// ping it.
+		peers
+			.lock()
+			.unwrap()
+			.on_hello(seed_addr, [6; 16], [5; 16], Cookie::Echoed(false), now);
+		let mut due = Vec::with_capacity(16);
+		let mut nonces = Vec::new();
+		for n in 1..=3 {
+			timer.tick(&mut due, now + PING_AFTER * n);
+			let mut buf = [0u8; 100];
+			let (len, _) = seed.recv_from(&mut buf).unwrap();
+			assert_eq!(len, PING_SIZE);
+			let header = Header::parse(&buf[..len]).unwrap();
+			assert_eq!((header.kind, header.id), (Type::Ping, [6; 16]));
+			nonces.push(packet::nonce(&buf[..len]).unwrap());
+		}
+		assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2]);
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -254,6 +305,14 @@ mod tests {
 		let now = Instant::now();
 		for debug in [false, true] {
 			let (mut timer, peers) = timer(&dir, &seeds, debug, now);
+			// Two seeds answer, so the timer PINGs them (their challenges are
+			// bigger) with nonces from its pool; the others keep being
+			// introduced to.
+			for &(addr, id) in &seeds[..2] {
+				let mut peers = peers.lock().unwrap();
+				peers.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+				assert!(peers.is_connected(&addr));
+			}
 			let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
 			// Warm up once, in case the platform's mutex sets itself up lazily.
 			timer.tick(&mut due, now);

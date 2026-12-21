@@ -17,7 +17,7 @@
 //! to it is a cookie (see `cookie`), which the reader makes and checks before
 //! taking the lock, so forged introductions take no room here.
 
-use crate::packet::NO_ECHO;
+use crate::packet::{NO_ECHO, NONCE_SIZE};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
@@ -32,11 +32,20 @@ pub const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Of each connected pair, the side whose challenge is smaller (the pinger)
 /// sends a `PING` this often, on a fixed schedule from connecting, whatever
-/// it hears in between. The other side (the ponger) only answers. That's one
-/// packet each way per round: the `PING` tells the ponger the pinger is
+/// it hears in between. The other side (the ponger) only answers, unless a
+/// `PING` is overdue (see `PROBE_AFTER`). That's one packet each way per
+/// round: the `PING` tells the ponger the pinger is
 /// still there, and the `PONG` tells the pinger the ponger is. Bitcoin Core
 /// also pings every 2 minutes.
 pub const PING_AFTER: Duration = Duration::from_secs(2 * 60);
+
+/// The ponger, having had no `PING` for this long (since the last one, or
+/// the handshake), sends one itself: a probe. A pinger that has forgotten us
+/// (it restarted, say, or never got our final HELLO) answers with a `RESET`,
+/// so we find out within this long instead of `DEAD_AFTER`. A live pinger
+/// drops it, as not from the pinger, and its next `PING` follows. A minute
+/// more than `PING_AFTER`, for network delay and the timer's ticks.
+pub const PROBE_AFTER: Duration = Duration::from_secs(3 * 60);
 
 /// The shortest time between two `PING`s we accept from a peer, and between
 /// two HELLOs with a new challenge (the peer restarted). The pinger sends
@@ -104,13 +113,20 @@ struct Peer {
 	/// When we last heard from the peer in a way that proved it was the peer.
 	last_heard: Instant,
 	/// The last introduction sent while introducing, or once connected, the
-	/// last `PING` (starting at the handshake).
+	/// last `PING` we sent: on schedule if we're the pinger, a probe if we're
+	/// the ponger (starting at the handshake).
 	last_sent: Option<Instant>,
 	/// Introductions sent in this state, for the backoff.
 	attempts: u32,
-	/// Connected, and we're the pinger: a `PING` we sent is waiting for its
-	/// `PONG`. Only then is a `PONG` accepted, one per `PING`.
-	ping_outstanding: bool,
+	/// Connected: our last `PING` (the pinger's on schedule, or the ponger's
+	/// probe), while it waits for an answer. Only then is a `PONG` repeating
+	/// its nonce, or a `RESET`, accepted: one answer per `PING`. A new `PING`
+	/// replaces it, so a late answer to an older one is rejected. A probe is
+	/// cleared when the pinger's next `PING` arrives.
+	waiting_ping: Option<SentPing>,
+	/// Connected: the round trips our `PING`s measured. Only the pinger's are
+	/// answered with `PONG`s, so only the pinger has any.
+	round_trip: Option<RoundTrip>,
 	/// Connected, and we're the ponger: the last `PING` we accepted. The
 	/// next must come at least `MIN_REPEAT` later.
 	last_ping_in: Option<Instant>,
@@ -138,7 +154,8 @@ impl Peer {
 			// due at once.
 			last_sent: (state == State::Connected).then_some(now),
 			attempts: 0,
-			ping_outstanding: false,
+			waiting_ping: None,
+			round_trip: None,
 			last_ping_in: None,
 			last_hello_in: None,
 			intro_answered: None,
@@ -185,14 +202,52 @@ pub enum HelloEvent {
 	Dropped(&'static str),
 }
 
+/// A `PING` we sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SentPing {
+	/// The tick that sent it.
+	at: Instant,
+	/// Its random bytes, which the `PONG` must repeat.
+	nonce: [u8; NONCE_SIZE],
+}
+
+/// Round trips to a peer, each from sending a `PING` to its `PONG` arriving.
+/// Only the pinger measures them.
+///
+/// They can't be faked low: a `PONG` must repeat its `PING`'s random nonce,
+/// which doesn't exist until the `PING` is sent, so a peer can't send a
+/// `PONG` ahead of the `PING` to seem closer than it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundTrip {
+	/// The latest.
+	pub last: Duration,
+	/// The smallest since connecting: the nearest to the path's own delay,
+	/// since queues only ever add to it.
+	pub min: Duration,
+}
+
+/// The reader's answer to a `PING`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PingReply {
+	/// From a connected peer: a `PONG`.
+	Pong,
+	/// From an address we have no entry for: a `RESET`, so the sender knows
+	/// the connection is gone at our end.
+	Reset,
+}
+
 /// Something the timer thread does after a `due` call: a packet to send, or
 /// an event to log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Due {
 	/// An introduction: a HELLO with our challenge and `NO_ECHO`.
 	Hello { to: SocketAddrV4, id: [u8; 16] },
-	/// A `PING` carrying the peer's challenge.
-	Ping { to: SocketAddrV4, id: [u8; 16] },
+	/// A `PING` carrying the peer's challenge and a nonce.
+	Ping {
+		to: SocketAddrV4,
+		id: [u8; 16],
+		nonce: [u8; NONCE_SIZE],
+	},
 	/// A connected peer not heard from in `DEAD_AFTER` was dropped. A seed is
 	/// introduced to again (a `Hello` follows).
 	Dropped { peer: SocketAddrV4, seed: bool },
@@ -303,6 +358,11 @@ impl Peers {
 	/// seed and its new introduction).
 	pub fn max_due(&self) -> usize {
 		2 * self.max_entries
+	}
+
+	/// The most `PING`s one `due` call can send: one per entry.
+	pub fn max_pings(&self) -> usize {
+		self.max_entries
 	}
 
 	pub fn is_connected(&self, addr: &SocketAddrV4) -> bool {
@@ -433,18 +493,29 @@ impl Peers {
 		outcome(None, HelloEvent::Connected)
 	}
 
-	/// Handles a `PING`: it must come from a connected peer that is the
-	/// pinger (its challenge is the smaller one), carry our challenge, and
-	/// come at least `MIN_REPEAT` after the last one. It counts as hearing
-	/// from the peer; the caller answers with a `PONG` carrying the same ID.
-	/// Returns why not, if not.
+	/// Handles a `PING`, returning the answer, which carries the same ID, or
+	/// why there's none.
+	///
+	/// - From an address we have no entry for, it's a `RESET`: the sender
+	///   thinks it's connected to us, but we don't know it (we restarted,
+	///   say). Nothing is stored.
+	/// - From a seed we're introducing ourselves to, there's none: our
+	///   introduction will reconnect us.
+	/// - Otherwise it must come from a connected peer that is the pinger
+	///   (its challenge is the smaller one), carry our challenge, and come at
+	///   least `MIN_REPEAT` after the last one. It counts as hearing from the
+	///   peer, and the answer is a `PONG`.
 	pub fn on_ping(
 		&mut self,
 		from: &SocketAddrV4,
 		id: [u8; 16],
 		now: Instant,
-	) -> Result<(), &'static str> {
-		let peer = self.connected_peer(from)?;
+	) -> Result<PingReply, &'static str> {
+		let peer = match self.map.get_mut(from) {
+			None => return Ok(PingReply::Reset),
+			Some(peer) if peer.state == State::Connected => peer,
+			Some(_) => return Err("not connected yet"),
+		};
 		if id != peer.our_id {
 			return Err("wrong ID");
 		}
@@ -456,29 +527,92 @@ impl Peers {
 		}
 		peer.last_heard = now;
 		peer.last_ping_in = Some(now);
-		Ok(())
+		// The pinger is there and knows us, so a probe of ours is moot.
+		peer.waiting_ping = None;
+		Ok(PingReply::Pong)
 	}
 
 	/// Handles a `PONG`: it must come from a connected peer, answer a `PING`
-	/// of ours that's still waiting (one `PONG` per `PING`), and carry its
-	/// ID, the peer's challenge. It counts as hearing from the peer. Returns
-	/// why not, if not.
+	/// of ours that's still waiting (one `PONG` per `PING`), and repeat its
+	/// ID (the peer's challenge) and its nonce. It counts as hearing from the
+	/// peer, and its round trip is recorded (see `RoundTrip`). Returns the
+	/// round trip, or why not.
 	pub fn on_pong(
 		&mut self,
 		from: &SocketAddrV4,
 		id: [u8; 16],
+		nonce: [u8; NONCE_SIZE],
 		now: Instant,
-	) -> Result<(), &'static str> {
+	) -> Result<Duration, &'static str> {
 		let peer = self.connected_peer(from)?;
 		if id != peer.their_id {
 			return Err("not an answer to our PING");
 		}
-		if !peer.ping_outstanding {
+		let Some(ping) = peer.waiting_ping else {
+			return Err("no PING waiting for it");
+		};
+		// Too early to be an answer, or a late one to an older PING. Either
+		// way the PING keeps waiting.
+		if nonce != ping.nonce {
+			return Err("wrong nonce");
+		}
+		peer.waiting_ping = None;
+		let rtt = now.saturating_duration_since(ping.at);
+		peer.last_heard = now;
+		peer.round_trip = Some(RoundTrip {
+			last: rtt,
+			min: peer.round_trip.map_or(rtt, |r| r.min.min(rtt)),
+		});
+		Ok(rtt)
+	}
+
+	/// Handles a `RESET`: a connected peer doesn't know us (it restarted,
+	/// say), so the connection is gone at its end. It must answer a `PING` of
+	/// ours that's still waiting, and repeat its ID: the peer's challenge,
+	/// which nobody off the path knows, so a forged `RESET` changes nothing.
+	///
+	/// The connection is dropped at once, as if it had gone silent for
+	/// `DEAD_AFTER`. A seed is introduced to again, at the timer's next
+	/// tick. An inbound peer is removed, freeing its place in the limits; it
+	/// chose to connect to us, so connecting again is up to it. Returns
+	/// whether it was a seed, or why not.
+	pub fn on_reset(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		now: Instant,
+	) -> Result<bool, &'static str> {
+		let peer = match self.map.get_mut(from) {
+			Some(peer) if peer.state == State::Connected => peer,
+			_ => return Err("not connected"),
+		};
+		if id != peer.their_id {
+			return Err("not an answer to our PING");
+		}
+		if peer.waiting_ping.is_none() {
 			return Err("no PING waiting for it");
 		}
-		peer.last_heard = now;
-		peer.ping_outstanding = false;
-		Ok(())
+		if peer.seed {
+			// Starts afresh with no introduction sent yet, so one is due at
+			// once.
+			move_to(
+				peer,
+				State::Introducing,
+				now,
+				&mut self.outbound,
+				&mut self.introducing,
+			);
+			return Ok(true);
+		}
+		self.map.remove(from);
+		drop_inbound(&mut self.inbound, &mut self.inbound_counts, *from.ip());
+		Ok(false)
+	}
+
+	/// The round trips measured to a connected peer: only if we're its
+	/// pinger, and once a `PONG` has come back.
+	pub fn round_trip(&self, addr: &SocketAddrV4) -> Option<RoundTrip> {
+		self.map.get(addr).and_then(|peer| peer.round_trip)
 	}
 
 	fn connected_peer(&mut self, addr: &SocketAddrV4) -> Result<&mut Peer, &'static str> {
@@ -493,7 +627,12 @@ impl Peers {
 	/// `DEAD_AFTER` (introducing to seeds again), adding those events too.
 	/// Adds at most `max_due` items, so `out` never grows if it has that
 	/// capacity.
-	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>) {
+	///
+	/// Each `PING` takes a nonce from `nonces`. The caller draws them before
+	/// locking, since the lock is never held while generating random numbers;
+	/// `max_pings` of them are enough for any call. If they run out, a `PING`
+	/// waits for the next call.
+	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>, nonces: &mut Vec<[u8; NONCE_SIZE]>) {
 		let inbound = &mut self.inbound;
 		let inbound_counts = &mut self.inbound_counts;
 		let outbound = &mut self.outbound;
@@ -522,8 +661,7 @@ impl Peers {
 						seed: peer.seed,
 					});
 					if !peer.seed {
-						*inbound -= 1;
-						inbound_counts.remove(*to.ip());
+						drop_inbound(inbound, inbound_counts, *to.ip());
 						return false;
 					}
 					move_to(peer, State::Introducing, now, outbound, introducing);
@@ -533,17 +671,25 @@ impl Peers {
 					});
 					peer.last_sent = Some(now);
 					peer.attempts = 1;
-				} else if peer.we_ping()
-					&& peer
-						.last_sent
-						.is_none_or(|t| now.saturating_duration_since(t) >= PING_AFTER)
-				{
-					out.push(Due::Ping {
-						to,
-						id: peer.their_id,
-					});
-					peer.last_sent = Some(now);
-					peer.ping_outstanding = true;
+				} else {
+					// The pinger's PING on schedule, or the ponger's probe
+					// once the pinger's is overdue.
+					let (since, wait) = if peer.we_ping() {
+						(peer.last_sent, PING_AFTER)
+					} else {
+						(peer.last_sent.max(peer.last_ping_in), PROBE_AFTER)
+					};
+					if since.is_none_or(|t| now.saturating_duration_since(t) >= wait)
+						&& let Some(nonce) = nonces.pop()
+					{
+						out.push(Due::Ping {
+							to,
+							id: peer.their_id,
+							nonce,
+						});
+						peer.last_sent = Some(now);
+						peer.waiting_ping = Some(SentPing { at: now, nonce });
+					}
 				}
 				true
 			}
@@ -608,6 +754,12 @@ fn move_to(
 	};
 }
 
+/// Updates the counts for an inbound peer being removed.
+fn drop_inbound(inbound: &mut usize, counts: &mut InboundCounts, ip: Ipv4Addr) {
+	*inbound -= 1;
+	counts.remove(ip);
+}
+
 fn outcome(reply: Option<([u8; 16], [u8; 16])>, event: HelloEvent) -> HelloOutcome {
 	HelloOutcome { reply, event }
 }
@@ -631,6 +783,8 @@ mod tests {
 	const B_ID: [u8; 16] = [2; 16];
 	/// No cookie: for HELLOs where the cookie mustn't matter.
 	const NO_COOKIE: Cookie = Cookie::Echoed(false);
+	/// The nonce in every PING `due` sends, unless a test gives its own.
+	const NONCE: [u8; NONCE_SIZE] = [5; NONCE_SIZE];
 
 	fn secs(s: u64) -> Duration {
 		Duration::from_secs(s)
@@ -656,8 +810,13 @@ mod tests {
 	}
 
 	fn due(peers: &mut Peers, now: Instant) -> Vec<Due> {
+		due_with(peers, now, NONCE)
+	}
+
+	/// `due`, with `nonce` for any PINGs.
+	fn due_with(peers: &mut Peers, now: Instant, nonce: [u8; NONCE_SIZE]) -> Vec<Due> {
 		let mut out = Vec::new();
-		peers.due(now, &mut out);
+		peers.due(now, &mut out, &mut vec![nonce; peers.max_pings()]);
 		out
 	}
 
@@ -810,7 +969,14 @@ mod tests {
 		);
 		// A's PINGs still carry the cookie B connected with.
 		let pings = due(&mut a, now + PING_AFTER);
-		assert_eq!(pings, [Due::Ping { to: B, id: B_ID }]);
+		assert_eq!(
+			pings,
+			[Due::Ping {
+				to: B,
+				id: B_ID,
+				nonce: NONCE
+			}]
+		);
 	}
 
 	#[test]
@@ -834,7 +1000,11 @@ mod tests {
 		assert_eq!(a.counts(), (0, 1, 1));
 		// B's challenge is unchanged: our PINGs still carry it.
 		let pings = due(&mut a, now + PING_AFTER);
-		assert!(pings.contains(&Due::Ping { to: B, id: B_ID }));
+		assert!(pings.contains(&Due::Ping {
+			to: B,
+			id: B_ID,
+			nonce: NONCE
+		}));
 		// When the real C answers, A still owes it the final HELLO.
 		assert_eq!(
 			a.on_hello(C, [4; 16], [3; 16], NO_COOKIE, now),
@@ -1049,16 +1219,23 @@ mod tests {
 		// repeats it, and A accepts that.
 		assert_eq!(
 			due(&mut a, now + PING_AFTER),
-			[Due::Ping { to: B, id: B_ID }]
+			[Due::Ping {
+				to: B,
+				id: B_ID,
+				nonce: NONCE
+			}]
 		);
 		let t = now + PING_AFTER;
-		assert_eq!(b.on_ping(&A, B_ID, t), Ok(()));
-		assert_eq!(a.on_pong(&B, B_ID, t), Ok(()));
+		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Pong));
+		assert_eq!(a.on_pong(&B, B_ID, NONCE, t), Ok(Duration::ZERO));
 		// Anything else is rejected.
 		assert_eq!(b.on_ping(&A, A_ID, t), Err("wrong ID"));
-		assert_eq!(a.on_pong(&B, A_ID, t), Err("not an answer to our PING"));
-		assert_eq!(a.on_ping(&C, A_ID, t), Err("not connected"));
-		assert_eq!(a.on_pong(&C, B_ID, t), Err("not connected"));
+		assert_eq!(
+			a.on_pong(&B, A_ID, NONCE, t),
+			Err("not an answer to our PING")
+		);
+		assert_eq!(a.on_pong(&C, B_ID, NONCE, t), Err("not connected"));
+		// (A stranger's PING gets a RESET: see below.)
 	}
 
 	#[test]
@@ -1071,11 +1248,11 @@ mod tests {
 		// challenge.
 		assert_eq!(a.on_ping(&B, A_ID, now), Err("not the pinger"));
 		// B takes A's PINGs at most once per MIN_REPEAT; the first is fine.
-		assert_eq!(b.on_ping(&A, B_ID, now), Ok(()));
+		assert_eq!(b.on_ping(&A, B_ID, now), Ok(PingReply::Pong));
 		assert_eq!(b.on_ping(&A, B_ID, now + secs(1)), Err("too soon"));
 		let next = now + MIN_REPEAT;
 		assert_eq!(b.on_ping(&A, B_ID, next - secs(1)), Err("too soon"));
-		assert_eq!(b.on_ping(&A, B_ID, next), Ok(()));
+		assert_eq!(b.on_ping(&A, B_ID, next), Ok(PingReply::Pong));
 		// A dropped PING doesn't count as hearing from A.
 		assert_eq!(b.on_ping(&A, B_ID, next + secs(5)), Err("too soon"));
 		assert_eq!(
@@ -1094,14 +1271,20 @@ mod tests {
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
 		// No PING sent yet.
-		assert_eq!(a.on_pong(&B, B_ID, now), Err("no PING waiting for it"));
+		assert_eq!(
+			a.on_pong(&B, B_ID, NONCE, now),
+			Err("no PING waiting for it")
+		);
 		due(&mut a, now + PING_AFTER);
 		let t = now + PING_AFTER;
-		assert_eq!(a.on_pong(&B, B_ID, t), Ok(()));
+		assert_eq!(a.on_pong(&B, B_ID, NONCE, t), Ok(Duration::ZERO));
 		// One PONG per PING.
-		assert_eq!(a.on_pong(&B, B_ID, t), Err("no PING waiting for it"));
+		assert_eq!(a.on_pong(&B, B_ID, NONCE, t), Err("no PING waiting for it"));
 		due(&mut a, t + PING_AFTER);
-		assert_eq!(a.on_pong(&B, B_ID, t + PING_AFTER), Ok(()));
+		assert_eq!(
+			a.on_pong(&B, B_ID, NONCE, t + PING_AFTER),
+			Ok(Duration::ZERO)
+		);
 	}
 
 	#[test]
@@ -1119,9 +1302,16 @@ mod tests {
 			let a_sent = due(&mut a, t);
 			assert_eq!(due(&mut b, t), [], "B at {s} s");
 			if !a_sent.is_empty() {
-				assert_eq!(a_sent, [Due::Ping { to: B, id: B_ID }]);
+				assert_eq!(
+					a_sent,
+					[Due::Ping {
+						to: B,
+						id: B_ID,
+						nonce: NONCE
+					}]
+				);
 				b.on_ping(&A, B_ID, t).unwrap();
-				a.on_pong(&B, B_ID, t).unwrap();
+				a.on_pong(&B, B_ID, NONCE, t).unwrap();
 				pinged_at.push(s);
 			}
 		}
@@ -1134,12 +1324,16 @@ mod tests {
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		let ping_b = [Due::Ping { to: B, id: B_ID }];
+		let ping_b = [Due::Ping {
+			to: B,
+			id: B_ID,
+			nonce: NONCE,
+		}];
 		assert_eq!(due(&mut a, now + PING_AFTER), ping_b);
 		// A late PONG, and a restarted B's introduction and HELLO, don't
 		// move A's schedule: hearing from B mustn't stop A pinging, or B
 		// would stop hearing from A.
-		a.on_pong(&B, B_ID, now + secs(150)).unwrap();
+		a.on_pong(&B, B_ID, NONCE, now + secs(150)).unwrap();
 		let t = now + secs(200);
 		a.on_hello(B, [9; 16], NO_ECHO, NO_COOKIE, t);
 		let restarted = a.on_hello(B, [9; 16], A_ID, NO_COOKIE, t);
@@ -1148,7 +1342,11 @@ mod tests {
 		// On schedule, carrying B's new challenge.
 		assert_eq!(
 			due(&mut a, now + PING_AFTER * 2),
-			[Due::Ping { to: B, id: [9; 16] }]
+			[Due::Ping {
+				to: B,
+				id: [9; 16],
+				nonce: NONCE
+			}]
 		);
 	}
 
@@ -1158,7 +1356,11 @@ mod tests {
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		let ping_b = [Due::Ping { to: B, id: B_ID }];
+		let ping_b = [Due::Ping {
+			to: B,
+			id: B_ID,
+			nonce: NONCE,
+		}];
 		for n in 1..10 {
 			assert_eq!(due(&mut a, now + PING_AFTER * n), ping_b, "PING {n}");
 		}
@@ -1179,16 +1381,29 @@ mod tests {
 	}
 
 	#[test]
-	fn a_ponger_drops_a_silent_pinger_after_20_minutes() {
+	fn a_ponger_probes_a_silent_pinger_and_drops_it_after_20_minutes() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		// No PINGs arrive from A. B, the ponger, sends nothing, and drops A,
-		// a stranger to it, after 20 minutes.
-		for n in 1..10 {
-			assert_eq!(due(&mut b, now + PING_AFTER * n), [], "minute {}", 2 * n);
+		// No PINGs arrive from A. B, the ponger, probes every 3 minutes from
+		// the handshake, then drops A, a stranger to it, after 20 minutes.
+		let mut probed_at = Vec::new();
+		for s in 1..DEAD_AFTER.as_secs() {
+			let sent = due(&mut b, now + secs(s));
+			if !sent.is_empty() {
+				assert_eq!(
+					sent,
+					[Due::Ping {
+						to: A,
+						id: A_ID,
+						nonce: NONCE
+					}]
+				);
+				probed_at.push(s);
+			}
 		}
+		assert_eq!(probed_at, [180, 360, 540, 720, 900, 1080]);
 		assert!(b.is_connected(&A));
 		assert_eq!(
 			due(&mut b, now + DEAD_AFTER),
@@ -1199,6 +1414,253 @@ mod tests {
 		);
 		assert_eq!(b.state(&A), None);
 		assert_eq!(b.counts(), (0, 0, 0));
+	}
+
+	#[test]
+	fn pongs_record_round_trips() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		let ms = Duration::from_millis;
+		assert_eq!(a.round_trip(&B), None);
+		// Each PONG is timed from its PING, and the smallest is kept.
+		for (n, rtt, min) in [
+			(1, ms(30), ms(30)),
+			(2, ms(50), ms(30)),
+			(3, ms(10), ms(10)),
+		] {
+			let sent = now + PING_AFTER * n;
+			assert_eq!(
+				due(&mut a, sent),
+				[Due::Ping {
+					to: B,
+					id: B_ID,
+					nonce: NONCE
+				}]
+			);
+			assert_eq!(a.on_pong(&B, B_ID, NONCE, sent + rtt), Ok(rtt));
+			assert_eq!(a.round_trip(&B), Some(RoundTrip { last: rtt, min }));
+		}
+		// The ponger only probes, and a probe isn't answered with a PONG, so
+		// it measures nothing.
+		assert_eq!(b.round_trip(&A), None);
+	}
+
+	#[test]
+	fn a_pong_must_repeat_the_pings_nonce() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		let ms = Duration::from_millis;
+		let sent = now + PING_AFTER;
+		let ping = Due::Ping {
+			to: B,
+			id: B_ID,
+			nonce: [1; 8],
+		};
+		assert_eq!(due_with(&mut a, sent, [1; 8]), [ping]);
+		// A PONG sent ahead of the PING can't know its nonce. It's dropped,
+		// and the PING keeps waiting for the real one.
+		assert_eq!(a.on_pong(&B, B_ID, [2; 8], sent), Err("wrong nonce"));
+		assert_eq!(a.on_pong(&B, B_ID, [1; 8], sent + ms(40)), Ok(ms(40)));
+		// A PING whose PONG never comes is replaced by the next: a late PONG
+		// to the first is dropped, and the PONG to the second is timed from
+		// it.
+		due_with(&mut a, now + PING_AFTER * 2, [3; 8]);
+		let sent = now + PING_AFTER * 3;
+		due_with(&mut a, sent, [4; 8]);
+		assert_eq!(a.on_pong(&B, B_ID, [3; 8], sent), Err("wrong nonce"));
+		assert_eq!(a.on_pong(&B, B_ID, [4; 8], sent + ms(20)), Ok(ms(20)));
+		assert_eq!(
+			a.round_trip(&B),
+			Some(RoundTrip {
+				last: ms(20),
+				min: ms(20)
+			})
+		);
+	}
+
+	#[test]
+	fn pings_wait_for_nonces() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		// With none to hand, a PING waits for the next call.
+		let mut out = Vec::new();
+		a.due(now + PING_AFTER, &mut out, &mut Vec::new());
+		assert_eq!(out, []);
+		let mut nonces = vec![[6; 8], [7; 8]];
+		a.due(now + PING_AFTER + secs(1), &mut out, &mut nonces);
+		let ping = Due::Ping {
+			to: B,
+			id: B_ID,
+			nonce: [7; 8],
+		};
+		assert_eq!((out, nonces), (vec![ping], vec![[6; 8]]));
+	}
+
+	#[test]
+	fn a_ponger_probes_when_a_ping_is_overdue() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		// B is the ponger. Its first probe is 3 minutes after the handshake,
+		// if no PING has come.
+		assert_eq!(due(&mut b, now + PROBE_AFTER - secs(1)), []);
+		let t = now + PROBE_AFTER;
+		let probe = [Due::Ping {
+			to: A,
+			id: A_ID,
+			nonce: NONCE,
+		}];
+		assert_eq!(due(&mut b, t), probe);
+		// A, alive, drops it: B isn't the pinger. No answer.
+		assert_eq!(a.on_ping(&B, A_ID, t), Err("not the pinger"));
+		// A's PING arrives: the probe is moot, so a RESET is no longer
+		// accepted, and the next probe is 3 minutes after this PING.
+		let t = t + secs(10);
+		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Pong));
+		assert_eq!(b.on_reset(&A, A_ID, t), Err("no PING waiting for it"));
+		assert_eq!(due(&mut b, t + PROBE_AFTER - secs(1)), []);
+		assert_eq!(due(&mut b, t + PROBE_AFTER), probe);
+	}
+
+	#[test]
+	fn a_probe_finds_a_pinger_that_forgot_us() {
+		let now = Instant::now();
+		// A introduces itself to B. B's cookie is the smaller challenge, so
+		// B is the pinger and A the ponger.
+		let a_id = [9; 16];
+		let mut a = table(&[(B, a_id)], now);
+		let mut b = table(&[], now);
+		assert_eq!(due(&mut a, now), [Due::Hello { to: B, id: a_id }]);
+		b.on_hello(A, a_id, NO_ECHO, Cookie::Answer(B_ID), now);
+		a.on_hello(B, B_ID, a_id, NO_COOKIE, now);
+		b.on_hello(A, a_id, B_ID, Cookie::Echoed(true), now);
+		assert!(a.is_connected(&B) && b.is_connected(&A));
+		// B restarts and forgets A (or never got A's final HELLO). A isn't
+		// B's seed, so B never contacts it, and nothing comes for A to answer.
+		let mut b = table(&[], now);
+		// A's probe gets a RESET, and A, whose seed B is, reconnects.
+		let t = now + PROBE_AFTER;
+		assert_eq!(
+			due(&mut a, t),
+			[Due::Ping {
+				to: B,
+				id: B_ID,
+				nonce: NONCE
+			}]
+		);
+		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Reset));
+		assert_eq!(a.on_reset(&B, B_ID, t), Ok(true));
+		assert_eq!(a.state(&B), Some(State::Introducing));
+		assert_eq!(due(&mut a, t + secs(1)), [Due::Hello { to: B, id: a_id }]);
+	}
+
+	#[test]
+	fn a_ping_from_a_stranger_gets_a_reset() {
+		let now = Instant::now();
+		// B has no entry for A (it restarted, say): it answers with a RESET,
+		// and stores nothing.
+		let mut b = table(&[], now);
+		assert_eq!(b.on_ping(&A, B_ID, now), Ok(PingReply::Reset));
+		assert_eq!(b.state(&A), None);
+		// But not to a seed it's introducing itself to: its introduction
+		// will reconnect them.
+		let mut a = table(&[(B, A_ID)], now);
+		assert_eq!(a.on_ping(&B, A_ID, now), Err("not connected yet"));
+	}
+
+	#[test]
+	fn a_reset_reconnects_a_seed() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		// B restarts and forgets A. A, the pinger, finds out at its next PING.
+		let mut b = table(&[], now);
+		let t = now + PING_AFTER;
+		assert_eq!(
+			due(&mut a, t),
+			[Due::Ping {
+				to: B,
+				id: B_ID,
+				nonce: NONCE
+			}]
+		);
+		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Reset));
+		assert_eq!(a.on_reset(&B, B_ID, t), Ok(true));
+		assert_eq!(a.state(&B), Some(State::Introducing));
+		assert_eq!(a.counts(), (0, 0, 1));
+		// The timer introduces A again at its next tick, and the three HELLOs
+		// reconnect them, with a new cookie from B.
+		let t = t + secs(1);
+		assert_eq!(due(&mut a, t), [Due::Hello { to: B, id: A_ID }]);
+		let cookie = [8; 16];
+		assert_eq!(
+			b.on_hello(A, A_ID, NO_ECHO, Cookie::Answer(cookie), t),
+			answered((cookie, A_ID))
+		);
+		assert_eq!(
+			a.on_hello(B, cookie, A_ID, NO_COOKIE, t),
+			outcome(Some((A_ID, cookie)), HelloEvent::Connected)
+		);
+		assert_eq!(
+			b.on_hello(A, A_ID, cookie, Cookie::Echoed(true), t),
+			outcome(None, HelloEvent::Connected)
+		);
+		assert!(a.is_connected(&B) && b.is_connected(&A));
+	}
+
+	#[test]
+	fn a_reset_removes_an_inbound_peer() {
+		let now = Instant::now();
+		let mut b = table(&[], now);
+		// A stranger connects from a public address. B's cookie is the
+		// smaller challenge, so B is the pinger.
+		let a = public(198, 51, 100, 1, 3737);
+		let connected = b.on_hello(a, [9; 16], B_ID, Cookie::Echoed(true), now);
+		assert_eq!(connected.event, HelloEvent::Connected);
+		let t = now + PING_AFTER;
+		assert_eq!(
+			due(&mut b, t),
+			[Due::Ping {
+				to: a,
+				id: [9; 16],
+				nonce: NONCE
+			}]
+		);
+		// Gone, with its place in the limits freed. Reconnecting is up to it.
+		assert_eq!(b.on_reset(&a, [9; 16], t), Ok(false));
+		assert_eq!(b.state(&a), None);
+		assert_eq!(b.counts(), (0, 0, 0));
+		assert_eq!(b.inbound_counts.get(*a.ip()), (0, 0));
+		assert_eq!(due(&mut b, t + secs(1)), []);
+	}
+
+	#[test]
+	fn a_reset_must_answer_a_ping_waiting_for_it() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		// No PING sent yet.
+		assert_eq!(a.on_reset(&B, B_ID, now), Err("no PING waiting for it"));
+		let t = now + PING_AFTER;
+		due(&mut a, t);
+		// Not repeating B's challenge: forged by someone who doesn't know it.
+		assert_eq!(a.on_reset(&B, A_ID, t), Err("not an answer to our PING"));
+		assert_eq!(a.on_reset(&C, B_ID, t), Err("not connected"));
+		// The PING was answered, so nothing is waiting any more.
+		a.on_pong(&B, B_ID, NONCE, t).unwrap();
+		assert_eq!(a.on_reset(&B, B_ID, t), Err("no PING waiting for it"));
+		// The ponger never sends a PING, so it never accepts a RESET.
+		assert_eq!(b.on_reset(&A, A_ID, t), Err("no PING waiting for it"));
+		assert!(a.is_connected(&B) && b.is_connected(&A));
 	}
 
 	#[test]
@@ -1229,7 +1691,8 @@ mod tests {
 			due(&mut b, now + PING_AFTER),
 			[Due::Ping {
 				to: A,
-				id: new_a_id
+				id: new_a_id,
+				nonce: NONCE
 			}]
 		);
 	}
@@ -1298,6 +1761,7 @@ mod tests {
 		};
 		let mut peers = Peers::new(limits, seeds.iter().copied(), now);
 		let mut out = Vec::with_capacity(peers.max_due());
+		let mut nonces = Vec::with_capacity(peers.max_pings());
 		let stranger = |n: u32| SocketAddrV4::new(Ipv4Addr::from_bits(0x0B00_0000 + n), 3737);
 		let n = allocations_during(|| {
 			// Many rounds of strangers connecting up to the limit, then all
@@ -1310,12 +1774,23 @@ mod tests {
 					peers.on_hello(addr, [7; 16], NO_ECHO, Cookie::Answer(cookie), t);
 					peers.on_hello(addr, [7; 16], cookie, Cookie::Echoed(true), t);
 					let _ = peers.on_ping(&addr, cookie, t);
-					let _ = peers.on_pong(&addr, [7; 16], t);
+					let _ = peers.on_pong(&addr, [7; 16], [7; NONCE_SIZE], t);
+					// From a stranger: a RESET.
+					let _ = peers.on_ping(&stranger(1_000_000 + i), [7; 16], t);
 				}
 				out.clear();
-				peers.due(t + PING_AFTER, &mut out);
+				nonces.resize(nonces.capacity(), [7; NONCE_SIZE]);
+				peers.due(t + PING_AFTER, &mut out, &mut nonces);
+				// Some of those just pinged answer with a RESET, and are
+				// removed.
+				for i in (0..40).step_by(2) {
+					let addr = stranger(round * 40 + i);
+					let _ = peers.on_reset(&addr, [7; 16], t + PING_AFTER);
+					let _ = peers.on_pong(&addr, [7; 16], [7; NONCE_SIZE], t + PING_AFTER);
+				}
 				out.clear();
-				peers.due(t + DEAD_AFTER, &mut out);
+				nonces.resize(nonces.capacity(), [7; NONCE_SIZE]);
+				peers.due(t + DEAD_AFTER, &mut out, &mut nonces);
 			}
 		});
 		assert_eq!(n, 0);

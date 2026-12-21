@@ -3,7 +3,7 @@ use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
-use crate::peers::{Cookie, HelloEvent, Peers};
+use crate::peers::{Cookie, HelloEvent, Peers, PingReply};
 use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
@@ -153,6 +153,7 @@ impl Server {
 			&peers,
 			logger.try_clone()?,
 			config.debug,
+			rng,
 		);
 		let mut server = Self {
 			socket,
@@ -313,11 +314,13 @@ impl Server {
 				packet.len()
 			));
 		}
-		// Strangers may only say HELLO; everything else needs a connection.
+		// Strangers may only say HELLO (a PING from one gets a RESET);
+		// everything else needs a connection.
 		let handled = match request.header.kind {
 			Type::Hello => self.on_hello(&mut request),
 			Type::Ping => self.on_ping(&mut request),
 			Type::Pong => self.on_pong(&request),
+			Type::Reset => self.on_reset(&request),
 			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
 				Err(if connected {
@@ -375,22 +378,65 @@ impl Server {
 		})
 	}
 
-	/// A PING from the pinger of a connected pair, carrying our challenge,
-	/// at most once per `MIN_REPEAT` (see `Peers::on_ping`): answered with a
-	/// header-only PONG repeating its ID, so the sender can match it up. At
-	/// 22 bytes, the PONG is never bigger than the PING.
+	/// A PING (see `Peers::on_ping`). It must be exactly `PING_SIZE` bytes,
+	/// its header and its nonce, so an answer is never bigger than it.
+	///
+	/// - From the pinger of a connected pair, carrying our challenge, at most
+	///   once per `MIN_REPEAT`: a PONG repeating its ID and nonce, the same
+	///   size.
+	/// - From an address we have no entry for: a header-only RESET repeating
+	///   its ID, so the sender knows the connection is gone at our end.
+	///   Anyone can forge a stranger's PING, so this one doesn't go in the
+	///   request log.
 	fn on_ping(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
+		let nonce = packet::nonce(request.packet).ok_or("wrong size")?;
 		let (from, id, start) = (request.from, request.header.id, request.start);
-		self.peers.lock().unwrap().on_ping(&from, id, start)?;
-		let pong = Header::single(Type::Pong, id).to_bytes();
-		self.reply(request, &pong, Type::Pong);
+		let reply = self.peers.lock().unwrap().on_ping(&from, id, start)?;
+		match reply {
+			PingReply::Pong => {
+				self.reply(request, &packet::pong(id, nonce), Type::Pong);
+				Ok(Handled::Logged)
+			}
+			PingReply::Reset => {
+				let reset = Header::single(Type::Reset, id).to_bytes();
+				self.reply(request, &reset, Type::Reset);
+				Ok(Handled::Unlogged)
+			}
+		}
+	}
+
+	/// A PONG answering a PING of ours that's still waiting for one,
+	/// repeating its nonce. Its round trip is recorded in the peer table, and
+	/// logged in debug mode.
+	fn on_pong(&mut self, request: &Request) -> Result<Handled, &'static str> {
+		let nonce = packet::nonce(request.packet).ok_or("wrong size")?;
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		let round_trip = self
+			.peers
+			.lock()
+			.unwrap()
+			.on_pong(&from, id, nonce, start)?;
+		if self.debug {
+			self.logger.log_all(format_args!(
+				"round trip to {from}: {}us",
+				round_trip.as_micros()
+			));
+		}
 		Ok(Handled::Logged)
 	}
 
-	/// A PONG answering a PING of ours that's still waiting for one.
-	fn on_pong(&mut self, request: &Request) -> Result<Handled, &'static str> {
+	/// A RESET answering a PING of ours: the peer doesn't know us, so the
+	/// connection is dropped (see `Peers::on_reset`). A seed is introduced
+	/// to again at the timer's next tick.
+	fn on_reset(&mut self, request: &Request) -> Result<Handled, &'static str> {
 		let (from, id, start) = (request.from, request.header.id, request.start);
-		self.peers.lock().unwrap().on_pong(&from, id, start)?;
+		let seed = self.peers.lock().unwrap().on_reset(&from, id, start)?;
+		if self.debug {
+			self.logger.log_all(format_args!(
+				"dropped peer {from}: it doesn't know us{}",
+				if seed { "; introducing again" } else { "" }
+			));
+		}
 		Ok(Handled::Logged)
 	}
 
@@ -521,6 +567,8 @@ fn unknown_io_error(e: &io::Error) -> Error {
 mod tests {
 	use super::*;
 	use crate::logger::LogName;
+	use crate::packet::{NONCE_SIZE, PING_SIZE};
+	use crate::peers::{Due, PING_AFTER, RoundTrip, State};
 	use crate::test_support::allocations_during;
 	use std::fs;
 	use std::net::Ipv4Addr;
@@ -648,6 +696,14 @@ mod tests {
 			SocketAddr::V4(a) => a,
 			SocketAddr::V6(_) => unreachable!(),
 		}
+	}
+
+	/// The nonce in the test clients' PINGs.
+	const NONCE: [u8; NONCE_SIZE] = [0x4E; NONCE_SIZE];
+
+	/// A PING carrying `id`, the receiver's challenge.
+	fn ping(id: [u8; 16]) -> [u8; PING_SIZE] {
+		packet::ping(id, NONCE)
 	}
 
 	fn packet(kind: Type, id: [u8; 16]) -> [u8; 22] {
@@ -800,12 +856,11 @@ mod tests {
 		let client = client();
 		let from = address_of(&client);
 		client.send_to(b"hello", addr).unwrap();
-		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
+		client.send_to(&ping([1; 16]), addr).unwrap();
 		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
+		assert_eq!(next_reply(&client).0.kind, Type::Reset);
 		let server_id = connect(&client, &server);
-		client
-			.send_to(&packet(Type::Ping, server_id), addr)
-			.unwrap();
+		client.send_to(&ping(server_id), addr).unwrap();
 		next_reply(&client);
 		// Just over the limit, and far over it (9,000 bytes still fits macOS's
 		// default maximum UDP send size of 9,216).
@@ -820,15 +875,15 @@ mod tests {
 			logged(&dir),
 			[
 				format!("dropped invalid packet from {from}: too short for a header"),
-				format!("received PING (22 bytes) from {from}"),
-				format!("dropped PING from {from}: not connected"),
+				format!("received PING (30 bytes) from {from}"),
+				format!("sent RESET to {from}"),
 				format!("received HELLO (22 bytes) from {from}"),
 				format!("dropped HELLO from {from}: wrong size"),
 				format!("received HELLO (38 bytes) from {from}"),
 				format!("sent HELLO to {from}"),
 				format!("received HELLO (38 bytes) from {from}"),
 				format!("connected to {from}"),
-				format!("received PING (22 bytes) from {from}"),
+				format!("received PING (30 bytes) from {from}"),
 				format!("sent PONG to {from}"),
 				format!("dropped oversized packet from {from}"),
 				format!("dropped oversized packet from {from}"),
@@ -845,12 +900,14 @@ mod tests {
 		let addr = server.addr;
 		let client = client();
 		let from = address_of(&client);
-		// Dropped, so not in the request log: a bad header, a PING from a
-		// stranger, a HELLO of the wrong size, and an oversized packet.
+		// Not in the request log: a bad header, a PING from a stranger
+		// (answered with a RESET, but anyone can forge one), a HELLO of the
+		// wrong size, and an oversized packet.
 		client.send_to(b"hello", addr).unwrap();
-		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
+		client.send_to(&ping([1; 16]), addr).unwrap();
 		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
 		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
+		assert_eq!(next_reply(&client).0.kind, Type::Reset);
 		// The introduction is answered, but not logged: anyone can forge one.
 		// Logged: the final HELLO and a PING, which prove their sender.
 		let server_id = connect(&client, &server);
@@ -858,10 +915,8 @@ mod tests {
 		client
 			.send_to(&packet::hello([5; 16], [6; 16]), addr)
 			.unwrap();
-		client.send_to(&packet(Type::Ping, [7; 16]), addr).unwrap();
-		client
-			.send_to(&packet(Type::Ping, server_id), addr)
-			.unwrap();
+		client.send_to(&ping([7; 16]), addr).unwrap();
+		client.send_to(&ping(server_id), addr).unwrap();
 		next_reply(&client);
 		let path = dir.join("request.log");
 		let lines = || {
@@ -1038,18 +1093,19 @@ mod tests {
 		let final_hello = packet::hello(LOW_ID, server_id);
 		server.on_packet(&final_hello, peer_addr, Instant::now());
 		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
-		let ping = packet(Type::Ping, server_id);
+		let good_ping = ping(server_id);
 		let intro = packet::hello([3; 16], NO_ECHO);
 		let n = allocations_during(|| {
 			for _ in 0..100 {
-				server.on_packet(&ping, peer_addr, Instant::now()); // answered with a PONG
-				server.on_packet(&packet(Type::Ping, [8; 16]), peer_addr, Instant::now()); // wrong ID
+				server.on_packet(&good_ping, peer_addr, Instant::now()); // answered with a PONG
+				server.on_packet(&ping([8; 16]), peer_addr, Instant::now()); // wrong ID
 				server.on_packet(&final_hello, peer_addr, Instant::now()); // already connected
 				server.on_packet(&intro, peer_addr, Instant::now()); // answered
-				server.on_packet(&packet(Type::Pong, [9; 16]), peer_addr, Instant::now()); // unexpected
+				server.on_packet(&packet::pong([9; 16], NONCE), peer_addr, Instant::now()); // unexpected
 				server.on_packet(&packet(Type::GetPeers, [4; 16]), peer_addr, Instant::now()); // not handled yet
+				server.on_packet(&packet(Type::Reset, LOW_ID), peer_addr, Instant::now()); // no PING waiting
 				server.on_packet(&intro, stranger_addr, Instant::now()); // a new handshake, then answered
-				server.on_packet(&ping, stranger_addr, Instant::now()); // not connected
+				server.on_packet(&good_ping, stranger_addr, Instant::now()); // a stranger: answered with a RESET
 				server.on_packet(b"hello", peer_addr, Instant::now()); // invalid header
 				server.on_packet(&[0u8; MAX_PACKET_SIZE + 1], peer_addr, Instant::now()); // oversized
 				server.on_recv_error(&io::Error::from(io::ErrorKind::Interrupted));
@@ -1065,21 +1121,20 @@ mod tests {
 		let server = spawn(bind(&dir, false));
 		let client = client();
 		let id = connect(&client, &server);
-		// A PING with some payload; the PONG is still header-only.
-		let mut ping = packet(Type::Ping, id).to_vec();
-		ping.extend_from_slice(&[0xAB; 100]);
-		client.send_to(&ping, server.addr).unwrap();
-		let (pong, len, from) = next_reply(&client);
-		assert_eq!(
-			pong,
-			Header {
-				kind: Type::Pong,
-				id,
-				seq: 0,
-				count: 1
-			}
-		);
-		assert_eq!(len, 22);
+		// A PING of any other size than 30 bytes is dropped, so a PONG is
+		// never bigger than its PING.
+		let mut longer = ping(id).to_vec();
+		longer.extend_from_slice(&[0xAB; 100]);
+		client.send_to(&longer, server.addr).unwrap();
+		client
+			.send_to(&packet(Type::Ping, id), server.addr)
+			.unwrap();
+		// The PONG repeats the PING's ID and nonce. The reader handles packets
+		// in order, so had either of those been answered, that would come
+		// first.
+		client.send_to(&ping(id), server.addr).unwrap();
+		let (pong, from) = next_packet(&client);
+		assert_eq!(pong, packet::pong(id, NONCE));
 		assert_eq!(from, SocketAddr::V4(server.addr));
 		server.stop();
 		let _ = fs::remove_dir_all(dir);
@@ -1091,13 +1146,15 @@ mod tests {
 		let server = spawn(bind(&dir, false));
 		let client = client();
 		let server_id = connect(&client, &server);
-		let mut bad_count = packet(Type::Ping, server_id);
+		let mut bad_count = ping(server_id);
 		bad_count[21] = 2; // a PING must have count 1
 		for packet in [
 			&b"hello"[..],
 			&bad_count,
-			&packet(Type::Ping, [3; 16]), // not the server's challenge
-			&packet(Type::Pong, [4; 16]),
+			&ping([3; 16]),                 // not the server's challenge
+			&packet(Type::Ping, server_id), // no nonce
+			&packet::pong([4; 16], NONCE),
+			&packet(Type::Reset, LOW_ID), // the server sent no PING
 			&packet(Type::Hello, [5; 16]),
 			&packet(Type::GetPeers, [6; 16]),
 		] {
@@ -1105,9 +1162,7 @@ mod tests {
 		}
 		// The reader handles packets in order, so if any of the above had been
 		// answered, that reply would arrive before this PING's PONG.
-		client
-			.send_to(&packet(Type::Ping, server_id), server.addr)
-			.unwrap();
+		client.send_to(&ping(server_id), server.addr).unwrap();
 		let (reply, _, _) = next_reply(&client);
 		assert_eq!((reply.kind, reply.id), (Type::Pong, server_id));
 		let counters = Arc::clone(&server.counters);
@@ -1117,31 +1172,126 @@ mod tests {
 	}
 
 	#[test]
-	fn strangers_may_only_say_hello() {
+	fn strangers_may_only_say_hello_and_their_pings_get_a_reset() {
 		let dir = temp_dir("strangers");
 		let server = spawn(bind(&dir, false));
 		let stranger = client();
-		for kind in [Type::Ping, Type::Pong, Type::GetPeers, Type::Peers] {
+		for kind in [Type::Pong, Type::GetPeers, Type::Peers, Type::Reset] {
 			stranger
 				.send_to(&packet(kind, [1; 16]), server.addr)
 				.unwrap();
 		}
-		// None of those get a reply, so the first reply is the HELLO's.
-		// (`introduce` checks that.) The answer leaves no trace: the server
-		// stores nothing for a stranger until it completes the handshake.
+		stranger.send_to(&ping([1; 16]), server.addr).unwrap();
+		// Only the PING is answered: with a header-only RESET repeating its
+		// ID. The reader handles packets in order, so a reply to any of the
+		// others would have come first.
+		let (reset, len, _) = next_reply(&stranger);
+		assert_eq!((reset.kind, reset.id, len), (Type::Reset, [1; 16], 22));
+		// Neither the RESET nor the answer to an introduction leaves a trace:
+		// the server stores nothing for a stranger until it completes the
+		// handshake.
 		introduce(&stranger, server.addr, [2; 16]);
 		assert_eq!(
 			server.peers.lock().unwrap().state(&address_of(&stranger)),
 			None
 		);
-		// Still not connected, so a PING still gets nothing: the next reply
-		// is the answer to a second introduction.
-		stranger
-			.send_to(&packet(Type::Ping, [3; 16]), server.addr)
-			.unwrap();
-		introduce(&stranger, server.addr, [2; 16]);
-		assert!(!server.is_connected(address_of(&stranger)));
 		server.stop();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// The biggest challenge there is. A test peer using it is never the
+	/// pinger: the server's random challenge is smaller, except with
+	/// probability 2^-128.
+	const HIGH_ID: [u8; 16] = [0xFF; 16];
+
+	/// A server with `peer` as its seed, connected at `now` by the server's
+	/// own introduction, so the server is the pinger (see `HIGH_ID`). It isn't
+	/// running: tests call `on_packet` with times of their choosing. Debug
+	/// mode, so drops are logged.
+	fn seeded_server(dir: &Path, peer: &UdpSocket, now: Instant) -> Server {
+		let peer_addr = address_of(peer);
+		let config = NodeConfig {
+			peers: vec![peer_addr],
+			..test_config(dir, true)
+		};
+		let mut server = Server::bind(&config).unwrap();
+		let mut due = Vec::new();
+		server
+			.peers
+			.lock()
+			.unwrap()
+			.due(now, &mut due, &mut Vec::new());
+		let [Due::Hello { id: server_id, .. }] = due[..] else {
+			panic!("expected an introduction: {due:?}");
+		};
+		server.on_packet(&packet::hello(HIGH_ID, server_id), peer_addr, now);
+		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
+		server
+	}
+
+	/// The timer's side of sending `peer` a PING at `at`, with `NONCE`: the
+	/// peer table then waits for the answer. (The PING itself isn't needed.)
+	fn server_pings(server: &Server, peer: SocketAddrV4, at: Instant) {
+		let mut due = Vec::new();
+		let mut nonces = vec![NONCE];
+		server.peers.lock().unwrap().due(at, &mut due, &mut nonces);
+		assert_eq!(
+			due,
+			[Due::Ping {
+				to: peer,
+				id: HIGH_ID,
+				nonce: NONCE
+			}]
+		);
+	}
+
+	#[test]
+	fn a_pong_records_the_round_trip() {
+		let dir = temp_dir("round_trip");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = seeded_server(&dir, &peer, now);
+		let sent = now + PING_AFTER;
+		server_pings(&server, peer_addr, sent);
+		let rtt = Duration::from_millis(25);
+		// Not repeating the PING's nonce: dropped.
+		server.on_packet(&packet::pong(HIGH_ID, [0; NONCE_SIZE]), peer_addr, sent);
+		assert_eq!(server.peers.lock().unwrap().round_trip(&peer_addr), None);
+		server.on_packet(&packet::pong(HIGH_ID, NONCE), peer_addr, sent + rtt);
+		assert_eq!(
+			server.peers.lock().unwrap().round_trip(&peer_addr),
+			Some(RoundTrip {
+				last: rtt,
+				min: rtt
+			})
+		);
+		assert!(logged(&dir).contains(&format!("round trip to {peer_addr}: 25000us")));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_reset_drops_the_connection_and_a_seed_is_introduced_to_again() {
+		let dir = temp_dir("reset");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = seeded_server(&dir, &peer, now);
+		let t = now + PING_AFTER;
+		server_pings(&server, peer_addr, t);
+		// The peer restarted and doesn't know the server, so it answers the
+		// PING with a RESET.
+		server.on_packet(&packet(Type::Reset, HIGH_ID), peer_addr, t);
+		let mut peers = server.peers.lock().unwrap();
+		assert_eq!(peers.state(&peer_addr), Some(State::Introducing));
+		// The timer's next tick introduces the server again.
+		let mut due = Vec::new();
+		peers.due(t + Duration::from_secs(1), &mut due, &mut Vec::new());
+		assert!(matches!(due[..], [Due::Hello { to, .. }] if to == peer_addr));
+		drop(peers);
+		assert!(logged(&dir).contains(&format!(
+			"dropped peer {peer_addr}: it doesn't know us; introducing again"
+		)));
 		let _ = fs::remove_dir_all(dir);
 	}
 

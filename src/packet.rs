@@ -24,6 +24,15 @@ pub const HELLO_SIZE: usize = HEADER_SIZE + ECHO_SIZE;
 /// The echo of an introduction, a HELLO that answers nothing.
 pub const NO_ECHO: [u8; ECHO_SIZE] = [0; ECHO_SIZE];
 
+/// A `PING`'s payload: random bytes (a nonce) that its `PONG` must repeat.
+/// They don't exist until the `PING` is sent, so a `PONG` can't be sent
+/// ahead of its `PING` to fake a short round trip.
+pub const NONCE_SIZE: usize = 8;
+
+/// Every `PING` and `PONG` is exactly this size, so a `PONG` is never bigger
+/// than the `PING` it answers.
+pub const PING_SIZE: usize = HEADER_SIZE + NONCE_SIZE;
+
 /// Message types. The values are part of the wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -35,6 +44,10 @@ pub enum Type {
 	Peers = 5,
 	BlockFragment = 6,
 	TxFragment = 7,
+	/// "I don't know you": the answer to a `PING` from an address we have no
+	/// entry for, repeating its ID. It tells the sender the connection is
+	/// gone at our end (we restarted, say), as TCP's reset does.
+	Reset = 8,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -51,6 +64,7 @@ impl Type {
 			5 => Type::Peers,
 			6 => Type::BlockFragment,
 			7 => Type::TxFragment,
+			8 => Type::Reset,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -79,6 +93,7 @@ impl fmt::Display for Type {
 			Type::Peers => "PEERS",
 			Type::BlockFragment => "BLOCK_FRAGMENT",
 			Type::TxFragment => "TX_FRAGMENT",
+			Type::Reset => "RESET",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -202,6 +217,32 @@ pub fn hello(id: [u8; 16], echo: [u8; ECHO_SIZE]) -> [u8; HELLO_SIZE] {
 	packet
 }
 
+/// A `PING`: the header, carrying the receiver's challenge, then a nonce the
+/// `PONG` must repeat.
+pub fn ping(id: [u8; 16], nonce: [u8; NONCE_SIZE]) -> [u8; PING_SIZE] {
+	with_nonce(Type::Ping, id, nonce)
+}
+
+/// A `PONG`: the `PING`'s ID and nonce, repeated.
+pub fn pong(id: [u8; 16], nonce: [u8; NONCE_SIZE]) -> [u8; PING_SIZE] {
+	with_nonce(Type::Pong, id, nonce)
+}
+
+fn with_nonce(kind: Type, id: [u8; 16], nonce: [u8; NONCE_SIZE]) -> [u8; PING_SIZE] {
+	let mut packet = [0u8; PING_SIZE];
+	packet[..HEADER_SIZE].copy_from_slice(&Header::single(kind, id).to_bytes());
+	packet[HEADER_SIZE..].copy_from_slice(&nonce);
+	packet
+}
+
+/// A `PING`'s or `PONG`'s nonce, or `None` if the packet isn't exactly
+/// `PING_SIZE` bytes. Only looks at the length and the payload; check the
+/// header first.
+pub fn nonce(packet: &[u8]) -> Option<[u8; NONCE_SIZE]> {
+	let packet: &[u8; PING_SIZE] = packet.try_into().ok()?;
+	packet[HEADER_SIZE..].try_into().ok()
+}
+
 /// A HELLO's echo, or `None` if the packet isn't exactly `HELLO_SIZE` bytes.
 /// Only looks at the length and the payload; check the header first.
 pub fn hello_echo(packet: &[u8]) -> Option<[u8; ECHO_SIZE]> {
@@ -228,6 +269,7 @@ mod tests {
 	fn sizes() {
 		assert_eq!(HEADER_SIZE, 22);
 		assert_eq!(MAX_PAYLOAD_SIZE, 1378);
+		assert_eq!(PING_SIZE, 30);
 	}
 
 	#[test]
@@ -249,6 +291,7 @@ mod tests {
 			(Type::Peers, 5),
 			(Type::BlockFragment, 6),
 			(Type::TxFragment, 7),
+			(Type::Reset, 8),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -277,7 +320,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 8, 200] {
+		for unknown in [0, 9, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -303,6 +346,7 @@ mod tests {
 			Type::Hello,
 			Type::GetPeers,
 			Type::Peers,
+			Type::Reset,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -329,12 +373,21 @@ mod tests {
 			Type::Hello,
 			Type::Peers,
 			Type::TxFragment,
+			Type::Reset,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
 		assert_eq!(
 			names,
-			["PING", "PONG", "HELLO", "PEERS", "TX_FRAGMENT", "TEST_STOP"]
+			[
+				"PING",
+				"PONG",
+				"HELLO",
+				"PEERS",
+				"TX_FRAGMENT",
+				"RESET",
+				"TEST_STOP"
+			]
 		);
 		let errors = [
 			HeaderError::TooShort,
@@ -369,6 +422,22 @@ mod tests {
 		);
 		assert_eq!(hello_echo(&packet), Some(echo));
 		assert_eq!(hello_echo(&hello(ID, NO_ECHO)), Some(NO_ECHO));
+	}
+
+	#[test]
+	fn ping_and_pong_are_the_header_then_the_nonce() {
+		let nonce = [0x4E; NONCE_SIZE];
+		for (packet, kind) in [(ping(ID, nonce), Type::Ping), (pong(ID, nonce), Type::Pong)] {
+			assert_eq!(packet.len(), 30);
+			assert_eq!(Header::parse(&packet).unwrap(), Header::single(kind, ID));
+			assert_eq!(super::nonce(&packet), Some(nonce));
+			// Exactly 30 bytes, no more or less.
+			assert_eq!(super::nonce(&packet[..29]), None);
+			assert_eq!(super::nonce(&packet[..HEADER_SIZE]), None);
+			let mut longer = packet.to_vec();
+			longer.push(0);
+			assert_eq!(super::nonce(&longer), None);
+		}
 	}
 
 	#[test]
