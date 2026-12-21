@@ -14,6 +14,11 @@
 //! from the node's real address and port, where replies must go. It logs to
 //! the main log, which is sync, through its own clone of the logger.
 //!
+//! It's also the dialer: when there's room for another outbound connection,
+//! it picks an address from the address book and introduces itself, at most
+//! one a tick (see `Peers::dial`). And now and then it picks the addresses
+//! the reader answers `GET_PEERS` with.
+//!
 //! Every `--peers-write-interval` it also saves the address book, if it
 //! changed: encoded into a buffer under the lock, then written to the peers
 //! file after unlocking (see `address_book::BookFile`). That's a few system
@@ -28,8 +33,8 @@
 use crate::address_book::BookFile;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
-use crate::packet::{self, NO_ECHO, NONCE_SIZE, Type};
-use crate::peers::{DEAD_AFTER, Due, Peers};
+use crate::packet::{self, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
+use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers};
 use crate::rand::Rng;
 use crate::stats::Counters;
 use crate::units::Span;
@@ -40,6 +45,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TICK: Duration = Duration::from_secs(1);
+
+/// After finding nothing to dial, the dialer waits this long before looking
+/// again (rather than taking the lock every tick to find nothing).
+pub const DIAL_IDLE: Duration = Duration::from_secs(10);
+
+/// How many random positions in the address book the dialer looks at, to
+/// pick the best of them.
+const DIAL_PICKS: usize = 16;
+
+/// How often the addresses we share are checked, to be picked afresh if
+/// they're due (see `Peers::refresh_shared`): often, so a peer asking soon
+/// after the book grows (a young node's, say) gets the new addresses. The
+/// list itself only changes hourly, or when the book has grown.
+pub const SHARE_CHECK: Duration = Duration::from_secs(10);
+
+/// Random positions for picking the addresses we share: twice as many as
+/// fit in a `PEERS`, since some won't do.
+const SHARE_PICKS: usize = 2 * MAX_PEERS;
 
 /// Everything the timer thread uses.
 pub struct Timer {
@@ -69,6 +92,17 @@ pub struct Timer {
 	book: BookFile,
 	/// Failed saves are logged at most once per `ERROR_INTERVAL`.
 	book_errors: Throttle,
+	/// The peer table's limits, so the dialer can tell from the stat counts,
+	/// without locking, whether there's room to dial.
+	limits: Limits,
+	/// The dialer's next look (`None`: at once), and its random positions in
+	/// the book.
+	next_dial: Option<Instant>,
+	dial_picks: [u32; DIAL_PICKS],
+	/// The next check of the addresses we share (`None`: at once), and its
+	/// random positions.
+	next_share: Option<Instant>,
+	share_picks: [u32; SHARE_PICKS],
 }
 
 impl Timer {
@@ -81,7 +115,10 @@ impl Timer {
 		stats: Arc<Counters>,
 		book: BookFile,
 	) -> Self {
-		let max_pings = peers.lock().unwrap().max_pings();
+		let (max_pings, limits) = {
+			let peers = peers.lock().unwrap();
+			(peers.max_pings(), peers.limits())
+		};
 		Self {
 			socket,
 			peers: Arc::downgrade(peers),
@@ -94,6 +131,11 @@ impl Timer {
 			stats,
 			book,
 			book_errors: Throttle::new(ERROR_INTERVAL),
+			limits,
+			next_dial: None,
+			dial_picks: [0; DIAL_PICKS],
+			next_share: None,
+			share_picks: [0; SHARE_PICKS],
 		}
 	}
 
@@ -122,9 +164,46 @@ impl Timer {
 		let Some(peers) = self.peers.upgrade() else {
 			return false;
 		};
+		self.dial(&peers, now);
 		self.maintain_connections(&peers, due, now);
+		self.share_addresses(&peers, now);
 		self.save_address_book(&peers, now);
 		true
+	}
+
+	/// The dialer: if there's room for another outbound connection, starts
+	/// one to an address from the address book (its introduction goes out
+	/// with the rest of this tick's). Whether there's room comes from the
+	/// stat counts, with no lock; after finding nothing to dial, it waits
+	/// `DIAL_IDLE` before looking again.
+	fn dial(&mut self, peers: &Mutex<Peers>, now: Instant) {
+		if self.next_dial.is_some_and(|t| now < t) {
+			return;
+		}
+		let c = self.stats.connections();
+		if c.outbound + c.introducing + c.dialing >= self.limits.max_outbound {
+			return;
+		}
+		// Random numbers are drawn before locking.
+		random_u32s(&mut self.rng, &mut self.dial_picks);
+		let our_id = self.rng.bytes();
+		let dialed = peers.lock().unwrap().dial(&self.dial_picks, our_id, now);
+		match dialed {
+			Some(addr) if self.debug => self.logger.log_all(format_args!("dialing {addr}")),
+			Some(_) => {}
+			None => self.next_dial = Some(now + DIAL_IDLE),
+		}
+	}
+
+	/// Every `SHARE_CHECK`: picks the addresses the reader answers
+	/// `GET_PEERS` with afresh, if they're due (see `Peers::refresh_shared`).
+	fn share_addresses(&mut self, peers: &Mutex<Peers>, now: Instant) {
+		if self.next_share.is_some_and(|t| now < t) {
+			return;
+		}
+		self.next_share = Some(now + SHARE_CHECK);
+		random_u32s(&mut self.rng, &mut self.share_picks);
+		peers.lock().unwrap().refresh_shared(&self.share_picks, now);
 	}
 
 	/// Introductions to resend, `PING`s to send (the pinger's on schedule,
@@ -142,6 +221,16 @@ impl Timer {
 				Due::Hello { to, id } => self.send(&packet::hello(id, NO_ECHO), Type::Hello, to),
 				Due::Ping { to, id, nonce } => {
 					self.send(&packet::ping(id, nonce), Type::Ping, to);
+				}
+				Due::GetPeers { to, id } => {
+					self.send(&packet::get_peers(id), Type::GetPeers, to);
+				}
+				Due::GaveUp { peer } => {
+					if self.debug {
+						self.logger.log_all(format_args!(
+							"gave up dialing {peer}: no answer to {DIAL_TRIES} introductions"
+						));
+					}
 				}
 				Due::Dropped { peer, seed } => {
 					self.stats.peer_drop();
@@ -216,13 +305,22 @@ impl Timer {
 	}
 }
 
+/// Fills `out` with random numbers.
+fn random_u32s(rng: &mut Rng, out: &mut [u32]) {
+	for n in out {
+		*n = u32::from_le_bytes(rng.bytes());
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::address_book::{self, AddressBook};
 	use crate::config::NodeConfig;
 	use crate::logger::LogConfig;
-	use crate::packet::{HELLO_SIZE, Header, PING_SIZE, hello_echo};
+	use crate::packet::{
+		GET_PEERS_SIZE, HELLO_SIZE, Header, MAX_PACKET_SIZE, PING_SIZE, hello_echo,
+	};
 	use crate::peers::{Cookie, Limits, PING_AFTER};
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
@@ -326,14 +424,22 @@ mod tests {
 			.on_hello(seed_addr, [6; 16], [5; 16], Cookie::Echoed(false), now);
 		let mut due = Vec::with_capacity(16);
 		let mut nonces = Vec::new();
+		let mut buf = [0u8; MAX_PACKET_SIZE];
 		for n in 1..=3 {
 			timer.tick(&mut due, now + PING_AFTER * n);
-			let mut buf = [0u8; 100];
 			let (len, _) = seed.recv_from(&mut buf).unwrap();
 			assert_eq!(len, PING_SIZE);
 			let header = Header::parse(&buf[..len]).unwrap();
 			assert_eq!((header.kind, header.id), (Type::Ping, [6; 16]));
 			nonces.push(packet::nonce(&buf[..len]).unwrap());
+			// The first time, it also asks the new connection for addresses:
+			// a GET_PEERS, padded to the largest packet.
+			if n == 1 {
+				let (len, _) = seed.recv_from(&mut buf).unwrap();
+				assert_eq!(len, GET_PEERS_SIZE);
+				let header = Header::parse(&buf[..len]).unwrap();
+				assert_eq!((header.kind, header.id), (Type::GetPeers, [6; 16]));
+			}
 		}
 		assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2]);
 		let _ = fs::remove_dir_all(dir);
@@ -428,6 +534,42 @@ mod tests {
 	}
 
 	#[test]
+	fn dialing_and_sharing_do_not_allocate() {
+		let dir = temp_dir("timer_dial_no_alloc");
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[], false, now);
+		// Addresses nobody answers at, and some to share.
+		for n in 0..40 {
+			let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42_000 + n);
+			let mut peers = peers.lock().unwrap();
+			if n % 2 == 0 {
+				peers.address_book_mut().learned(addr, now);
+			} else {
+				peers.address_book_mut().connected(addr, false, now);
+			}
+		}
+		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
+		timer.tick(&mut due, now);
+		// Dials, introductions, give-ups, redials, and the shared addresses
+		// picked again.
+		let n = allocations_during(|| {
+			for s in 1..=200 {
+				timer.tick(&mut due, now + Duration::from_secs(s * 7));
+			}
+		});
+		assert_eq!(n, 0);
+		// It did dial them all, and give up on each at least once.
+		let peers = peers.lock().unwrap();
+		for n in 0..40 {
+			let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42_000 + n);
+			let attempts = peers.address_book().get(&addr).map_or(0, |e| e.attempts);
+			assert!(attempts >= 1, "{addr}");
+		}
+		assert!(!peers.shared().is_empty());
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn runs_while_the_server_exists_and_exits_once_it_is_gone() {
 		let dir = temp_dir("timer_exits");
 		let (seed, seed_addr) = socket();
@@ -506,30 +648,121 @@ mod tests {
 		let _ = fs::remove_dir_all(dir);
 	}
 
-	#[test]
-	fn the_address_book_takes_no_lock_until_it_is_due() {
-		let dir = temp_dir("timer_book_lock");
-		let now = Instant::now();
-		let (mut timer, peers) = timer(&dir, &[], false, now);
-		// Poisoned by a thread that panicked holding it: whoever takes the
-		// lock now panics too, so taking it can't go unnoticed.
-		let poisoner = Arc::clone(&peers);
+	/// Poisons the peer table's lock, by panicking in a thread holding it:
+	/// whoever takes it after that panics too, so taking it can't go
+	/// unnoticed.
+	fn poison(peers: &Arc<Mutex<Peers>>) {
+		let poisoner = Arc::clone(peers);
 		let _ = thread::spawn(move || {
 			let _guard = poisoner.lock().unwrap();
 			panic!("poisoning the peer table's lock");
 		})
 		.join();
 		assert!(peers.is_poisoned());
+	}
+
+	/// Whether `f` panicked (on the poisoned lock).
+	fn panics(f: impl FnOnce()) -> bool {
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+	}
+
+	#[test]
+	fn the_dialer_introduces_us_to_an_address_from_the_book() {
+		let dir = temp_dir("timer_dials");
+		let (target, target_addr) = socket();
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[], true, now);
+		peers
+			.lock()
+			.unwrap()
+			.address_book_mut()
+			.learned(target_addr, now);
+		let mut due = Vec::with_capacity(16);
+		let mut buf = [0u8; MAX_PACKET_SIZE];
+		// An introduction at once, then again after 1 and 2 seconds.
+		let mut challenges = Vec::new();
+		for t in [0, 1, 3] {
+			timer.tick(&mut due, now + Duration::from_secs(t));
+			let (len, _) = target.recv_from(&mut buf).unwrap();
+			assert_eq!(len, HELLO_SIZE);
+			let header = Header::parse(&buf[..len]).unwrap();
+			assert_eq!(header.kind, Type::Hello);
+			assert_eq!(hello_echo(&buf[..len]), Some(NO_ECHO));
+			challenges.push(header.id);
+		}
+		// One random challenge for the dial.
+		assert!(challenges.iter().all(|&c| c == challenges[0]));
+		// No answer: given up on.
+		timer.tick(&mut due, now + Duration::from_secs(7));
+		let log = logged(&dir);
+		assert!(log.contains(&format!("dialing {target_addr}")), "{log:?}");
+		assert!(
+			log.contains(&format!(
+				"gave up dialing {target_addr}: no answer to 3 introductions"
+			)),
+			"{log:?}"
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_dialer_takes_no_lock_without_room_or_while_idle() {
+		let dir = temp_dir("timer_dial_lock");
+		let now = Instant::now();
+		// Nothing to dial: having looked, it waits before looking again.
+		let (mut idle, peers) = timer(&dir, &[], false, now);
+		idle.dial(&peers, now);
+		poison(&peers);
+		idle.dial(&peers, now + DIAL_IDLE - Duration::from_secs(1));
+		assert!(panics(|| idle.dial(&peers, now + DIAL_IDLE)));
+		// The seeds fill the outbound slots: it never looks.
+		let seeds: Vec<_> = (1..=4u8)
+			.map(|n| {
+				(
+					SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41_000 + u16::from(n)),
+					[n; 16],
+				)
+			})
+			.collect();
+		let (mut full, peers) = timer(&dir, &seeds, false, now);
+		poison(&peers);
+		full.dial(&peers, now);
+		full.dial(&peers, now + DIAL_IDLE);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_shared_addresses_are_picked_each_check_and_only_then() {
+		let dir = temp_dir("timer_shares");
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[], false, now);
+		let addr = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 3737);
+		peers
+			.lock()
+			.unwrap()
+			.address_book_mut()
+			.connected(addr, false, now);
+		timer.share_addresses(&peers, now);
+		assert_eq!(peers.lock().unwrap().shared(), [addr]);
+		poison(&peers);
+		timer.share_addresses(&peers, now + SHARE_CHECK - Duration::from_secs(1));
+		assert!(panics(|| timer.share_addresses(&peers, now + SHARE_CHECK)));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_address_book_takes_no_lock_until_it_is_due() {
+		let dir = temp_dir("timer_book_lock");
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[], false, now);
+		poison(&peers);
 		// Every tick before the interval is up: no lock.
 		let interval = NodeConfig::DEFAULT_PEERS_WRITE_INTERVAL;
 		for s in 0..interval.as_secs() {
 			timer.save_address_book(&peers, now + Duration::from_secs(s));
 		}
 		// Once it's due, it locks.
-		let save = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			timer.save_address_book(&peers, now + interval);
-		}));
-		assert!(save.is_err());
+		assert!(panics(|| timer.save_address_book(&peers, now + interval)));
 		let _ = fs::remove_dir_all(dir);
 	}
 

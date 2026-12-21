@@ -3,7 +3,7 @@ use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
-use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
+use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
 use crate::peers::{Cookie, HelloEvent, Peers, PingReply};
 use crate::platform;
 use crate::rand::Rng;
@@ -14,7 +14,7 @@ use crate::timer::Timer;
 use crate::units::{Count, Size, Span};
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,6 +156,11 @@ impl Server {
 		let stats = Arc::new(Counters::default());
 		let mut table = Peers::new(config.peer_limits(), seeds, Instant::now(), &stats);
 		let addresses_loaded = address_book::load(table.address_book_mut(), &paths.peers_file)?;
+		// Our own address, if the listener names one, is never dialed.
+		if !local_addr.ip().is_unspecified() {
+			table.add_own_address(local_addr);
+		}
+		table.queue_anchors();
 		let book_file = BookFile::new(
 			paths.peers_file.clone(),
 			table.address_book().max_file_size(),
@@ -362,6 +367,8 @@ impl Server {
 			Type::Ping => self.on_ping(&mut request),
 			Type::Pong => self.on_pong(&request),
 			Type::Reset => self.on_reset(&request),
+			Type::GetPeers => self.on_get_peers(&mut request),
+			Type::Peers => self.on_peers(&request),
 			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
 				Err(if connected {
@@ -492,6 +499,47 @@ impl Server {
 
 	/// Sends `packet` back to the request's sender, and records it as the
 	/// request's response.
+	/// A `GET_PEERS`: padded to the largest packet, from a connected peer,
+	/// answered once per connection with a `PEERS` of the addresses we share,
+	/// repeating its ID. The answer is never bigger than the request.
+	fn on_get_peers(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
+		if request.packet.len() != GET_PEERS_SIZE {
+			return Err("wrong size");
+		}
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		let mut addrs = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
+		let n = self
+			.peers
+			.lock()
+			.unwrap()
+			.on_get_peers(&from, id, &mut addrs, start)?;
+		let mut answer = [0u8; MAX_PACKET_SIZE];
+		let len = packet::peers(id, &addrs[..n], &mut answer);
+		self.reply(request, &answer[..len], Type::Peers);
+		if self.debug {
+			self.logger
+				.log_all(format_args!("sent {} to {from}", Addresses(n)));
+		}
+		Ok(Handled::Logged)
+	}
+
+	/// A `PEERS`: the answer to our `GET_PEERS` to an outbound peer. The
+	/// addresses we don't know go in the address book.
+	fn on_peers(&mut self, request: &Request) -> Result<Handled, &'static str> {
+		let addrs = packet::peer_addresses(request.packet).ok_or("wrong size")?;
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		let added = self
+			.peers
+			.lock()
+			.unwrap()
+			.on_peers(&from, id, addrs, start)?;
+		if self.debug {
+			self.logger
+				.log_all(format_args!("learned {} from {from}", Addresses(added)));
+		}
+		Ok(Handled::Logged)
+	}
+
 	fn reply(&mut self, request: &mut Request, packet: &[u8], kind: Type) {
 		request.response = Some(kind);
 		self.send(packet, kind, request.from);
@@ -602,6 +650,16 @@ impl fmt::Display for QuotedList<'_> {
 	}
 }
 
+/// `1 address`, `2 addresses`.
+struct Addresses(usize);
+
+impl fmt::Display for Addresses {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let s = if self.0 == 1 { "" } else { "es" };
+		write!(f, "{} address{s}", self.0)
+	}
+}
+
 /// Addresses separated by commas, or `none`.
 struct List<'a>(&'a [SocketAddrV4]);
 
@@ -650,7 +708,6 @@ mod tests {
 	use crate::stats::Connections;
 	use crate::test_support::allocations_during;
 	use std::fs;
-	use std::net::Ipv4Addr;
 	use std::path::{Path, PathBuf};
 	use std::thread;
 	use std::time::{Duration, Instant};
@@ -1194,6 +1251,142 @@ mod tests {
 	}
 
 	#[test]
+	fn get_peers_gets_one_peers_answer_per_connection() {
+		let dir = temp_dir("server_get_peers");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = seeded_server(&dir, &peer, now);
+		// The server's final HELLO, completing the handshake.
+		assert_eq!(next_reply(&peer).0.kind, Type::Hello);
+		let server_id = server.peers.lock().unwrap().our_id(&peer_addr).unwrap();
+		// The addresses it shares: the peer's, so far.
+		server.peers.lock().unwrap().refresh_shared(&[], now);
+		// Not padded to full size: dropped.
+		server.on_packet(&packet::get_peers(server_id)[..100], peer_addr, now);
+		server.on_packet(&packet::get_peers(server_id), peer_addr, now);
+		let (answer, _) = next_packet(&peer);
+		let header = Header::parse(&answer).unwrap();
+		assert_eq!((header.kind, header.id), (Type::Peers, server_id));
+		let addrs: Vec<_> = packet::peer_addresses(&answer).unwrap().collect();
+		assert_eq!(addrs, [peer_addr]);
+		// Once per connection.
+		server.on_packet(&packet::get_peers(server_id), peer_addr, now);
+		let log = logged(&dir);
+		for line in [
+			format!("dropped GET_PEERS from {peer_addr}: wrong size"),
+			format!("sent 1 address to {peer_addr}"),
+			format!("dropped GET_PEERS from {peer_addr}: already answered"),
+		] {
+			assert!(log.contains(&line), "{line}: {log:?}");
+		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_peers_answer_fills_the_address_book() {
+		let dir = temp_dir("server_peers");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = seeded_server(&dir, &peer, now);
+		// The timer's next pass asks the seed for addresses.
+		let mut due = Vec::new();
+		server
+			.peers
+			.lock()
+			.unwrap()
+			.due(now, &mut due, &mut vec![NONCE]);
+		assert!(due.contains(&Due::GetPeers {
+			to: peer_addr,
+			id: HIGH_ID
+		}));
+		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+		let mut answer = [0u8; MAX_PACKET_SIZE];
+		let len = packet::peers(HIGH_ID, &[local(5000), local(5001)], &mut answer);
+		// Cut short: dropped.
+		server.on_packet(&answer[..len - 1], peer_addr, now);
+		server.on_packet(&answer[..len], peer_addr, now);
+		let peers = server.peers.lock().unwrap();
+		assert_eq!(peers.address_book().len(), 3);
+		assert!(!peers.address_book().get(&local(5000)).unwrap().tried);
+		drop(peers);
+		let log = logged(&dir);
+		for line in [
+			format!("dropped PEERS from {peer_addr}: wrong size"),
+			format!("learned 2 addresses from {peer_addr}"),
+		] {
+			assert!(log.contains(&line), "{line}: {log:?}");
+		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn taking_in_a_peers_answer_does_not_allocate() {
+		let dir = temp_dir("peers_no_alloc");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = seeded_server(&dir, &peer, now);
+		server.debug = false;
+		let mut due = Vec::new();
+		server
+			.peers
+			.lock()
+			.unwrap()
+			.due(now, &mut due, &mut vec![NONCE]);
+		// A full PEERS, of new addresses.
+		let addrs: Vec<_> = (0..MAX_PEERS as u16)
+			.map(|n| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10_000 + n))
+			.collect();
+		let mut answer = [0u8; MAX_PACKET_SIZE];
+		let len = packet::peers(HIGH_ID, &addrs, &mut answer);
+		let n = allocations_during(|| server.on_packet(&answer[..len], peer_addr, now));
+		assert_eq!(n, 0);
+		assert_eq!(
+			server.peers.lock().unwrap().address_book().len(),
+			1 + MAX_PEERS
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_server_never_dials_its_own_address() {
+		let dir = temp_dir("server_own_address");
+		let server = bind(&dir, false);
+		let own = server.local_addr;
+		let mut peers = server.peers.lock().unwrap();
+		// Back in the book, as a peer might send it.
+		peers.address_book_mut().learned(own, Instant::now());
+		assert_eq!(peers.dial(&[0], [9; 16], Instant::now()), None);
+		drop(peers);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn startup_queues_the_anchors_to_dial_first() {
+		let dir = temp_dir("server_anchors");
+		let now = Instant::now();
+		let anchor: SocketAddrV4 = "203.0.113.5:3737".parse().unwrap();
+		let other: SocketAddrV4 = "198.51.100.7:4000".parse().unwrap();
+		let mut book = AddressBook::new(MAX_ADDRESSES, now);
+		book.connected(other, false, now);
+		book.connected(anchor, true, now);
+		let mut file = Vec::new();
+		book.encode(&mut file);
+		address_book::seal(&mut file);
+		fs::create_dir_all(dir.join("state")).unwrap();
+		fs::write(dir.join("state").join("peers.dat"), &file).unwrap();
+		let server = bind(&dir, false);
+		let mut peers = server.peers.lock().unwrap();
+		// The anchor first, though the other is first in the book.
+		assert_eq!(peers.dial(&[0, 1], [9; 16], now), Some(anchor));
+		assert_eq!(peers.dial(&[0, 1], [9; 16], now), Some(other));
+		drop(peers);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn a_second_server_on_the_same_data_directory_does_not_start() {
 		let dir = temp_dir("server_lock");
 		let first = bind(&dir, false);
@@ -1231,6 +1424,16 @@ mod tests {
 		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
 		let good_ping = ping(server_id);
 		let intro = packet::hello([3; 16], NO_ECHO);
+		// Something to share: the peer's address.
+		server
+			.peers
+			.lock()
+			.unwrap()
+			.refresh_shared(&[], Instant::now());
+		let get_peers = packet::get_peers(server_id);
+		let mut unasked = [0u8; MAX_PACKET_SIZE];
+		let len = packet::peers(LOW_ID, &[peer_addr; MAX_PEERS], &mut unasked);
+		let unasked = &unasked[..len];
 		let n = allocations_during(|| {
 			for _ in 0..100 {
 				server.on_packet(&good_ping, peer_addr, Instant::now()); // answered with a PONG
@@ -1238,7 +1441,13 @@ mod tests {
 				server.on_packet(&final_hello, peer_addr, Instant::now()); // already connected
 				server.on_packet(&intro, peer_addr, Instant::now()); // answered
 				server.on_packet(&packet::pong([9; 16], NONCE), peer_addr, Instant::now()); // unexpected
-				server.on_packet(&packet(Type::GetPeers, [4; 16]), peer_addr, Instant::now()); // not handled yet
+				server.on_packet(&get_peers, peer_addr, Instant::now()); // a PEERS, then once answered
+				server.on_packet(unasked, peer_addr, Instant::now()); // we never asked
+				server.on_packet(
+					&packet(Type::BlockFragment, [4; 16]),
+					peer_addr,
+					Instant::now(),
+				); // not handled yet
 				server.on_packet(&packet(Type::Reset, LOW_ID), peer_addr, Instant::now()); // no PING waiting
 				server.on_packet(&intro, stranger_addr, Instant::now()); // a new handshake, then answered
 				server.on_packet(&good_ping, stranger_addr, Instant::now()); // a stranger: answered with a RESET
@@ -1375,6 +1584,8 @@ mod tests {
 		let mut due = Vec::new();
 		let mut nonces = vec![NONCE];
 		server.peers.lock().unwrap().due(at, &mut due, &mut nonces);
+		// Its first pass also asks the seed for addresses.
+		due.retain(|d| !matches!(d, Due::GetPeers { .. }));
 		assert_eq!(
 			due,
 			[Due::Ping {
@@ -1421,9 +1632,9 @@ mod tests {
 		server_pings(&server, peer_addr, t);
 		// The stat log's counts, kept by the peer table.
 		let seed = |outbound, introducing| Connections {
-			inbound: 0,
 			outbound,
 			introducing,
+			..Connections::default()
 		};
 		assert_eq!(server.stats.connections(), seed(1, 0));
 		// The peer restarted and doesn't know the server, so it answers the

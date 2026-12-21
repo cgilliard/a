@@ -19,10 +19,13 @@
 //!
 //! The table also owns the address book (see `address_book`), so it's kept
 //! up to date under the same lock: every completed handshake adds or
-//! refreshes an address, and our outbound connections are its anchors.
+//! refreshes an address, and our outbound connections are its anchors. Our
+//! outbound connections are to seeds (`--peer`) and to addresses the dialer
+//! picks from the book (`dial`). Connected outbound peers are asked once for
+//! the addresses they know (`GET_PEERS`), which go in the book untried.
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
-use crate::packet::{NO_ECHO, NONCE_SIZE};
+use crate::packet::{MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::stats::Counters;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -79,14 +82,27 @@ pub const RESTART_LOG_GAP: Duration = Duration::from_secs(60);
 /// minutes.
 pub const DEAD_AFTER: Duration = Duration::from_secs(20 * 60);
 
+/// The dialer gives up on an address that hasn't answered this many
+/// introductions (sent 1, 2 and 4 seconds apart, so after about 7 seconds),
+/// records the failure, and picks another.
+pub const DIAL_TRIES: u32 = 3;
+
+/// The addresses we answer `GET_PEERS` with are picked afresh this often:
+/// the same list until then, so a peer that reconnects to ask again learns
+/// little more of the book. (Bitcoin keeps its answers for about a day.)
+pub const SHARE_REFRESH: Duration = Duration::from_secs(60 * 60);
+
+/// The most of our own addresses we remember (see `Peers::found_ourselves`).
+const MAX_OWN_ADDRESSES: usize = 8;
+
 /// The connection limits (see `NodeConfig`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
 	/// Most connections in all.
 	pub max_peers: usize,
-	/// Room kept for the connections we start (to seeds, for now), so
-	/// strangers filling the inbound slots can't cut us off. Inbound
-	/// connections get the rest of `max_peers`.
+	/// Room kept for the connections we start (to seeds, and to addresses
+	/// the dialer picks), so strangers filling the inbound slots can't cut us
+	/// off. Inbound connections get the rest of `max_peers`.
 	pub max_outbound: usize,
 	/// Most inbound connections from one IP address.
 	pub max_inbound_per_ip: usize,
@@ -108,21 +124,48 @@ impl Limits {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-	/// A seed we sent an introduction to, waiting for an answer echoing our
-	/// challenge.
+	/// A seed or a dialed address we sent an introduction to, waiting for an
+	/// answer echoing our challenge.
 	Introducing,
 	/// Each side has echoed the other's challenge, so both addresses are real.
 	Connected,
 }
 
+/// Why an entry is in the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+	/// Given with `--peer`: introduced to until it answers, and again
+	/// whenever it drops. Never forgotten. Outbound.
+	Seed,
+	/// Picked from the address book by the dialer: introduced to
+	/// `DIAL_TRIES` times. If it doesn't answer (a failure, in the book), or
+	/// it connects and later drops, its entry goes, and the dialer picks
+	/// another. Outbound.
+	Dialed,
+	/// Connected to us.
+	Inbound,
+}
+
+impl Kind {
+	pub fn outbound(self) -> bool {
+		self != Kind::Inbound
+	}
+}
+
+/// Asking a connected outbound peer for addresses, once per connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exchange {
+	NotAsked,
+	/// `GET_PEERS` sent; its `PEERS` is accepted once.
+	Asked,
+	Answered,
+}
+
 struct Peer {
 	state: State,
-	/// Given with `--peer`: introduced to until it answers, and again
-	/// whenever it drops. Never forgotten. The connections we start, so they
-	/// count as outbound; every other entry is an inbound connection.
-	seed: bool,
-	/// Our challenge to this peer, the ID of our HELLOs: random for a seed, a
-	/// cookie for a stranger. A HELLO answering ours must echo it, and the
+	kind: Kind,
+	/// Our challenge to this peer, the ID of our HELLOs: random for a seed or
+	/// a dialed address, a cookie for a stranger. A HELLO answering ours must echo it, and the
 	/// peer's `PING`s must carry it.
 	our_id: [u8; 16],
 	/// The peer's challenge to us: the ID of its HELLOs. Our `PING`s carry
@@ -160,13 +203,18 @@ struct Peer {
 	/// slow link, answers to resent introductions can carry different
 	/// cookies), which mustn't replace the challenge we connected with.
 	intro_answered: Option<Instant>,
+	/// Connected, outbound: our `GET_PEERS`, once per connection.
+	exchange: Exchange,
+	/// Connected: we've answered the peer's `GET_PEERS`, which we do once
+	/// per connection.
+	sent_peers: bool,
 }
 
 impl Peer {
-	fn new(state: State, seed: bool, our_id: [u8; 16], their_id: [u8; 16], now: Instant) -> Self {
+	fn new(state: State, kind: Kind, our_id: [u8; 16], their_id: [u8; 16], now: Instant) -> Self {
 		Self {
 			state,
-			seed,
+			kind,
 			our_id,
 			their_id,
 			last_heard: now,
@@ -179,6 +227,8 @@ impl Peer {
 			last_ping_in: None,
 			last_hello_in: None,
 			intro_answered: None,
+			exchange: Exchange::NotAsked,
+			sent_peers: false,
 		}
 	}
 
@@ -302,6 +352,12 @@ pub enum Due {
 	/// A connected peer not heard from in `DEAD_AFTER` was dropped. A seed is
 	/// introduced to again (a `Hello` follows).
 	Dropped { peer: SocketAddrV4, seed: bool },
+	/// A `GET_PEERS` for a newly connected outbound peer, carrying its
+	/// challenge.
+	GetPeers { to: SocketAddrV4, id: [u8; 16] },
+	/// The dialer gave up on an address: no answer to `DIAL_TRIES`
+	/// introductions.
+	GaveUp { peer: SocketAddrV4 },
 }
 
 pub struct Peers {
@@ -313,13 +369,24 @@ pub struct Peers {
 	/// can read them without this table's lock. Only this table's methods
 	/// change them.
 	stats: Arc<Counters>,
-	/// The most entries there can be: every seed, plus the inbound limit.
+	/// The most entries there can be: every seed, the inbound limit, and the
+	/// outbound limit (for dialed addresses).
 	max_entries: usize,
 	/// Inbound connections per IP and per /16, for their limits.
 	inbound_counts: InboundCounts,
 	/// Every address we know, connected or not: saved to the peers file and
 	/// loaded from it at startup.
 	book: AddressBook,
+	/// The peers file's anchors, dialed first, once each (`queue_anchors`).
+	anchors: Vec<SocketAddrV4>,
+	/// Our own addresses: the listener's, if it's a specific one, and any we
+	/// found ourselves dialing. Never dialed or added to the book.
+	own: Vec<SocketAddrV4>,
+	/// The addresses we answer `GET_PEERS` with (`refresh_shared`), when
+	/// they were picked, and how big the book was then.
+	shared: Vec<SocketAddrV4>,
+	shared_at: Option<Instant>,
+	shared_from: usize,
 }
 
 /// Inbound connections per IP address and per /16 network, kept up to date
@@ -391,12 +458,12 @@ impl Peers {
 		now: Instant,
 		stats: &Arc<Counters>,
 	) -> Self {
-		let max_entries = limits.max_inbound() + seeds.len();
+		let max_entries = limits.max_inbound() + seeds.len() + limits.max_outbound;
 		let mut map = HashMap::with_capacity(2 * max_entries);
 		for (addr, our_id) in seeds {
 			map.insert(
 				addr,
-				Peer::new(State::Introducing, true, our_id, NO_ECHO, now),
+				Peer::new(State::Introducing, Kind::Seed, our_id, NO_ECHO, now),
 			);
 		}
 		stats.seeds(map.len());
@@ -407,11 +474,20 @@ impl Peers {
 			max_entries,
 			inbound_counts: InboundCounts::new(limits.max_inbound()),
 			book: AddressBook::new(MAX_ADDRESSES, now),
+			anchors: Vec::with_capacity(limits.max_outbound),
+			own: Vec::with_capacity(MAX_OWN_ADDRESSES),
+			shared: Vec::with_capacity(MAX_PEERS),
+			shared_at: None,
+			shared_from: 0,
 		}
 	}
 
+	pub fn limits(&self) -> Limits {
+		self.limits
+	}
+
 	/// The most items one `due` call can produce: two per entry (a dropped
-	/// seed and its new introduction).
+	/// seed and its new introduction, or a `PING` and a `GET_PEERS`).
 	pub fn max_due(&self) -> usize {
 		2 * self.max_entries
 	}
@@ -468,6 +544,8 @@ impl Peers {
 				};
 			};
 			match peer.state {
+				// Our own introduction, come back: we dialed ourselves.
+				State::Introducing if id == peer.our_id => return self.found_ourselves(from),
 				State::Introducing => peer.their_id = id,
 				State::Connected => peer.intro_answered = Some(now),
 			}
@@ -495,15 +573,18 @@ impl Peers {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
-				self.book.connected(from, peer.seed, now);
+				self.book.connected(from, peer.kind.outbound(), now);
 				let log = !too_soon(peer.last_hello_in, now, RESTART_LOG_GAP);
 				if log {
 					peer.last_hello_in = Some(now);
 				}
 				outcome(None, HelloEvent::Restarted { log })
 			}
+			// An answer from ourselves, to an introduction to ourselves.
+			State::Introducing if id == peer.our_id => self.found_ourselves(from),
 			// No room: the seed keeps introducing itself, and connects once
-			// there's room.
+			// there's room. (Never a dialed address: dials only start when
+			// every seed and dial has a slot; see `room_to_dial`.)
 			State::Introducing if self.stats.connections().outbound >= self.limits.max_outbound => {
 				dropped("too many outbound peers")
 			}
@@ -547,7 +628,7 @@ impl Peers {
 				return dropped("too many from this network");
 			}
 		}
-		let peer = Peer::new(State::Connected, false, our_id, their_id, now);
+		let peer = Peer::new(State::Connected, Kind::Inbound, our_id, their_id, now);
 		self.map.insert(from, peer);
 		self.stats.inbound_connected();
 		self.book.connected(from, false, now);
@@ -640,9 +721,10 @@ impl Peers {
 	///
 	/// The connection is dropped at once, as if it had gone silent for
 	/// `DEAD_AFTER`. A seed is introduced to again, at the timer's next
-	/// tick. An inbound peer is removed, freeing its place in the limits; it
-	/// chose to connect to us, so connecting again is up to it. Returns
-	/// whether it was a seed, or why not.
+	/// tick. A dialed address's entry goes, and the dialer picks another. An
+	/// inbound peer is removed, freeing its place in the limits; it chose to
+	/// connect to us, so connecting again is up to it. Returns whether it was
+	/// a seed, or why not.
 	pub fn on_reset(
 		&mut self,
 		from: &SocketAddrV4,
@@ -659,21 +741,30 @@ impl Peers {
 		if peer.waiting_ping.is_none() {
 			return Err("no PING waiting for it");
 		}
-		if peer.seed {
-			// Starts afresh with no introduction sent yet, so one is due at
-			// once.
-			move_to(
-				peer,
-				*from,
-				State::Introducing,
-				now,
-				&self.stats,
-				&mut self.book,
-			);
-			return Ok(true);
+		match peer.kind {
+			Kind::Seed => {
+				// Starts afresh with no introduction sent yet, so one is due
+				// at once.
+				move_to(
+					peer,
+					*from,
+					State::Introducing,
+					now,
+					&self.stats,
+					&mut self.book,
+				);
+				return Ok(true);
+			}
+			Kind::Dialed => {
+				self.map.remove(from);
+				self.stats.dialed_disconnected();
+				self.book.disconnected(from);
+			}
+			Kind::Inbound => {
+				self.map.remove(from);
+				drop_inbound(&self.stats, &mut self.inbound_counts, *from.ip());
+			}
 		}
-		self.map.remove(from);
-		drop_inbound(&self.stats, &mut self.inbound_counts, *from.ip());
 		Ok(false)
 	}
 
@@ -690,11 +781,11 @@ impl Peers {
 		}
 	}
 
-	/// The timer's work, once a second: adds to `out` the introductions and
-	/// `PING`s that are due, and drops connected peers not heard from in
-	/// `DEAD_AFTER` (introducing to seeds again), adding those events too.
-	/// Adds at most `max_due` items, so `out` never grows if it has that
-	/// capacity.
+	/// The timer's work, once a second: adds to `out` the introductions,
+	/// `PING`s and `GET_PEERS` that are due, drops connected peers not heard
+	/// from in `DEAD_AFTER` (introducing to seeds again), and gives up on
+	/// dialed addresses that didn't answer, adding those events too. Adds at
+	/// most `max_due` items, so `out` never grows if it has that capacity.
 	///
 	/// Each `PING` takes a nonce from `nonces`. The caller draws them before
 	/// locking, since the lock is never held while generating random numbers;
@@ -709,15 +800,23 @@ impl Peers {
 				let wait = retry_interval(peer.attempts);
 				if peer
 					.last_sent
-					.is_none_or(|t| now.saturating_duration_since(t) >= wait)
+					.is_some_and(|t| now.saturating_duration_since(t) < wait)
 				{
-					out.push(Due::Hello {
-						to,
-						id: peer.our_id,
-					});
-					peer.last_sent = Some(now);
-					peer.attempts = peer.attempts.saturating_add(1);
+					return true;
 				}
+				// A dialed address that hasn't answered: given up on.
+				if peer.kind == Kind::Dialed && peer.attempts >= DIAL_TRIES {
+					stats.dial_ended();
+					book.failed(&to, now);
+					out.push(Due::GaveUp { peer: to });
+					return false;
+				}
+				out.push(Due::Hello {
+					to,
+					id: peer.our_id,
+				});
+				peer.last_sent = Some(now);
+				peer.attempts = peer.attempts.saturating_add(1);
 				true
 			}
 			State::Connected => {
@@ -725,11 +824,19 @@ impl Peers {
 				if quiet >= DEAD_AFTER {
 					out.push(Due::Dropped {
 						peer: to,
-						seed: peer.seed,
+						seed: peer.kind == Kind::Seed,
 					});
-					if !peer.seed {
-						drop_inbound(stats, inbound_counts, *to.ip());
-						return false;
+					match peer.kind {
+						Kind::Inbound => {
+							drop_inbound(stats, inbound_counts, *to.ip());
+							return false;
+						}
+						Kind::Dialed => {
+							stats.dialed_disconnected();
+							book.disconnected(&to);
+							return false;
+						}
+						Kind::Seed => {}
 					}
 					move_to(peer, to, State::Introducing, now, stats, book);
 					out.push(Due::Hello {
@@ -757,10 +864,172 @@ impl Peers {
 						peer.last_sent = Some(now);
 						peer.waiting_ping = Some(SentPing { at: now, nonce });
 					}
+					// A new outbound connection: ask for the addresses it
+					// knows, once.
+					if peer.kind.outbound() && peer.exchange == Exchange::NotAsked {
+						out.push(Due::GetPeers {
+							to,
+							id: peer.their_id,
+						});
+						peer.exchange = Exchange::Asked;
+					}
 				}
 				true
 			}
 		});
+	}
+
+	/// An introduction of ours came back to us (an introduction, or an
+	/// answer, carrying our own challenge): `from` is our own address. Its
+	/// entry goes, it's forgotten from the address book, and it's never
+	/// dialed again. Nobody else could have sent it: our challenge to an
+	/// address we're introducing ourselves to is random and only sent there.
+	fn found_ourselves(&mut self, from: SocketAddrV4) -> HelloOutcome {
+		if let Some(peer) = self.map.remove(&from) {
+			match peer.kind {
+				Kind::Seed => self.stats.seed_removed(),
+				Kind::Dialed => self.stats.dial_ended(),
+				// Never introducing.
+				Kind::Inbound => {}
+			}
+		}
+		self.add_own_address(from);
+		dropped("our own address")
+	}
+
+	/// Remembers `addr` as one of ours: never dialed, or added to the book.
+	pub fn add_own_address(&mut self, addr: SocketAddrV4) {
+		self.book.forget(&addr);
+		if self.own.len() < self.own.capacity() && !self.own.contains(&addr) {
+			self.own.push(addr);
+		}
+	}
+
+	/// At startup, after loading the peers file: its anchors, to be dialed
+	/// first. (Only as many as there are outbound slots.)
+	pub fn queue_anchors(&mut self) {
+		self.anchors.clear();
+		let room = self.anchors.capacity();
+		self.anchors.extend(self.book.anchors().take(room));
+	}
+
+	/// Whether there's room to dial another address: every seed has its slot,
+	/// connected or not, and the rest of the outbound slots aren't all taken
+	/// by connections and dials.
+	pub fn room_to_dial(&self) -> bool {
+		let c = self.stats.connections();
+		c.outbound + c.introducing + c.dialing < self.limits.max_outbound
+	}
+
+	/// The dialer's, from the timer: if there's room, starts introducing us
+	/// to an address from the book, with challenge `our_id`, and returns it.
+	/// Anchors come first, each once; then the best of the addresses at the
+	/// random positions `picks` (drawn before locking), skipping ones already
+	/// in the table and our own (see `AddressBook::pick`). The timer sends
+	/// the introduction with the rest of what's due.
+	pub fn dial(&mut self, picks: &[u32], our_id: [u8; 16], now: Instant) -> Option<SocketAddrV4> {
+		if !self.room_to_dial() {
+			return None;
+		}
+		let (map, own) = (&self.map, &self.own);
+		let skip = |addr: &SocketAddrV4| map.contains_key(addr) || own.contains(addr);
+		let mut anchor = None;
+		while let Some(addr) = self.anchors.pop() {
+			if !skip(&addr) && self.book.get(&addr).is_some() {
+				anchor = Some(addr);
+				break;
+			}
+		}
+		let addr = match anchor {
+			Some(addr) => addr,
+			None => self.book.pick(picks, now, skip)?,
+		};
+		let peer = Peer::new(State::Introducing, Kind::Dialed, our_id, NO_ECHO, now);
+		self.map.insert(addr, peer);
+		self.stats.dial_started();
+		self.book.attempted(&addr, now);
+		Some(addr)
+	}
+
+	/// Handles a `GET_PEERS` from `from`, carrying `id`: from a connected
+	/// peer, carrying our challenge, and its first since connecting (one
+	/// answer per connection). Copies the addresses to answer with (see
+	/// `refresh_shared`) into `out`, and returns how many.
+	pub fn on_get_peers(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		out: &mut [SocketAddrV4; MAX_PEERS],
+		now: Instant,
+	) -> Result<usize, &'static str> {
+		let peer = self.connected_peer(from)?;
+		if id != peer.our_id {
+			return Err("not our challenge");
+		}
+		if peer.sent_peers {
+			return Err("already answered");
+		}
+		peer.sent_peers = true;
+		peer.last_heard = now;
+		let n = self.shared.len();
+		out[..n].copy_from_slice(&self.shared);
+		Ok(n)
+	}
+
+	/// Handles a `PEERS` from `from`, carrying `id`, listing `addrs`: it must
+	/// answer our `GET_PEERS` to this outbound peer, repeating its ID (the
+	/// peer's challenge), once. The addresses we don't know go in the book,
+	/// untried, except ones that can't be a peer's (see `usable`) and our
+	/// own. Returns how many were added.
+	pub fn on_peers(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		addrs: impl Iterator<Item = SocketAddrV4>,
+		now: Instant,
+	) -> Result<usize, &'static str> {
+		let peer = self.connected_peer(from)?;
+		if id != peer.their_id {
+			return Err("not an answer to our GET_PEERS");
+		}
+		if peer.exchange != Exchange::Asked {
+			return Err("no GET_PEERS waiting for it");
+		}
+		peer.exchange = Exchange::Answered;
+		peer.last_heard = now;
+		let local_sender = is_local(*from.ip());
+		let mut added = 0;
+		for addr in addrs {
+			if usable(addr, local_sender)
+				&& !self.own.contains(&addr)
+				&& self.book.learned(addr, now)
+			{
+				added += 1;
+			}
+		}
+		Ok(added)
+	}
+
+	/// The timer's, now and then: picks the addresses to answer `GET_PEERS`
+	/// with afresh, from the book at the random positions `picks` (see
+	/// `AddressBook::sample`), if the last pick is `SHARE_REFRESH` old, or
+	/// wasn't full and the book has grown since.
+	pub fn refresh_shared(&mut self, picks: &[u32], now: Instant) {
+		let stale = self
+			.shared_at
+			.is_none_or(|t| now.saturating_duration_since(t) >= SHARE_REFRESH);
+		let short = self.shared.len() < MAX_PEERS && self.book.len() > self.shared_from;
+		if !stale && !short {
+			return;
+		}
+		self.book.sample(picks, now, MAX_PEERS, &mut self.shared);
+		self.shared_at = Some(now);
+		self.shared_from = self.book.len();
+	}
+
+	/// The addresses we answer `GET_PEERS` with, for now.
+	pub fn shared(&self) -> &[SocketAddrV4] {
+		&self.shared
 	}
 
 	pub fn address_book(&self) -> &AddressBook {
@@ -791,6 +1060,12 @@ impl Peers {
 		true
 	}
 
+	/// Our challenge to `addr`, for tests that play the peer.
+	#[cfg(test)]
+	pub fn our_id(&self, addr: &SocketAddrV4) -> Option<[u8; 16]> {
+		self.map.get(addr).map(|p| p.our_id)
+	}
+
 	/// Connections: (inbound, outbound, seeds being introduced to), as the
 	/// stat log sees them.
 	#[cfg(test)]
@@ -815,6 +1090,19 @@ fn is_local(ip: Ipv4Addr) -> bool {
 	ip.is_loopback() || ip.is_private() || ip.is_link_local()
 }
 
+/// Whether an address in a `PEERS` could be a peer's: it has an address and
+/// a port, it isn't multicast or broadcast, and if it's local (see
+/// `is_local`), so is the peer that sent it. A peer on the internet listing
+/// `127.0.0.1` or `192.168.1.5` means a machine on our network, not its.
+fn usable(addr: SocketAddrV4, local_sender: bool) -> bool {
+	let ip = *addr.ip();
+	addr.port() != 0
+		&& !ip.is_unspecified()
+		&& !ip.is_multicast()
+		&& !ip.is_broadcast()
+		&& (local_sender || !is_local(ip))
+}
+
 /// The /16 network `ip` is in: its first two bytes.
 fn slash_16(ip: Ipv4Addr) -> [u8; 2] {
 	let [a, b, _, _] = ip.octets();
@@ -826,8 +1114,9 @@ fn too_soon(last: Option<Instant>, now: Instant, gap: Duration) -> bool {
 	last.is_some_and(|t| now.saturating_duration_since(t) < gap)
 }
 
-/// Moves the seed at `addr` between introducing and connected, keeping the
-/// counts and the address book right, and starting the new state afresh.
+/// Moves the outbound peer at `addr` between introducing and connected (a
+/// dialed one only to connected), keeping the counts and the address book
+/// right, and starting the new state afresh.
 fn move_to(
 	peer: &mut Peer,
 	addr: SocketAddrV4,
@@ -838,9 +1127,14 @@ fn move_to(
 ) {
 	match state {
 		State::Connected => {
-			stats.seed_connected();
+			if peer.kind == Kind::Dialed {
+				stats.dial_connected();
+			} else {
+				stats.seed_connected();
+			}
 			book.connected(addr, true, now);
 		}
+		// Only seeds go back to introducing.
 		State::Introducing => {
 			stats.seed_disconnected();
 			book.disconnected(&addr);
@@ -856,7 +1150,7 @@ fn move_to(
 	};
 	*peer = Peer {
 		attempts: 0,
-		..Peer::new(state, peer.seed, peer.our_id, their_id, now)
+		..Peer::new(state, peer.kind, peer.our_id, their_id, now)
 	};
 }
 
@@ -920,8 +1214,16 @@ mod tests {
 		due_with(peers, now, NONCE)
 	}
 
-	/// `due`, with `nonce` for any PINGs.
+	/// `due`, with `nonce` for any PINGs. Leaves out the `GET_PEERS` asking a
+	/// new outbound connection for addresses, which have tests of their own
+	/// (see `due_all`).
 	fn due_with(peers: &mut Peers, now: Instant, nonce: [u8; NONCE_SIZE]) -> Vec<Due> {
+		let mut out = due_all(peers, now, nonce);
+		out.retain(|d| !matches!(d, Due::GetPeers { .. }));
+		out
+	}
+
+	fn due_all(peers: &mut Peers, now: Instant, nonce: [u8; NONCE_SIZE]) -> Vec<Due> {
 		let mut out = Vec::new();
 		peers.due(now, &mut out, &mut vec![nonce; peers.max_pings()]);
 		out
@@ -1680,10 +1982,12 @@ mod tests {
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		// With none to hand, a PING waits for the next call.
+		// With none to hand, a PING waits for the next call. (The GET_PEERS
+		// asking B for addresses needs no nonce.)
 		let mut out = Vec::new();
 		a.due(now + PING_AFTER, &mut out, &mut Vec::new());
-		assert_eq!(out, []);
+		let get_peers = Due::GetPeers { to: B, id: B_ID };
+		assert_eq!(out, [get_peers]);
 		let mut nonces = vec![[6; 8], [7; 8]];
 		a.due(now + PING_AFTER + secs(1), &mut out, &mut nonces);
 		let ping = Due::Ping {
@@ -1691,7 +1995,7 @@ mod tests {
 			id: B_ID,
 			nonce: [7; 8],
 		};
-		assert_eq!((out, nonces), (vec![ping], vec![[6; 8]]));
+		assert_eq!((out, nonces), (vec![get_peers, ping], vec![[6; 8]]));
 	}
 
 	#[test]
@@ -2095,6 +2399,317 @@ mod tests {
 	/// and the timer do, through every kind of restart. This is the
 	/// guarantee that a restart never leaves a peer with a dead connection
 	/// for `DEAD_AFTER`.
+	/// The dialer, and asking connected peers for the addresses they know.
+	mod dialing_and_peer_exchange {
+		use super::*;
+		use crate::address_book::REDIAL_AFTER_FAILURE;
+
+		/// Every position in a small address book, in order.
+		const EVERY: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+		/// Our challenge to an address we dial.
+		const DIAL_ID: [u8; 16] = [9; 16];
+
+		fn addr(n: u8) -> SocketAddrV4 {
+			public(203, 0, 113, n, 3737)
+		}
+
+		#[test]
+		fn free_outbound_slots_are_filled_from_the_book() {
+			let now = Instant::now();
+			// One seed: 3 of the 4 outbound slots are free to dial.
+			let mut a = table(&[(B, A_ID)], now);
+			for n in 1..=5 {
+				a.address_book_mut().learned(addr(n), now);
+			}
+			let mut dialed = Vec::new();
+			while let Some(to) = a.dial(&EVERY, DIAL_ID, now) {
+				dialed.push(to);
+			}
+			assert_eq!(dialed.len(), 3);
+			assert_eq!(a.stats.connections().dialing, 3);
+			assert!(!a.room_to_dial());
+			// Each a different address, introduced to with the rest of what's
+			// due, and its attempt recorded.
+			let mut hellos: Vec<_> = due(&mut a, now)
+				.into_iter()
+				.filter_map(|d| match d {
+					Due::Hello { to, id: DIAL_ID } => Some(to),
+					_ => None,
+				})
+				.collect();
+			hellos.sort();
+			dialed.sort();
+			hellos.dedup();
+			assert_eq!(hellos, dialed);
+			for to in &dialed {
+				assert_eq!(a.state(to), Some(State::Introducing));
+				assert!(a.address_book().get(to).unwrap().last_attempt > 0);
+			}
+		}
+
+		#[test]
+		fn there_is_no_dialing_while_the_seeds_fill_the_outbound_slots() {
+			let now = Instant::now();
+			let seeds: Vec<_> = (1..=4u8)
+				.map(|n| (public(198, 51, 100, n, 3737), [n; 16]))
+				.collect();
+			let mut a = table(&seeds, now);
+			a.address_book_mut().learned(addr(1), now);
+			// Not connected, but each has its slot.
+			assert!(!a.room_to_dial());
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), None);
+		}
+
+		#[test]
+		fn a_dial_with_no_answer_is_given_up_on_and_tried_again_later() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.address_book_mut().learned(addr(1), now);
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(1)));
+			// Three introductions, 1 and 2 seconds apart...
+			for t in [0, 1, 3] {
+				assert_eq!(
+					due(&mut a, now + secs(t)),
+					[Due::Hello {
+						to: addr(1),
+						id: DIAL_ID
+					}],
+					"{t}"
+				);
+			}
+			// ...then 4 seconds after the last, it's given up on.
+			assert_eq!(due(&mut a, now + secs(6)), []);
+			assert_eq!(due(&mut a, now + secs(7)), [Due::GaveUp { peer: addr(1) }]);
+			assert_eq!(a.state(&addr(1)), None);
+			assert_eq!(a.stats.connections().dialing, 0);
+			assert_eq!(a.address_book().get(&addr(1)).unwrap().attempts, 1);
+			// Not tried again for 10 minutes.
+			let failed = now + secs(7);
+			assert_eq!(a.dial(&EVERY, DIAL_ID, failed + secs(1)), None);
+			assert_eq!(
+				a.dial(&EVERY, DIAL_ID, failed + REDIAL_AFTER_FAILURE),
+				Some(addr(1))
+			);
+		}
+
+		#[test]
+		fn a_dial_that_answers_is_an_outbound_connection_until_it_drops() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			let mut b = table(&[], now);
+			a.address_book_mut().learned(B, now);
+			assert_eq!(a.dial(&EVERY, A_ID, now), Some(B));
+			handshake(&mut a, &mut b, now);
+			assert_eq!(a.counts(), (0, 1, 0));
+			assert_eq!(a.stats.connections().dialing, 0);
+			let entry = a.address_book().get(&B).unwrap();
+			assert!(entry.tried && entry.anchor);
+			// Asked for addresses, like any outbound connection.
+			assert_eq!(
+				due_all(&mut a, now, NONCE),
+				[Due::GetPeers { to: B, id: B_ID }]
+			);
+			// Silent: dropped, not introduced to again (the dialer picks).
+			let t = now + DEAD_AFTER;
+			assert!(due(&mut a, t).contains(&Due::Dropped {
+				peer: B,
+				seed: false
+			}));
+			assert_eq!(a.state(&B), None);
+			assert_eq!(a.counts(), (0, 0, 0));
+			assert!(!a.address_book().get(&B).unwrap().anchor);
+		}
+
+		#[test]
+		fn a_reset_ends_a_dialed_connection() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			let mut b = table(&[], now);
+			a.address_book_mut().learned(B, now);
+			a.dial(&EVERY, A_ID, now);
+			handshake(&mut a, &mut b, now);
+			// A pings (its challenge is smaller); B restarted, and resets.
+			let t = now + PING_AFTER;
+			due(&mut a, t);
+			assert_eq!(a.on_reset(&B, B_ID, t), Ok(false));
+			assert_eq!(a.state(&B), None);
+			assert_eq!(a.counts(), (0, 0, 0));
+			assert!(!a.address_book().get(&B).unwrap().anchor);
+		}
+
+		#[test]
+		fn anchors_are_dialed_first_and_once() {
+			let now = Instant::now();
+			// Anchors from the peers file: outbound connections when it was
+			// written. One is now a seed, so it's left to the seed's entry.
+			let seed = addr(3);
+			let mut a = table(&[(seed, A_ID)], now);
+			a.address_book_mut().connected(addr(1), false, now);
+			a.address_book_mut().connected(addr(2), true, now);
+			a.address_book_mut().connected(seed, true, now);
+			a.queue_anchors();
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(2)));
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(1)));
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), None);
+		}
+
+		#[test]
+		fn dialing_ourselves_is_noticed_and_never_repeated() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.address_book_mut().learned(addr(1), now);
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(1)));
+			due(&mut a, now);
+			// Our introduction arrives back, carrying our challenge.
+			assert_eq!(
+				a.on_hello(addr(1), DIAL_ID, NO_ECHO, Cookie::Answer([7; 16]), now),
+				dropped("our own address")
+			);
+			assert_eq!(a.state(&addr(1)), None);
+			assert!(a.address_book().get(&addr(1)).is_none());
+			assert_eq!(a.stats.connections().dialing, 0);
+			// Back in the book (as a peer might send it): never dialed.
+			a.address_book_mut().learned(addr(1), now);
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now + secs(60)), None);
+			// The other way round: our answer to ourselves arrives first.
+			a.address_book_mut().learned(addr(2), now);
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(2)));
+			assert_eq!(
+				a.on_hello(addr(2), DIAL_ID, DIAL_ID, NO_COOKIE, now),
+				dropped("our own address")
+			);
+			assert_eq!(a.state(&addr(2)), None);
+			// A seed that's our own address goes too.
+			let mut s = table(&[(A, A_ID)], now);
+			assert_eq!(
+				s.on_hello(A, A_ID, NO_ECHO, Cookie::Answer([7; 16]), now),
+				dropped("our own address")
+			);
+			assert_eq!(s.counts(), (0, 0, 0));
+		}
+
+		#[test]
+		fn outbound_connections_are_asked_for_addresses_once() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			assert_eq!(
+				due_all(&mut a, now, NONCE),
+				[Due::GetPeers { to: B, id: B_ID }]
+			);
+			assert_eq!(due_all(&mut a, now + secs(1), NONCE), []);
+			// B's side is inbound: B doesn't ask.
+			assert_eq!(due_all(&mut b, now, NONCE), []);
+		}
+
+		#[test]
+		fn get_peers_is_answered_once_per_connection() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			// B shares the addresses it has connected to: so far, only A.
+			b.refresh_shared(&[], now);
+			let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
+			// It must carry B's challenge to A (its cookie).
+			assert_eq!(
+				b.on_get_peers(&A, A_ID, &mut out, now),
+				Err("not our challenge")
+			);
+			assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
+			assert_eq!(out[0], A);
+			assert_eq!(
+				b.on_get_peers(&A, B_ID, &mut out, now),
+				Err("already answered")
+			);
+			assert_eq!(
+				b.on_get_peers(&C, B_ID, &mut out, now),
+				Err("not connected")
+			);
+		}
+
+		#[test]
+		fn a_peers_answer_adds_untried_addresses_once() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			// Before asking, a PEERS isn't wanted.
+			let list = [C, B, addr(1)];
+			assert_eq!(
+				a.on_peers(&B, B_ID, list.into_iter(), now),
+				Err("no GET_PEERS waiting for it")
+			);
+			due_all(&mut a, now, NONCE);
+			assert_eq!(
+				a.on_peers(&B, A_ID, list.into_iter(), now),
+				Err("not an answer to our GET_PEERS")
+			);
+			// B is already in the book: two new.
+			assert_eq!(a.on_peers(&B, B_ID, list.into_iter(), now), Ok(2));
+			let c = a.address_book().get(&C).unwrap();
+			assert!(!c.tried && !c.anchor && c.last_success == 0);
+			// One answer per request.
+			assert_eq!(
+				a.on_peers(&B, B_ID, list.into_iter(), now),
+				Err("no GET_PEERS waiting for it")
+			);
+			// B never asked A.
+			assert_eq!(
+				b.on_peers(&A, A_ID, list.into_iter(), now),
+				Err("no GET_PEERS waiting for it")
+			);
+		}
+
+		#[test]
+		fn addresses_that_cant_be_a_peers_are_left_out() {
+			let now = Instant::now();
+			// A peer on the internet.
+			let p = public(198, 51, 100, 9, 3737);
+			let mut a = table(&[(p, A_ID)], now);
+			a.on_hello(p, [3; 16], A_ID, NO_COOKIE, now);
+			assert!(a.is_connected(&p));
+			due_all(&mut a, now, NONCE);
+			a.add_own_address(addr(99));
+			let list = [
+				addr(1),
+				public(203, 0, 113, 2, 0),
+				SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737),
+				SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 3737),
+				SocketAddrV4::new(Ipv4Addr::BROADCAST, 3737),
+				// Local, from a peer that isn't.
+				SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3737),
+				SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 3737),
+				// Ours.
+				addr(99),
+			];
+			assert_eq!(a.on_peers(&p, [3; 16], list.into_iter(), now), Ok(1));
+			assert!(a.address_book().get(&addr(1)).is_some());
+			// From a local peer, local addresses are fine.
+			assert!(usable(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3737), true));
+			assert!(!usable(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), true));
+		}
+
+		#[test]
+		fn shared_addresses_are_picked_afresh_hourly_or_as_the_book_grows() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.refresh_shared(&[], now);
+			assert_eq!(a.shared(), []);
+			// The book grew: picked again at the next look.
+			a.address_book_mut().connected(addr(1), false, now);
+			a.refresh_shared(&[], now + secs(60));
+			assert_eq!(a.shared(), [addr(1)]);
+			// It didn't grow: the same list, until it's an hour old.
+			a.address_book_mut().forget(&addr(1));
+			a.refresh_shared(&[], now + secs(120));
+			assert_eq!(a.shared(), [addr(1)]);
+			a.refresh_shared(&[], now + secs(60) + SHARE_REFRESH);
+			assert_eq!(a.shared(), []);
+		}
+	}
+
 	mod restarts {
 		use super::*;
 		use std::collections::VecDeque;
@@ -2234,7 +2849,10 @@ mod tests {
 						let msg = match item {
 							Due::Hello { to, id } => (to, Msg::Hello(id, NO_ECHO)),
 							Due::Ping { to, id, nonce } => (to, Msg::Ping(id, nonce)),
-							Due::Dropped { .. } => continue,
+							// Not part of restarting.
+							Due::Dropped { .. } | Due::GetPeers { .. } | Due::GaveUp { .. } => {
+								continue;
+							}
 						};
 						queue.push_back((node.addr, msg.0, msg.1));
 					}

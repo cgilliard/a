@@ -57,6 +57,33 @@ pub const MAX_ADDRESSES: usize = 65_536;
 /// rewrite the file. (Bitcoin updates its addresses' times as rarely.)
 pub const SEEN_STEP: Duration = Duration::from_secs(20 * 60);
 
+/// An address not heard from in this long is forgotten (see `is_terrible`).
+pub const FORGET_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// An address we've never connected to is forgotten after this many failed
+/// attempts.
+pub const MAX_UNTRIED_FAILURES: u8 = 3;
+
+/// One we have connected to is forgotten after this many failed attempts in
+/// a row, once its last success is `FAILURE_WINDOW` old.
+pub const MAX_FAILURES: u8 = 10;
+pub const FAILURE_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// After an attempt, the dialer waits at least this long before trying the
+/// same address again: so a peer that just dropped isn't redialed at once.
+pub const MIN_REDIAL: Duration = Duration::from_secs(60);
+
+/// After each failed attempt in a row the wait doubles, from this...
+pub const REDIAL_AFTER_FAILURE: Duration = Duration::from_secs(10 * 60);
+
+/// ...up to this.
+pub const MAX_REDIAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When the book is full, a new address replaces the worst of this many,
+/// looked at in turn from a cursor that moves on each time (see
+/// `make_room`).
+const EVICT_WINDOW: usize = 8;
+
 const MAGIC: [u8; 8] = *b"TABPEERS";
 const VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 40;
@@ -71,27 +98,73 @@ const ANCHOR: u8 = 2;
 /// What the book knows about an address. Times are Unix seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
-	/// We've completed a handshake with it. So far every entry is, since
-	/// that's the only way addresses get in.
+	/// We've completed a handshake with it. Addresses from completed
+	/// handshakes are; ones learned from `PEERS` aren't, until we connect.
 	pub tried: bool,
 	/// One of our outbound connections: now, or (if loaded from the file
-	/// and not connected since) when the file was last written. These are
-	/// the ones to reconnect to first after a restart.
+	/// and not dialed since) when the file was last written. These are
+	/// dialed first after a restart, once each.
 	pub anchor: bool,
-	/// Failed attempts to connect since the last success. For the dialer;
-	/// nothing records them yet.
+	/// Failed attempts to connect since the last success.
 	pub attempts: u8,
-	/// When we last heard from it, to within `SEEN_STEP` while connected.
+	/// When we last heard from it, to within `SEEN_STEP` while connected; for
+	/// one learned from `PEERS`, when we learned it.
 	pub last_seen: u64,
-	/// When we last completed a handshake with it.
+	/// When we last completed a handshake with it; 0 for never.
 	pub last_success: u64,
-	/// When we last tried to connect to it; 0 for never. For the dialer.
+	/// When we last tried to connect to it; 0 for never.
 	pub last_attempt: u64,
 }
 
+impl Entry {
+	/// Not worth keeping (Bitcoin's rules, near enough): not heard from in
+	/// `FORGET_AFTER`; or never connected to, after `MAX_UNTRIED_FAILURES`
+	/// tries; or `MAX_FAILURES` failures in a row, with no success in
+	/// `FAILURE_WINDOW`. Never one tried in the last minute, whose outcome
+	/// isn't known yet.
+	fn is_terrible(&self, now: u64) -> bool {
+		let since = |t: u64| now.saturating_sub(t);
+		if self.last_attempt != 0 && since(self.last_attempt) < MIN_REDIAL.as_secs() {
+			return false;
+		}
+		since(self.last_seen) >= FORGET_AFTER.as_secs()
+			|| (self.last_success == 0 && self.attempts >= MAX_UNTRIED_FAILURES)
+			|| (self.attempts >= MAX_FAILURES
+				&& since(self.last_success) >= FAILURE_WINDOW.as_secs())
+	}
+
+	/// Whether the dialer may try it again: `MIN_REDIAL` after any attempt,
+	/// and after failures, `REDIAL_AFTER_FAILURE` doubling with each, up to
+	/// `MAX_REDIAL`.
+	fn redial_due(&self, now: u64) -> bool {
+		if self.last_attempt == 0 {
+			return true;
+		}
+		let wait = match self.attempts {
+			0 => MIN_REDIAL,
+			n => REDIAL_AFTER_FAILURE
+				.saturating_mul(1 << u32::from(n - 1).min(16))
+				.min(MAX_REDIAL),
+		};
+		now.saturating_sub(self.last_attempt) >= wait.as_secs()
+	}
+
+	/// How good a choice for the dialer, for comparing candidates: tried
+	/// ones first, then fewer failures, then the more recently seen.
+	fn rank(&self) -> (bool, u8, u64) {
+		(self.tried, u8::MAX - self.attempts, self.last_seen)
+	}
+}
+
 pub struct AddressBook {
-	entries: HashMap<SocketAddrV4, Entry>,
+	/// Every address, in no particular order, so the dialer can pick one at
+	/// random by its position. Removing one moves the last into its place.
+	slots: Vec<(SocketAddrV4, Entry)>,
+	/// Where each address is in `slots`.
+	index: HashMap<SocketAddrV4, u32>,
 	capacity: usize,
+	/// Where the next eviction looks, when the book is full.
+	evict_at: usize,
 	/// The book's clock: `base` was `base_unix` in Unix seconds. Times come
 	/// in as `Instant`s, like everywhere in the peer table (so tests can use
 	/// a made-up clock), and are stored as Unix seconds from this.
@@ -102,16 +175,18 @@ pub struct AddressBook {
 }
 
 impl AddressBook {
-	/// An empty book with room for `capacity` addresses, allocated now:
-	/// twice over, as the peer table's map is, so adding and removing never
-	/// allocates.
+	/// An empty book with room for `capacity` addresses, allocated now (the
+	/// index twice over, as the peer table's map is), so adding and removing
+	/// never allocates.
 	pub fn new(capacity: usize, now: Instant) -> Self {
 		let unix = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map_or(0, |d| d.as_secs());
 		Self {
-			entries: HashMap::with_capacity(2 * capacity),
+			slots: Vec::with_capacity(capacity),
+			index: HashMap::with_capacity(2 * capacity),
 			capacity,
+			evict_at: 0,
 			base: now,
 			base_unix: unix,
 			changed: false,
@@ -119,15 +194,21 @@ impl AddressBook {
 	}
 
 	pub fn len(&self) -> usize {
-		self.entries.len()
+		self.slots.len()
 	}
 
 	pub fn is_empty(&self) -> bool {
-		self.entries.is_empty()
+		self.slots.is_empty()
 	}
 
 	pub fn get(&self, addr: &SocketAddrV4) -> Option<&Entry> {
-		self.entries.get(addr)
+		let &i = self.index.get(addr)?;
+		Some(&self.slots[i as usize].1)
+	}
+
+	fn get_mut(&mut self, addr: &SocketAddrV4) -> Option<&mut Entry> {
+		let &i = self.index.get(addr)?;
+		Some(&mut self.slots[i as usize].1)
 	}
 
 	/// Whether something changed since the last `encode`.
@@ -140,29 +221,121 @@ impl AddressBook {
 		self.base_unix + t.saturating_duration_since(self.base).as_secs()
 	}
 
+	/// Adds `addr`, which isn't in the book, if there's room or room can be
+	/// made. Returns whether it was added.
+	fn add(&mut self, addr: SocketAddrV4, entry: Entry, now: u64) -> bool {
+		if self.slots.len() >= self.capacity && !self.make_room(entry.tried, now) {
+			return false;
+		}
+		self.index.insert(addr, self.slots.len() as u32);
+		self.slots.push((addr, entry));
+		self.changed = true;
+		true
+	}
+
+	/// Removes the address at `slots[i]`, moving the last one into its place.
+	fn remove_at(&mut self, i: usize) {
+		let (addr, _) = self.slots.swap_remove(i);
+		self.index.remove(&addr);
+		if let Some(&(moved, _)) = self.slots.get(i) {
+			self.index.insert(moved, i as u32);
+		}
+		self.changed = true;
+	}
+
+	/// Forgets `addr`, if it's in the book.
+	pub fn forget(&mut self, addr: &SocketAddrV4) {
+		if let Some(&i) = self.index.get(addr) {
+			self.remove_at(i as usize);
+		}
+	}
+
+	/// The book is full: removes one of the next `EVICT_WINDOW` addresses
+	/// (from a cursor that moves on each time, so evictions spread over the
+	/// whole book), to make room for a new one. The first terrible one goes;
+	/// failing that, the least recently seen untried one; failing that, if
+	/// the new one is `tried` (we've connected to it), the least recently
+	/// seen tried one. An untried address never pushes out a tried one, and
+	/// anchors are never pushed out. Returns whether room was made.
+	fn make_room(&mut self, tried: bool, now: u64) -> bool {
+		let len = self.slots.len();
+		if len == 0 {
+			return false;
+		}
+		let start = self.evict_at % len;
+		self.evict_at = start + EVICT_WINDOW;
+		let mut victim: Option<(usize, (bool, u64))> = None;
+		for i in (start..start + EVICT_WINDOW.min(len)).map(|i| i % len) {
+			let entry = &self.slots[i].1;
+			if entry.anchor || (entry.tried && !tried) {
+				continue;
+			}
+			if entry.is_terrible(now) {
+				victim = Some((i, (false, 0)));
+				break;
+			}
+			// Untried before tried, then the least recently seen.
+			let key = (entry.tried, entry.last_seen);
+			if victim.is_none_or(|(_, best)| key < best) {
+				victim = Some((i, key));
+			}
+		}
+		let Some((i, _)) = victim else {
+			return false;
+		};
+		self.remove_at(i);
+		true
+	}
+
 	/// A handshake with `addr` completed: it's tried, and seen and
-	/// successful now. If we connected to it (`outbound`), it's an anchor
-	/// while connected. Not added if the book is full.
+	/// successful now, with no failures. If we connected to it
+	/// (`outbound`), it's an anchor while connected.
 	pub fn connected(&mut self, addr: SocketAddrV4, outbound: bool, now: Instant) {
-		if self.entries.len() >= self.capacity && !self.entries.contains_key(&addr) {
-			return;
+		let t = self.unix(now);
+		match self.get_mut(&addr) {
+			Some(entry) => {
+				*entry = Entry {
+					tried: true,
+					anchor: entry.anchor || outbound,
+					attempts: 0,
+					last_seen: t,
+					last_success: t,
+					last_attempt: entry.last_attempt,
+				};
+				self.changed = true;
+			}
+			None => {
+				let entry = Entry {
+					tried: true,
+					anchor: outbound,
+					attempts: 0,
+					last_seen: t,
+					last_success: t,
+					last_attempt: 0,
+				};
+				self.add(addr, entry, t);
+			}
+		}
+	}
+
+	/// A peer told us about `addr` (in a `PEERS`): added as untried, seen
+	/// now, unless it's already in the book. If the book is full, it only
+	/// replaces a terrible or untried address. Returns whether it was added.
+	pub fn learned(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
+		if self.index.contains_key(&addr) {
+			return false;
 		}
 		let t = self.unix(now);
-		let entry = self.entries.entry(addr).or_default();
-		*entry = Entry {
-			tried: true,
-			anchor: entry.anchor || outbound,
-			attempts: 0,
+		let entry = Entry {
 			last_seen: t,
-			last_success: t,
-			last_attempt: entry.last_attempt,
+			..Entry::default()
 		};
-		self.changed = true;
+		self.add(addr, entry, t)
 	}
 
 	/// Our outbound connection to `addr` ended: it's no longer an anchor.
 	pub fn disconnected(&mut self, addr: &SocketAddrV4) {
-		if let Some(entry) = self.entries.get_mut(addr)
+		if let Some(entry) = self.get_mut(addr)
 			&& entry.anchor
 		{
 			entry.anchor = false;
@@ -174,11 +347,101 @@ impl AddressBook {
 	/// moves up, if it's at least `SEEN_STEP` behind.
 	pub fn seen(&mut self, addr: &SocketAddrV4, heard: Instant) {
 		let t = self.unix(heard);
-		if let Some(entry) = self.entries.get_mut(addr)
+		if let Some(entry) = self.get_mut(addr)
 			&& t >= entry.last_seen + SEEN_STEP.as_secs()
 		{
 			entry.last_seen = t;
 			self.changed = true;
+		}
+	}
+
+	/// The dialer started introducing itself to `addr`.
+	pub fn attempted(&mut self, addr: &SocketAddrV4, now: Instant) {
+		let t = self.unix(now);
+		if let Some(entry) = self.get_mut(addr) {
+			entry.last_attempt = t;
+			self.changed = true;
+		}
+	}
+
+	/// The dialer gave up on `addr`: no answer. One more failure, and no
+	/// longer an anchor (anchors are tried once); forgotten if that makes
+	/// it terrible.
+	pub fn failed(&mut self, addr: &SocketAddrV4, now: Instant) {
+		let t = self.unix(now);
+		let Some(&i) = self.index.get(addr) else {
+			return;
+		};
+		let entry = &mut self.slots[i as usize].1;
+		entry.attempts = entry.attempts.saturating_add(1);
+		entry.last_attempt = t;
+		entry.anchor = false;
+		// Judged as of a minute on: an attempt that just failed isn't
+		// "just tried, outcome unknown".
+		let terrible = entry.is_terrible(t + MIN_REDIAL.as_secs());
+		self.changed = true;
+		if terrible {
+			self.remove_at(i as usize);
+		}
+	}
+
+	/// The anchors: our outbound connections when the file was written.
+	pub fn anchors(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+		self.slots.iter().filter(|s| s.1.anchor).map(|s| s.0)
+	}
+
+	/// The dialer's pick: of the addresses at the random positions `picks`,
+	/// the best (see `Entry::rank`) that isn't `skip`ped and is due for
+	/// another try. Terrible ones it comes across are forgotten on the way.
+	pub fn pick(
+		&mut self,
+		picks: &[u32],
+		now: Instant,
+		skip: impl Fn(&SocketAddrV4) -> bool,
+	) -> Option<SocketAddrV4> {
+		let t = self.unix(now);
+		let mut best: Option<(SocketAddrV4, (bool, u8, u64))> = None;
+		for &r in picks {
+			if self.slots.is_empty() {
+				break;
+			}
+			let i = r as usize % self.slots.len();
+			let (addr, entry) = self.slots[i];
+			if entry.is_terrible(t) {
+				self.remove_at(i);
+				continue;
+			}
+			if skip(&addr) || !entry.redial_due(t) {
+				continue;
+			}
+			if best.is_none_or(|(_, rank)| entry.rank() > rank) {
+				best = Some((addr, entry.rank()));
+			}
+		}
+		best.map(|(addr, _)| addr)
+	}
+
+	/// Fills `out` (emptied first) with up to `max` tried addresses that
+	/// aren't terrible, for sharing in `PEERS`: all of them if there are no
+	/// more than `max` in the book, else those at the random positions
+	/// `picks`, each once. Only tried ones, so an address nobody has
+	/// connected to doesn't spread further than the peer that made it up.
+	pub fn sample(&self, picks: &[u32], now: Instant, max: usize, out: &mut Vec<SocketAddrV4>) {
+		out.clear();
+		let t = self.unix(now);
+		let shareable = |entry: &Entry| entry.tried && !entry.is_terrible(t);
+		if self.slots.len() <= max {
+			out.extend(self.slots.iter().filter(|s| shareable(&s.1)).map(|s| s.0));
+			return;
+		}
+		for &r in picks {
+			if out.len() >= max {
+				break;
+			}
+			let (addr, entry) = &self.slots[r as usize % self.slots.len()];
+			if shareable(entry) && !out.contains(addr) {
+				out.push(*addr);
+			}
 		}
 	}
 
@@ -196,10 +459,10 @@ impl AddressBook {
 		out.extend_from_slice(&MAGIC);
 		out.extend_from_slice(&VERSION.to_le_bytes());
 		out.extend_from_slice(&(RECORD_SIZE as u32).to_le_bytes());
-		out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+		out.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
 		// Reserved, then the checksum.
 		out.extend_from_slice(&[0; HEADER_SIZE - 20]);
-		for (addr, entry) in &self.entries {
+		for (addr, entry) in &self.slots {
 			let mut flags = 0;
 			if entry.tried {
 				flags |= TRIED;
@@ -270,9 +533,11 @@ impl AddressBook {
 				&& !ip.is_unspecified()
 				&& addr.port() != 0;
 			// An address already listed is invalid too.
-			if !valid || self.entries.insert(addr, entry).is_some() {
+			if !valid || self.index.contains_key(&addr) {
 				return Err(BadRecord(i as u32));
 			}
+			self.index.insert(addr, self.slots.len() as u32);
+			self.slots.push((addr, entry));
 		}
 		Ok(count as usize)
 	}
@@ -541,17 +806,175 @@ mod tests {
 	}
 
 	#[test]
-	fn a_full_book_adds_nothing_new() {
+	fn a_full_book_makes_room_but_never_for_less() {
 		let now = Instant::now();
+		let has = |book: &AddressBook, n: u8| book.get(&addr(n, 1)).is_some();
+		// Tried for tried: the least recently seen goes.
 		let mut book = AddressBook::new(2, now);
 		book.connected(addr(1, 1), false, now);
-		book.connected(addr(2, 2), false, now);
-		book.connected(addr(3, 3), false, now);
+		book.connected(addr(2, 1), false, now + secs(10));
+		book.connected(addr(3, 1), false, now + secs(20));
 		assert_eq!(book.len(), 2);
-		assert!(book.get(&addr(3, 3)).is_none());
-		// One already in it is still updated.
-		book.connected(addr(2, 2), true, now);
-		assert!(book.get(&addr(2, 2)).unwrap().anchor);
+		assert!(!has(&book, 1) && has(&book, 2) && has(&book, 3));
+		// An untried address never pushes out a tried one.
+		assert!(!book.learned(addr(4, 1), now));
+		assert!(!has(&book, 4));
+		// Untried ones go before tried ones, even for an untried one.
+		let mut book = AddressBook::new(2, now);
+		book.connected(addr(1, 1), false, now);
+		assert!(book.learned(addr(2, 1), now + secs(10)));
+		assert!(book.learned(addr(3, 1), now + secs(20)));
+		assert!(has(&book, 1) && !has(&book, 2) && has(&book, 3));
+		// Terrible ones go first of all, even tried ones.
+		let later = now + FORGET_AFTER;
+		let mut book = AddressBook::new(2, now);
+		book.connected(addr(1, 1), false, now);
+		assert!(book.learned(addr(2, 1), later));
+		book.connected(addr(3, 1), false, later);
+		assert!(!has(&book, 1) && has(&book, 2) && has(&book, 3));
+		// Anchors are never pushed out.
+		let mut book = AddressBook::new(1, now);
+		book.connected(addr(1, 1), true, now);
+		book.connected(addr(2, 1), false, now + secs(10));
+		assert!(has(&book, 1) && !has(&book, 2));
+	}
+
+	fn secs(s: u64) -> Duration {
+		Duration::from_secs(s)
+	}
+
+	#[test]
+	fn removing_keeps_every_address_findable() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(8, now);
+		for n in 1..=5 {
+			book.connected(addr(n, 1), false, now);
+		}
+		// From the middle, the end and the start.
+		for n in [3, 5, 1] {
+			book.forget(&addr(n, 1));
+			assert!(book.get(&addr(n, 1)).is_none());
+		}
+		assert_eq!(book.len(), 2);
+		for n in [2, 4] {
+			assert!(book.get(&addr(n, 1)).is_some(), "{n}");
+		}
+		assert_eq!(book.index.len(), book.slots.len());
+		for (i, (a, _)) in book.slots.iter().enumerate() {
+			assert_eq!(book.index[a] as usize, i);
+		}
+	}
+
+	#[test]
+	fn the_dialer_picks_the_best_address_due_for_a_try() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(8, now);
+		book.connected(addr(1, 1), false, now);
+		book.learned(addr(2, 1), now);
+		book.connected(addr(3, 1), false, now);
+		book.failed(&addr(3, 1), now);
+		let every = [0, 1, 2];
+		let none = |_: &SocketAddrV4| false;
+		// Tried, with no failures, comes first.
+		assert_eq!(book.pick(&every, now, none), Some(addr(1, 1)));
+		// Just tried: not again for a minute. The one that failed isn't due
+		// for 10 minutes; the untried one is.
+		book.attempted(&addr(1, 1), now);
+		assert_eq!(book.pick(&every, now, none), Some(addr(2, 1)));
+		// Skipped (connected already, say).
+		assert_eq!(book.pick(&every, now, |a| *a == addr(2, 1)), None);
+		// A minute on, the first is due again; 10 minutes on, so is the one
+		// that failed, which beats the untried one.
+		assert_eq!(
+			book.pick(&every, now + MIN_REDIAL, |a| *a == addr(1, 1)),
+			Some(addr(2, 1))
+		);
+		assert_eq!(
+			book.pick(&every, now + REDIAL_AFTER_FAILURE, |a| *a == addr(1, 1)),
+			Some(addr(3, 1))
+		);
+		// Only the positions picked are looked at.
+		assert_eq!(book.slots[0].0, addr(1, 1));
+		assert_eq!(book.pick(&[0, 3], now + MIN_REDIAL, none), Some(addr(1, 1)));
+		assert_eq!(book.pick(&[], now, none), None);
+		// Terrible ones are forgotten when picked.
+		let later = now + FORGET_AFTER;
+		assert_eq!(book.pick(&every, later, none), None);
+		assert!(book.is_empty());
+	}
+
+	#[test]
+	fn failures_back_off_and_bad_addresses_are_forgotten() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(8, now);
+		// Never connected: forgotten after 3 failures.
+		book.learned(addr(1, 1), now);
+		book.failed(&addr(1, 1), now);
+		book.failed(&addr(1, 1), now);
+		assert_eq!(book.get(&addr(1, 1)).unwrap().attempts, 2);
+		book.failed(&addr(1, 1), now);
+		assert!(book.get(&addr(1, 1)).is_none());
+		// The wait after failures: 10 minutes, then 20, 40, ... up to a day.
+		let entry = |attempts| Entry {
+			attempts,
+			last_attempt: 1_000_000,
+			..Entry::default()
+		};
+		let due_after = |attempts| {
+			let e = entry(attempts);
+			(0..).find(|&s| e.redial_due(1_000_000 + s)).unwrap()
+		};
+		assert_eq!(due_after(0), 60);
+		assert_eq!(due_after(1), 600);
+		assert_eq!(due_after(2), 1_200);
+		assert_eq!(due_after(3), 2_400);
+		assert_eq!(due_after(9), 86_400);
+		assert_eq!(due_after(255), 86_400);
+		assert!(Entry::default().redial_due(0));
+		// Tried in the last minute, with the outcome not known yet: never
+		// terrible, however long since it was last seen (here, 115 days).
+		let t = 10_000_000;
+		let dialing = |ago: u64| Entry {
+			last_attempt: t - ago,
+			..Entry::default()
+		};
+		assert!(!dialing(59).is_terrible(t));
+		assert!(dialing(60).is_terrible(t));
+		// Connected before: kept through 9 failures, and 10 if its last
+		// success was within the week.
+		book.connected(addr(2, 1), true, now);
+		for _ in 0..10 {
+			book.failed(&addr(2, 1), now);
+		}
+		let kept = book.get(&addr(2, 1)).unwrap();
+		assert_eq!(kept.attempts, 10);
+		// A failure ends being an anchor.
+		assert!(!kept.anchor);
+		book.failed(&addr(2, 1), now + FAILURE_WINDOW);
+		assert!(book.get(&addr(2, 1)).is_none());
+	}
+
+	#[test]
+	fn only_tried_addresses_are_shared() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(16, now);
+		for n in 1..=3 {
+			book.connected(addr(n, 1), false, now);
+		}
+		book.learned(addr(9, 1), now);
+		let mut out = Vec::new();
+		// No more than asked for in the book: all the tried ones.
+		book.sample(&[], now, 8, &mut out);
+		out.sort();
+		assert_eq!(out, [addr(1, 1), addr(2, 1), addr(3, 1)]);
+		// More: those at the picked positions, each once, up to the most.
+		book.sample(&[0, 0, 3, 1, 2], now, 2, &mut out);
+		assert_eq!(out, [addr(1, 1), addr(2, 1)]);
+		book.sample(&[3, 2], now, 2, &mut out);
+		assert_eq!(out, [addr(3, 1)]);
+		// Terrible ones aren't shared either.
+		book.sample(&[], now + FORGET_AFTER, 8, &mut out);
+		assert!(out.is_empty());
 	}
 
 	#[test]
@@ -578,17 +1001,15 @@ mod tests {
 	fn every_field_has_its_place() {
 		let now = Instant::now();
 		let mut book = AddressBook::new(1, now);
-		book.entries.insert(
-			addr(7, 0x1234),
-			Entry {
-				tried: true,
-				anchor: true,
-				attempts: 9,
-				last_seen: 0x0102_0304_0506_0708,
-				last_success: 0x1112_1314_1516_1718,
-				last_attempt: 0x2122_2324_2526_2728,
-			},
-		);
+		let entry = Entry {
+			tried: true,
+			anchor: true,
+			attempts: 9,
+			last_seen: 0x0102_0304_0506_0708,
+			last_success: 0x1112_1314_1516_1718,
+			last_attempt: 0x2122_2324_2526_2728,
+		};
+		assert!(book.add(addr(7, 0x1234), entry, 0));
 		let file = encoded(&mut book);
 		let mut expected = Vec::new();
 		expected.extend_from_slice(b"TABPEERS");

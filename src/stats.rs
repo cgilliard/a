@@ -74,10 +74,14 @@ pub struct Counters {
 	/// enough. They're here, not in the table, so the stat thread can read
 	/// them without the lock.
 	inbound: AtomicUsize,
-	/// Peer table: connected seeds.
+	/// Peer table: our outbound connections, to seeds and to addresses the
+	/// dialer chose.
 	outbound: AtomicUsize,
 	/// Peer table: seeds we're introducing ourselves to.
 	introducing: AtomicUsize,
+	/// Peer table: addresses the dialer is introducing us to. The timer reads
+	/// these counts, without the lock, to see whether there's room to dial.
+	dialing: AtomicUsize,
 }
 
 impl Counters {
@@ -140,6 +144,33 @@ impl Counters {
 		up(&self.introducing);
 	}
 
+	/// Peer table: a seed turned out to be our own address, and was removed.
+	pub fn seed_removed(&self) {
+		down(&self.introducing);
+	}
+
+	/// Peer table: the dialer started introducing us to an address.
+	pub fn dial_started(&self) {
+		up(&self.dialing);
+	}
+
+	/// Peer table: a dialed address answered; it's an outbound connection.
+	pub fn dial_connected(&self) {
+		down(&self.dialing);
+		up(&self.outbound);
+	}
+
+	/// Peer table: the dialer gave up on an address (or it was ours).
+	pub fn dial_ended(&self) {
+		down(&self.dialing);
+	}
+
+	/// Peer table: an outbound connection to a dialed address dropped (the
+	/// dialer picks another).
+	pub fn dialed_disconnected(&self) {
+		down(&self.outbound);
+	}
+
 	/// The peer table's connections now. A line written while a seed moves
 	/// between the two seed counts may be off by one, for that line only.
 	pub fn connections(&self) -> Connections {
@@ -147,6 +178,7 @@ impl Counters {
 			inbound: self.inbound.load(Relaxed),
 			outbound: self.outbound.load(Relaxed),
 			introducing: self.introducing.load(Relaxed),
+			dialing: self.dialing.load(Relaxed),
 		}
 	}
 
@@ -219,10 +251,12 @@ impl std::ops::Sub for Totals {
 pub struct Connections {
 	/// Strangers that connected to us.
 	pub inbound: usize,
-	/// Seeds we connected to.
+	/// Seeds and dialed addresses we connected to.
 	pub outbound: usize,
 	/// Seeds we're introducing ourselves to.
 	pub introducing: usize,
+	/// Addresses the dialer is introducing us to.
+	pub dialing: usize,
 }
 
 /// The stat thread: everything it needs.
@@ -403,7 +437,7 @@ impl fmt::Display for Values {
 			&latency,
 			&Count((c.inbound + c.outbound) as u64),
 			&Count(c.inbound as u64),
-			&Count(c.introducing as u64),
+			&Count((c.introducing + c.dialing) as u64),
 			&Count(t.send_errors),
 			&Count(t.log_dropped),
 			&Count(t.held),
@@ -528,7 +562,7 @@ mod tests {
 		let peers = Connections {
 			inbound: 2,
 			outbound: 2,
-			introducing: 0,
+			..Connections::default()
 		};
 		let totals = Totals {
 			packets: 66_689,
@@ -637,6 +671,7 @@ mod tests {
 				inbound: 2,
 				outbound: 2,
 				introducing: 1,
+				dialing: 0,
 			}
 		);
 		c.seed_disconnected();
@@ -647,12 +682,40 @@ mod tests {
 				inbound: 1,
 				outbound: 1,
 				introducing: 2,
+				dialing: 0,
 			}
 		);
 		let peers = values(Totals::default(), c.connections());
 		assert!(
 			peers.contains("-              2      1       2  "),
 			"{peers}"
+		);
+		// Dials: two start; one connects, one is given up on; the connection
+		// later drops. Seeking counts dials as well as seeds.
+		c.dial_started();
+		c.dial_started();
+		assert_eq!(c.connections().dialing, 2);
+		let peers = values(Totals::default(), c.connections());
+		assert!(
+			peers.contains("-              2      1       4  "),
+			"{peers}"
+		);
+		c.dial_connected();
+		c.dial_ended();
+		assert_eq!(
+			c.connections(),
+			Connections {
+				inbound: 1,
+				outbound: 2,
+				introducing: 2,
+				dialing: 0,
+			}
+		);
+		c.dialed_disconnected();
+		c.seed_removed();
+		assert_eq!(
+			(c.connections().outbound, c.connections().introducing),
+			(1, 1)
 		);
 	}
 
