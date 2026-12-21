@@ -11,6 +11,11 @@ pub enum Code {
 	ListenerAddressInUse,
 	ListenerAddressNotAvailable,
 	ListenerPermissionDenied,
+	MissingPeerValue,
+	InvalidPeerAddress,
+	PeerIsIpv6,
+	MissingMaxPeersValue,
+	InvalidMaxPeers,
 	LoggerNotSync,
 	LogDirNotFound,
 	LogFilePermissionDenied,
@@ -49,6 +54,13 @@ impl fmt::Display for Code {
 			Code::ListenerPermissionDenied => {
 				f.write_str("permission denied binding the listener address")
 			}
+			Code::MissingPeerValue => f.write_str("--peer requires a value"),
+			Code::InvalidPeerAddress => {
+				f.write_str("--peer expects an address like 203.0.113.5:3737")
+			}
+			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
+			Code::MissingMaxPeersValue => f.write_str("--max-peers requires a value"),
+			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
 			Code::LoggerNotSync => f.write_str(
 				"logger is not sync; create it with LogConfig { sync: true } to share it",
 			),
@@ -176,6 +188,20 @@ mod tests {
 				Code::ListenerPermissionDenied,
 				"permission denied binding the listener address",
 			),
+			(Code::MissingPeerValue, "--peer requires a value"),
+			(
+				Code::InvalidPeerAddress,
+				"--peer expects an address like 203.0.113.5:3737",
+			),
+			(
+				Code::PeerIsIpv6,
+				"--peer must be IPv4; IPv6 isn't supported",
+			),
+			(Code::MissingMaxPeersValue, "--max-peers requires a value"),
+			(
+				Code::InvalidMaxPeers,
+				"--max-peers expects a number from 1 to 65535",
+			),
 			(
 				Code::LoggerNotSync,
 				"logger is not sync; create it with LogConfig { sync: true } to share it",
@@ -215,6 +241,11 @@ mod tests {
 				| Code::ListenerAddressInUse
 				| Code::ListenerAddressNotAvailable
 				| Code::ListenerPermissionDenied
+				| Code::MissingPeerValue
+				| Code::InvalidPeerAddress
+				| Code::PeerIsIpv6
+				| Code::MissingMaxPeersValue
+				| Code::InvalidMaxPeers
 				| Code::LoggerNotSync
 				| Code::LogDirNotFound
 				| Code::LogFilePermissionDenied

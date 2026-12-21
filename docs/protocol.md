@@ -157,9 +157,9 @@ any state:
 
 | Value | Type | Packets | Handled by | Purpose |
 |---:|---|---|---|---|
-| 1 | `PING` | 1 | Reader, replies with `PONG` | Liveness. *(Implemented.)* |
-| 2 | `PONG` | 1 | Reader | Reply to `PING`: header only (22 bytes), with the `PING`'s ID so the sender can match it. Never bigger than the `PING`. *(Implemented: sent; received ones are dropped until the node sends its own pings.)* |
-| 3 | `HELLO` | 1 | Reader | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello) |
+| 1 | `PING` | 1 | Timer thread sends; reader replies with `PONG` | Is a connected peer still there? Only answered for connected peers. *(Implemented.)* |
+| 2 | `PONG` | 1 | Reader | Reply to `PING`: header only (22 bytes), with the `PING`'s ID so the sender can match it. Never bigger than the `PING`. Counts only if it carries our challenge. *(Implemented.)* |
+| 3 | `HELLO` | 1, exactly 38 bytes | Reader answers; timer thread sends introductions | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello). *(Implemented.)* |
 | 4 | `GET_PEERS` | 1, padded to 1,400 bytes | Reader, replies with `PEERS` | Ask a connected peer for addresses of other peers |
 | 5 | `PEERS` | 1 | Reader | Up to 229 peer addresses |
 | 6 | `BLOCK_FRAGMENT` | 1..max | Workers | Part of a block |
@@ -172,60 +172,115 @@ which thread handles each.
 
 ### Connecting (HELLO)
 
-**Decided.** UDP source addresses can be forged, so a single HELLO proves
-nothing about where it came from. So the handshake echoes each side's random
-value back. That value is the HELLO's own header ID (random and fresh for
-every HELLO), so the payload is just the 16-byte `echo`:
+**Decided, implemented** (`src/peers.rs`, `src/server.rs`). UDP source
+addresses can be forged, so a single HELLO proves nothing about where it came
+from. So the handshake echoes each side's random challenge back. Every HELLO
+is exactly 38 bytes: the header, whose ID is the sender's challenge, then the
+16-byte `echo` (all zeros in an introduction, which answers nothing):
 
 ```
-A → B   HELLO(id = a,  echo = 0)
-B → A   HELLO(id = b,  echo = a)   A now knows B's address is real
-A → B   HELLO(id = a2, echo = b)   B now knows A's address is real: A is connected
+A → B   HELLO(id = a, echo = 0)   introduction
+B → A   HELLO(id = b, echo = a)   answer: A now knows B's address is real
+A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 ```
-
-Each side remembers the ID of the HELLO it sent, to check the echo.
 
 - **All three are the same size**, so a forged source address gets no
-  amplification. That lets the reader handle HELLO itself, with IDs and
-  connection state kept in its fixed-size peer table.
+  amplification. That lets the reader handle HELLO itself.
 - **Attackers who can't see the traffic can't complete it**, since they never
-  see the other side's ID. Someone on the path still can, which is the same
-  limit as everything else (see [Security](#security-model)).
-- **Connected** means the handshake completed. Unknown senders may only send
-  `HELLO` and `PING`; everything else from them is dropped.
+  see the other side's challenge. Someone on the path still can, which is the
+  same limit as everything else (see [Security](#security-model)).
+- **Challenges:** each side picks one random 16-byte ID per peer, when the
+  peer's table entry is created, and uses it for every HELLO and `PING` it
+  sends that peer (**Proposed**). Resent introductions keep the same ID, so a
+  late answer to an earlier one still counts, and the timer thread never
+  needs random numbers while holding the table's lock.
+- **Connected** means each side has echoed the other's challenge. **Strangers
+  may only send HELLO** (**Proposed**, changed from "HELLO and `PING`");
+  anything else from an address that isn't connected is dropped. That gives
+  `PING`/`PONG` a clear meaning: a `PONG` says "you're still my peer". If one
+  side forgets the other (a restart, a lost final HELLO), the other side's
+  `PING`s go unanswered and it drops the connection, instead of believing in
+  a connection only it has.
+- **Rules for an incoming HELLO** (**Proposed**):
+  - An **introduction** always gets an answer echoing its ID, but **never
+    changes an existing entry**. Otherwise anyone could forge one with a
+    peer's address and knock that peer offline. From a stranger, it starts
+    a new entry, if fewer than `max_peers` handshakes are in progress.
+  - A HELLO **echoing our challenge** proves the sender's address and
+    completes the handshake, if fewer than `max_peers` peers are connected.
+    If we sent the introduction, that HELLO is the answer, which carries a
+    challenge for us, so we send the final HELLO. When both sides introduce
+    themselves at once, the introductions cross, each gets answered, and both
+    sides connect.
+  - A HELLO echoing anything else is dropped.
+- **Who to connect to** (**Decided, implemented**): seed peers from a
+  repeatable `-p, --peer <ip:port>` option (IPv4 only, like `--listener`).
+  The timer thread introduces the node to each one when it starts, keeps
+  retrying until they answer, and reconnects whenever they drop. Seeds are
+  never forgotten.
+- **Peer limit** (**Decided, implemented**): `max_peers`, default **256**,
+  with a `--max-peers <n>` option (1 to 65,535). For comparison, Bitcoin
+  Core's current default is 200 connections (8 full-relay and 2
+  block-relay-only outbound, the rest inbound); for many years it was 125.
+- **Half-finished handshakes** have their own limit, also `max_peers`, so a
+  HELLO flood can never push out connected peers (**Decided**). They share
+  one table with connected peers but are counted separately. (Seeds count
+  toward it but aren't limited by it.)
+- **Timing** (**Proposed**; constants in `src/peers.rs`):
+  - Introductions are resent after 1, 2, 4, ... seconds, up to once a minute.
+  - Answers are **never resent**, so a forged introduction gets exactly one
+    packet back. An answered introduction whose final HELLO doesn't arrive
+    within **5 seconds** is forgotten.
+  - A connected peer not heard from for **15 seconds** gets a `PING`, and
+    another every 15 seconds without an answer. Only a `PONG` carrying our
+    challenge (or a HELLO echoing it) counts as hearing from it, since
+    anything else could be forged.
+  - After **60 seconds** without hearing from it, the peer is dropped, and a
+    seed is introduced to again.
+- **Persistence** (**Decided**): the peer table lives in memory for now;
+  saving it comes later with the data store.
 - **Open**: what else HELLO carries, such as the sender's chain tip, so peers
   can decide whether they need to sync.
-- **Who to connect to** (**Decided**): seed peers from a repeatable
-  `-p, --peer <ip:port>` option (IPv4 only, like `--listener`). The node sends
-  `HELLO` to each when it starts.
-- **Peer limit** (**Decided**): configurable `max_peers`, default **256**, with
-  a `--max-peers` option. For comparison, Bitcoin Core's current default is
-  200 connections (8 full-relay and 2 block-relay-only outbound, the rest
-  inbound); for many years it was 125. Each table entry is tens of bytes.
-- **Half-finished handshakes** (**Proposed**): their own table of the same
-  size, with entries expiring after a few seconds, so a HELLO flood can never
-  push out connected peers.
-- **Persistence** (**Decided**): the peer table lives in the reader's memory
-  for now; saving it comes later with the data store.
 
-### Timer thread (TICK)
+### Timer thread
 
-**Decided:** a separate thread that wakes once a second and checks whether
-anything is due. The first job is resending HELLOs that got no reply.
+**Decided, implemented** (`src/timer.rs`). A separate thread wakes once a
+second and does the timed work itself, rather than waking the reader:
 
-**Proposed:** the timer thread only *wakes* the reader; the reader does the
-work. Handshake state is in the reader's peer table, and having the timer
-thread change it directly would mean a lock on every packet.
+- it resends introductions that got no answer;
+- it sends `PING`s to connected peers that have gone quiet;
+- it forgets half-finished handshakes that expired;
+- it drops peers that stopped answering, and introduces the node to seeds
+  again.
 
-- The timer sends an internal `TICK` packet to the reader's own socket over
-  loopback. The reader accepts it only from the timer's exact address (a
-  socket the timer binds on 127.0.0.1 at startup). Kernels drop packets from
-  the network that claim a loopback source, so nobody outside the machine can
-  forge one.
-- To keep an idle node quiet, the reader sets an atomic flag only while
-  something is due, such as a HELLO awaiting a reply. The timer still wakes
-  every second, but only sends `TICK` when the flag is set, so an idle reader
-  never wakes.
+**The principle, for both threads** (**Decided**): anything quick and
+non-blocking, like sending a `PING` or a HELLO, is done inline by the thread
+that needs it. Sending only copies a packet into the OS's socket buffer.
+Anything that needs large buffers, blocking, or a long-held lock moves to
+another thread.
+
+**Shared state: one `Mutex` around the peer table** (**Decided**). The reader
+and the timer both need it: the reader records handshakes and `PONG`s, and
+the timer decides what's due. This is a deliberate, efficient use of a lock:
+
+- **A `Mutex`, not a read/write lock**, since both threads mostly write.
+- **Held for nanoseconds:** no system calls, logging, allocation or random
+  numbers while holding it. The timer locks, collects what's due into a
+  buffer allocated once at startup, unlocks, then sends. The reader locks,
+  looks up and updates the sender's entry, unlocks, then replies.
+- **Almost never contended:** the timer takes it once a second. Measured on
+  the dev machine, an uncontended lock and unlock takes 3.6 ns, against about
+  3,200 ns for one packet's send and receive system calls.
+- **No allocation:** the table reserves room for twice the most entries it
+  can hold, at startup. std's `HashMap` reorganizes in place while it's at
+  most half full, so adding and removing peers never allocates (tested).
+
+The timer sends through its own copy of the listening socket (`try_clone`),
+so its packets come from the node's real address and port, where the replies
+must go.
+
+**Logging from the timer thread is deferred**: how threads share the log is
+to be decided, so for now the timer logs nothing and ignores failed sends.
 
 ### Peer exchange (GET_PEERS / PEERS)
 
@@ -249,11 +304,11 @@ needs it. Until then the reader drops both types.
 ## Threads
 
 ```
-            ┌──────────────── reader thread ────────────────┐
-UDP ───────►│ recv_from (blocking) → check header            │
-socket      │   ping/pong: answer here                       │
-            │   everything else: worker = SipHash(id) % N    │
-            └──────┬──────────────────────────────┬─────────┘
+            ┌──────────────── reader thread ─────────────────┐    ┌── timer thread ─┐
+UDP ───────►│ recv_from (blocking) → check header            │    │ once a second:  │
+socket      │   HELLO, PING, PONG: handled here              │◄──►│ introductions,  │
+            │   everything else: worker = SipHash(id) % N    │    │ PINGs, expiry   │
+            └──────┬──────────────────────────────┬──────────┘    └─────────────────┘
                    │ packet copied by value (try_send; drop + count if full)
                    ▼                              ▼
             ┌─ worker 1 ─┐       ...       ┌─ worker N ─┐  owns its messages:
@@ -262,14 +317,17 @@ socket      │   ping/pong: answer here                       │
                                  ▼
                        ┌── state thread ──┐   sole owner of chain/mempool;
                        └──────────────────┘   applies results in order
+   ◄──►: the peer table, shared behind one Mutex held for nanoseconds
    replies: any thread calls send_to on its own copy of the socket
 ```
 
 ### Reader
 
 **Decided.** One thread, kept simple: its work per packet is small and fixed,
-it never waits on anything except the socket (no locks, no full queues), never
-allocates, and keeps no per-message state.
+it never waits on anything except the socket (no full queues; the peer
+table's lock is held for nanoseconds and almost never contended, see
+[Timer thread](#timer-thread)), never allocates, and keeps no per-message
+state.
 
 1. **Receive** with a blocking `recv_from` and **no timeout**, so an idle node
    uses no CPU. With a single socket this *is* the event loop: no epoll,
@@ -282,11 +340,10 @@ allocates, and keeps no per-message state.
 
    The reader keeps **no timers of its own** (**Decided**). Most of its
    time-based state is evaluated lazily, when a packet arrives: whether a ban
-   has expired, a token-bucket rate limit topped up from the time since the
-   sender's last packet, and half-finished handshakes expired when their
-   table slot is needed. Work that must happen even when nothing arrives,
-   like resending an unanswered HELLO, is triggered by the
-   [timer thread](#timer-thread-tick). Workers keep their own timers.
+   has expired, or a token-bucket rate limit topped up from the time since
+   the sender's last packet. Work that must happen even when nothing
+   arrives, like resending an unanswered HELLO, is done by the
+   [timer thread](#timer-thread). Workers keep their own timers.
 2. **Check the header** without keeping any state: length ≥ 22, known
    `version` and `type`, `count ≥ 1`, `seq < count`, and `count` within the
    limit for the type.
@@ -294,7 +351,8 @@ allocates, and keeps no per-message state.
    at startup that evict old entries (details **Open**).
 4. **Answer by itself** only requests that meet all of these (**Decided**):
    - fixed, small cost (no allocation, no waiting);
-   - no shared state, or only the reader's own fixed-size tables;
+   - no shared state beyond fixed-size tables, such as the peer table under
+     its short lock;
    - a response no bigger than the request, so forging a victim's address
      gets no amplification.
 
@@ -492,7 +550,9 @@ and correctness comes from always being able to recover from that.
 | `NodeConfig::log`: the server creates its own logger | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
 | `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
-| `PING` answered with `PONG` by the reader, with no allocation | done |
+| `PING` answered with `PONG` by the reader, for connected peers only, with no allocation | done |
+| `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
+| Logging from the timer thread | deferred: how threads share the log is to be decided |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
@@ -500,9 +560,8 @@ and correctness comes from always being able to recover from that.
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |
 | `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
-| `HELLO` handshake, `--peer`, `max_peers`, peer tables, timer thread, unknown-sender rule | next |
 | `GET_PEERS` / `PEERS` | with the data store |
-| Workers, routing | after `HELLO` |
+| Workers, routing | next |
 | Flood counters, budgets, bans, retransmission | later |
 | Per-chunk checks, streaming to disk | deferred |
 
@@ -514,9 +573,14 @@ and correctness comes from always being able to recover from that.
 3. **Message types and payload formats**: announcing and requesting blocks
    and transactions, reporting missing fragments and acknowledging, and what
    `HELLO` carries besides its echo (e.g. the sender's chain tip).
-4. **Connections**: how long a connection lasts without traffic, how
-   `HELLO`s are rate-limited, and how many times an unanswered `HELLO` is
-   resent before giving up. (The peer limit is decided: 256 by default.)
+4. **Connections**: how `HELLO`s are rate-limited. A flood of forged
+   introductions can fill the half-finished handshake limit for 5 seconds at
+   a time, blocking new inbound connections (not existing ones, and not the
+   node's own introductions); TCP solves the same problem with SYN cookies.
+   Also, when a final HELLO is lost, the side that sent it only notices
+   after 60 seconds of unanswered `PING`s; a quicker check may be worth it.
+   (Decided: the peer limit, 256 by default, and the timing in
+   [Connecting](#connecting-hello), which is Proposed.)
    - **Peer exchange**: how many addresses `PEERS` sends and which ones, and
      how the address book resists poisoning.
 5. **Retransmission**: window size, how missing fragments are reported,
@@ -534,7 +598,7 @@ and correctness comes from always being able to recover from that.
 8. **Flood control**: what is counted per IP, the limits, and table sizes.
 9. **Bans**: first duration, escalation steps, the cap (6 or 24 h), decay
    period, table size, and whether to save them.
-10. **Pong handling**: does the reader only count pongs, or record round-trip
-    times for the peer?
+10. **Pong handling**: the reader counts a `PONG` as hearing from the peer.
+    Should it also record round-trip times?
 11. **NAT traversal**: not discussed yet. Peers behind NAT can't receive
     unsolicited packets.

@@ -5,6 +5,12 @@ use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 pub struct NodeConfig {
 	/// IPv4 only: the node never listens on or talks to IPv6.
 	pub listener: SocketAddrV4,
+	/// Peers to connect to at startup (`-p, --peer`, repeatable). The node
+	/// keeps trying them until they answer, and reconnects if they drop.
+	pub peers: Vec<SocketAddrV4>,
+	/// Most peers to be connected to at once. Half-finished handshakes have a
+	/// separate limit of the same size.
+	pub max_peers: usize,
 	pub debug: bool,
 	/// The server's logger. Defaults to stdout, without locking, since only
 	/// the reader thread logs for now.
@@ -19,6 +25,8 @@ impl Default for NodeConfig {
 	fn default() -> Self {
 		Self {
 			listener: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737),
+			peers: Vec::new(),
+			max_peers: Self::DEFAULT_MAX_PEERS,
 			debug: false,
 			log: LogConfig {
 				sync: false,
@@ -37,17 +45,24 @@ usage: tabminer [options]
 options:
   -d, --debug                 enable debug output
   -l, --listener <ip:port>    IPv4 address and UDP port to listen on
+  -p, --peer <ip:port>        IPv4 address of a peer to connect to (repeatable)
+      --max-peers <n>         most peers to be connected to at once (default 256)
   -h, --help                  print this help and exit
   -V, --version               print the version and exit";
+
+	/// Bitcoin Core's current default is 200 connections; see
+	/// `docs/protocol.md`, "Connecting (HELLO)".
+	pub const DEFAULT_MAX_PEERS: usize = 256;
 
 	/// Name and version from Cargo.toml, e.g. "tabminer 0.1.0".
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 	/// Parses command-line arguments (without the program name).
 	///
-	/// Accepts `-d`/`--debug`, `-l`/`--listener <ip:port>`, `-h`/`--help` and
-	/// `-V`/`--version`. Anything not given keeps its default; if a flag
-	/// repeats, the last one wins. `--help` and `--version` stop parsing
+	/// Accepts `-d`/`--debug`, `-l`/`--listener <ip:port>`,
+	/// `-p`/`--peer <ip:port>` (repeatable), `--max-peers <n>`, `-h`/`--help`
+	/// and `-V`/`--version`. Anything not given keeps its default; if another
+	/// flag repeats, the last one wins. `--help` and `--version` stop parsing
 	/// immediately and set their field.
 	pub fn try_parse(args: &[String]) -> Result<Self, Error> {
 		let mut config = Self::default();
@@ -64,22 +79,55 @@ options:
 				}
 				"-d" | "--debug" => config.debug = true,
 				"-l" | "--listener" => {
+					config.listener = ipv4_value(
+						args.next(),
+						Code::MissingListenerValue,
+						Code::InvalidListenerAddress,
+						Code::ListenerIsIpv6,
+					)?;
+				}
+				"-p" | "--peer" => {
+					let peer = ipv4_value(
+						args.next(),
+						Code::MissingPeerValue,
+						Code::InvalidPeerAddress,
+						Code::PeerIsIpv6,
+					)?;
+					if !config.peers.contains(&peer) {
+						config.peers.push(peer);
+					}
+				}
+				"--max-peers" => {
 					let value = args
 						.next()
-						.ok_or_else(|| Error::new(Code::MissingListenerValue))?;
-					config.listener = value.parse().map_err(|_| {
-						Error::new(if value.parse::<SocketAddrV6>().is_ok() {
-							Code::ListenerIsIpv6
-						} else {
-							Code::InvalidListenerAddress
-						})
-					})?;
+						.ok_or_else(|| Error::new(Code::MissingMaxPeersValue))?;
+					config.max_peers = match value.parse::<u16>() {
+						Ok(n) if n > 0 => usize::from(n),
+						_ => return Err(Error::new(Code::InvalidMaxPeers)),
+					};
 				}
 				_ => return Err(Error::new(Code::UnknownArgument(arg.clone()))),
 			}
 		}
 		Ok(config)
 	}
+}
+
+/// Parses an `ip:port` option value, which must be IPv4.
+fn ipv4_value(
+	value: Option<&String>,
+	missing: Code,
+	invalid: Code,
+	ipv6: Code,
+) -> Result<SocketAddrV4, Error> {
+	let value = value.ok_or_else(|| Error::new(missing))?;
+	value.parse().map_err(|_| {
+		Error::new(if value.parse::<SocketAddrV6>().is_ok() {
+			ipv6
+		} else {
+			invalid
+		})
+	})
 }
 
 #[cfg(test)]
@@ -214,5 +262,55 @@ mod tests {
 			parse_err(&["--debug", "yes"]),
 			Code::UnknownArgument("yes".into())
 		);
+	}
+
+	#[test]
+	fn no_peers_and_256_max_by_default() {
+		let c = parse(&[]).unwrap();
+		assert!(c.peers.is_empty());
+		assert_eq!(c.max_peers, 256);
+	}
+
+	#[test]
+	fn peer_repeats_and_keeps_order() {
+		let c = parse(&[
+			"--peer",
+			"203.0.113.5:3737",
+			"-p",
+			"198.51.100.7:4000",
+			"--peer",
+			"203.0.113.5:3737",
+		])
+		.unwrap();
+		// The repeated address is listed once.
+		assert_eq!(
+			c.peers,
+			[
+				"203.0.113.5:3737".parse::<SocketAddrV4>().unwrap(),
+				"198.51.100.7:4000".parse().unwrap(),
+			]
+		);
+	}
+
+	#[test]
+	fn peer_errors() {
+		assert_eq!(parse_err(&["--peer"]), Code::MissingPeerValue);
+		assert_eq!(parse_err(&["-p", "nope"]), Code::InvalidPeerAddress);
+		assert_eq!(parse_err(&["-p", "203.0.113.5"]), Code::InvalidPeerAddress);
+		assert_eq!(parse_err(&["--peer", "[::1]:3737"]), Code::PeerIsIpv6);
+	}
+
+	#[test]
+	fn max_peers() {
+		assert_eq!(parse(&["--max-peers", "8"]).unwrap().max_peers, 8);
+		assert_eq!(parse(&["--max-peers", "65535"]).unwrap().max_peers, 65535);
+		assert_eq!(parse_err(&["--max-peers"]), Code::MissingMaxPeersValue);
+		for bad in ["0", "65536", "-1", "lots", ""] {
+			assert_eq!(
+				parse_err(&["--max-peers", bad]),
+				Code::InvalidMaxPeers,
+				"{bad:?}"
+			);
+		}
 	}
 }

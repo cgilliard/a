@@ -14,6 +14,16 @@ pub const MAX_PAYLOAD_SIZE: usize = MAX_PACKET_SIZE - HEADER_SIZE;
 /// Fixed at 1 until release; see `docs/protocol.md`, "Versioning".
 pub const VERSION: u8 = 1;
 
+/// A HELLO's payload: the ID of the HELLO it answers.
+pub const ECHO_SIZE: usize = 16;
+
+/// Every HELLO is exactly this size, so an answer is never bigger than what
+/// it answers.
+pub const HELLO_SIZE: usize = HEADER_SIZE + ECHO_SIZE;
+
+/// The echo of an introduction, a HELLO that answers nothing.
+pub const NO_ECHO: [u8; ECHO_SIZE] = [0; ECHO_SIZE];
+
 /// Message types. The values are part of the wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -161,6 +171,16 @@ impl Header {
 		})
 	}
 
+	/// The header of a single-packet message (`seq` 0, `count` 1).
+	pub fn single(kind: Type, id: [u8; 16]) -> Self {
+		Self {
+			kind,
+			id,
+			seq: 0,
+			count: 1,
+		}
+	}
+
 	/// The header's bytes, ready to go at the start of a packet.
 	pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
 		let mut h = [0u8; HEADER_SIZE];
@@ -171,6 +191,22 @@ impl Header {
 		h[20..22].copy_from_slice(&self.count.to_be_bytes());
 		h
 	}
+}
+
+/// A HELLO: the header, then the ID of the HELLO it answers (`NO_ECHO` for an
+/// introduction).
+pub fn hello(id: [u8; 16], echo: [u8; ECHO_SIZE]) -> [u8; HELLO_SIZE] {
+	let mut packet = [0u8; HELLO_SIZE];
+	packet[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Hello, id).to_bytes());
+	packet[HEADER_SIZE..].copy_from_slice(&echo);
+	packet
+}
+
+/// A HELLO's echo, or `None` if the packet isn't exactly `HELLO_SIZE` bytes.
+/// Only looks at the length and the payload; check the header first.
+pub fn hello_echo(packet: &[u8]) -> Option<[u8; ECHO_SIZE]> {
+	let packet: &[u8; HELLO_SIZE] = packet.try_into().ok()?;
+	packet[HEADER_SIZE..].try_into().ok()
 }
 
 #[cfg(test)]
@@ -320,5 +356,28 @@ mod tests {
 				"seq not less than count",
 			]
 		);
+	}
+
+	#[test]
+	fn hello_is_the_header_then_the_echo() {
+		let echo = [0xEE; ECHO_SIZE];
+		let packet = hello(ID, echo);
+		assert_eq!(packet.len(), 38);
+		assert_eq!(
+			Header::parse(&packet).unwrap(),
+			Header::single(Type::Hello, ID)
+		);
+		assert_eq!(hello_echo(&packet), Some(echo));
+		assert_eq!(hello_echo(&hello(ID, NO_ECHO)), Some(NO_ECHO));
+	}
+
+	#[test]
+	fn a_hello_must_be_exactly_38_bytes() {
+		let packet = hello(ID, [1; ECHO_SIZE]);
+		assert_eq!(hello_echo(&packet[..37]), None);
+		let mut longer = packet.to_vec();
+		longer.push(0);
+		assert_eq!(hello_echo(&longer), None);
+		assert_eq!(hello_echo(&packet[..HEADER_SIZE]), None);
 	}
 }

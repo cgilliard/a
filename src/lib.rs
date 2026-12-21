@@ -3,9 +3,11 @@ pub mod config;
 pub mod error;
 pub mod logger;
 pub mod packet;
+pub mod peers;
 pub mod platform;
 pub mod rand;
 pub mod server;
+pub mod timer;
 
 #[cfg(test)]
 mod test_support;
