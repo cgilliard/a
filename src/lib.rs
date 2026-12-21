@@ -17,4 +17,5 @@ pub mod timer;
 pub mod units;
 
 #[cfg(test)]
+#[allow(unsafe_code)] // Its counting allocator: `GlobalAlloc` is an unsafe trait.
 mod test_support;

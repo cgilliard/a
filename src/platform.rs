@@ -181,6 +181,7 @@ fn unknown_io_error(e: &io::Error) -> Error {
 /// The Windows calls. Each returns `None` (or `false`) to mean "couldn't do
 /// it here; ask std", never a final failure.
 #[cfg(windows)]
+#[allow(unsafe_code)] // The only place: see [lints] in Cargo.toml.
 mod windows {
 	use std::ffi::c_void;
 	use std::fs::File;
@@ -199,7 +200,10 @@ mod windows {
 	/// FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.
 	const SHARE_ALL: u32 = 0x0000_0007;
 	const OPEN_ALWAYS: u32 = 4;
-	// What std passes to CreateFileW for `File::create`.
+	// For creating or emptying a file. std's `File::create` opens with
+	// OPEN_ALWAYS and then truncates, because CREATE_ALWAYS is refused for an
+	// existing hidden or system file; here that failure goes to std, which
+	// handles it.
 	const GENERIC_WRITE: u32 = 0x4000_0000;
 	const CREATE_ALWAYS: u32 = 2;
 	const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;

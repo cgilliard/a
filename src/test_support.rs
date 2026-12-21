@@ -37,13 +37,16 @@ struct CountingAlloc;
 unsafe impl GlobalAlloc for CountingAlloc {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		count_allocation();
+		// SAFETY: the caller keeps `GlobalAlloc`'s contract, passed on unchanged.
 		unsafe { System.alloc(layout) }
 	}
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: the caller keeps `GlobalAlloc`'s contract, passed on unchanged.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
 		count_allocation();
+		// SAFETY: the caller keeps `GlobalAlloc`'s contract, passed on unchanged.
 		unsafe { System.realloc(ptr, layout, new_size) }
 	}
 }

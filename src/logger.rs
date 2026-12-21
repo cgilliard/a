@@ -4,7 +4,6 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{self, Write};
-use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -512,9 +511,10 @@ const LINE_STACK_BYTES: usize = 8 * 1024;
 /// Text built in an `N`-byte stack buffer, so formatting doesn't allocate.
 /// Used for log lines (the default size) and archive file names.
 struct LineBuf<const N: usize = LINE_STACK_BYTES> {
-	/// Left uninitialized rather than zeroed on every log call. Only
-	/// `stack[..len]` has been written, and only that part is ever read.
-	stack: [MaybeUninit<u8>; N],
+	/// The text so far is `stack[..len]`. Zeroed on every log call: tens of
+	/// nanoseconds, against about a microsecond to write the line, and it
+	/// keeps this free of `unsafe`.
+	stack: [u8; N],
 	len: usize,
 	/// Holds the whole text once it outgrows `stack`.
 	heap: Option<Vec<u8>>,
@@ -523,7 +523,7 @@ struct LineBuf<const N: usize = LINE_STACK_BYTES> {
 impl<const N: usize> LineBuf<N> {
 	fn new() -> Self {
 		Self {
-			stack: [MaybeUninit::uninit(); N],
+			stack: [0; N],
 			len: 0,
 			heap: None,
 		}
@@ -542,10 +542,7 @@ impl<const N: usize> LineBuf<N> {
 	}
 
 	fn stack_bytes(&self) -> &[u8] {
-		// SAFETY: `write_str` is the only code that changes `len`, and it
-		// writes every byte of `stack[old_len..new_len]` before raising `len`
-		// to `new_len`. So `stack[..len]` is always initialized.
-		unsafe { self.stack[..self.len].assume_init_ref() }
+		&self.stack[..self.len]
 	}
 }
 
@@ -555,7 +552,7 @@ impl<const N: usize> fmt::Write for LineBuf<N> {
 		if let Some(heap) = &mut self.heap {
 			heap.extend_from_slice(s);
 		} else if self.len + s.len() <= N {
-			self.stack[self.len..self.len + s.len()].write_copy_of_slice(s);
+			self.stack[self.len..self.len + s.len()].copy_from_slice(s);
 			self.len += s.len();
 		} else {
 			let mut heap = Vec::with_capacity(2 * (self.len + s.len()));

@@ -2,3 +2,12 @@
 name = "tabminer"
 version = "0.1.0"
 edition = "2024"
+
+# `unsafe` is denied everywhere but the Windows calls (`platform::windows`)
+# and the tests' counting allocator (`test_support`), which allow it, and
+# every unsafe block must say why it's sound.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
