@@ -1,5 +1,7 @@
 //! The packet header. See `docs/protocol.md`, "Packet format".
 
+use std::fmt;
+
 /// Largest packet the protocol uses. Anything bigger is dropped.
 pub const MAX_PACKET_SIZE: usize = 1400;
 
@@ -44,6 +46,33 @@ impl Type {
 			_ => return None,
 		})
 	}
+
+	/// The most fragments a message of this type may have. Fragment types are
+	/// only limited by the 16-bit field until the maximum block and
+	/// transaction sizes are decided.
+	pub fn max_count(self) -> u16 {
+		match self {
+			Type::BlockFragment | Type::TxFragment => u16::MAX,
+			_ => 1,
+		}
+	}
+}
+
+impl fmt::Display for Type {
+	/// The name used in `docs/protocol.md`, e.g. `GET_PEERS`.
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Type::Ping => "PING",
+			Type::Pong => "PONG",
+			Type::Hello => "HELLO",
+			Type::GetPeers => "GET_PEERS",
+			Type::Peers => "PEERS",
+			Type::BlockFragment => "BLOCK_FRAGMENT",
+			Type::TxFragment => "TX_FRAGMENT",
+			#[cfg(test)]
+			Type::TestStop => "TEST_STOP",
+		})
+	}
 }
 
 /// Why a header was rejected.
@@ -58,8 +87,23 @@ pub enum HeaderError {
 	UnsupportedVersion(u8),
 	UnknownType(u8),
 	ZeroCount,
+	/// `count` is over `Type::max_count` for the packet's type.
+	CountTooLarge,
 	/// `seq` is not less than `count`.
 	SeqOutOfRange,
+}
+
+impl fmt::Display for HeaderError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			HeaderError::TooShort => f.write_str("too short for a header"),
+			HeaderError::UnsupportedVersion(v) => write!(f, "unsupported version {v}"),
+			HeaderError::UnknownType(t) => write!(f, "unknown type {t}"),
+			HeaderError::ZeroCount => f.write_str("count is 0"),
+			HeaderError::CountTooLarge => f.write_str("count too large for its type"),
+			HeaderError::SeqOutOfRange => f.write_str("seq not less than count"),
+		}
+	}
 }
 
 /// The 22-byte header at the start of every packet. Multi-byte fields are
@@ -85,11 +129,9 @@ pub struct Header {
 
 impl Header {
 	/// Reads and checks the header at the start of `packet`: its length, the
-	/// version, a known type, `count >= 1` and `seq < count`. Anything after
-	/// the header is the payload and isn't looked at. Doesn't allocate.
-	///
-	/// Per-type limits on `count` aren't checked yet; they depend on the
-	/// maximum block and transaction sizes.
+	/// version, a known type, `1 <= count <= kind.max_count()` and
+	/// `seq < count`. Anything after the header is the payload and isn't looked
+	/// at. Doesn't allocate.
 	pub fn parse(packet: &[u8]) -> Result<Self, HeaderError> {
 		let Some(h) = packet.first_chunk::<HEADER_SIZE>() else {
 			return Err(HeaderError::TooShort);
@@ -104,6 +146,9 @@ impl Header {
 		let count = u16::from_be_bytes([h[20], h[21]]);
 		if count == 0 {
 			return Err(HeaderError::ZeroCount);
+		}
+		if count > kind.max_count() {
+			return Err(HeaderError::CountTooLarge);
 		}
 		if seq >= count {
 			return Err(HeaderError::SeqOutOfRange);
@@ -212,5 +257,68 @@ mod tests {
 				"seq {seq}, count {count}"
 			);
 		}
+	}
+
+	#[test]
+	fn single_packet_types_must_have_count_1() {
+		for kind in [
+			Type::Ping,
+			Type::Pong,
+			Type::Hello,
+			Type::GetPeers,
+			Type::Peers,
+			Type::TestStop,
+		] {
+			assert_eq!(kind.max_count(), 1);
+			let bad = header(kind, 0, 2).to_bytes();
+			assert_eq!(
+				Header::parse(&bad),
+				Err(HeaderError::CountTooLarge),
+				"{kind}"
+			);
+		}
+		for kind in [Type::BlockFragment, Type::TxFragment] {
+			let h = header(kind, 0, u16::MAX);
+			assert_eq!(Header::parse(&h.to_bytes()), Ok(h), "{kind}");
+		}
+	}
+
+	#[test]
+	fn names_and_errors_display_for_logs() {
+		assert_eq!(Type::GetPeers.to_string(), "GET_PEERS");
+		assert_eq!(Type::BlockFragment.to_string(), "BLOCK_FRAGMENT");
+		let names = [
+			Type::Ping,
+			Type::Pong,
+			Type::Hello,
+			Type::Peers,
+			Type::TxFragment,
+			Type::TestStop,
+		]
+		.map(|t| t.to_string());
+		assert_eq!(
+			names,
+			["PING", "PONG", "HELLO", "PEERS", "TX_FRAGMENT", "TEST_STOP"]
+		);
+		let errors = [
+			HeaderError::TooShort,
+			HeaderError::UnsupportedVersion(2),
+			HeaderError::UnknownType(9),
+			HeaderError::ZeroCount,
+			HeaderError::CountTooLarge,
+			HeaderError::SeqOutOfRange,
+		]
+		.map(|e| e.to_string());
+		assert_eq!(
+			errors,
+			[
+				"too short for a header",
+				"unsupported version 2",
+				"unknown type 9",
+				"count is 0",
+				"count too large for its type",
+				"seq not less than count",
+			]
+		);
 	}
 }

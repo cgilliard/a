@@ -1,7 +1,7 @@
 use crate::config::NodeConfig;
 use crate::error::{Code, Error};
 use crate::logger::Logger;
-use crate::packet::MAX_PACKET_SIZE;
+use crate::packet::{Header, MAX_PACKET_SIZE, Type};
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 #[cfg(test)]
@@ -23,6 +23,8 @@ struct TestCounters {
 	bytes: AtomicU64,
 	/// Packets dropped for being over `MAX_PACKET_SIZE`.
 	oversized: AtomicU64,
+	/// Packets (counted in `packets`) dropped for a bad header.
+	invalid: AtomicU64,
 }
 
 #[cfg(test)]
@@ -37,6 +39,10 @@ impl TestCounters {
 
 	fn oversized(&self) -> u64 {
 		self.oversized.load(Ordering::Relaxed)
+	}
+
+	fn invalid(&self) -> u64 {
+		self.invalid.load(Ordering::Relaxed)
 	}
 }
 
@@ -95,8 +101,9 @@ impl Server {
 	/// shutdown is crash-only (see `docs/protocol.md`). In unit tests, a
 	/// `TestStop` packet ends it.
 	///
-	/// Per packet, outside debug logging: one `recvfrom` system call and a
-	/// size check. No allocation, no locks.
+	/// Per packet, outside debug logging: one `recvfrom` system call, a size
+	/// check and a header check, plus one `sendto` to answer a `PING`. No
+	/// allocation, no locks.
 	pub fn run(&mut self) {
 		self.logger
 			.log(format_args!("listening on udp://{}", self.local_addr));
@@ -132,9 +139,60 @@ impl Server {
 				.bytes
 				.fetch_add(packet.len() as u64, Ordering::Relaxed);
 		}
+		let header = match Header::parse(packet) {
+			Ok(header) => header,
+			Err(e) => {
+				#[cfg(test)]
+				self.counters.invalid.fetch_add(1, Ordering::Relaxed);
+				if self.debug {
+					self.logger
+						.log(format_args!("dropped invalid packet from {from}: {e}"));
+				}
+				return;
+			}
+		};
 		if self.debug {
-			self.logger
-				.log(format_args!("received {} bytes from {from}", packet.len()));
+			self.logger.log(format_args!(
+				"received {} ({} bytes) from {from}",
+				header.kind,
+				packet.len()
+			));
+		}
+		match header.kind {
+			Type::Ping => self.send_pong(header.id, from),
+			_ => {
+				if self.debug {
+					self.logger.log(format_args!(
+						"dropped {} from {from}: not handled yet",
+						header.kind
+					));
+				}
+			}
+		}
+	}
+
+	/// Answers a `PING` with a header-only `PONG` carrying the same ID, so the
+	/// sender can match it up. At 22 bytes it's never bigger than the `PING`,
+	/// so a forged source address gets no amplification.
+	fn send_pong(&mut self, id: [u8; 16], to: SocketAddrV4) {
+		let pong = Header {
+			kind: Type::Pong,
+			id,
+			seq: 0,
+			count: 1,
+		}
+		.to_bytes();
+		match self.socket.send_to(&pong, to) {
+			Ok(_) => {
+				if self.debug {
+					self.logger.log(format_args!("sent PONG to {to}"));
+				}
+			}
+			Err(e) => {
+				let error = unknown_io_error(&e);
+				self.logger
+					.log(format_args!("send to {to} failed: {error}"));
+			}
 		}
 	}
 
@@ -168,7 +226,6 @@ impl Server {
 /// have this check at all, and don't even recognize its type.
 #[cfg(test)]
 fn is_test_stop(packet: &[u8]) -> bool {
-	use crate::packet::{Header, Type};
 	matches!(Header::parse(packet), Ok(h) if h.kind == Type::TestStop)
 }
 
@@ -203,7 +260,6 @@ fn is_message_too_long(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::packet::{Header, Type};
 	use crate::test_support::allocations_during;
 	use std::fs;
 	use std::net::Ipv4Addr;
@@ -296,7 +352,37 @@ mod tests {
 	}
 
 	fn client() -> UdpSocket {
-		UdpSocket::bind(LOCALHOST_ANY_PORT).unwrap()
+		let socket = UdpSocket::bind(LOCALHOST_ANY_PORT).unwrap();
+		// Only for tests that wait for a reply; keeps a missing one from
+		// hanging the test.
+		socket
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		socket
+	}
+
+	fn address_of(socket: &UdpSocket) -> SocketAddrV4 {
+		match socket.local_addr().unwrap() {
+			SocketAddr::V4(a) => a,
+			SocketAddr::V6(_) => unreachable!(),
+		}
+	}
+
+	fn packet(kind: Type, id: [u8; 16]) -> [u8; 22] {
+		Header {
+			kind,
+			id,
+			seq: 0,
+			count: 1,
+		}
+		.to_bytes()
+	}
+
+	/// The next packet `client` receives, parsed, with who sent it.
+	fn next_reply(client: &UdpSocket) -> (Header, usize, SocketAddr) {
+		let mut buf = [0u8; MAX_PACKET_SIZE + 1];
+		let (len, from) = client.recv_from(&mut buf).expect("no reply");
+		(Header::parse(&buf[..len]).unwrap(), len, from)
 	}
 
 	#[test]
@@ -391,11 +477,10 @@ mod tests {
 		let server = spawn(bind(&dir, true));
 		let addr = server.addr;
 		let client = client();
-		let from = match client.local_addr().unwrap() {
-			SocketAddr::V4(a) => a,
-			SocketAddr::V6(_) => unreachable!(),
-		};
+		let from = address_of(&client);
 		client.send_to(b"hello", addr).unwrap();
+		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
+		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
 		// Fits the reader's MAX_PACKET_SIZE + 1 buffer, so on every platform it
 		// arrives normally and the size check drops it.
 		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
@@ -404,8 +489,8 @@ mod tests {
 		// std doesn't pass on the sender with the error.
 		client.send_to(&[0u8; 9000], addr).unwrap();
 		let counters = Arc::clone(&server.counters);
-		wait_until("3 packets", || {
-			counters.packets() + counters.oversized() == 3
+		wait_until("5 packets", || {
+			counters.packets() + counters.oversized() == 5
 		});
 		server.stop();
 		let log = fs::read_to_string(dir.join("node.log")).unwrap();
@@ -419,7 +504,11 @@ mod tests {
 			lines,
 			[
 				format!("listening on udp://{addr}"),
-				format!("received 5 bytes from {from}"),
+				format!("dropped invalid packet from {from}: too short for a header"),
+				format!("received PING (22 bytes) from {from}"),
+				format!("sent PONG to {from}"),
+				format!("received HELLO (22 bytes) from {from}"),
+				format!("dropped HELLO from {from}: not handled yet"),
 				format!("dropped oversized packet from {from}"),
 				format!("dropped oversized packet from {too_big_for_buffer_from}"),
 				"stopped".to_string(),
@@ -488,15 +577,78 @@ mod tests {
 	fn packet_handling_does_not_allocate_without_debug() {
 		let dir = temp_dir("no_alloc");
 		let mut server = bind(&dir, false);
-		let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+		// A real socket, so the PONGs have somewhere to go.
+		let client = client();
+		let from = address_of(&client);
+		let ping = packet(Type::Ping, [1; 16]);
+		let hello = packet(Type::Hello, [2; 16]);
+		// Warm up once, in case the first send sets anything up lazily.
+		server.on_packet(&ping, from);
 		let n = allocations_during(|| {
 			for _ in 0..100 {
-				server.on_packet(b"hello", from);
-				server.on_packet(&[0u8; MAX_PACKET_SIZE + 1], from);
+				server.on_packet(&ping, from); // answered with a PONG
+				server.on_packet(&hello, from); // valid, not handled yet
+				server.on_packet(b"hello", from); // invalid header
+				server.on_packet(&[0u8; MAX_PACKET_SIZE + 1], from); // oversized
 				server.on_recv_error(&io::Error::from(io::ErrorKind::Interrupted));
 			}
 		});
 		assert_eq!(n, 0);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn answers_ping_with_a_pong_carrying_the_same_id() {
+		let dir = temp_dir("ping");
+		let server = spawn(bind(&dir, false));
+		let client = client();
+		let id = [7; 16];
+		// A PING with some payload; the PONG is still header-only.
+		let mut ping = packet(Type::Ping, id).to_vec();
+		ping.extend_from_slice(&[0xAB; 100]);
+		client.send_to(&ping, server.addr).unwrap();
+		let (pong, len, from) = next_reply(&client);
+		assert_eq!(
+			pong,
+			Header {
+				kind: Type::Pong,
+				id,
+				seq: 0,
+				count: 1
+			}
+		);
+		assert_eq!(len, 22);
+		assert_eq!(from, SocketAddr::V4(server.addr));
+		server.stop();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn only_pings_get_a_reply() {
+		let dir = temp_dir("no_reply");
+		let server = spawn(bind(&dir, false));
+		let client = client();
+		let mut bad_count = packet(Type::Ping, [3; 16]);
+		bad_count[21] = 2; // a PING must have count 1
+		for packet in [
+			&b"hello"[..],
+			&bad_count,
+			&packet(Type::Pong, [4; 16]),
+			&packet(Type::Hello, [5; 16]),
+			&packet(Type::GetPeers, [6; 16]),
+		] {
+			client.send_to(packet, server.addr).unwrap();
+		}
+		// The reader handles packets in order, so if any of the above had been
+		// answered, that reply would arrive before this PING's PONG.
+		client
+			.send_to(&packet(Type::Ping, [9; 16]), server.addr)
+			.unwrap();
+		let (reply, _, _) = next_reply(&client);
+		assert_eq!((reply.kind, reply.id), (Type::Pong, [9; 16]));
+		let counters = Arc::clone(&server.counters);
+		assert_eq!(counters.invalid(), 2);
+		server.stop();
 		let _ = fs::remove_dir_all(dir);
 	}
 

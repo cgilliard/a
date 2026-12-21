@@ -104,8 +104,26 @@ when the protocol changes.
   are covered under [Security](#security-model).)
 - It must be **unpredictable, not just unique**: the protection above relies
   on attackers being unable to guess it. A counter, or a generator an attacker
-  could predict, would break it. The same applies to HELLO nonces. **Open**:
-  where the random numbers come from, since std has no RNG.
+  could predict, would break it. That matters doubly for HELLO, whose ID is
+  also the handshake's challenge. IDs come from our own generator; see
+  [Random numbers](#random-numbers).
+
+### Random numbers
+
+**Decided.** A `rand` module with our own CSPRNG built on Blake3, using the OS
+only as an entropy source for seeding (std has no random number API).
+
+- **Seeding:** 32 bytes from the OS when a generator is created:
+  `/dev/urandom` on Unix (plain `std::fs`, no `unsafe`), `BCryptGenRandom`
+  on Windows. If the OS can't provide entropy, creating the generator fails
+  with a precise error; it never runs unseeded.
+- **Output:** Blake3 keyed extendable output.
+- **Fast key erasure** (**Proposed**): each time the generator refills, the
+  first 32 bytes of output become the new key and the old one is overwritten,
+  so reading the process's memory later can't reveal values already handed
+  out.
+- **One generator per thread that needs one** (e.g. the reader has its own),
+  so no locks.
 
 ### Size limits
 
@@ -125,8 +143,8 @@ any state:
 
 | Value | Type | Packets | Handled by | Purpose |
 |---:|---|---|---|---|
-| 1 | `PING` | 1 | Reader, replies with `PONG` | Liveness |
-| 2 | `PONG` | 1 | Reader | Reply to `PING` |
+| 1 | `PING` | 1 | Reader, replies with `PONG` | Liveness. *(Implemented.)* |
+| 2 | `PONG` | 1 | Reader | Reply to `PING`: header only (22 bytes), with the `PING`'s ID so the sender can match it. Never bigger than the `PING`. *(Implemented: sent; received ones are dropped until the node sends its own pings.)* |
 | 3 | `HELLO` | 1 | Reader | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello) |
 | 4 | `GET_PEERS` | 1, padded to 1,400 bytes | Reader, replies with `PEERS` | Ask a connected peer for addresses of other peers |
 | 5 | `PEERS` | 1 | Reader | Up to 229 peer addresses |
@@ -140,30 +158,65 @@ which thread handles each.
 
 ### Connecting (HELLO)
 
-**Proposed.** UDP source addresses can be forged, so a single HELLO proves
-nothing about where it came from. Each HELLO carries two 16-byte random
-values, `nonce` and `echo`, and the handshake echoes each side's nonce back:
+**Decided.** UDP source addresses can be forged, so a single HELLO proves
+nothing about where it came from. So the handshake echoes each side's random
+value back. That value is the HELLO's own header ID (random and fresh for
+every HELLO), so the payload is just the 16-byte `echo`:
 
 ```
-A → B   HELLO(nonce = a, echo = 0)
-B → A   HELLO(nonce = b, echo = a)   A now knows B's address is real
-A → B   HELLO(nonce = a, echo = b)   B now knows A's address is real: A is connected
+A → B   HELLO(id = a,  echo = 0)
+B → A   HELLO(id = b,  echo = a)   A now knows B's address is real
+A → B   HELLO(id = a2, echo = b)   B now knows A's address is real: A is connected
 ```
+
+Each side remembers the ID of the HELLO it sent, to check the echo.
 
 - **All three are the same size**, so a forged source address gets no
-  amplification. That lets the reader handle HELLO itself, with nonces and
+  amplification. That lets the reader handle HELLO itself, with IDs and
   connection state kept in its fixed-size peer table.
 - **Attackers who can't see the traffic can't complete it**, since they never
-  see the other side's nonce. Someone on the path still can, which is the same
+  see the other side's ID. Someone on the path still can, which is the same
   limit as everything else (see [Security](#security-model)).
 - **Connected** means the handshake completed. Unknown senders may only send
   `HELLO` and `PING`; everything else from them is dropped.
 - **Open**: what else HELLO carries, such as the sender's chain tip, so peers
   can decide whether they need to sync.
+- **Who to connect to** (**Decided**): seed peers from a repeatable
+  `-p, --peer <ip:port>` option (IPv4 only, like `--listener`). The node sends
+  `HELLO` to each when it starts.
+- **Peer limit** (**Decided**): configurable `max_peers`, default **256**, with
+  a `--max-peers` option. For comparison, Bitcoin Core's current default is
+  200 connections (8 full-relay and 2 block-relay-only outbound, the rest
+  inbound); for many years it was 125. Each table entry is tens of bytes.
+- **Half-finished handshakes** (**Proposed**): their own table of the same
+  size, with entries expiring after a few seconds, so a HELLO flood can never
+  push out connected peers.
+- **Persistence** (**Decided**): the peer table lives in the reader's memory
+  for now; saving it comes later with the data store.
+
+### Timer thread (TICK)
+
+**Decided:** a separate thread that wakes once a second and checks whether
+anything is due. The first job is resending HELLOs that got no reply.
+
+**Proposed:** the timer thread only *wakes* the reader; the reader does the
+work. Handshake state is in the reader's peer table, and having the timer
+thread change it directly would mean a lock on every packet.
+
+- The timer sends an internal `TICK` packet to the reader's own socket over
+  loopback. The reader accepts it only from the timer's exact address (a
+  socket the timer binds on 127.0.0.1 at startup). Kernels drop packets from
+  the network that claim a loopback source, so nobody outside the machine can
+  forge one.
+- To keep an idle node quiet, the reader sets an atomic flag only while
+  something is due, such as a HELLO awaiting a reply. The timer still wakes
+  every second, but only sends `TICK` when the flag is set, so an idle reader
+  never wakes.
 
 ### Peer exchange (GET_PEERS / PEERS)
 
-**Proposed.**
+**Proposed. Deferred until the data store exists**, since the address book
+needs it. Until then the reader drops both types.
 
 - A `PEERS` reply is bigger than a minimal request, which would let a forged
   request aim a larger reply at a victim. So `GET_PEERS` must be **padded to
@@ -208,11 +261,13 @@ allocates, and keeps no per-message state.
    uses no CPU. With a single socket this *is* the event loop: no epoll,
    kqueue or Windows-specific code, and no `unsafe`. *(Implemented.)*
 
-   The reader keeps **no periodic timers** (**Decided**). Its time-based state
-   is evaluated lazily, when a packet arrives: whether a ban has expired, a
-   token-bucket rate limit topped up from the time since the sender's last
-   packet, and half-finished handshakes expired when their table slot is
-   needed. Workers keep their own timers.
+   The reader keeps **no timers of its own** (**Decided**). Most of its
+   time-based state is evaluated lazily, when a packet arrives: whether a ban
+   has expired, a token-bucket rate limit topped up from the time since the
+   sender's last packet, and half-finished handshakes expired when their
+   table slot is needed. Work that must happen even when nothing arrives,
+   like resending an unanswered HELLO, is triggered by the
+   [timer thread](#timer-thread-tick). Workers keep their own timers.
 2. **Check the header** without keeping any state: length ≥ 22, known
    `version` and `type`, `count ≥ 1`, `seq < count`, and `count` within the
    limit for the type.
@@ -417,14 +472,19 @@ and correctness comes from always being able to recover from that.
 | IPv4-only listener in `NodeConfig`, with `ListenerIsIpv6` error | done |
 | `NodeConfig::log`: the server creates its own logger | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
-| `Server::run`: blocking reader loop with no timeout, counts packets and bytes, drops and counts packets over 1,400 bytes, logs each packet with `--debug`, handles Windows quirks (ICMP resets, `WSAEMSGSIZE`) | done |
-| Packet counters (packets, bytes, oversized): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
+| `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes; checks every header and drops bad ones; handles Windows quirks (ICMP resets, `WSAEMSGSIZE`); logs what it receives, sends and drops with `--debug` | done |
+| `PING` answered with `PONG` by the reader, with no allocation | done |
+| Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
-| `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `count ≥ 1` and `seq < count`; building headers | done |
-| Per-type `count` limits | after the maximum sizes are decided |
-| Workers, routing, answering pings | after the header |
+| `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
+| `count` limits: single-packet types must have `count = 1` | done |
+| `count` limits for block and transaction fragments | after the maximum sizes are decided |
+| `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
+| `rand` module: OS entropy seeding a Blake3 CSPRNG | next |
+| `HELLO` handshake, `--peer`, `max_peers`, peer tables, timer thread, unknown-sender rule | after `rand` |
+| `GET_PEERS` / `PEERS` | with the data store |
+| Workers, routing | after `HELLO` |
 | Flood counters, budgets, bans, retransmission | later |
-| Blake3 | separate track |
 | Per-chunk checks, streaming to disk | deferred |
 
 ## Open questions
@@ -433,16 +493,11 @@ and correctness comes from always being able to recover from that.
    limits.
 2. **Byte order.** Proposed: big-endian, which the header code already uses.
 3. **Message types and payload formats**: announcing and requesting blocks
-   and transactions, reporting missing fragments and acknowledging, what
-   `HELLO` carries besides its nonces (e.g. the sender's chain tip), and what
-   a `PONG` carries (e.g. echoing a nonce so round-trip time can be measured).
-4. **Connections**: the maximum number of peers, how long a connection lasts
-   without traffic, and how `HELLO`s are rate-limited.
-   - **Random numbers.** IDs and nonces must be unpredictable, and std has no
-     random number API. Options: read the OS's randomness through a small
-     per-platform function (`getrandom` on Linux, `arc4random_buf` on macOS,
-     `BCryptGenRandom` on Windows), or, once Blake3 exists, a Blake3-based
-     generator seeded from the OS once.
+   and transactions, reporting missing fragments and acknowledging, and what
+   `HELLO` carries besides its echo (e.g. the sender's chain tip).
+4. **Connections**: how long a connection lasts without traffic, how
+   `HELLO`s are rate-limited, and how many times an unanswered `HELLO` is
+   resent before giving up. (The peer limit is decided: 256 by default.)
    - **Peer exchange**: how many addresses `PEERS` sends and which ones, and
      how the address book resists poisoning.
 5. **Retransmission**: window size, how missing fragments are reported,
