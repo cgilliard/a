@@ -338,7 +338,7 @@ needs it. Until then the reader drops both types.
 | Log | Default file | Sync | Written by |
 |---|---|---|---|
 | main | `main.log` | yes: shared, behind a lock | every thread: the reader, the timer, ... |
-| request | `request.log` | no: one owner, no lock | its own thread (later; configured but unused) |
+| request | `request.log` | no: one owner, no lock | the request-log thread |
 | stat | `stat.log` | no | its own thread (later; configured but unused) |
 
 - **Options per log:** its path (`--main-log`, `--request-log`,
@@ -363,6 +363,24 @@ needs it. Until then the reader drops both types.
   ready! [Started in N ms]". On stderr, `WARNING` is red unless the
   `NO_COLOR` environment variable is set (see <https://no-color.org>); the
   file always gets plain text.
+- **The request log** (`src/request_log.rs`) has a line for each packet the
+  reader acts on: a PING it answers, a PONG it accepts, a HELLO it answers
+  or that completes a handshake. Dropped packets (floods, bad headers,
+  strangers, wrong IDs) aren't logged. The line is `ip:port TYPE N ->
+  RESPONSE LATENCY`, e.g. `127.0.0.1:3738 PING 1 -> PONG 11us`. The latency
+  runs from the reader waking up with the packet to handing the entry over.
+  - The reader hands entries to the request-log thread through a fixed-size
+    queue (`--request-log-queue`, default 8,192) without waiting. If the
+    queue is full, the entry is dropped and the reader counts it; the count
+    will go to the stat log.
+  - The line is stamped when the request-log thread writes it, not when the
+    packet arrived.
+  - Entries are 24 bytes, so the default queue is 192 KiB. Later, a rare
+    entry that needs a whole packet (e.g. a block, about once every 10
+    minutes) can carry it in a heap allocation made for just that entry, so
+    the queue's slots stay small.
+  - **Later:** the sender's peer state (`peer=`), and the packet's data in
+    debug mode.
 - **The lock:** the reader takes the main log's lock only when it writes a
   line. Without `--debug` that's rare events, so the per-packet path doesn't
   lock; with `--debug` it's every packet, which is fine for diagnosing.
@@ -619,7 +637,8 @@ and correctness comes from always being able to recover from that.
 | `PING` answered with `PONG` by the reader, for connected peers only, with no allocation | done |
 | `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
 | Logs: main, request and stat configured (path, max age, max size, `--logs-dir`, `--data-dir` with Bitcoin-style defaults); the main log is sync and shared by the reader and timer; startup configuration logged; debug lines to the file and stderr | done |
-| Request and stat logs, and their threads | later |
+| Request log: a line per packet acted on, written by its own thread from a fixed-size queue (`--request-log-queue`), drops counted | done |
+| Stat log and its thread (including reporting dropped request log entries) | later |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |

@@ -1,10 +1,11 @@
 use crate::config::{NodeConfig, Paths};
 use crate::error::{Code, Error};
 use crate::logger::{Logger, UtcTime};
-use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
+use crate::packet::{self, Header, HeaderError, MAX_PACKET_SIZE, NO_ECHO, Type};
 use crate::peers::{HelloEvent, Peers};
 use crate::platform;
 use crate::rand::Rng;
+use crate::request_log::{Entry, RequestLog};
 use crate::timer::Timer;
 use crate::units::{Count, Size, Span};
 use std::fmt;
@@ -82,6 +83,8 @@ pub struct Server {
 	rng: Rng,
 	/// Everything the timer thread needs, until `run` starts it.
 	timer: Option<Timer>,
+	/// The queue to the request-log thread, which `bind` starts.
+	requests: RequestLog,
 	/// When `bind` started, for the "Started in" time.
 	started: Instant,
 	#[cfg(test)]
@@ -124,6 +127,9 @@ impl Server {
 		// Unit tests don't fill the terminal with what goes to stderr.
 		#[cfg(test)]
 		let logger = Logger::without_stderr(config.main_log_config(&paths))?;
+		// Only written with `log` (file only), so tests need no quiet version.
+		let request_logger = Logger::new(config.request_log_config(&paths))?;
+		let requests = RequestLog::start(request_logger, config.request_log_queue);
 		let mut rng = Rng::new()?;
 		let socket = UdpSocket::bind(config.listener).map_err(|e| bind_error(&e))?;
 		let local_addr = match socket.local_addr().map_err(|e| unknown_io_error(&e))? {
@@ -151,6 +157,7 @@ impl Server {
 			peers,
 			rng,
 			timer: Some(timer),
+			requests,
 			started,
 			#[cfg(test)]
 			counters: Arc::default(),
@@ -186,6 +193,7 @@ impl Server {
 		setting("request_log", &Quoted(&paths.request_log));
 		setting("request_log_max_age", &Span(config.request_log.max_age));
 		setting("request_log_max_size", &Size(config.request_log.max_size));
+		setting("request_log_queue", &Count(config.request_log_queue as u64));
 		setting("listener", &local_addr);
 		setting("peers", &List(&config.peers));
 		setting("max_peers", &Count(config.max_peers as u64));
@@ -224,27 +232,32 @@ impl Server {
 	/// check and a header check, a lookup in the peer table under its lock,
 	/// and at most one `sendto` for a reply. No allocation.
 	pub fn run(&mut self) {
+		// Logged before the timer starts, so it always directly follows the
+		// startup configuration in the main log.
+		self.logger.log_all(format_args!(
+			"Server is ready! [Started in {}ms]",
+			self.started.elapsed().as_millis()
+		));
 		if let Some(timer) = self.timer.take() {
 			#[cfg(not(test))]
 			timer.spawn();
 			#[cfg(test)]
 			timer.spawn(Arc::clone(&self.timer_stop));
 		}
-		self.logger.log_all(format_args!(
-			"Server is ready! [Started in {}ms]",
-			self.started.elapsed().as_millis()
-		));
 		let mut buf = [0u8; RECV_BUFFER_SIZE];
 		loop {
 			match self.socket.recv_from(&mut buf) {
 				Ok((len, SocketAddr::V4(from))) => {
+					// The start of the request log's latency.
+					let start = Instant::now();
+					let packet = &buf[..len];
 					#[cfg(test)]
-					if is_test_stop(&buf[..len]) {
+					if is_test_stop(packet) {
 						self.timer_stop.store(true, Ordering::Release);
 						self.logger.log("stopped");
 						return;
 					}
-					self.on_packet(&buf[..len], from);
+					self.on_packet(packet, from, start);
 				}
 				// An IPv4 socket never receives from IPv6 addresses.
 				Ok((_, SocketAddr::V6(_))) => {}
@@ -253,7 +266,11 @@ impl Server {
 		}
 	}
 
-	fn on_packet(&mut self, packet: &[u8], from: SocketAddrV4) {
+	/// Handles a packet that arrived at `start`. An oversized packet, or one
+	/// with a bad header, is dropped. Otherwise it becomes a `Request`; if the
+	/// reader acts on it, the request log gets an entry, and if not, it's
+	/// dropped. In debug mode, every drop is logged with its reason.
+	fn on_packet(&mut self, packet: &[u8], from: SocketAddrV4, start: Instant) {
 		if packet.len() > MAX_PACKET_SIZE {
 			self.on_oversized(from);
 			return;
@@ -265,8 +282,8 @@ impl Server {
 				.bytes
 				.fetch_add(packet.len() as u64, Ordering::Relaxed);
 		}
-		let header = match Header::parse(packet) {
-			Ok(header) => header,
+		let mut request = match Request::parse(packet, from, start) {
+			Ok(request) => request,
 			Err(e) => {
 				#[cfg(test)]
 				self.counters.invalid.fetch_add(1, Ordering::Relaxed);
@@ -280,53 +297,38 @@ impl Server {
 		if self.debug {
 			self.logger.log_all(format_args!(
 				"received {} ({} bytes) from {from}",
-				header.kind,
+				request.header.kind,
 				packet.len()
 			));
 		}
 		// Strangers may only say HELLO; everything else needs a connection.
-		// Each lock is released at the end of its statement, before any send.
-		match header.kind {
-			Type::Hello => self.on_hello(packet, header.id, from),
-			Type::Ping => {
-				let now = Instant::now();
-				let checked = self.peers.lock().unwrap().on_ping(&from, header.id, now);
-				match checked {
-					// A header-only PONG with the PING's ID, so the sender can
-					// match it up. At 22 bytes it's never bigger than the PING.
-					Ok(()) => {
-						let pong = Header::single(Type::Pong, header.id).to_bytes();
-						self.send(&pong, Type::Pong, from);
-					}
-					Err(reason) => self.dropped(Type::Ping, from, reason),
-				}
-			}
-			Type::Pong => {
-				let now = Instant::now();
-				let checked = self.peers.lock().unwrap().on_pong(&from, header.id, now);
-				if let Err(reason) = checked {
-					self.dropped(Type::Pong, from, reason);
-				}
-			}
-			kind => {
+		let handled = match request.header.kind {
+			Type::Hello => self.on_hello(&mut request),
+			Type::Ping => self.on_ping(&mut request),
+			Type::Pong => self.on_pong(&request),
+			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
-				let reason = if connected {
+				Err(if connected {
 					"not handled yet"
 				} else {
 					"not connected"
-				};
-				self.dropped(kind, from, reason);
+				})
 			}
+		};
+		match handled {
+			Ok(()) => self.log_request(&request),
+			Err(reason) => self.dropped(&request, reason),
 		}
 	}
 
+	// The handlers return Ok if the reader acted on the packet, or the reason
+	// it's dropped. Each peer table lock is released at the end of its
+	// statement, before any send.
+
 	/// A HELLO: see `Peers::on_hello`. Every HELLO is the same size, so an
 	/// answer is never bigger than what it answers.
-	fn on_hello(&mut self, packet: &[u8], id: [u8; 16], from: SocketAddrV4) {
-		let Some(echo) = packet::hello_echo(packet) else {
-			self.dropped(Type::Hello, from, "wrong size");
-			return;
-		};
+	fn on_hello(&mut self, request: &mut Request) -> Result<(), &'static str> {
+		let echo = packet::hello_echo(request.packet).ok_or("wrong size")?;
 		// An introduction may start a new entry, which needs a fresh ID.
 		// Drawn before locking, so the lock stays short.
 		let fresh_id = if echo == NO_ECHO {
@@ -334,22 +336,58 @@ impl Server {
 		} else {
 			NO_ECHO
 		};
-		let now = Instant::now();
+		let (from, id, start) = (request.from, request.header.id, request.start);
 		let outcome = self
 			.peers
 			.lock()
 			.unwrap()
-			.on_hello(from, id, echo, fresh_id, now);
+			.on_hello(from, id, echo, fresh_id, start);
 		match outcome.event {
+			HelloEvent::Dropped(reason) => return Err(reason),
 			HelloEvent::Connected if self.debug => {
 				self.logger.log_all(format_args!("connected to {from}"));
 			}
-			HelloEvent::Dropped(reason) => self.dropped(Type::Hello, from, reason),
 			_ => {}
 		}
 		if let Some((our_id, echo)) = outcome.reply {
-			self.send(&packet::hello(our_id, echo), Type::Hello, from);
+			self.reply(request, &packet::hello(our_id, echo), Type::Hello);
 		}
+		Ok(())
+	}
+
+	/// A PING from a connected peer, carrying our challenge: answered with a
+	/// header-only PONG repeating its ID, so the sender can match it up. At
+	/// 22 bytes, the PONG is never bigger than the PING.
+	fn on_ping(&mut self, request: &mut Request) -> Result<(), &'static str> {
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		self.peers.lock().unwrap().on_ping(&from, id, start)?;
+		let pong = Header::single(Type::Pong, id).to_bytes();
+		self.reply(request, &pong, Type::Pong);
+		Ok(())
+	}
+
+	/// A PONG from a connected peer, answering our PING.
+	fn on_pong(&mut self, request: &Request) -> Result<(), &'static str> {
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		self.peers.lock().unwrap().on_pong(&from, id, start)
+	}
+
+	/// Sends `packet` back to the request's sender, and records it as the
+	/// request's response.
+	fn reply(&mut self, request: &mut Request, packet: &[u8], kind: Type) {
+		request.response = Some(kind);
+		self.send(packet, kind, request.from);
+	}
+
+	/// Hands the request-log thread an entry for a packet we acted on. Its
+	/// latency runs from when the reader woke up with the packet to now.
+	fn log_request(&mut self, request: &Request) {
+		self.requests.push(Entry {
+			from: request.from,
+			kind: request.header.kind,
+			response: request.response,
+			latency: request.start.elapsed(),
+		});
 	}
 
 	fn send(&mut self, packet: &[u8], kind: Type, to: SocketAddrV4) {
@@ -367,8 +405,9 @@ impl Server {
 		}
 	}
 
-	fn dropped(&mut self, kind: Type, from: SocketAddrV4, reason: &str) {
+	fn dropped(&mut self, request: &Request, reason: &str) {
 		if self.debug {
+			let (kind, from) = (request.header.kind, request.from);
 			self.logger
 				.log_all(format_args!("dropped {kind} from {from}: {reason}"));
 		}
@@ -393,6 +432,35 @@ impl Server {
 				self.logger.log(format_args!("receive failed: {error}"));
 			}
 		}
+	}
+}
+
+/// One packet the reader is handling, once its header has been checked:
+/// what arrived, and what the reader did about it. It lives only while the
+/// packet is handled; what the request log needs is copied into a
+/// `request_log::Entry` at the end.
+struct Request<'a> {
+	packet: &'a [u8],
+	from: SocketAddrV4,
+	header: Header,
+	/// When the reader woke up with the packet: the start of the request
+	/// log's latency, and the time used for the peer table.
+	start: Instant,
+	/// What we sent back, if anything (set by `Server::reply`).
+	response: Option<Type>,
+}
+
+impl<'a> Request<'a> {
+	/// The request for a packet that arrived at `start`, if its header is
+	/// valid.
+	fn parse(packet: &'a [u8], from: SocketAddrV4, start: Instant) -> Result<Self, HeaderError> {
+		Ok(Self {
+			packet,
+			from,
+			header: Header::parse(packet)?,
+			start,
+			response: None,
+		})
 	}
 }
 
@@ -766,6 +834,59 @@ mod tests {
 	}
 
 	#[test]
+	fn request_log_has_a_line_for_each_packet_acted_on() {
+		let dir = temp_dir("request_log");
+		let server = spawn(bind(&dir, false));
+		let addr = server.addr;
+		let client = client();
+		let from = address_of(&client);
+		// Dropped, so not in the request log: a bad header, a PING from a
+		// stranger, a HELLO of the wrong size, and an oversized packet.
+		client.send_to(b"hello", addr).unwrap();
+		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
+		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
+		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
+		// Acted on: the introduction (answered), the final HELLO, a PING.
+		let server_id = connect(&client, &server);
+		// Dropped: a HELLO echoing the wrong ID, a PING with the wrong ID.
+		client
+			.send_to(&packet::hello([5; 16], [6; 16]), addr)
+			.unwrap();
+		client.send_to(&packet(Type::Ping, [7; 16]), addr).unwrap();
+		client
+			.send_to(&packet(Type::Ping, server_id), addr)
+			.unwrap();
+		next_reply(&client);
+		let path = dir.join("request.log");
+		let lines = || {
+			let log = fs::read_to_string(&path).unwrap_or_default();
+			log.lines().map(str::to_string).collect::<Vec<_>>()
+		};
+		wait_until("3 request log lines", || lines().len() == 3);
+		server.stop();
+		// Each line: timestamp, the request, then its latency.
+		let requests: Vec<String> = lines()
+			.iter()
+			.map(|line| {
+				let (request, latency) = line[26..].rsplit_once(' ').unwrap();
+				let micros = latency.strip_suffix("us").unwrap();
+				assert!(micros.parse::<u64>().is_ok(), "{line}");
+				request.to_string()
+			})
+			.collect();
+		assert_eq!(
+			requests,
+			[
+				format!("{from} HELLO 3 -> HELLO"),
+				format!("{from} HELLO 3 -> none"),
+				format!("{from} PING 1 -> PONG"),
+			]
+		);
+		assert_eq!(lines().len(), 3);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn quiet_without_debug() {
 		let dir = temp_dir("quiet_log");
 		let server = spawn(bind(&dir, false));
@@ -842,16 +963,10 @@ mod tests {
 		let started = lines[0];
 		assert!(started.starts_with("Server starting up at "), "{started}");
 		assert!(started.ends_with(" UTC."), "{started}");
-		let ready = lines[lines.len() - 2];
-		assert!(
-			ready.starts_with("Server is ready! [Started in "),
-			"{ready}"
-		);
-		assert!(ready.ends_with("ms]"), "{ready}");
-		let middle: Vec<String> = lines[1..lines.len() - 2]
-			.iter()
-			.map(|l| l.to_string())
-			.collect();
+		// The banner ends at the second separator. Everything up to there
+		// is written by `bind`, before any other thread starts.
+		let end = lines.iter().rposition(|l| *l == SEPARATOR).unwrap();
+		let middle: Vec<String> = lines[1..=end].iter().map(|l| l.to_string()).collect();
 		assert_eq!(
 			middle,
 			[
@@ -867,6 +982,7 @@ mod tests {
 				setting("request_log", path("request.log")),
 				setting("request_log_max_age", "1 hr".into()),
 				setting("request_log_max_size", "1 MiB".into()),
+				setting("request_log_queue", "8,192".into()),
 				setting("listener", addr.to_string()),
 				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
 				setting("max_peers", "256".into()),
@@ -875,7 +991,17 @@ mod tests {
 				SEPARATOR.to_string(),
 			]
 		);
-		assert_eq!(lines[lines.len() - 1], "stopped");
+		// After it come the ready line and, at the end, "stopped". The timer
+		// thread logs too (here, failed sends to the made-up peers), so
+		// other lines may come in between.
+		let after = &lines[end + 1..];
+		let ready = after[0];
+		assert!(
+			ready.starts_with("Server is ready! [Started in "),
+			"{ready}"
+		);
+		assert!(ready.ends_with("ms]"), "{ready}");
+		assert_eq!(after.iter().filter(|l| **l == "stopped").count(), 1);
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -899,25 +1025,25 @@ mod tests {
 		let (peer_addr, stranger_addr) = (address_of(&peer), address_of(&stranger));
 		// Connect `peer` by hand. This also warms up anything set up lazily,
 		// like the platform's mutex.
-		server.on_packet(&packet::hello([1; 16], NO_ECHO), peer_addr);
+		server.on_packet(&packet::hello([1; 16], NO_ECHO), peer_addr, Instant::now());
 		let server_id = next_reply(&peer).0.id;
 		let final_hello = packet::hello([1; 16], server_id);
-		server.on_packet(&final_hello, peer_addr);
+		server.on_packet(&final_hello, peer_addr, Instant::now());
 		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
 		let ping = packet(Type::Ping, server_id);
 		let intro = packet::hello([3; 16], NO_ECHO);
 		let n = allocations_during(|| {
 			for _ in 0..100 {
-				server.on_packet(&ping, peer_addr); // answered with a PONG
-				server.on_packet(&packet(Type::Ping, [8; 16]), peer_addr); // wrong ID
-				server.on_packet(&final_hello, peer_addr); // already connected
-				server.on_packet(&intro, peer_addr); // answered
-				server.on_packet(&packet(Type::Pong, [9; 16]), peer_addr); // unexpected
-				server.on_packet(&packet(Type::GetPeers, [4; 16]), peer_addr); // not handled yet
-				server.on_packet(&intro, stranger_addr); // a new handshake, then answered
-				server.on_packet(&ping, stranger_addr); // not connected
-				server.on_packet(b"hello", peer_addr); // invalid header
-				server.on_packet(&[0u8; MAX_PACKET_SIZE + 1], peer_addr); // oversized
+				server.on_packet(&ping, peer_addr, Instant::now()); // answered with a PONG
+				server.on_packet(&packet(Type::Ping, [8; 16]), peer_addr, Instant::now()); // wrong ID
+				server.on_packet(&final_hello, peer_addr, Instant::now()); // already connected
+				server.on_packet(&intro, peer_addr, Instant::now()); // answered
+				server.on_packet(&packet(Type::Pong, [9; 16]), peer_addr, Instant::now()); // unexpected
+				server.on_packet(&packet(Type::GetPeers, [4; 16]), peer_addr, Instant::now()); // not handled yet
+				server.on_packet(&intro, stranger_addr, Instant::now()); // a new handshake, then answered
+				server.on_packet(&ping, stranger_addr, Instant::now()); // not connected
+				server.on_packet(b"hello", peer_addr, Instant::now()); // invalid header
+				server.on_packet(&[0u8; MAX_PACKET_SIZE + 1], peer_addr, Instant::now()); // oversized
 				server.on_recv_error(&io::Error::from(io::ErrorKind::Interrupted));
 			}
 		});

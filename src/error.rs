@@ -16,6 +16,7 @@ pub enum Code {
 	InvalidPeerAddress,
 	PeerIsIpv6,
 	InvalidMaxPeers,
+	InvalidRequestLogQueue,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
 	/// This option expects a duration, like `1h`.
@@ -77,6 +78,9 @@ impl fmt::Display for Code {
 			}
 			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
+			Code::InvalidRequestLogQueue => {
+				f.write_str("--request-log-queue expects a number from 1 to 1048576")
+			}
 			Code::InvalidSize(option) => {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
@@ -237,6 +241,10 @@ mod tests {
 				"--max-peers expects a number from 1 to 65535",
 			),
 			(
+				Code::InvalidRequestLogQueue,
+				"--request-log-queue expects a number from 1 to 1048576",
+			),
+			(
 				Code::InvalidSize("--main-log-max-size"),
 				"--main-log-max-size expects a size like 512K, 10M or 1G",
 			),
@@ -309,6 +317,7 @@ mod tests {
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
 				| Code::InvalidMaxPeers
+				| Code::InvalidRequestLogQueue
 				| Code::InvalidSize(_)
 				| Code::InvalidDuration(_)
 				| Code::DataDirUnknown

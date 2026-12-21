@@ -51,8 +51,12 @@ pub struct NodeConfig {
 	/// The main log: written by every thread, so it's sync (shared, with a
 	/// lock). Debug messages, and events like peers timing out, go here.
 	pub main_log: LogOptions,
-	/// Written only by its own thread, so not sync. Not used yet.
+	/// A line for each packet the reader acts on, written only by its own
+	/// thread, so not sync.
 	pub request_log: LogOptions,
+	/// `--request-log-queue`: how many entries can wait for the request-log
+	/// thread. When it's full, entries are dropped (and counted).
+	pub request_log_queue: usize,
 	/// Written only by its own thread, so not sync. Not used yet.
 	pub stat_log: LogOptions,
 	/// `--help` was given; the caller should print `USAGE` and exit.
@@ -72,6 +76,7 @@ impl Default for NodeConfig {
 			logs_dir: None,
 			main_log: LogOptions::default(),
 			request_log: LogOptions::default(),
+			request_log_queue: Self::DEFAULT_REQUEST_LOG_QUEUE,
 			stat_log: LogOptions::default(),
 			help: false,
 			version: false,
@@ -128,6 +133,8 @@ options:
       --request-log <file>        request log file (default <logs dir>/request.log)
       --request-log-max-age <time>
       --request-log-max-size <size>
+      --request-log-queue <n>     request log entries that can wait to be written;
+                                  more are dropped (default 8192)
       --stat-log <file>           stat log file (default <logs dir>/stat.log)
       --stat-log-max-age <time>
       --stat-log-max-size <size>
@@ -137,6 +144,12 @@ options:
 	/// Bitcoin Core's current default is 200 connections; see
 	/// `docs/protocol.md`, "Connecting (HELLO)".
 	pub const DEFAULT_MAX_PEERS: usize = 256;
+
+	/// Entries are 24 bytes, so this is 192 KiB.
+	pub const DEFAULT_REQUEST_LOG_QUEUE: usize = 8192;
+
+	/// The largest `--request-log-queue`.
+	pub const MAX_REQUEST_LOG_QUEUE: usize = 1 << 20;
 
 	/// Name and version from Cargo.toml, e.g. "tabminer 0.1.0".
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
@@ -183,6 +196,13 @@ options:
 						Ok(n) if n > 0 => usize::from(n),
 						_ => return Err(Error::new(Code::InvalidMaxPeers)),
 					};
+				}
+				"--request-log-queue" => {
+					config.request_log_queue =
+						match value(args.next(), "--request-log-queue")?.parse::<usize>() {
+							Ok(n) if (1..=Self::MAX_REQUEST_LOG_QUEUE).contains(&n) => n,
+							_ => return Err(Error::new(Code::InvalidRequestLogQueue)),
+						};
 				}
 				"--data-dir" => config.data_dir = Some(path_value(args.next(), "--data-dir")?),
 				"--logs-dir" => config.logs_dir = Some(path_value(args.next(), "--logs-dir")?),
@@ -282,12 +302,23 @@ options:
 	/// The main log's logger configuration. It's sync, so any thread can
 	/// write to it.
 	pub fn main_log_config(&self, paths: &Paths) -> LogConfig {
+		self.log_config(LogName::Main, paths, true)
+	}
+
+	/// The request log's logger configuration. Only the request-log thread
+	/// writes to it, so it isn't sync.
+	pub fn request_log_config(&self, paths: &Paths) -> LogConfig {
+		self.log_config(LogName::Request, paths, false)
+	}
+
+	fn log_config(&self, name: LogName, paths: &Paths, sync: bool) -> LogConfig {
+		let options = self.log(name);
 		LogConfig {
-			name: LogName::Main,
-			sync: true,
-			path: Some(paths.main_log.clone()),
-			max_age: self.main_log.max_age,
-			max_size: self.main_log.max_size,
+			name,
+			sync,
+			path: Some(paths.log(name).to_path_buf()),
+			max_age: options.max_age,
+			max_size: options.max_size,
 		}
 	}
 }
@@ -621,6 +652,7 @@ mod tests {
 			"--listener",
 			"--peer",
 			"--max-peers",
+			"--request-log-queue",
 			"--data-dir",
 			"--logs-dir",
 		];
@@ -691,6 +723,37 @@ mod tests {
 		// Even with every log's path given: the data directory is for data.
 		let all_logs = ["--main-log", "a", "--request-log", "b", "--stat-log", "c"];
 		assert_eq!(code(paths(&all_logs, None)), Code::DataDirUnknown);
+	}
+
+	#[test]
+	fn request_log_queue() {
+		assert_eq!(parse(&[]).unwrap().request_log_queue, 8192);
+		assert_eq!(
+			parse(&["--request-log-queue", "1"])
+				.unwrap()
+				.request_log_queue,
+			1
+		);
+		let max = parse(&["--request-log-queue", "1048576"]).unwrap();
+		assert_eq!(max.request_log_queue, 1 << 20);
+		for bad in ["0", "1048577", "-1", "lots", "8K"] {
+			assert_eq!(
+				parse_err(&["--request-log-queue", bad]),
+				Code::InvalidRequestLogQueue,
+				"{bad:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn request_log_is_not_sync_and_uses_its_options() {
+		let c = parse(&["--request-log-max-age", "1d", "--request-log", "r.log"]).unwrap();
+		let paths = c.paths(Some("/d".into())).unwrap();
+		let log = c.request_log_config(&paths);
+		assert_eq!(log.name, LogName::Request);
+		assert!(!log.sync);
+		assert_eq!(log.path, Some(PathBuf::from("r.log")));
+		assert_eq!((log.max_age, log.max_size), (s(86400), 1 << 20));
 	}
 
 	#[test]
