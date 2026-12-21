@@ -1,0 +1,431 @@
+//! Everything that differs by operating system.
+//!
+//! Each function here gives the same results on every platform: where the OS
+//! reports something differently, it's translated here into one
+//! platform-independent outcome. Only the OS calls themselves are behind
+//! `cfg`; the translations are plain functions, compiled and tested on every
+//! platform. Code elsewhere, tests included, has no platform conditions, so a
+//! platform-specific problem starts here.
+//!
+//! Supported: Unix (Linux on x86-64, arm64 and riscv64; macOS) and Windows.
+
+use crate::error::{Code, Error};
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("tabminer supports Unix and Windows only");
+
+// Entropy, for seeding `rand::Rng`.
+
+/// Fills `seed` from the OS's random number source: `/dev/urandom` on Unix,
+/// `BCryptGenRandom` on Windows. Fails with `EntropySourceNotFound`,
+/// `EntropySourcePermissionDenied`, `EntropySourceFailed`, or
+/// `UnknownIOError`.
+pub fn fill_entropy(seed: &mut [u8; 32]) -> Result<(), Error> {
+	#[cfg(unix)]
+	{
+		use std::io::Read;
+		let mut file = File::open("/dev/urandom").map_err(|e| entropy_open_error(&e))?;
+		file.read_exact(seed).map_err(|e| unknown_io_error(&e))
+	}
+	#[cfg(windows)]
+	{
+		entropy_status(windows::bcrypt_gen_random(seed))
+	}
+}
+
+/// Translates a failure to open the entropy source (Unix: `/dev/urandom`,
+/// e.g. missing in a container without `/dev`).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn entropy_open_error(e: &io::Error) -> Error {
+	match e.kind() {
+		io::ErrorKind::NotFound => Error::new(Code::EntropySourceNotFound),
+		io::ErrorKind::PermissionDenied => Error::new(Code::EntropySourcePermissionDenied),
+		_ => unknown_io_error(e),
+	}
+}
+
+/// Translates the status the entropy source returned (Windows:
+/// `BCryptGenRandom`'s NTSTATUS, where 0 is success and failures are
+/// negative).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn entropy_status(status: i32) -> Result<(), Error> {
+	if status == 0 {
+		Ok(())
+	} else {
+		Err(Error::new(Code::EntropySourceFailed(status)))
+	}
+}
+
+// Files, for the logger. On Unix these are std's own functions, which pass
+// paths shorter than 384 bytes to the OS from the stack. On Windows, std
+// copies every path to a UTF-16 buffer on the heap, so these call Windows
+// directly with the copy on the stack instead. If that fails for any reason,
+// they retry through std, so the result is always std's: only failures, and
+// paths too long for the stack buffer, allocate.
+
+/// Opens `path` for appending, creating it if needed, like
+/// `OpenOptions::new().create(true).append(true).open(path)`. Opening a
+/// directory fails with `ErrorKind::IsADirectory` on every platform.
+pub fn open_append(path: &Path) -> io::Result<File> {
+	#[cfg(windows)]
+	if let Some(file) = windows::open_append(path) {
+		return Ok(file);
+	}
+	std::fs::OpenOptions::new()
+		.create(true)
+		.append(true)
+		.open(path)
+		.map_err(|e| open_error(e, path))
+}
+
+/// Unix reports opening a directory for writing as `IsADirectory`; Windows
+/// reports it as access denied, so look at what's there.
+fn open_error(e: io::Error, path: &Path) -> io::Error {
+	if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() {
+		io::ErrorKind::IsADirectory.into()
+	} else {
+		e
+	}
+}
+
+/// Renames `from` to `to`, replacing `to` if it exists, like `fs::rename`.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+	#[cfg(windows)]
+	if windows::rename(from, to) {
+		return Ok(());
+	}
+	std::fs::rename(from, to)
+}
+
+/// Whether something (a file, directory, or symlink, even a broken one)
+/// already has the name `path`.
+pub fn exists(path: &Path) -> bool {
+	#[cfg(windows)]
+	if let Some(exists) = windows::exists(path) {
+		return exists;
+	}
+	std::fs::symlink_metadata(path).is_ok()
+}
+
+// UDP receive quirks, for the server's reader.
+
+/// Whether a failed receive is really a report about an *earlier send*:
+/// Windows turns an ICMP "port unreachable" for a previous `send_to` into a
+/// `ConnectionReset` error on the next receive. It says nothing about the
+/// socket, so the reader ignores it. Other platforms don't report these on
+/// unconnected UDP sockets, so checking everywhere is harmless.
+pub fn is_icmp_error_report(e: &io::Error) -> bool {
+	e.kind() == io::ErrorKind::ConnectionReset
+}
+
+/// `units` followed by a NUL, in a stack buffer of `N`, or `None` if they
+/// contain a NUL or don't fit. Used on Windows to pass UTF-16 paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn nul_terminated<const N: usize>(mut units: impl Iterator<Item = u16>) -> Option<[u16; N]> {
+	let mut buf = [0u16; N];
+	// The last slot stays 0: the terminating NUL.
+	for (slot, unit) in buf[..N - 1].iter_mut().zip(&mut units) {
+		if unit == 0 {
+			return None;
+		}
+		*slot = unit;
+	}
+	// Anything left over means it doesn't fit.
+	units.next().is_none().then_some(buf)
+}
+
+fn unknown_io_error(e: &io::Error) -> Error {
+	Error::new(Code::UnknownIOError {
+		kind: e.kind(),
+		errno: e.raw_os_error(),
+	})
+}
+
+/// The Windows calls. Each returns `None` (or `false`) to mean "couldn't do
+/// it here; ask std", never a final failure.
+#[cfg(windows)]
+mod windows {
+	use std::ffi::c_void;
+	use std::fs::File;
+	use std::io;
+	use std::os::windows::ffi::OsStrExt;
+	use std::os::windows::io::FromRawHandle;
+	use std::path::Path;
+
+	/// Windows' classic path limit, in UTF-16 units including the final NUL.
+	/// Longer paths need the `\\?\` form, which std handles.
+	const MAX_PATH: usize = 260;
+
+	// What std passes to CreateFileW for `.create(true).append(true)`.
+	/// FILE_GENERIC_WRITE without FILE_WRITE_DATA, so every write appends.
+	const APPEND_ACCESS: u32 = 0x0012_0114;
+	/// FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.
+	const SHARE_ALL: u32 = 0x0000_0007;
+	const OPEN_ALWAYS: u32 = 4;
+	const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+	const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+	const ERROR_FILE_NOT_FOUND: i32 = 2;
+	const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn CreateFileW(
+			name: *const u16,
+			access: u32,
+			share_mode: u32,
+			security_attributes: *mut c_void,
+			creation_disposition: u32,
+			flags_and_attributes: u32,
+			template: *mut c_void,
+		) -> *mut c_void;
+		fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+		fn GetFileAttributesW(name: *const u16) -> u32;
+	}
+
+	#[link(name = "bcrypt")]
+	unsafe extern "system" {
+		fn BCryptGenRandom(
+			algorithm: *mut c_void,
+			buffer: *mut u8,
+			buffer_len: u32,
+			flags: u32,
+		) -> i32;
+	}
+
+	/// Returns the NTSTATUS.
+	pub fn bcrypt_gen_random(seed: &mut [u8; 32]) -> i32 {
+		// SAFETY: `seed` is valid for writes of its 32 bytes. A null algorithm
+		// handle with BCRYPT_USE_SYSTEM_PREFERRED_RNG is the documented way to
+		// use the system's preferred RNG.
+		unsafe {
+			BCryptGenRandom(
+				std::ptr::null_mut(),
+				seed.as_mut_ptr(),
+				seed.len() as u32,
+				BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+			)
+		}
+	}
+
+	/// `path` as a NUL-terminated UTF-16 string on the stack, or `None` if it
+	/// contains a NUL or is too long (std reports or handles those).
+	fn wide(path: &Path) -> Option<[u16; MAX_PATH]> {
+		super::nul_terminated(path.as_os_str().encode_wide())
+	}
+
+	pub fn open_append(path: &Path) -> Option<File> {
+		let name = wide(path)?;
+		// SAFETY: `name` is NUL-terminated; null security attributes and
+		// template are allowed.
+		let handle = unsafe {
+			CreateFileW(
+				name.as_ptr(),
+				APPEND_ACCESS,
+				SHARE_ALL,
+				std::ptr::null_mut(),
+				OPEN_ALWAYS,
+				0,
+				std::ptr::null_mut(),
+			)
+		};
+		// INVALID_HANDLE_VALUE.
+		if handle as isize == -1 {
+			return None;
+		}
+		// SAFETY: `handle` is a valid file handle we own; `File` closes it.
+		Some(unsafe { File::from_raw_handle(handle) })
+	}
+
+	pub fn rename(from: &Path, to: &Path) -> bool {
+		let (Some(from), Some(to)) = (wide(from), wide(to)) else {
+			return false;
+		};
+		// SAFETY: both names are NUL-terminated.
+		unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0 }
+	}
+
+	pub fn exists(path: &Path) -> Option<bool> {
+		let name = wide(path)?;
+		// SAFETY: `name` is NUL-terminated.
+		let attributes = unsafe { GetFileAttributesW(name.as_ptr()) };
+		if attributes != INVALID_FILE_ATTRIBUTES {
+			return Some(true);
+		}
+		// Only "no such file" is a definite no; anything else, ask std.
+		match io::Error::last_os_error().raw_os_error() {
+			Some(ERROR_FILE_NOT_FOUND) => Some(false),
+			_ => None,
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::test_support::{allocations_during, temp_dir};
+	use std::fs;
+	use std::io::Write;
+
+	#[test]
+	fn fill_entropy_gives_fresh_bytes() {
+		let mut a = [0u8; 32];
+		let mut b = [0u8; 32];
+		fill_entropy(&mut a).unwrap();
+		fill_entropy(&mut b).unwrap();
+		assert_ne!(a, [0; 32]);
+		assert_ne!(a, b);
+	}
+
+	#[test]
+	fn entropy_errors_are_specific() {
+		let code = |kind| entropy_open_error(&io::Error::from(kind)).code().clone();
+		assert_eq!(code(io::ErrorKind::NotFound), Code::EntropySourceNotFound);
+		assert_eq!(
+			code(io::ErrorKind::PermissionDenied),
+			Code::EntropySourcePermissionDenied
+		);
+		assert!(matches!(
+			code(io::ErrorKind::Other),
+			Code::UnknownIOError { .. }
+		));
+		assert!(entropy_status(0).is_ok());
+		// STATUS_INVALID_PARAMETER, as a signed NTSTATUS.
+		let status = 0xC000_000D_u32 as i32;
+		assert_eq!(
+			entropy_status(status).unwrap_err().code(),
+			&Code::EntropySourceFailed(status)
+		);
+	}
+
+	#[test]
+	fn open_append_creates_then_appends() {
+		let dir = temp_dir("platform_open_append");
+		let path = dir.join("a.log");
+		open_append(&path).unwrap().write_all(b"one\n").unwrap();
+		open_append(&path).unwrap().write_all(b"two\n").unwrap();
+		assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn open_append_errors_are_the_same_everywhere() {
+		let dir = temp_dir("platform_open_errors");
+		let kind = |path: &Path| open_append(path).unwrap_err().kind();
+		assert_eq!(kind(&dir), io::ErrorKind::IsADirectory);
+		assert_eq!(
+			kind(&dir.join("missing").join("a.log")),
+			io::ErrorKind::NotFound
+		);
+		// The translation: access denied means "is a directory" only when
+		// there's a directory at the path.
+		let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+		assert_eq!(
+			open_error(denied(), &dir).kind(),
+			io::ErrorKind::IsADirectory
+		);
+		let file = dir.join("file");
+		assert_eq!(
+			open_error(denied(), &file).kind(),
+			io::ErrorKind::PermissionDenied
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn rename_and_exists() {
+		let dir = temp_dir("platform_rename");
+		let (a, b) = (dir.join("a.log"), dir.join("b.log"));
+		assert!(!exists(&a));
+		assert!(exists(&dir));
+		fs::write(&a, "x").unwrap();
+		assert!(exists(&a));
+		rename(&a, &b).unwrap();
+		assert!(!exists(&a));
+		assert_eq!(fs::read_to_string(&b).unwrap(), "x");
+		// Replaces an existing file, like fs::rename.
+		fs::write(&a, "y").unwrap();
+		rename(&a, &b).unwrap();
+		assert_eq!(fs::read_to_string(&b).unwrap(), "y");
+		assert_eq!(rename(&a, &b).unwrap_err().kind(), io::ErrorKind::NotFound);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn an_open_file_can_be_renamed() {
+		// Rotation renames the log file while it's open.
+		let dir = temp_dir("platform_rename_open");
+		let (a, b) = (dir.join("a.log"), dir.join("b.log"));
+		let mut file = open_append(&a).unwrap();
+		file.write_all(b"one\n").unwrap();
+		rename(&a, &b).unwrap();
+		file.write_all(b"two\n").unwrap();
+		drop(file);
+		assert_eq!(fs::read_to_string(&b).unwrap(), "one\ntwo\n");
+		assert!(!exists(&a));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn long_paths_work_too() {
+		// Past Windows' 260-unit limit, so std handles it there.
+		let dir = temp_dir("platform_long_paths");
+		let long = dir.join("d".repeat(200)).join("a".repeat(200));
+		fs::create_dir(long.parent().unwrap()).unwrap();
+		let renamed = long.with_extension("old");
+		assert!(!exists(&long));
+		open_append(&long).unwrap().write_all(b"x").unwrap();
+		assert!(exists(&long));
+		rename(&long, &renamed).unwrap();
+		assert!(!exists(&long));
+		assert!(exists(&renamed));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn file_operations_do_not_allocate() {
+		let dir = temp_dir("platform_no_alloc");
+		let (a, b) = (dir.join("a.log"), dir.join("b.log"));
+		let n = allocations_during(|| {
+			for _ in 0..10 {
+				let file = open_append(&a).unwrap();
+				assert!(exists(&a));
+				assert!(!exists(&b));
+				rename(&a, &b).unwrap();
+				drop(file);
+				rename(&b, &a).unwrap();
+			}
+		});
+		assert_eq!(n, 0);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn nul_terminated_paths() {
+		let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+		let wide = |s: &str| nul_terminated::<6>(units(s).into_iter());
+		assert_eq!(wide(""), Some([0; 6]));
+		let abc = units("abc");
+		assert_eq!(wide("abc"), Some([abc[0], abc[1], abc[2], 0, 0, 0]));
+		// Five units plus the NUL fill it exactly; six don't fit.
+		let full = wide("abcde").unwrap();
+		assert_eq!((full[4], full[5]), (units("e")[0], 0));
+		assert_eq!(wide("abcdef"), None);
+		// An embedded NUL would cut the path short.
+		assert_eq!(wide("a\0b"), None);
+		// Non-ASCII takes one or two UTF-16 units.
+		assert_eq!(wide("é𝄞").unwrap()[..4], [0xE9, 0xD834, 0xDD1E, 0]);
+	}
+
+	#[test]
+	fn icmp_error_reports() {
+		assert!(is_icmp_error_report(&io::Error::from(
+			io::ErrorKind::ConnectionReset
+		)));
+		assert!(!is_icmp_error_report(&io::Error::from(
+			io::ErrorKind::Interrupted
+		)));
+	}
+}
