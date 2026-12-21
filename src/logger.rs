@@ -93,7 +93,9 @@ struct Writers {
 }
 
 impl Writers {
-	fn write(&mut self, line: &[u8], also_stderr: bool) {
+	/// Writes `line` to the log, and `stderr_line` (usually the same line)
+	/// to stderr if there is one.
+	fn write(&mut self, line: &[u8], stderr_line: Option<&[u8]>) {
 		match &mut self.main {
 			Main::File(file) => {
 				if let Err(e) = file.rotate_if_due(line.len()) {
@@ -110,8 +112,8 @@ impl Writers {
 			}
 			Main::Other(out) => write_line(out.as_mut(), line),
 		}
-		if also_stderr {
-			write_line(self.stderr.as_mut(), line);
+		if let Some(stderr_line) = stderr_line {
+			write_line(self.stderr.as_mut(), stderr_line);
 		}
 	}
 }
@@ -301,6 +303,8 @@ enum Output {
 /// lines from different threads never interleave.
 pub struct Logger {
 	out: Output,
+	/// Whether `log_all_warning` may color stderr.
+	color: bool,
 }
 
 impl Logger {
@@ -329,7 +333,9 @@ impl Logger {
 			)?),
 			None => Main::Other(Box::new(io::stdout())),
 		};
-		Ok(Self::with_main(config.sync, main, stderr))
+		let mut logger = Self::with_main(config.sync, main, stderr);
+		logger.color = color_allowed(std::env::var_os("NO_COLOR").as_deref());
+		Ok(logger)
 	}
 
 	fn with_main(sync: bool, main: Main, stderr: Writer) -> Self {
@@ -339,7 +345,7 @@ impl Logger {
 		} else {
 			Output::Owned(writers)
 		};
-		Self { out }
+		Self { out, color: false }
 	}
 
 	/// Returns another logger writing to the same output, e.g. to move to
@@ -349,6 +355,7 @@ impl Logger {
 		match &self.out {
 			Output::Shared(out) => Ok(Self {
 				out: Output::Shared(Arc::clone(out)),
+				color: self.color,
 			}),
 			Output::Owned(_) => Err(Error::new(Code::LoggerNotSync)),
 		}
@@ -403,15 +410,46 @@ impl Logger {
 			None => writeln!(line, "{msg}"),
 		};
 		let line = line.as_bytes();
+		self.write_line(line, also_stderr.then_some(line));
+	}
+
+	/// Writes `WARNING: <msg>` without a header, to the log and stderr. On
+	/// stderr, `WARNING` is red, unless the `NO_COLOR` environment variable
+	/// is set (to anything but an empty string; see <https://no-color.org>).
+	/// The log file always gets plain text, since color codes would show up
+	/// there as stray characters.
+	pub fn log_all_warning(&mut self, msg: impl fmt::Display) {
+		let mut plain: LineBuf = LineBuf::new();
+		let _ = writeln!(plain, "WARNING: {msg}");
+		if !self.color {
+			self.write_line(plain.as_bytes(), Some(plain.as_bytes()));
+			return;
+		}
+		let mut red: LineBuf = LineBuf::new();
+		let _ = writeln!(red, "{RED}WARNING{RESET}: {msg}");
+		self.write_line(plain.as_bytes(), Some(red.as_bytes()));
+	}
+
+	fn write_line(&mut self, line: &[u8], stderr_line: Option<&[u8]>) {
 		match &mut self.out {
-			Output::Owned(writers) => writers.write(line, also_stderr),
+			Output::Owned(writers) => writers.write(line, stderr_line),
 			Output::Shared(writers) => {
 				// A panic on another thread mid-write shouldn't stop all logging.
 				let mut writers = writers.lock().unwrap_or_else(|e| e.into_inner());
-				writers.write(line, also_stderr);
+				writers.write(line, stderr_line);
 			}
 		}
 	}
+}
+
+/// Terminal escape codes: red text, and back to normal.
+const RED: &str = "\x1b[31m";
+const RESET: &str = "\x1b[0m";
+
+/// Whether to use color, given the `NO_COLOR` environment variable: yes,
+/// unless it's set to something other than an empty string.
+fn color_allowed(no_color: Option<&std::ffi::OsStr>) -> bool {
+	no_color.is_none_or(|v| v.is_empty())
 }
 
 /// How many bytes of a log line are formatted on the stack. A longer line
@@ -869,6 +907,30 @@ mod tests {
 	}
 
 	#[test]
+	fn warnings_are_red_on_stderr_only() {
+		for color in [false, true] {
+			let (mut logger, out, err) = to_buffers(false);
+			logger.color = color;
+			logger.log_all_warning("careful");
+			assert_eq!(out.contents(), "WARNING: careful\n", "color={color}");
+			let expected = if color {
+				"\x1b[31mWARNING\x1b[0m: careful\n"
+			} else {
+				"WARNING: careful\n"
+			};
+			assert_eq!(err.contents(), expected);
+		}
+	}
+
+	#[test]
+	fn no_color_turns_color_off_unless_empty() {
+		assert!(color_allowed(None));
+		assert!(color_allowed(Some(OsStr::new(""))));
+		assert!(!color_allowed(Some(OsStr::new("1"))));
+		assert!(!color_allowed(Some(OsStr::new("0"))));
+	}
+
+	#[test]
 	fn utc_time_has_no_milliseconds() {
 		assert_eq!(UtcTime(at(0, 999)).to_string(), "1970-01-01 00:00:00");
 		let t = at(1_797_710_973, 22);
@@ -895,6 +957,7 @@ mod tests {
 					logger.log(format_args!("request {i} from {}", "127.0.0.1:9000"));
 					logger.log_at(at(0, 0), "fixed time");
 					logger.log_all_no_header("no header");
+					logger.log_all_warning("warning");
 					logger.log_all("everywhere");
 				}
 			});

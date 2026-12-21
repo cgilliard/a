@@ -360,7 +360,9 @@ needs it. Until then the reader drops both types.
   (`log`). For now nearly everything is debug; later, events like receiving a
   block will be in the second group. At startup the node writes its whole configuration to the main log
   and stderr, then any warnings (e.g. that `--debug` is set) and "Server is
-  ready! [Started in N ms]".
+  ready! [Started in N ms]". On stderr, `WARNING` is red unless the
+  `NO_COLOR` environment variable is set (see <https://no-color.org>); the
+  file always gets plain text.
 - **The lock:** the reader takes the main log's lock only when it writes a
   line. Without `--debug` that's rare events, so the per-packet path doesn't
   lock; with `--debug` it's every packet, which is fine for diagnosing.

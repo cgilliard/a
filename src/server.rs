@@ -191,9 +191,7 @@ impl Server {
 		setting("max_peers", &Count(config.max_peers as u64));
 		setting("debug", &config.debug);
 		if config.debug {
-			log.log_all_no_header(
-				"WARNING: --debug set. It logs every packet, and must not be set in a production environment.",
-			);
+			log.log_all_warning("--debug set. Must not be set in prod environment.");
 		}
 		log.log_all_no_header(SEPARATOR);
 	}
@@ -873,7 +871,7 @@ mod tests {
 				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
 				setting("max_peers", "256".into()),
 				setting("debug", "true".into()),
-				"WARNING: --debug set. It logs every packet, and must not be set in a production environment.".into(),
+				"WARNING: --debug set. Must not be set in prod environment.".into(),
 				SEPARATOR.to_string(),
 			]
 		);
