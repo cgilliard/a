@@ -1,0 +1,727 @@
+//! The stat log: counters the reader and timer keep, and the thread that
+//! writes them out. See `docs/protocol.md`, "Logs".
+//!
+//! Every interval (`--stat-log-interval`, 10 seconds by default) the stat
+//! thread writes what happened in that interval, and every `SUMMARY_EVERY`
+//! intervals the totals since startup, under a header:
+//!
+//! ```text
+//! Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops
+//! [2026-12-16 03:52:30:428] 1,983      66,689     3,765.0        4      2       0       0          0          0      0
+//! ----------------------------------------------------------------------------------------------------------------------------
+//! 10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0
+//! ```
+//!
+//! The counters are atomics, so the reader and timer update them without a
+//! lock, and the stat thread reads them without stopping either. A counter
+//! only the reader writes is bumped with a plain load and store, as cheap as
+//! an ordinary write; one that more than one thread writes uses `fetch_add`,
+//! only on rare paths (errors, dropped peers). The peer table keeps its
+//! connection counts here too, rather than in itself, so the stat thread
+//! never takes its lock: the thread locks nothing at all.
+
+use crate::logger::Logger;
+use crate::units::Count;
+use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A summary every 6 intervals: each minute, at the default interval.
+pub const SUMMARY_EVERY: u32 = 6;
+
+/// The columns, each with its width: a value is padded to its column's
+/// width, with at least one space after it. The last has no padding.
+const COLUMNS: [(&str, usize); 10] = [
+	("Requests", 11),
+	("Packets", 11),
+	("AvgLatency(us)", 15),
+	("Peers", 7),
+	("Inbound", 8),
+	("Seeking", 8),
+	("SendErrors", 11),
+	("LogDropped", 11),
+	("Held", 7),
+	("PeerDrops", 0),
+];
+
+/// The width of a line's label: the same as a log line's timestamp header,
+/// `[2026-12-16 03:52:30:428] `, which a summary has instead.
+const LABEL_WIDTH: usize = 26;
+
+/// What the reader and timer count, and the peer table's connections.
+/// Shared with the stat thread.
+#[derive(Debug, Default)]
+pub struct Counters {
+	/// Reader only: every packet received, including those dropped.
+	packets: AtomicU64,
+	/// Reader only: packets acted on, one request-log entry each.
+	requests: AtomicU64,
+	/// Reader only: their latencies added up, in nanoseconds.
+	latency_nanos: AtomicU64,
+	/// Reader only: request-log entries dropped because its queue was full.
+	log_dropped: AtomicU64,
+	/// Reader and timer: failed sends.
+	send_errors: AtomicU64,
+	/// Reader and timer: error lines throttling held back.
+	held: AtomicU64,
+	/// Reader and timer: connections dropped, for silence or a `RESET`.
+	peer_drops: AtomicU64,
+	/// Peer table: connected strangers. This and the next two are how many
+	/// there are now, not totals. Only the table's methods change them, with
+	/// its lock held, so they never race, and a plain load and store is
+	/// enough. They're here, not in the table, so the stat thread can read
+	/// them without the lock.
+	inbound: AtomicUsize,
+	/// Peer table: connected seeds.
+	outbound: AtomicUsize,
+	/// Peer table: seeds we're introducing ourselves to.
+	introducing: AtomicUsize,
+}
+
+impl Counters {
+	/// Reader only: a packet received.
+	pub fn packet(&self) {
+		bump(&self.packets, 1);
+	}
+
+	/// Reader only: a packet acted on, `latency` after the reader woke with
+	/// it.
+	pub fn request(&self, latency: Duration) {
+		bump(&self.requests, 1);
+		bump(&self.latency_nanos, nanos(latency));
+	}
+
+	/// Reader only: a request-log entry dropped, the queue being full.
+	pub fn log_dropped(&self) {
+		bump(&self.log_dropped, 1);
+	}
+
+	/// Any thread: a failed send.
+	pub fn send_error(&self) {
+		self.send_errors.fetch_add(1, Relaxed);
+	}
+
+	/// Any thread: an error line held back by throttling.
+	pub fn held(&self) {
+		self.held.fetch_add(1, Relaxed);
+	}
+
+	/// Any thread: a connection dropped.
+	pub fn peer_drop(&self) {
+		self.peer_drops.fetch_add(1, Relaxed);
+	}
+
+	/// Peer table, at startup: the seeds, all to be introduced to.
+	pub fn seeds(&self, seeds: usize) {
+		self.introducing.store(seeds, Relaxed);
+	}
+
+	/// Peer table: a stranger connected.
+	pub fn inbound_connected(&self) {
+		up(&self.inbound);
+	}
+
+	/// Peer table: a stranger's connection dropped.
+	pub fn inbound_dropped(&self) {
+		down(&self.inbound);
+	}
+
+	/// Peer table: a seed we were introducing ourselves to connected.
+	pub fn seed_connected(&self) {
+		down(&self.introducing);
+		up(&self.outbound);
+	}
+
+	/// Peer table: a seed's connection dropped; we introduce ourselves again.
+	pub fn seed_disconnected(&self) {
+		down(&self.outbound);
+		up(&self.introducing);
+	}
+
+	/// The peer table's connections now. A line written while a seed moves
+	/// between the two seed counts may be off by one, for that line only.
+	pub fn connections(&self) -> Connections {
+		Connections {
+			inbound: self.inbound.load(Relaxed),
+			outbound: self.outbound.load(Relaxed),
+			introducing: self.introducing.load(Relaxed),
+		}
+	}
+
+	/// The counts so far.
+	pub fn totals(&self) -> Totals {
+		Totals {
+			packets: self.packets.load(Relaxed),
+			requests: self.requests.load(Relaxed),
+			latency_nanos: self.latency_nanos.load(Relaxed),
+			log_dropped: self.log_dropped.load(Relaxed),
+			send_errors: self.send_errors.load(Relaxed),
+			held: self.held.load(Relaxed),
+			peer_drops: self.peer_drops.load(Relaxed),
+		}
+	}
+}
+
+/// Adds `n` to a counter only one thread writes: a plain load and store, with
+/// no locked instruction. Other threads may read a value a moment old, never
+/// a torn one.
+fn bump(counter: &AtomicU64, n: u64) {
+	counter.store(counter.load(Relaxed).wrapping_add(n), Relaxed);
+}
+
+/// Adds one to a peer-table count. The table's lock keeps its writers
+/// apart, so a plain load and store is enough, as in `bump`.
+fn up(count: &AtomicUsize) {
+	count.store(count.load(Relaxed) + 1, Relaxed);
+}
+
+/// Takes one from a peer-table count, like `up`.
+fn down(count: &AtomicUsize) {
+	count.store(count.load(Relaxed) - 1, Relaxed);
+}
+
+fn nanos(d: Duration) -> u64 {
+	u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The counters at one moment, or the difference between two moments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+	pub packets: u64,
+	pub requests: u64,
+	pub latency_nanos: u64,
+	pub log_dropped: u64,
+	pub send_errors: u64,
+	pub held: u64,
+	pub peer_drops: u64,
+}
+
+impl std::ops::Sub for Totals {
+	type Output = Self;
+
+	fn sub(self, earlier: Self) -> Self {
+		Self {
+			packets: self.packets.wrapping_sub(earlier.packets),
+			requests: self.requests.wrapping_sub(earlier.requests),
+			latency_nanos: self.latency_nanos.wrapping_sub(earlier.latency_nanos),
+			log_dropped: self.log_dropped.wrapping_sub(earlier.log_dropped),
+			send_errors: self.send_errors.wrapping_sub(earlier.send_errors),
+			held: self.held.wrapping_sub(earlier.held),
+			peer_drops: self.peer_drops.wrapping_sub(earlier.peer_drops),
+		}
+	}
+}
+
+/// The peer table's connections at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Connections {
+	/// Strangers that connected to us.
+	pub inbound: usize,
+	/// Seeds we connected to.
+	pub outbound: usize,
+	/// Seeds we're introducing ourselves to.
+	pub introducing: usize,
+}
+
+/// The stat thread: everything it needs.
+pub struct StatLog {
+	logger: Logger,
+	/// Weak, like the timer's handle on the peer table: once the counters'
+	/// owners are gone, the thread exits.
+	counters: Weak<Counters>,
+	interval: Duration,
+}
+
+impl StatLog {
+	pub fn new(logger: Logger, counters: &Arc<Counters>, interval: Duration) -> Self {
+		Self {
+			logger,
+			counters: Arc::downgrade(counters),
+			interval,
+		}
+	}
+
+	/// Starts the stat thread. It runs until the counters' owners are gone:
+	/// the server with its peer table, and then the timer, at its next tick
+	/// (in a node, until the process is killed).
+	pub fn spawn(self) -> thread::JoinHandle<()> {
+		thread::spawn(move || self.run())
+	}
+
+	/// A summary at once, then a line every interval, and a summary every
+	/// `SUMMARY_EVERY`. Each line is due at an exact multiple of the
+	/// interval from the start, however long writing the last one took.
+	fn run(mut self) {
+		let (start, started_at) = (Instant::now(), SystemTime::now());
+		let Some((mut last, connections)) = self.read() else {
+			return;
+		};
+		self.summary(Duration::ZERO, last, connections);
+		for n in 1.. {
+			let elapsed = self.interval * n;
+			thread::sleep((start + elapsed).saturating_duration_since(Instant::now()));
+			let Some((totals, connections)) = self.read() else {
+				return;
+			};
+			self.interval_line(started_at + elapsed, totals - last, connections);
+			last = totals;
+			if n % SUMMARY_EVERY == 0 {
+				self.summary(elapsed, totals, connections);
+			}
+		}
+	}
+
+	/// The counters now, or `None` once their owners are gone. Takes no
+	/// lock, and lets go of the counters again before the thread sleeps.
+	fn read(&self) -> Option<(Totals, Connections)> {
+		let counters = self.counters.upgrade()?;
+		Some((counters.totals(), counters.connections()))
+	}
+
+	/// The header, the totals since startup (after the usual timestamp, which
+	/// takes the label's place), and a line under them.
+	fn summary(&mut self, uptime: Duration, totals: Totals, connections: Connections) {
+		self.logger.log_no_header(Header { uptime });
+		self.logger.log(Values {
+			totals,
+			connections,
+		});
+		self.logger.log_no_header(Separator);
+	}
+
+	fn interval_line(&mut self, end: SystemTime, delta: Totals, connections: Connections) {
+		let label = IntervalLabel {
+			interval: self.interval,
+			end,
+		};
+		self.logger.log_no_header(format_args!(
+			"{}{}",
+			Padded(label, LABEL_WIDTH),
+			Values {
+				totals: delta,
+				connections,
+			}
+		));
+	}
+}
+
+/// `Uptime: 0:01:00`, padded, then the column names padded with `_`.
+struct Header {
+	uptime: Duration,
+}
+
+impl fmt::Display for Header {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}", Padded(Uptime(self.uptime), LABEL_WIDTH))?;
+		for (name, width) in COLUMNS {
+			f.write_str(name)?;
+			for _ in name.len()..width {
+				f.write_char('_')?;
+			}
+		}
+		Ok(())
+	}
+}
+
+/// `Uptime: 0:01:00`: hours, minutes and seconds.
+struct Uptime(Duration);
+
+impl fmt::Display for Uptime {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let secs = self.0.as_secs();
+		write!(
+			f,
+			"Uptime: {}:{:02}:{:02}",
+			secs / 3600,
+			secs / 60 % 60,
+			secs % 60
+		)
+	}
+}
+
+/// A line of dashes as long as the header.
+struct Separator;
+
+impl fmt::Display for Separator {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let width = LABEL_WIDTH + COLUMNS.iter().map(|c| c.1).sum::<usize>() + COLUMNS[9].0.len();
+		for _ in 0..width {
+			f.write_char('-')?;
+		}
+		Ok(())
+	}
+}
+
+/// `10s ending 03:52:40:` (UTC).
+struct IntervalLabel {
+	interval: Duration,
+	end: SystemTime,
+}
+
+impl fmt::Display for IntervalLabel {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		// Whole seconds, as the option allows; tests use milliseconds.
+		if self.interval.subsec_nanos() == 0 {
+			write!(f, "{}s", self.interval.as_secs())?;
+		} else {
+			write!(f, "{}ms", self.interval.as_millis())?;
+		}
+		let secs = self
+			.end
+			.duration_since(UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_secs()
+			% 86_400;
+		write!(
+			f,
+			" ending {:02}:{:02}:{:02}:",
+			secs / 3600,
+			secs / 60 % 60,
+			secs % 60
+		)
+	}
+}
+
+/// The values, each padded to its column.
+struct Values {
+	totals: Totals,
+	connections: Connections,
+}
+
+impl fmt::Display for Values {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let (t, c) = (self.totals, self.connections);
+		let latency = AvgLatency {
+			nanos: t.latency_nanos,
+			requests: t.requests,
+		};
+		let columns: [&dyn fmt::Display; 10] = [
+			&Count(t.requests),
+			&Count(t.packets),
+			&latency,
+			&Count((c.inbound + c.outbound) as u64),
+			&Count(c.inbound as u64),
+			&Count(c.introducing as u64),
+			&Count(t.send_errors),
+			&Count(t.log_dropped),
+			&Count(t.held),
+			&Count(t.peer_drops),
+		];
+		for (value, (_, width)) in columns.into_iter().zip(COLUMNS) {
+			write!(f, "{}", Padded(value, width))?;
+		}
+		Ok(())
+	}
+}
+
+/// The average latency in microseconds, to one decimal place (`3,765.0`),
+/// or `-` if there were no requests.
+struct AvgLatency {
+	nanos: u64,
+	requests: u64,
+}
+
+impl fmt::Display for AvgLatency {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.requests == 0 {
+			return f.write_str("-");
+		}
+		// Tenths of a microsecond, rounded.
+		let tenths = (self.nanos / self.requests + 50) / 100;
+		write!(f, "{}.{}", Count(tenths / 10), tenths % 10)
+	}
+}
+
+/// `value`, then spaces up to `width`, but at least one (none for a width of
+/// 0, the last column). Formats into a stack buffer first, to know its
+/// length, so it doesn't allocate.
+struct Padded<T>(T, usize);
+
+impl<T: fmt::Display> fmt::Display for Padded<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let mut buf = StackStr::default();
+		write!(buf, "{}", self.0)?;
+		f.write_str(buf.as_str())?;
+		if self.1 > 0 {
+			for _ in 0..self.1.saturating_sub(buf.len).max(1) {
+				f.write_char(' ')?;
+			}
+		}
+		Ok(())
+	}
+}
+
+/// A short string on the stack: a label or a value. Longer text is an
+/// error, which never happens with these.
+#[derive(Default)]
+struct StackStr {
+	bytes: [u8; 32],
+	len: usize,
+}
+
+impl StackStr {
+	fn as_str(&self) -> &str {
+		// Only whole `&str`s are ever copied in.
+		std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+	}
+}
+
+impl fmt::Write for StackStr {
+	fn write_str(&mut self, s: &str) -> fmt::Result {
+		let end = self.len + s.len();
+		self.bytes
+			.get_mut(self.len..end)
+			.ok_or(fmt::Error)?
+			.copy_from_slice(s.as_bytes());
+		self.len = end;
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::logger::{LogConfig, LogName};
+	use crate::test_support::{allocations_during, temp_dir};
+	use std::fs;
+	use std::path::Path;
+
+	fn logger(dir: &Path) -> Logger {
+		Logger::new(LogConfig {
+			name: LogName::Stat,
+			path: Some(dir.join("stat.log")),
+			..LogConfig::default()
+		})
+		.unwrap()
+	}
+
+	fn lines(dir: &Path) -> Vec<String> {
+		let log = fs::read_to_string(dir.join("stat.log")).unwrap();
+		log.lines().map(str::to_string).collect()
+	}
+
+	fn values(totals: Totals, connections: Connections) -> String {
+		Values {
+			totals,
+			connections,
+		}
+		.to_string()
+	}
+
+	#[test]
+	fn lines_line_up_under_the_header() {
+		assert_eq!(
+			Header {
+				uptime: Duration::from_secs(60)
+			}
+			.to_string(),
+			"Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops"
+		);
+		assert_eq!(Separator.to_string(), "-".repeat(124));
+		// 4 peers, 2 of them inbound.
+		let peers = Connections {
+			inbound: 2,
+			outbound: 2,
+			introducing: 0,
+		};
+		let totals = Totals {
+			packets: 66_689,
+			requests: 1_983,
+			latency_nanos: 1_983 * 3_765_000,
+			..Totals::default()
+		};
+		assert_eq!(
+			values(totals, peers),
+			"1,983      66,689     3,765.0        4      2       0       0          0          0      0"
+		);
+		// An interval, labeled with its length and end, in UTC.
+		let end = UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 3 * 3600 + 52 * 60 + 40);
+		let label = IntervalLabel {
+			interval: Duration::from_secs(10),
+			end,
+		};
+		let totals = Totals {
+			packets: 25,
+			requests: 25,
+			latency_nanos: 25 * 243_700,
+			..Totals::default()
+		};
+		assert_eq!(
+			format!("{}{}", Padded(label, LABEL_WIDTH), values(totals, peers)),
+			"10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0"
+		);
+		// No requests: no average.
+		assert!(
+			values(Totals::default(), peers).starts_with("0          0          -              4")
+		);
+	}
+
+	#[test]
+	fn values_have_thousands_separators_and_one_decimal() {
+		let latency = |nanos, requests| AvgLatency { nanos, requests }.to_string();
+		assert_eq!(latency(0, 0), "-");
+		assert_eq!(latency(166_500, 1), "166.5");
+		assert_eq!(latency(7_681_249, 1), "7,681.2");
+		assert_eq!(latency(7_681_250, 1), "7,681.3");
+		assert_eq!(latency(1_000, 3), "0.3");
+		// A value too wide for its column still gets a space after it.
+		assert_eq!(
+			Padded(Count(1_234_567_890), 11).to_string(),
+			"1,234,567,890 "
+		);
+		assert_eq!(Padded("x", 0).to_string(), "x");
+		let uptime = |s| {
+			Header {
+				uptime: Duration::from_secs(s),
+			}
+			.to_string()
+		};
+		assert!(uptime(0).starts_with("Uptime: 0:00:00 "));
+		assert!(uptime(3 * 3600 + 4 * 60 + 5).starts_with("Uptime: 3:04:05 "));
+		assert!(uptime(123 * 3600).starts_with("Uptime: 123:00:00 "));
+	}
+
+	#[test]
+	fn counters_add_up_and_intervals_subtract() {
+		let c = Counters::default();
+		c.packet();
+		c.packet();
+		c.request(Duration::from_micros(10));
+		c.request(Duration::from_micros(20));
+		c.log_dropped();
+		c.send_error();
+		c.held();
+		c.peer_drop();
+		let first = c.totals();
+		assert_eq!(
+			first,
+			Totals {
+				packets: 2,
+				requests: 2,
+				latency_nanos: 30_000,
+				log_dropped: 1,
+				send_errors: 1,
+				held: 1,
+				peer_drops: 1,
+			}
+		);
+		c.packet();
+		c.peer_drop();
+		assert_eq!(
+			c.totals() - first,
+			Totals {
+				packets: 1,
+				peer_drops: 1,
+				..Totals::default()
+			}
+		);
+	}
+
+	#[test]
+	fn connections_move_between_counts() {
+		let c = Counters::default();
+		c.seeds(3);
+		c.seed_connected();
+		c.seed_connected();
+		c.inbound_connected();
+		c.inbound_connected();
+		assert_eq!(
+			c.connections(),
+			Connections {
+				inbound: 2,
+				outbound: 2,
+				introducing: 1,
+			}
+		);
+		c.seed_disconnected();
+		c.inbound_dropped();
+		assert_eq!(
+			c.connections(),
+			Connections {
+				inbound: 1,
+				outbound: 1,
+				introducing: 2,
+			}
+		);
+		let peers = values(Totals::default(), c.connections());
+		assert!(
+			peers.contains("-              2      1       2  "),
+			"{peers}"
+		);
+	}
+
+	#[test]
+	fn writes_a_line_each_interval_and_a_summary_every_six() {
+		let dir = temp_dir("stats_thread");
+		let counters = Arc::new(Counters::default());
+		// A seed, to introduce ourselves to.
+		counters.seeds(1);
+		// Counted before the thread starts, so in every summary.
+		counters.packet();
+		counters.request(Duration::from_micros(150));
+		counters.send_error();
+		let interval = Duration::from_millis(20);
+		let thread = StatLog::new(logger(&dir), &counters, interval).spawn();
+		while lines(&dir).len() < 2 * 3 + SUMMARY_EVERY as usize {
+			thread::sleep(Duration::from_millis(5));
+		}
+		// The counters' owners go away; the thread exits at its next
+		// interval.
+		drop(counters);
+		thread.join().unwrap();
+		let lines = lines(&dir);
+		let header = Header {
+			uptime: Duration::ZERO,
+		}
+		.to_string();
+		let peers = Connections {
+			introducing: 1,
+			..Connections::default()
+		};
+		let summary = values(
+			Totals {
+				packets: 1,
+				requests: 1,
+				latency_nanos: 150_000,
+				send_errors: 1,
+				..Totals::default()
+			},
+			peers,
+		);
+		let quiet = values(Totals::default(), peers);
+		// A summary at once, six intervals with nothing new, then a summary
+		// with the same totals. (120 ms of uptime shows as 0:00:00.)
+		assert_eq!(lines[0], header);
+		assert_eq!(lines[1][LABEL_WIDTH..], summary);
+		assert_eq!(lines[2], Separator.to_string());
+		for line in &lines[3..9] {
+			assert!(line.starts_with("20ms ending "), "{line}");
+			assert_eq!(line[LABEL_WIDTH..], quiet);
+		}
+		assert_eq!(lines[9], header);
+		assert_eq!(lines[10][LABEL_WIDTH..], summary);
+		assert_eq!(lines[11], Separator.to_string());
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn writing_lines_does_not_allocate() {
+		let dir = temp_dir("stats_no_alloc");
+		let counters = Arc::new(Counters::default());
+		let mut stats = StatLog::new(logger(&dir), &counters, Duration::from_secs(10));
+		let n = allocations_during(|| {
+			for i in 0..10u64 {
+				counters.packet();
+				counters.request(Duration::from_micros(i));
+				counters.inbound_connected();
+				let (totals, connections) = stats.read().unwrap();
+				stats.interval_line(SystemTime::now(), totals, connections);
+				stats.summary(Duration::from_secs(i), totals, connections);
+			}
+		});
+		assert_eq!(n, 0);
+		let _ = fs::remove_dir_all(dir);
+	}
+}

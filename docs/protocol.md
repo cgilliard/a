@@ -447,7 +447,9 @@ another thread.
 
 **Shared state: one `Mutex` around the peer table** (**Decided**). The reader
 and the timer both need it: the reader records handshakes and `PONG`s, and
-the timer decides what's due. This is a deliberate, efficient use of a lock:
+the timer decides what's due. No other thread takes it: the stat thread
+reads the table's connection counts from atomics the table keeps up to date
+(see [Logs](#logs)). This is a deliberate, efficient use of a lock:
 
 - **A `Mutex`, not a read/write lock**, since both threads mostly write.
 - **Held for nanoseconds:** no system calls, logging, allocation or random
@@ -522,7 +524,7 @@ needs it. Until then the reader drops both types.
 |---|---|---|---|
 | main | `main.log` | yes: shared, behind a lock | every thread: the reader, the timer, ... |
 | request | `request.log` | no: one owner, no lock | the request-log thread |
-| stat | `stat.log` | no | its own thread (later; configured but unused) |
+| stat | `stat.log` | no | the stat thread |
 
 - **Options per log:** its path (`--main-log`, `--request-log`,
   `--stat-log`), `--<log>-max-age` (default 1 hour) and `--<log>-max-size`
@@ -565,8 +567,8 @@ needs it. Until then the reader drops both types.
   runs from the reader waking up with the packet to handing the entry over.
   - The reader hands entries to the request-log thread through a fixed-size
     queue (`--request-log-queue`, default 8,192) without waiting. If the
-    queue is full, the entry is dropped and the reader counts it; the count
-    will go to the stat log.
+    queue is full, the entry is dropped and counted in the stat log
+    (`LogDropped`).
   - **The request-log thread polls** (**Decided**): every 100 ms it writes
     everything queued, then sleeps for the rest of the 100 ms. It never
     waits on the queue, so the reader never has to wake it: handing over an
@@ -584,6 +586,53 @@ needs it. Until then the reader drops both types.
     the queue's slots stay small.
   - **Later:** the sender's peer state (`peer=`), and the packet's data in
     debug mode.
+- **The stat log** (`src/stats.rs`, **Decided, implemented**): counts of
+  what the node did. Every interval (`--stat-log-interval`, default 10
+  seconds) a line for that interval; every 6 intervals (a minute, by
+  default) the totals since startup under a header; and the first summary
+  at startup:
+
+  ```text
+  Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops
+  [2026-12-16 03:52:30:428] 1,983      66,689     3,765.0        4      2       0       0          0          0      0
+  ----------------------------------------------------------------------------------------------------------------------------
+  10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0
+  ```
+
+  | Column | Meaning |
+  |---|---|
+  | `Requests` | packets acted on (one request-log entry each) |
+  | `Packets` | all packets received, including dropped ones |
+  | `AvgLatency(us)` | average from the reader waking with a packet to handing its entry to the request log; `-` if no requests |
+  | `Peers` | connected peers, now |
+  | `Inbound` | of those, ones that connected to us |
+  | `Seeking` | seeds we're introducing ourselves to, not yet connected |
+  | `SendErrors` | failed sends, reader and timer |
+  | `LogDropped` | request-log entries dropped because its queue was full |
+  | `Held` | error lines held back by throttling (once a minute per kind) |
+  | `PeerDrops` | connections dropped, for silence or a `RESET` |
+
+  - **Summaries are cumulative** (their latency is weighted by requests);
+    interval lines are just that interval. The three peer columns are the
+    current counts in both.
+  - **Exact times:** each line is due at an exact multiple of the interval
+    from the start, however long writing the last one took.
+  - **Counted with atomics, no lock:** a counter only the reader writes
+    (packets, requests, latency, log drops) is bumped with a plain load and
+    store, as cheap as an ordinary write, so the reader's per-packet path
+    gains no locked instruction. Counters the timer writes too (send
+    errors, held lines, dropped peers) use `fetch_add`, only on those rare
+    events. The stat thread reads them all without stopping either thread.
+  - **The peer columns are atomics too,** so the stat thread never takes
+    the peer table's lock. The table keeps its counts of connections there
+    rather than in itself, changing them only with its lock held, on
+    connects, state changes and drops (never per `PING` or `PONG`), so a
+    plain load and store is enough. A line written while a seed moves
+    between connected and introducing may be off by one, for that line.
+  - **Its own thread, locking nothing,** with a weak handle on the counters,
+    so it exits once their owners are gone (in tests): the server with its
+    peer table, then the timer at its next tick. Writing a line doesn't
+    allocate.
 - **The lock:** the reader takes the main log's lock only when it writes a
   line. Without `--debug` that's rare events, so the per-packet path doesn't
   lock; with `--debug` it's every packet, which is fine for diagnosing.
@@ -907,9 +956,11 @@ and correctness comes from always being able to recover from that.
   production.
 - **The other threads need no stop signal.** The timer thread holds only a
   weak handle on the peer table, so it exits at its next tick once its
-  server is dropped. The request-log thread exits once the reader's end of
-  its queue is dropped. In a node neither happens, so they run until the
-  process is killed, like the reader.
+  server is dropped. The stat thread holds only a weak handle on the
+  counters, so it exits at its next interval once the server and the timer
+  are gone. The request-log thread exits once the reader's end of its queue
+  is dropped. In a node none of this happens, so they run until the process
+  is killed, like the reader.
 
 ## Current implementation
 
@@ -929,7 +980,7 @@ and correctness comes from always being able to recover from that.
 | `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
 | Logs: main, request and stat configured (path, max age, max size, `--logs-dir`, `--data-dir` with Bitcoin-style defaults); the main log is sync and shared by the reader and timer; startup configuration logged; debug lines to the file and stderr | done |
 | Request log: a line per packet acted on, written by its own thread from a fixed-size queue (`--request-log-queue`), drops counted | done |
-| Stat log and its thread (including reporting dropped request log entries) | later |
+| Stat log and its thread: a line per interval (`--stat-log-interval`, default 10 s), a summary every 6; counters and the peer table's connection counts as atomics, so the stat thread locks nothing (no locked instruction on the reader's path) | done |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |

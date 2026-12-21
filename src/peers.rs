@@ -18,9 +18,11 @@
 //! taking the lock, so forged introductions take no room here.
 
 use crate::packet::{NO_ECHO, NONCE_SIZE};
+use crate::stats::Counters;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a handshake may take. A stranger's cookie is good for 30 to 60
@@ -300,12 +302,12 @@ pub enum Due {
 pub struct Peers {
 	map: HashMap<SocketAddrV4, Peer>,
 	limits: Limits,
-	/// Connected strangers; at most `limits.max_inbound()`.
-	inbound: usize,
-	/// Connected seeds; at most `limits.max_outbound`.
-	outbound: usize,
-	/// Seeds not connected.
-	introducing: usize,
+	/// Where the counts of connections are kept (connected strangers, at
+	/// most `limits.max_inbound()`; connected seeds, at most
+	/// `limits.max_outbound`; and seeds not connected), so the stat thread
+	/// can read them without this table's lock. Only this table's methods
+	/// change them.
+	stats: Arc<Counters>,
 	/// The most entries there can be: every seed, plus the inbound limit.
 	max_entries: usize,
 	/// Inbound connections per IP and per /16, for their limits.
@@ -369,7 +371,8 @@ fn decrement<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, u32>, key: K) {
 
 impl Peers {
 	/// A table with these limits, and the `--peer` addresses (each with a
-	/// random challenge) waiting to be introduced to.
+	/// random challenge) waiting to be introduced to. It keeps its counts of
+	/// connections in `stats`.
 	///
 	/// Allocates once, here. The map gets room for twice `max_entries`: std's
 	/// `HashMap` reorganizes in place, without allocating, as long as it's at
@@ -378,6 +381,7 @@ impl Peers {
 		limits: Limits,
 		seeds: impl ExactSizeIterator<Item = (SocketAddrV4, [u8; 16])>,
 		now: Instant,
+		stats: &Arc<Counters>,
 	) -> Self {
 		let max_entries = limits.max_inbound() + seeds.len();
 		let mut map = HashMap::with_capacity(2 * max_entries);
@@ -387,12 +391,11 @@ impl Peers {
 				Peer::new(State::Introducing, true, our_id, NO_ECHO, now),
 			);
 		}
+		stats.seeds(map.len());
 		Self {
-			introducing: map.len(),
 			map,
 			limits,
-			inbound: 0,
-			outbound: 0,
+			stats: Arc::clone(stats),
 			max_entries,
 			inbound_counts: InboundCounts::new(limits.max_inbound()),
 		}
@@ -491,19 +494,13 @@ impl Peers {
 			}
 			// No room: the seed keeps introducing itself, and connects once
 			// there's room.
-			State::Introducing if self.outbound >= self.limits.max_outbound => {
+			State::Introducing if self.stats.connections().outbound >= self.limits.max_outbound => {
 				dropped("too many outbound peers")
 			}
 			State::Introducing => {
 				let owe_final = peer.their_id != id;
 				peer.their_id = id;
-				move_to(
-					peer,
-					State::Connected,
-					now,
-					&mut self.outbound,
-					&mut self.introducing,
-				);
+				move_to(peer, State::Connected, now, &self.stats);
 				let reply = owe_final.then_some((peer.our_id, id));
 				outcome(reply, HelloEvent::Connected)
 			}
@@ -520,7 +517,7 @@ impl Peers {
 		our_id: [u8; 16],
 		now: Instant,
 	) -> HelloOutcome {
-		if self.inbound >= self.limits.max_inbound() {
+		if self.stats.connections().inbound >= self.limits.max_inbound() {
 			return dropped("too many inbound peers");
 		}
 		let ip = *from.ip();
@@ -535,7 +532,7 @@ impl Peers {
 		}
 		let peer = Peer::new(State::Connected, false, our_id, their_id, now);
 		self.map.insert(from, peer);
-		self.inbound += 1;
+		self.stats.inbound_connected();
 		self.inbound_counts.add(ip);
 		outcome(None, HelloEvent::Connected)
 	}
@@ -647,17 +644,11 @@ impl Peers {
 		if peer.seed {
 			// Starts afresh with no introduction sent yet, so one is due at
 			// once.
-			move_to(
-				peer,
-				State::Introducing,
-				now,
-				&mut self.outbound,
-				&mut self.introducing,
-			);
+			move_to(peer, State::Introducing, now, &self.stats);
 			return Ok(true);
 		}
 		self.map.remove(from);
-		drop_inbound(&mut self.inbound, &mut self.inbound_counts, *from.ip());
+		drop_inbound(&self.stats, &mut self.inbound_counts, *from.ip());
 		Ok(false)
 	}
 
@@ -685,10 +676,8 @@ impl Peers {
 	/// `max_pings` of them are enough for any call. If they run out, a `PING`
 	/// waits for the next call.
 	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>, nonces: &mut Vec<[u8; NONCE_SIZE]>) {
-		let inbound = &mut self.inbound;
+		let stats = &self.stats;
 		let inbound_counts = &mut self.inbound_counts;
-		let outbound = &mut self.outbound;
-		let introducing = &mut self.introducing;
 		self.map.retain(|&to, peer| match peer.state {
 			State::Introducing => {
 				let wait = retry_interval(peer.attempts);
@@ -713,10 +702,10 @@ impl Peers {
 						seed: peer.seed,
 					});
 					if !peer.seed {
-						drop_inbound(inbound, inbound_counts, *to.ip());
+						drop_inbound(stats, inbound_counts, *to.ip());
 						return false;
 					}
-					move_to(peer, State::Introducing, now, outbound, introducing);
+					move_to(peer, State::Introducing, now, stats);
 					out.push(Due::Hello {
 						to,
 						id: peer.our_id,
@@ -748,10 +737,12 @@ impl Peers {
 		});
 	}
 
-	/// Unit tests only: (inbound, outbound, introducing).
+	/// Connections: (inbound, outbound, seeds being introduced to), as the
+	/// stat log sees them.
 	#[cfg(test)]
-	fn counts(&self) -> (usize, usize, usize) {
-		(self.inbound, self.outbound, self.introducing)
+	pub fn counts(&self) -> (usize, usize, usize) {
+		let c = self.stats.connections();
+		(c.inbound, c.outbound, c.introducing)
 	}
 }
 
@@ -783,22 +774,10 @@ fn too_soon(last: Option<Instant>, now: Instant, gap: Duration) -> bool {
 
 /// Moves a seed between introducing and connected, keeping the counts right
 /// and starting the new state afresh.
-fn move_to(
-	peer: &mut Peer,
-	state: State,
-	now: Instant,
-	outbound: &mut usize,
-	introducing: &mut usize,
-) {
+fn move_to(peer: &mut Peer, state: State, now: Instant, stats: &Counters) {
 	match state {
-		State::Connected => {
-			*introducing -= 1;
-			*outbound += 1;
-		}
-		State::Introducing => {
-			*outbound -= 1;
-			*introducing += 1;
-		}
+		State::Connected => stats.seed_connected(),
+		State::Introducing => stats.seed_disconnected(),
 	}
 	// While introducing, `their_id` is the last introduction we answered:
 	// none yet, after a drop. Keeping the old challenge there would make an
@@ -815,8 +794,8 @@ fn move_to(
 }
 
 /// Updates the counts for an inbound peer being removed.
-fn drop_inbound(inbound: &mut usize, counts: &mut InboundCounts, ip: Ipv4Addr) {
-	*inbound -= 1;
+fn drop_inbound(stats: &Counters, counts: &mut InboundCounts, ip: Ipv4Addr) {
+	stats.inbound_dropped();
 	counts.remove(ip);
 }
 
@@ -866,7 +845,7 @@ mod tests {
 	}
 
 	fn table(seeds: &[(SocketAddrV4, [u8; 16])], now: Instant) -> Peers {
-		Peers::new(LIMITS, seeds.iter().copied(), now)
+		Peers::new(LIMITS, seeds.iter().copied(), now, &Arc::default())
 	}
 
 	fn due(peers: &mut Peers, now: Instant) -> Vec<Due> {
@@ -1135,7 +1114,7 @@ mod tests {
 			max_peers: 16,
 			..LIMITS
 		};
-		let mut b = Peers::new(limits, [].into_iter(), now);
+		let mut b = Peers::new(limits, [].into_iter(), now, &Arc::default());
 		assert!(connected(connect_stranger(
 			&mut b,
 			public(198, 51, 100, 1, 1),
@@ -1169,7 +1148,7 @@ mod tests {
 		// A seed in the same /16, connected. Seeds are our own choice, so it
 		// doesn't count toward the limit.
 		let seed = public(198, 51, 200, 1, 3737);
-		let mut b = Peers::new(limits, [(seed, [9; 16])].into_iter(), now);
+		let mut b = Peers::new(limits, [(seed, [9; 16])].into_iter(), now, &Arc::default());
 		b.on_hello(seed, [8; 16], [9; 16], NO_COOKIE, now);
 		assert!(b.is_connected(&seed));
 		// Four different IPs in 198.51.0.0/16: the limit.
@@ -1220,7 +1199,7 @@ mod tests {
 			max_peers: 32,
 			..LIMITS
 		};
-		let mut b = Peers::new(limits, [].into_iter(), now);
+		let mut b = Peers::new(limits, [].into_iter(), now, &Arc::default());
 		// More than both limits from one loopback, private, and link-local
 		// address each.
 		for ip in [
@@ -1916,7 +1895,7 @@ mod tests {
 			max_inbound_per_ip: 2,
 			max_inbound_per_16: 1000,
 		};
-		let mut peers = Peers::new(limits, seeds.iter().copied(), now);
+		let mut peers = Peers::new(limits, seeds.iter().copied(), now, &Arc::default());
 		let mut out = Vec::with_capacity(peers.max_due());
 		let mut nonces = Vec::with_capacity(peers.max_pings());
 		let stranger = |n: u32| SocketAddrV4::new(Ipv4Addr::from_bits(0x0B00_0000 + n), 3737);
@@ -2024,7 +2003,7 @@ mod tests {
 				let seeds = seed.map(|seed| (seed, [order; 16]));
 				Self {
 					addr,
-					peers: Peers::new(LIMITS, seeds.into_iter(), now),
+					peers: Peers::new(LIMITS, seeds.into_iter(), now, &Arc::default()),
 					order,
 				}
 			}

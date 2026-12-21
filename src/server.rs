@@ -8,6 +8,7 @@ use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
 use crate::request_log::RequestLog;
+use crate::stats::{Counters, StatLog};
 use crate::timer::Timer;
 use crate::units::{Count, Size, Span};
 use std::fmt;
@@ -21,8 +22,7 @@ use std::time::{Instant, SystemTime};
 
 /// Unit tests only: what the reader has done, so tests can tell when packets
 /// have arrived. Nothing in a normal build would read them, so they don't
-/// exist there; production monitoring will pick its own counters and how to
-/// report them.
+/// exist there. (The stat log's counters are in `stats`.)
 #[cfg(test)]
 #[derive(Default)]
 struct TestCounters {
@@ -86,6 +86,10 @@ pub struct Server {
 	cookies: Cookies,
 	/// Everything the timer thread needs, until `run` starts it.
 	timer: Option<Timer>,
+	/// Counts for the stat log, shared with the timer and stat threads.
+	stats: Arc<Counters>,
+	/// Everything the stat thread needs, until `run` starts it.
+	stat_log: Option<StatLog>,
 	/// The queue to the request-log thread, which `bind` starts.
 	requests: RequestLog,
 	/// Failed sends and receives are logged at most once per
@@ -142,10 +146,12 @@ impl Server {
 			SocketAddr::V6(_) => unreachable!("IPv4 socket has an IPv6 address"),
 		};
 		let seeds = config.peers.iter().map(|&addr| (addr, rng.bytes()));
+		let stats = Arc::new(Counters::default());
 		let peers = Arc::new(Mutex::new(Peers::new(
 			config.peer_limits(),
 			seeds,
 			Instant::now(),
+			&stats,
 		)));
 		let cookies = Cookies::new(rng.bytes(), Instant::now());
 		let timer = Timer::new(
@@ -154,6 +160,12 @@ impl Server {
 			logger.try_clone()?,
 			config.debug,
 			rng,
+			Arc::clone(&stats),
+		);
+		let stat_log = StatLog::new(
+			Logger::new(config.stat_log_config(&paths))?,
+			&stats,
+			config.stat_log_interval,
 		);
 		let mut server = Self {
 			socket,
@@ -163,6 +175,8 @@ impl Server {
 			peers,
 			cookies,
 			timer: Some(timer),
+			stats,
+			stat_log: Some(stat_log),
 			requests,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			recv_errors: Throttle::new(ERROR_INTERVAL),
@@ -196,6 +210,7 @@ impl Server {
 		setting("stat_log", &Quoted(&paths.stat_log));
 		setting("stat_log_max_age", &Span(config.stat_log.max_age));
 		setting("stat_log_max_size", &Size(config.stat_log.max_size));
+		setting("stat_log_interval", &Span(config.stat_log_interval));
 		setting("request_log", &Quoted(&paths.request_log));
 		setting("request_log_max_age", &Span(config.request_log.max_age));
 		setting("request_log_max_size", &Size(config.request_log.max_size));
@@ -254,9 +269,12 @@ impl Server {
 			"Server is ready! [Started in {}ms]",
 			self.started.elapsed().as_millis()
 		));
+		// Both run as long as this server exists; see `timer` and `stats`.
 		if let Some(timer) = self.timer.take() {
-			// Runs as long as this server exists; see `timer`.
 			timer.spawn();
+		}
+		if let Some(stat_log) = self.stat_log.take() {
+			stat_log.spawn();
 		}
 		let mut buf = [0u8; RECV_BUFFER_SIZE];
 		loop {
@@ -284,6 +302,7 @@ impl Server {
 	/// reader acts on it, the request log gets an entry, and if not, it's
 	/// dropped. In debug mode, every drop is logged with its reason.
 	fn on_packet(&mut self, packet: &[u8], from: SocketAddrV4, start: Instant) {
+		self.stats.packet();
 		if packet.len() > MAX_PACKET_SIZE {
 			self.on_oversized(from);
 			return;
@@ -331,7 +350,13 @@ impl Server {
 			}
 		};
 		match handled {
-			Ok(Handled::Logged) => self.requests.push(request.log_entry()),
+			Ok(Handled::Logged) => {
+				let entry = request.log_entry();
+				self.stats.request(entry.latency);
+				if !self.requests.push(entry) {
+					self.stats.log_dropped();
+				}
+			}
 			Ok(Handled::Unlogged) => {}
 			Err(reason) => self.dropped(&request, reason),
 		}
@@ -433,6 +458,7 @@ impl Server {
 	fn on_reset(&mut self, request: &Request) -> Result<Handled, &'static str> {
 		let (from, id, start) = (request.from, request.header.id, request.start);
 		let seed = self.peers.lock().unwrap().on_reset(&from, id, start)?;
+		self.stats.peer_drop();
 		if self.debug {
 			self.logger.log_all(format_args!(
 				"dropped peer {from}: it doesn't know us{}",
@@ -456,16 +482,23 @@ impl Server {
 					self.logger.log_all(format_args!("sent {kind} to {to}"));
 				}
 			}
-			Err(e) => {
-				// Checked first, so a held-back error doesn't even create an
-				// `Error` (which can allocate).
-				if let Some(held_back) = self.send_errors.check(Instant::now()) {
-					let error = unknown_io_error(&e);
-					self.logger
-						.log(format_args!("send to {to} failed: {error}{held_back}"));
-				}
-			}
+			Err(e) => self.on_send_error(to, &e),
 		}
+	}
+
+	/// A failed send: counted, and logged unless throttling holds it back
+	/// (then counted as held back).
+	fn on_send_error(&mut self, to: SocketAddrV4, e: &io::Error) {
+		self.stats.send_error();
+		// Checked first, so a held-back error doesn't even create an `Error`
+		// (which can allocate).
+		let Some(held_back) = self.send_errors.check(Instant::now()) else {
+			self.stats.held();
+			return;
+		};
+		let error = unknown_io_error(e);
+		self.logger
+			.log(format_args!("send to {to} failed: {error}{held_back}"));
 	}
 
 	fn dropped(&mut self, request: &Request, reason: &str) {
@@ -490,13 +523,14 @@ impl Server {
 			// A signal interrupted the call; just read again.
 			io::ErrorKind::Interrupted => {}
 			_ if platform::is_icmp_error_report(e) => {}
-			_ => {
-				if let Some(held_back) = self.recv_errors.check(Instant::now()) {
+			_ => match self.recv_errors.check(Instant::now()) {
+				Some(held_back) => {
 					let error = unknown_io_error(e);
 					self.logger
 						.log(format_args!("receive failed: {error}{held_back}"));
 				}
-			}
+				None => self.stats.held(),
+			},
 		}
 	}
 }
@@ -571,6 +605,7 @@ mod tests {
 	use crate::logger::LogName;
 	use crate::packet::{NONCE_SIZE, PING_SIZE};
 	use crate::peers::{Due, PING_AFTER, RoundTrip, State};
+	use crate::stats::Connections;
 	use crate::test_support::allocations_during;
 	use std::fs;
 	use std::net::Ipv4Addr;
@@ -630,6 +665,7 @@ mod tests {
 	struct Running {
 		addr: SocketAddrV4,
 		counters: Arc<TestCounters>,
+		stats: Arc<Counters>,
 		peers: Arc<Mutex<Peers>>,
 		thread: thread::JoinHandle<()>,
 	}
@@ -638,6 +674,7 @@ mod tests {
 		Running {
 			addr: server.local_addr(),
 			counters: server.counters(),
+			stats: Arc::clone(&server.stats),
 			peers: server.peers(),
 			thread: thread::spawn(move || server.run()),
 		}
@@ -1013,6 +1050,7 @@ mod tests {
 		];
 		config.main_log.max_size = 10 << 20;
 		config.stat_log.max_age = Duration::from_secs(30 * 60);
+		config.stat_log_interval = Duration::from_secs(30);
 		let server = spawn(Server::bind(&config).unwrap());
 		let addr = server.addr;
 		server.stop();
@@ -1043,6 +1081,7 @@ mod tests {
 				setting("stat_log", path("stat.log")),
 				setting("stat_log_max_age", "30 min".into()),
 				setting("stat_log_max_size", "1 MiB".into()),
+				setting("stat_log_interval", "30 sec".into()),
 				setting("request_log", path("request.log")),
 				setting("request_log_max_age", "1 hr".into()),
 				setting("request_log_max_size", "1 MiB".into()),
@@ -1287,9 +1326,18 @@ mod tests {
 		let mut server = seeded_server(&dir, &peer, now);
 		let t = now + PING_AFTER;
 		server_pings(&server, peer_addr, t);
+		// The stat log's counts, kept by the peer table.
+		let seed = |outbound, introducing| Connections {
+			inbound: 0,
+			outbound,
+			introducing,
+		};
+		assert_eq!(server.stats.connections(), seed(1, 0));
 		// The peer restarted and doesn't know the server, so it answers the
 		// PING with a RESET.
 		server.on_packet(&packet(Type::Reset, HIGH_ID), peer_addr, t);
+		assert_eq!(server.stats.totals().peer_drops, 1);
+		assert_eq!(server.stats.connections(), seed(0, 1));
 		let mut peers = server.peers.lock().unwrap();
 		assert_eq!(peers.state(&peer_addr), Some(State::Introducing));
 		// The timer's next tick introduces the server again.
@@ -1371,7 +1419,7 @@ mod tests {
 		let dir = temp_dir("logged_errors");
 		let mut server = bind(&dir, false);
 		// A burst of them is logged once; the rest are held back and counted
-		// (see `Throttle`).
+		// (see `Throttle`), for the stat log too.
 		for _ in 0..5 {
 			server.on_recv_error(&io::Error::other("boom"));
 		}
@@ -1382,6 +1430,89 @@ mod tests {
 				io::ErrorKind::Other
 			)]
 		);
+		assert_eq!(server.stats.totals().held, 4);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn send_errors_are_counted_and_logged_once_a_minute() {
+		let dir = temp_dir("send_errors");
+		let mut server = bind(&dir, false);
+		let to = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 3737);
+		for _ in 0..3 {
+			server.on_send_error(to, &io::Error::other("boom"));
+		}
+		assert_eq!(
+			logged(&dir),
+			[format!(
+				"send to {to} failed: unknown I/O error: {}",
+				io::ErrorKind::Other
+			)]
+		);
+		let totals = server.stats.totals();
+		assert_eq!((totals.send_errors, totals.held), (3, 2));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn counts_packets_and_the_requests_acted_on() {
+		let dir = temp_dir("stat_counts");
+		let server = spawn(bind(&dir, false));
+		let client = client();
+		// Counted as packets: a bad header, an introduction and the final
+		// HELLO, then a PING. The final HELLO and the PING are requests.
+		client.send_to(b"hello", server.addr).unwrap();
+		let server_id = connect(&client, &server);
+		client.send_to(&ping(server_id), server.addr).unwrap();
+		next_reply(&client);
+		// The reader counts a request after sending its reply, so the PONG
+		// can arrive first. Each packet is counted before its request.
+		let stats = Arc::clone(&server.stats);
+		wait_until("2 requests", || stats.totals().requests == 2);
+		let totals = stats.totals();
+		assert_eq!(totals.packets, 4);
+		assert!(totals.latency_nanos > 0);
+		assert_eq!(totals.log_dropped, 0);
+		server.stop();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn request_log_entries_dropped_for_a_full_queue_are_counted() {
+		let dir = temp_dir("log_dropped");
+		let config = NodeConfig {
+			request_log_queue: 1,
+			..test_config(&dir, false)
+		};
+		let mut server = Server::bind(&config).unwrap();
+		// Ten strangers complete handshakes, each a request, far faster than
+		// the request-log thread (which wakes every 100 ms) empties a queue
+		// of one.
+		for i in 0..10 {
+			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000 + i);
+			let now = Instant::now();
+			let id = [i as u8 + 1; 16];
+			let cookie = server.cookies.make(from, id, now);
+			server.on_packet(&packet::hello(id, cookie), from, now);
+		}
+		let totals = server.stats.totals();
+		assert_eq!(totals.requests, 10);
+		assert!(totals.log_dropped >= 8, "{totals:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_running_server_writes_the_stat_log() {
+		let dir = temp_dir("stat_log");
+		let server = spawn(bind(&dir, false));
+		// Its first summary comes at once: a header, the totals, a line.
+		let path = dir.join("stat.log");
+		wait_until("the first summary", || {
+			fs::read_to_string(&path).is_ok_and(|log| log.lines().count() == 3)
+		});
+		let log = fs::read_to_string(&path).unwrap();
+		assert!(log.starts_with("Uptime: 0:00:00 "), "{log}");
+		server.stop();
 		let _ = fs::remove_dir_all(dir);
 	}
 

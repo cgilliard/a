@@ -24,7 +24,9 @@ use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, NO_ECHO, NONCE_SIZE, Type};
 use crate::peers::{DEAD_AFTER, Due, Peers};
 use crate::rand::Rng;
+use crate::stats::Counters;
 use crate::units::Span;
+use std::io;
 use std::net::{SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -54,6 +56,8 @@ pub struct Timer {
 	/// Nonces for the `PING`s the next tick may send: room for as many as
 	/// one tick can send (`Peers::max_pings`), allocated here.
 	nonces: Vec<[u8; NONCE_SIZE]>,
+	/// For the stat log: dropped peers, failed sends, held-back lines.
+	stats: Arc<Counters>,
 }
 
 impl Timer {
@@ -63,6 +67,7 @@ impl Timer {
 		logger: Logger,
 		debug: bool,
 		rng: Rng,
+		stats: Arc<Counters>,
 	) -> Self {
 		let max_pings = peers.lock().unwrap().max_pings();
 		Self {
@@ -74,6 +79,7 @@ impl Timer {
 			interval: TICK,
 			rng,
 			nonces: Vec::with_capacity(max_pings),
+			stats,
 		}
 	}
 
@@ -115,12 +121,16 @@ impl Timer {
 				Due::Ping { to, id, nonce } => {
 					self.send(&packet::ping(id, nonce), Type::Ping, to);
 				}
-				Due::Dropped { peer, seed } if self.debug => self.logger.log_all(format_args!(
-					"dropped peer {peer}: nothing heard from it in {}{}",
-					Span(DEAD_AFTER),
-					if seed { "; introducing again" } else { "" }
-				)),
-				Due::Dropped { .. } => {}
+				Due::Dropped { peer, seed } => {
+					self.stats.peer_drop();
+					if self.debug {
+						self.logger.log_all(format_args!(
+							"dropped peer {peer}: nothing heard from it in {}{}",
+							Span(DEAD_AFTER),
+							if seed { "; introducing again" } else { "" }
+						));
+					}
+				}
 			}
 		}
 		true
@@ -133,19 +143,26 @@ impl Timer {
 					self.logger.log_all(format_args!("sent {kind} to {to}"));
 				}
 			}
-			Err(e) => {
-				// Checked first, so a held-back error doesn't even create an
-				// `Error` (which can allocate).
-				if let Some(held_back) = self.send_errors.check(Instant::now()) {
-					let error = Error::new(Code::UnknownIOError {
-						kind: e.kind(),
-						errno: e.raw_os_error(),
-					});
-					self.logger
-						.log(format_args!("send to {to} failed: {error}{held_back}"));
-				}
-			}
+			Err(e) => self.on_send_error(to, &e),
 		}
+	}
+
+	/// A failed send: counted, and logged unless throttling holds it back
+	/// (then counted as held back).
+	fn on_send_error(&mut self, to: SocketAddrV4, e: &io::Error) {
+		self.stats.send_error();
+		// Checked first, so a held-back error doesn't even create an `Error`
+		// (which can allocate).
+		let Some(held_back) = self.send_errors.check(Instant::now()) else {
+			self.stats.held();
+			return;
+		};
+		let error = Error::new(Code::UnknownIOError {
+			kind: e.kind(),
+			errno: e.raw_os_error(),
+		});
+		self.logger
+			.log(format_args!("send to {to} failed: {error}{held_back}"));
 	}
 }
 
@@ -190,10 +207,19 @@ mod tests {
 			path: Some(dir.join("main.log")),
 			..LogConfig::default()
 		};
-		let peers = Arc::new(Mutex::new(Peers::new(LIMITS, seeds.iter().copied(), now)));
+		let stats = Arc::default();
+		let peers = Arc::new(Mutex::new(Peers::new(
+			LIMITS,
+			seeds.iter().copied(),
+			now,
+			&stats,
+		)));
 		let logger = Logger::without_stderr(config).unwrap();
 		let rng = Rng::new().unwrap();
-		(Timer::new(socket().0, &peers, logger, debug, rng), peers)
+		(
+			Timer::new(socket().0, &peers, logger, debug, rng, stats),
+			peers,
+		)
 	}
 
 	/// The main log's lines, without timestamps.
@@ -280,6 +306,8 @@ mod tests {
 		let later = now + DEAD_AFTER;
 		connect(later);
 		timer.tick(&mut due, later + DEAD_AFTER);
+		// Both drops counted, for the stat log.
+		assert_eq!(timer.stats.totals().peer_drops, 2);
 		assert_eq!(
 			logged(&dir),
 			[
@@ -290,6 +318,20 @@ mod tests {
 				format!("sent HELLO to {seed}"),
 			]
 		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn send_errors_are_counted_and_logged_once_a_minute() {
+		let dir = temp_dir("timer_send_errors");
+		let (mut timer, _peers) = timer(&dir, &[], false, Instant::now());
+		let to = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 3737);
+		for _ in 0..3 {
+			timer.on_send_error(to, &io::Error::other("boom"));
+		}
+		assert_eq!(logged(&dir).len(), 1);
+		let totals = timer.stats.totals();
+		assert_eq!((totals.send_errors, totals.held), (3, 2));
 		let _ = fs::remove_dir_all(dir);
 	}
 

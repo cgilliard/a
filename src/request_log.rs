@@ -57,9 +57,6 @@ impl fmt::Display for Entry {
 /// The reader's end of the queue to the request-log thread.
 pub struct RequestLog {
 	queue: SyncSender<Entry>,
-	/// Entries dropped because the queue was full. Only the reader counts
-	/// them, so it's a plain number; it'll be reported through the stat log.
-	dropped: u64,
 }
 
 impl RequestLog {
@@ -76,22 +73,15 @@ impl RequestLog {
 	/// The queue, without a thread reading it.
 	fn with_capacity(capacity: usize) -> (Self, Receiver<Entry>) {
 		let (queue, entries) = mpsc::sync_channel(capacity);
-		(Self { queue, dropped: 0 }, entries)
+		(Self { queue }, entries)
 	}
 
-	/// Hands `entry` to the request-log thread without waiting. If the
-	/// queue is full, the entry is dropped and counted. A few atomic
-	/// operations: no allocation, no lock, no system call, since the thread
-	/// polls rather than waiting to be woken.
-	pub fn push(&mut self, entry: Entry) {
-		if self.queue.try_send(entry).is_err() {
-			self.dropped += 1;
-		}
-	}
-
-	/// Entries dropped so far because the queue was full.
-	pub fn dropped(&self) -> u64 {
-		self.dropped
+	/// Hands `entry` to the request-log thread without waiting. Returns
+	/// false if the queue was full, so the entry was dropped (the stat log
+	/// counts those). A few atomic operations: no allocation, no lock, no
+	/// system call, since the thread polls rather than waiting to be woken.
+	pub fn push(&mut self, entry: Entry) -> bool {
+		self.queue.try_send(entry).is_ok()
 	}
 }
 
@@ -168,12 +158,12 @@ mod tests {
 	}
 
 	#[test]
-	fn a_full_queue_drops_and_counts() {
+	fn a_full_queue_drops_and_says_so() {
 		let (mut log, entries) = RequestLog::with_capacity(2);
-		for micros in 0..5 {
-			log.push(request(Type::Pong, None, micros));
-		}
-		assert_eq!(log.dropped(), 3);
+		let pushed: Vec<bool> = (0..5)
+			.map(|micros| log.push(request(Type::Pong, None, micros)))
+			.collect();
+		assert_eq!(pushed, [true, true, false, false, false]);
 		// The first two made it, in order.
 		let kept: Vec<u64> = entries
 			.try_iter()

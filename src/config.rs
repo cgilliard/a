@@ -67,8 +67,11 @@ pub struct NodeConfig {
 	/// `--request-log-queue`: how many entries can wait for the request-log
 	/// thread. When it's full, entries are dropped (and counted).
 	pub request_log_queue: usize,
-	/// Written only by its own thread, so not sync. Not used yet.
+	/// Counts of what the node did, written only by its own thread, so not
+	/// sync. See `stats`.
 	pub stat_log: LogOptions,
+	/// `--stat-log-interval`: how often the stat log gets a line.
+	pub stat_log_interval: Duration,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -91,6 +94,7 @@ impl Default for NodeConfig {
 			request_log: LogOptions::default(),
 			request_log_queue: Self::DEFAULT_REQUEST_LOG_QUEUE,
 			stat_log: LogOptions::default(),
+			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
 			help: false,
 			version: false,
 		}
@@ -159,6 +163,8 @@ options:
       --stat-log <file>           stat log file (default <logs dir>/stat.log)
       --stat-log-max-age <time>
       --stat-log-max-size <size>
+      --stat-log-interval <time>  how often the stat log gets a line, with a summary
+                                  every 6 (default 10s)
   -h, --help                      print this help and exit
   -V, --version                   print the version and exit";
 
@@ -182,6 +188,9 @@ options:
 
 	/// The largest `--request-log-queue`.
 	pub const MAX_REQUEST_LOG_QUEUE: usize = 1 << 20;
+
+	/// A stat log line every 10 seconds, so a summary every minute.
+	pub const DEFAULT_STAT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 	/// Name and version from Cargo.toml, e.g. "tabminer 0.1.0".
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
@@ -256,6 +265,11 @@ options:
 							Ok(n) if (1..=Self::MAX_REQUEST_LOG_QUEUE).contains(&n) => n,
 							_ => return Err(Error::new(Code::InvalidRequestLogQueue)),
 						};
+				}
+				"--stat-log-interval" => {
+					let flag = "--stat-log-interval";
+					config.stat_log_interval = parse_duration(value(args.next(), flag)?)
+						.ok_or_else(|| Error::new(Code::InvalidDuration(flag)))?;
 				}
 				"--data-dir" => config.data_dir = Some(path_value(args.next(), "--data-dir")?),
 				"--logs-dir" => config.logs_dir = Some(path_value(args.next(), "--logs-dir")?),
@@ -381,6 +395,12 @@ options:
 	/// writes to it, so it isn't sync.
 	pub fn request_log_config(&self, paths: &Paths) -> LogConfig {
 		self.log_config(LogName::Request, paths, false)
+	}
+
+	/// The stat log's logger configuration. Only the stat thread writes to
+	/// it, so it isn't sync.
+	pub fn stat_log_config(&self, paths: &Paths) -> LogConfig {
+		self.log_config(LogName::Stat, paths, false)
 	}
 
 	fn log_config(&self, name: LogName, paths: &Paths, sync: bool) -> LogConfig {
@@ -835,6 +855,31 @@ mod tests {
 				Code::InvalidMaxInboundPer16
 			);
 		}
+	}
+
+	#[test]
+	fn stat_log_interval() {
+		let interval = |args: &[&str]| parse(args).unwrap().stat_log_interval;
+		assert_eq!(interval(&[]), Duration::from_secs(10));
+		assert_eq!(
+			interval(&["--stat-log-interval", "30s"]),
+			Duration::from_secs(30)
+		);
+		assert_eq!(
+			interval(&["--stat-log-interval", "1m"]),
+			Duration::from_secs(60)
+		);
+		for bad in ["0", "0s", "-1", "soon", "10ms"] {
+			assert_eq!(
+				parse_err(&["--stat-log-interval", bad]),
+				Code::InvalidDuration("--stat-log-interval"),
+				"{bad:?}"
+			);
+		}
+		assert_eq!(
+			parse_err(&["--stat-log-interval"]),
+			Code::MissingValue("--stat-log-interval")
+		);
 	}
 
 	#[test]
