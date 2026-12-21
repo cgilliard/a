@@ -20,6 +20,7 @@
 use crate::packet::{NO_ECHO, NONCE_SIZE};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 /// How long a handshake may take. A stranger's cookie is good for 30 to 60
@@ -138,7 +139,7 @@ struct Peer {
 	waiting_ping: Option<SentPing>,
 	/// Connected: the round trips our `PING`s measured. Only the pinger's are
 	/// answered with `PONG`s, so only the pinger has any.
-	round_trip: Option<RoundTrip>,
+	round_trip: Option<StoredRoundTrip>,
 	/// Connected, and we're the ponger: the last `PING` we accepted. The
 	/// next must come at least `MIN_PING_GAP` later.
 	last_ping_in: Option<Instant>,
@@ -238,6 +239,34 @@ pub struct RoundTrip {
 	/// The smallest since connecting: the nearest to the path's own delay,
 	/// since queues only ever add to it.
 	pub min: Duration,
+}
+
+/// Round trips as the table keeps them: whole microseconds in 32 bits, 8
+/// bytes in all, where two `Duration`s take 32. Plenty: a `PONG` only counts
+/// while its `PING` waits, which is never longer than `PROBE_AFTER`, and 32
+/// bits hold 71 minutes (more saturates). Stored as at least 1 µs, which
+/// costs nothing (no real round trip is shorter) and lets `Option` use 0 for
+/// "none", so it adds no bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredRoundTrip {
+	last: NonZeroU32,
+	min: NonZeroU32,
+}
+
+impl StoredRoundTrip {
+	/// `rtt` in whole microseconds, between 1 and `u32::MAX`.
+	fn micros(rtt: Duration) -> NonZeroU32 {
+		let micros = u32::try_from(rtt.as_micros()).unwrap_or(u32::MAX);
+		NonZeroU32::new(micros).unwrap_or(NonZeroU32::MIN)
+	}
+
+	fn get(self) -> RoundTrip {
+		let duration = |micros: NonZeroU32| Duration::from_micros(micros.get().into());
+		RoundTrip {
+			last: duration(self.last),
+			min: duration(self.min),
+		}
+	}
 }
 
 /// The reader's answer to a `PING`.
@@ -581,9 +610,10 @@ impl Peers {
 		peer.waiting_ping = None;
 		let rtt = now.saturating_duration_since(ping.at);
 		peer.last_heard = now;
-		peer.round_trip = Some(RoundTrip {
-			last: rtt,
-			min: peer.round_trip.map_or(rtt, |r| r.min.min(rtt)),
+		let micros = StoredRoundTrip::micros(rtt);
+		peer.round_trip = Some(StoredRoundTrip {
+			last: micros,
+			min: peer.round_trip.map_or(micros, |r| r.min.min(micros)),
 		});
 		Ok(rtt)
 	}
@@ -631,10 +661,10 @@ impl Peers {
 		Ok(false)
 	}
 
-	/// The round trips measured to a connected peer: only if we're its
-	/// pinger, and once a `PONG` has come back.
+	/// The round trips measured to a connected peer, in whole microseconds:
+	/// only if we're its pinger, and once a `PONG` has come back.
 	pub fn round_trip(&self, addr: &SocketAddrV4) -> Option<RoundTrip> {
-		self.map.get(addr).and_then(|peer| peer.round_trip)
+		Some(self.map.get(addr)?.round_trip?.get())
 	}
 
 	fn connected_peer(&mut self, addr: &SocketAddrV4) -> Result<&mut Peer, &'static str> {
@@ -1478,6 +1508,31 @@ mod tests {
 		// The ponger only probes, and a probe isn't answered with a PONG, so
 		// it measures nothing.
 		assert_eq!(b.round_trip(&A), None);
+	}
+
+	#[test]
+	fn round_trips_are_kept_in_whole_microseconds() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
+		let pong_after = |a: &mut Peers, n: u32, rtt: Duration| {
+			let sent = now + PING_AFTER * n;
+			due(a, sent);
+			// The PONG's own round trip is exact; the stored one isn't.
+			assert_eq!(a.on_pong(&B, B_ID, NONCE, sent + rtt), Ok(rtt));
+			a.round_trip(&B).unwrap()
+		};
+		let (us, ns) = (Duration::from_micros, Duration::from_nanos);
+		// Rounded down to whole microseconds.
+		let got = pong_after(&mut a, 1, ns(250_900));
+		assert_eq!((got.last, got.min), (us(250), us(250)));
+		// At least 1 µs.
+		let got = pong_after(&mut a, 2, Duration::ZERO);
+		assert_eq!((got.last, got.min), (us(1), us(1)));
+		// At most 32 bits' worth, about 71 minutes.
+		let got = pong_after(&mut a, 3, Duration::from_secs(5 * 60 * 60));
+		assert_eq!((got.last, got.min), (us(u32::MAX.into()), us(1)));
 	}
 
 	#[test]

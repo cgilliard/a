@@ -408,7 +408,9 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 - **Round trips** (**Decided, implemented**): the pinger records each
   `PONG`'s round trip, from the tick that sent its `PING`, keeping the
   latest and the smallest since connecting (the nearest to the path's own
-  delay), as Bitcoin Core does. Logged in debug mode; nothing uses them yet.
+  delay), as Bitcoin Core does. The table keeps them as whole microseconds
+  in 32 bits (8 bytes per peer, rather than 32 for two `Duration`s). Logged
+  in debug mode; nothing uses them yet.
   They can't be faked low: without the nonce, a `PONG` would carry only the
   ponger's own challenge, which it knows, so a far-away peer could time
   `PONG`s to arrive just after our `PING` leaves (the schedule is
