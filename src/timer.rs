@@ -65,8 +65,9 @@ const DIAL_PICKS: usize = 16;
 
 /// How often the addresses we share are checked, to be picked afresh if
 /// they're due (see `Peers::refresh_shared`): often, so a peer asking soon
-/// after the book grows (a young node's, say) gets the new addresses. The
-/// list itself only changes hourly, or when the book has grown.
+/// after an address becomes tried (in a young node's book, say) gets it.
+/// The list itself only changes hourly, or when an address has become
+/// tried.
 pub const SHARE_CHECK: Duration = Duration::from_secs(10);
 
 /// Random positions for picking the addresses we share: twice as many as
@@ -342,8 +343,9 @@ impl Timer {
 	}
 
 	/// Introductions to resend, `PING`s to send (the pinger's on schedule,
-	/// the ponger's probes) and silent peers to drop: collected into `due`
-	/// under the lock, then sent and logged after unlocking.
+	/// the ponger's probes), `GET_PEERS` and our address to send, and silent
+	/// peers to drop: collected into `due` under the lock, then sent and
+	/// logged after unlocking.
 	fn maintain_connections(&mut self, peers: &Mutex<Peers>, due: &mut Vec<Due>, now: Instant) {
 		// Replace the nonces the last tick used, before locking.
 		while self.nonces.len() < self.nonces.capacity() {
@@ -359,6 +361,15 @@ impl Timer {
 				}
 				Due::GetPeers { to, id } => {
 					self.send(&packet::get_peers(id), Type::GetPeers, to);
+				}
+				Due::Advertise { to, id, addr } => {
+					let mut packet = [0u8; MAX_PACKET_SIZE];
+					let len = packet::announce(id, &[addr], &mut packet);
+					self.send(&packet[..len], Type::Announce, to);
+					if self.debug {
+						self.logger
+							.log_all(format_args!("advertised our address {addr} to {to}"));
+					}
 				}
 				Due::GaveUp { peer } => {
 					if self.debug {
@@ -693,6 +704,9 @@ mod tests {
 			let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
 			// Warm up once, in case the platform's mutex sets itself up lazily.
 			timer.tick(&mut due, now);
+			// An address to advertise: the connected two are told it next.
+			let external = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 77), 3737);
+			peers.lock().unwrap().set_external(external);
 			let n = allocations_during(|| {
 				for s in 1..=100 {
 					timer.tick(&mut due, now + Duration::from_secs(s * 61));
@@ -715,7 +729,7 @@ mod tests {
 			if n % 2 == 0 {
 				peers.address_book_mut().learned(addr, now);
 			} else {
-				peers.address_book_mut().connected(addr, false, now);
+				peers.address_book_mut().connected(addr, now);
 			}
 		}
 		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
@@ -794,11 +808,11 @@ mod tests {
 		// A save that fails (something in the temporary file's way) is
 		// logged, and the file stays as it was.
 		fs::create_dir(&tmp).unwrap();
-		peers.lock().unwrap().address_book_mut().connected(
-			SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_102),
-			false,
-			now,
-		);
+		peers
+			.lock()
+			.unwrap()
+			.address_book_mut()
+			.connected(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_102), now);
 		timer.tick(&mut due, now + 3 * interval);
 		assert!(!path.exists());
 		let failed = format!(
@@ -911,7 +925,7 @@ mod tests {
 			.lock()
 			.unwrap()
 			.address_book_mut()
-			.connected(addr, false, now);
+			.connected(addr, now);
 		timer.share_addresses(&peers, now);
 		assert_eq!(peers.lock().unwrap().shared(), [addr]);
 		poison(&peers);
@@ -1021,6 +1035,54 @@ mod tests {
 		timer.announce(&peers, soon);
 		timer.stats.set_queued_announcements(10);
 		assert!(panics(|| timer.announce(&peers, soon)));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn our_address_goes_to_each_peer_once_connected() {
+		let dir = temp_dir("timer_advertises");
+		let now = Instant::now();
+		let (p1, p1_addr) = socket();
+		let (p2, p2_addr) = socket();
+		let fixed_peers = [(p1_addr, [1; 16]), (p2_addr, [2; 16])];
+		let (mut timer, peers) = timer(&dir, &fixed_peers, true, now);
+		let external = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 77), 3737);
+		peers.lock().unwrap().set_external(external);
+		let mut due = Vec::with_capacity(16);
+		// Nobody to tell yet: introductions only.
+		timer.tick(&mut due, now);
+		assert!(!due.iter().any(|d| matches!(d, Due::Advertise { .. })));
+		// Both answer: each is told our address, carrying its challenge to
+		// us, and not again the next tick.
+		for (addr, id) in fixed_peers {
+			peers
+				.lock()
+				.unwrap()
+				.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+		}
+		timer.tick(&mut due, now + Duration::from_secs(1));
+		let mut buf = [0u8; MAX_PACKET_SIZE];
+		for p in [&p1, &p2] {
+			p.set_read_timeout(Some(Duration::from_millis(200)))
+				.unwrap();
+			let ours = loop {
+				let (len, _) = p.recv_from(&mut buf).unwrap();
+				let header = Header::parse(&buf[..len]).unwrap();
+				if header.kind == Type::Announce {
+					assert_eq!(header.id, [0xEE; 16]);
+					break packet::announced_addresses(&buf[..len])
+						.unwrap()
+						.collect::<Vec<_>>();
+				}
+			};
+			assert_eq!(ours, [external]);
+		}
+		timer.tick(&mut due, now + Duration::from_secs(2));
+		assert!(!due.iter().any(|d| matches!(d, Due::Advertise { .. })));
+		for to in [p1_addr, p2_addr] {
+			let line = format!("advertised our address {external} to {to}");
+			assert!(logged(&dir).contains(&line), "{line}");
+		}
 		let _ = fs::remove_dir_all(dir);
 	}
 

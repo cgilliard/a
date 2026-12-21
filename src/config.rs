@@ -37,6 +37,10 @@ impl Default for LogOptions {
 pub struct NodeConfig {
 	/// IPv4 only: the node never listens on or talks to IPv6.
 	pub listener: SocketAddrV4,
+	/// `--external`: our address as others can reach it, advertised from the
+	/// start, instead of the one our peers report (like Bitcoin's
+	/// `-externalip`).
+	pub external: Option<SocketAddrV4>,
 	/// Peers to connect to at startup (`-p, --peer`, repeatable). The node
 	/// keeps trying them until they answer, and reconnects if they drop.
 	pub peers: Vec<SocketAddrV4>,
@@ -97,6 +101,7 @@ impl Default for NodeConfig {
 	fn default() -> Self {
 		Self {
 			listener: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737),
+			external: None,
 			peers: Vec::new(),
 			max_peers: Self::DEFAULT_MAX_PEERS,
 			max_outbound_peers: None,
@@ -127,6 +132,7 @@ enum Opt {
 	Version,
 	Debug,
 	Listener,
+	External,
 	Peer,
 	Seed,
 	EnoughPeers,
@@ -159,11 +165,12 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 25] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 26] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
 	("--listener", Some("-l"), Opt::Listener),
+	("--external", None, Opt::External),
 	("--peer", Some("-p"), Opt::Peer),
 	("--seed", None, Opt::Seed),
 	("--enough-peers", None, Opt::EnoughPeers),
@@ -284,6 +291,9 @@ options:
   -d, --debug                     log every packet to the main log and stderr
   -l, --listener <ip:port>        IPv4 address and UDP port to listen on
                                   (default 0.0.0.0:3737)
+      --external <ip:port>        this node's address as others can reach it, to
+                                  advertise (default: the one peers report, if no
+                                  NAT rewrote its port)
   -p, --peer <ip:port>            IPv4 address of a peer to stay connected to
                                   (repeatable)
       --seed <host:port>          a node to bootstrap from: a name or an IPv4
@@ -505,6 +515,13 @@ options:
 			Opt::Listener => {
 				self.listener =
 					ipv4_value(value, Code::InvalidListenerAddress, Code::ListenerIsIpv6)?;
+			}
+			Opt::External => {
+				self.external = Some(ipv4_value(
+					value,
+					Code::InvalidExternalAddress,
+					Code::ExternalIsIpv6,
+				)?);
 			}
 			Opt::Seed => {
 				// The first `--seed` replaces the built-in ones.
@@ -1041,6 +1058,24 @@ mod tests {
 	}
 
 	#[test]
+	fn external() {
+		assert_eq!(parse(&[]).unwrap().external, None);
+		assert_eq!(
+			parse(&["--external", "203.0.113.5:3737"]).unwrap().external,
+			Some("203.0.113.5:3737".parse().unwrap())
+		);
+		assert_eq!(parse_err(&["--external"]), Code::MissingValue("--external"));
+		assert_eq!(
+			parse_err(&["--external", "203.0.113.5"]),
+			Code::InvalidExternalAddress
+		);
+		assert_eq!(
+			parse_err(&["--external", "[::1]:3737"]),
+			Code::ExternalIsIpv6
+		);
+	}
+
+	#[test]
 	fn max_peers() {
 		assert_eq!(parse(&["--max-peers", "8"]).unwrap().max_peers, 8);
 		assert_eq!(parse(&["--max-peers", "65535"]).unwrap().max_peers, 65535);
@@ -1135,6 +1170,7 @@ mod tests {
 			"--peers-write-interval",
 			"--seed",
 			"--enough-peers",
+			"--external",
 		];
 		let log_flags: Vec<&str> = OPTIONS
 			.iter()

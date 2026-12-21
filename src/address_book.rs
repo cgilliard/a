@@ -2,12 +2,16 @@
 //! kept across restarts in `<data dir>/state/peers.dat`. See
 //! `docs/protocol.md`, "Address book (peers.dat)".
 //!
-//! For now its addresses come from completed handshakes, both ways: a node
-//! sends everything from its listening socket, so the address a peer
-//! connects from is usually where it listens. `PEERS` messages will add
-//! more. The peer table owns the book and changes it under its lock, only on
-//! rare events (a handshake completing, a fixed peer connecting or dropping). The
-//! timer thread writes it out, through `BookFile`.
+//! Its addresses come from connections we make, which make them tried, and
+//! from our peers' `PEERS` and `ANNOUNCE`s, untried until we connect; except
+//! that a peer announcing the address it's connected to us from vouches for
+//! it, which makes it tried too. Not from inbound connections as such: the
+//! address a peer connects from may have been rewritten by a NAT, so it
+//! isn't necessarily where the peer can be reached (each node advertises
+//! its own address, only if it's reachable). The
+//! peer table owns the book and changes it under its lock, only on rare
+//! events (a connection we made completing or ending, addresses arriving).
+//! The timer thread writes it out, through `BookFile`.
 //!
 //! The file is replaced whole each time: written to `peers.dat.tmp`, synced
 //! to disk, then renamed over `peers.dat`. So `peers.dat` is always a whole
@@ -172,6 +176,9 @@ pub struct AddressBook {
 	base_unix: u64,
 	/// Something changed since the last `encode`.
 	changed: bool,
+	/// How many times an address became tried, ever: when it grows, there
+	/// may be something new to share (see `Peers::refresh_shared`).
+	became_tried: u64,
 }
 
 impl AddressBook {
@@ -190,6 +197,7 @@ impl AddressBook {
 			base: now,
 			base_unix: unix,
 			changed: false,
+			became_tried: 0,
 		}
 	}
 
@@ -214,6 +222,12 @@ impl AddressBook {
 	/// Whether something changed since the last `encode`.
 	pub fn changed(&self) -> bool {
 		self.changed
+	}
+
+	/// How many times an address became tried, ever (not counting the
+	/// file's, at startup).
+	pub fn became_tried(&self) -> u64 {
+		self.became_tried
 	}
 
 	/// `t` in Unix seconds, by the book's clock.
@@ -287,39 +301,62 @@ impl AddressBook {
 		true
 	}
 
-	/// A handshake with `addr` completed: it's tried, and seen and
-	/// successful now, with no failures. If we connected to it
-	/// (`outbound`), it's an anchor while connected. Returns whether it's
-	/// newly tried: it wasn't in the book, or was untried (learned from a
-	/// peer, never connected to). That's when it's announced to other peers.
-	pub fn connected(&mut self, addr: SocketAddrV4, outbound: bool, now: Instant) -> bool {
+	/// A connection we made to `addr` completed: it's tried, an anchor
+	/// while connected, and seen and successful now, with no failures.
+	/// Returns whether it's newly tried: it wasn't in the book, or was
+	/// untried (learned from a peer, never connected to). That's when it's
+	/// announced to other peers.
+	pub fn connected(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
+		self.succeeded(addr, true, now).0
+	}
+
+	/// The peer at `addr`, connected to us from there, announced it as its
+	/// own: it vouches that it can be reached there (a node advertises its
+	/// address only once its peers agree on it and no NAT rewrote the port),
+	/// and the handshake proved it's there. So it's tried, like an address
+	/// we connected to, and seen and successful now, with no failures; but
+	/// not an anchor (we didn't connect out to it). Returns whether it's new
+	/// to the book, like `learned`.
+	pub fn vouched(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
+		self.succeeded(addr, false, now).1
+	}
+
+	/// `addr` is tried, and seen and successful now; an anchor if `anchor`
+	/// (or already one). Returns whether it's newly tried, and whether it's
+	/// new to the book.
+	fn succeeded(&mut self, addr: SocketAddrV4, anchor: bool, now: Instant) -> (bool, bool) {
 		let t = self.unix(now);
-		match self.get_mut(&addr) {
+		let (newly_tried, new) = match self.get_mut(&addr) {
 			Some(entry) => {
 				let newly_tried = !entry.tried;
 				*entry = Entry {
 					tried: true,
-					anchor: entry.anchor || outbound,
+					anchor: entry.anchor || anchor,
 					attempts: 0,
 					last_seen: t,
 					last_success: t,
 					last_attempt: entry.last_attempt,
 				};
 				self.changed = true;
-				newly_tried
+				(newly_tried, false)
 			}
 			None => {
 				let entry = Entry {
 					tried: true,
-					anchor: outbound,
+					anchor,
 					attempts: 0,
 					last_seen: t,
 					last_success: t,
 					last_attempt: 0,
 				};
-				self.add(addr, entry, t)
+				let added = self.add(addr, entry, t);
+				(added, added)
 			}
+		};
+		if newly_tried {
+			self.became_tried += 1;
 		}
+		(newly_tried, new)
 	}
 
 	/// A peer told us about `addr` (in a `PEERS`): added as untried, seen
@@ -738,26 +775,32 @@ mod tests {
 		Ok(book)
 	}
 
-	/// A book of three: an inbound peer, a fixed peer (an anchor), and a fixed peer
-	/// that dropped.
+	/// `addr` connected to, then the connection ended: tried, not an anchor.
+	fn tried(book: &mut AddressBook, addr: SocketAddrV4, now: Instant) {
+		book.connected(addr, now);
+		book.disconnected(&addr);
+	}
+
+	/// A book of three: a peer we were connected to, one we are (an anchor),
+	/// and one that dropped.
 	fn three(now: Instant) -> AddressBook {
 		let mut book = AddressBook::new(8, now);
-		book.connected(addr(1, 3737), false, now);
-		book.connected(addr(2, 4000), true, now + Duration::from_secs(5));
-		book.connected(addr(3, 3737), true, now);
+		tried(&mut book, addr(1, 3737), now);
+		book.connected(addr(2, 4000), now + Duration::from_secs(5));
+		book.connected(addr(3, 3737), now);
 		book.disconnected(&addr(3, 3737));
 		book
 	}
 
 	#[test]
-	fn handshakes_add_addresses_and_outbound_ones_are_anchors() {
+	fn connections_add_addresses_as_anchors_while_connected() {
 		let now = Instant::now();
 		let book = three(now);
 		assert_eq!(book.len(), 3);
 		let t = book.unix(now);
-		let inbound = book.get(&addr(1, 3737)).unwrap();
+		let earlier = book.get(&addr(1, 3737)).unwrap();
 		assert_eq!(
-			*inbound,
+			*earlier,
 			Entry {
 				tried: true,
 				anchor: false,
@@ -775,14 +818,57 @@ mod tests {
 		);
 		// A fixed peer that dropped is no longer an anchor, but it's remembered.
 		assert!(!book.get(&addr(3, 3737)).unwrap().anchor);
-		// An anchor stays one through an inbound handshake from it: it's
-		// still one to connect out to.
+		// Connected to again: an anchor again.
 		let mut book = book;
-		book.connected(addr(2, 4000), false, now);
-		assert!(book.get(&addr(2, 4000)).unwrap().anchor);
+		book.connected(addr(3, 3737), now);
+		assert!(book.get(&addr(3, 3737)).unwrap().anchor);
 		// The book's clock is the wall clock.
 		let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
 		assert!(t.abs_diff(wall.as_secs()) <= 1, "{t} vs {wall:?}");
+	}
+
+	#[test]
+	fn a_vouched_address_is_tried_but_not_an_anchor() {
+		let now = Instant::now();
+		let later = now + Duration::from_secs(90);
+		let mut book = AddressBook::new(8, now);
+		// New: added tried, not an anchor.
+		assert!(book.vouched(addr(1, 3737), now));
+		let t = book.unix(now);
+		assert_eq!(
+			*book.get(&addr(1, 3737)).unwrap(),
+			Entry {
+				tried: true,
+				anchor: false,
+				attempts: 0,
+				last_seen: t,
+				last_success: t,
+				last_attempt: 0,
+			}
+		);
+		assert_eq!(book.became_tried(), 1);
+		// Known, untried, with a failed dial: now tried and successful.
+		book.learned(addr(2, 3737), now);
+		book.attempted(&addr(2, 3737), now);
+		book.failed(&addr(2, 3737), now);
+		assert_eq!(book.became_tried(), 1);
+		assert!(!book.vouched(addr(2, 3737), later));
+		let entry = book.get(&addr(2, 3737)).unwrap();
+		assert!(entry.tried && !entry.anchor);
+		assert_eq!((entry.attempts, entry.last_success), (0, t + 90));
+		assert_eq!(entry.last_attempt, t);
+		assert_eq!(book.became_tried(), 2);
+		// An anchor stays one; vouching again isn't newly tried.
+		book.connected(addr(3, 3737), now);
+		assert_eq!(book.became_tried(), 3);
+		assert!(!book.vouched(addr(3, 3737), later));
+		assert!(book.get(&addr(3, 3737)).unwrap().anchor);
+		assert!(!book.vouched(addr(1, 3737), later));
+		assert_eq!(book.became_tried(), 3);
+		// Connecting to a vouched address makes it an anchor, not newly tried.
+		assert!(!book.connected(addr(1, 3737), later));
+		assert!(book.get(&addr(1, 3737)).unwrap().anchor);
+		assert_eq!(book.became_tried(), 3);
 	}
 
 	#[test]
@@ -790,11 +876,15 @@ mod tests {
 		let now = Instant::now();
 		let mut book = AddressBook::new(8, now);
 		assert!(!book.changed());
-		book.connected(addr(1, 3737), false, now);
+		book.connected(addr(1, 3737), now);
 		assert!(book.changed());
 		encoded(&mut book);
 		assert!(!book.changed());
-		// Not an anchor, so nothing to change.
+		// No longer an anchor.
+		book.disconnected(&addr(1, 3737));
+		assert!(book.changed());
+		encoded(&mut book);
+		// Not an anchor, or not in the book: nothing to change.
 		book.disconnected(&addr(1, 3737));
 		book.disconnected(&addr(9, 3737));
 		assert!(!book.changed());
@@ -818,9 +908,9 @@ mod tests {
 		let has = |book: &AddressBook, n: u8| book.get(&addr(n, 1)).is_some();
 		// Tried for tried: the least recently seen goes.
 		let mut book = AddressBook::new(2, now);
-		book.connected(addr(1, 1), false, now);
-		book.connected(addr(2, 1), false, now + secs(10));
-		book.connected(addr(3, 1), false, now + secs(20));
+		tried(&mut book, addr(1, 1), now);
+		tried(&mut book, addr(2, 1), now + secs(10));
+		tried(&mut book, addr(3, 1), now + secs(20));
 		assert_eq!(book.len(), 2);
 		assert!(!has(&book, 1) && has(&book, 2) && has(&book, 3));
 		// An untried address never pushes out a tried one.
@@ -828,21 +918,21 @@ mod tests {
 		assert!(!has(&book, 4));
 		// Untried ones go before tried ones, even for an untried one.
 		let mut book = AddressBook::new(2, now);
-		book.connected(addr(1, 1), false, now);
+		tried(&mut book, addr(1, 1), now);
 		assert!(book.learned(addr(2, 1), now + secs(10)));
 		assert!(book.learned(addr(3, 1), now + secs(20)));
 		assert!(has(&book, 1) && !has(&book, 2) && has(&book, 3));
 		// Terrible ones go first of all, even tried ones.
 		let later = now + FORGET_AFTER;
 		let mut book = AddressBook::new(2, now);
-		book.connected(addr(1, 1), false, now);
+		tried(&mut book, addr(1, 1), now);
 		assert!(book.learned(addr(2, 1), later));
-		book.connected(addr(3, 1), false, later);
+		tried(&mut book, addr(3, 1), later);
 		assert!(!has(&book, 1) && has(&book, 2) && has(&book, 3));
 		// Anchors are never pushed out.
 		let mut book = AddressBook::new(1, now);
-		book.connected(addr(1, 1), true, now);
-		book.connected(addr(2, 1), false, now + secs(10));
+		book.connected(addr(1, 1), now);
+		tried(&mut book, addr(2, 1), now + secs(10));
 		assert!(has(&book, 1) && !has(&book, 2));
 	}
 
@@ -855,7 +945,7 @@ mod tests {
 		let now = Instant::now();
 		let mut book = AddressBook::new(8, now);
 		for n in 1..=5 {
-			book.connected(addr(n, 1), false, now);
+			tried(&mut book, addr(n, 1), now);
 		}
 		// From the middle, the end and the start.
 		for n in [3, 5, 1] {
@@ -876,9 +966,9 @@ mod tests {
 	fn the_dialer_picks_the_best_address_due_for_a_try() {
 		let now = Instant::now();
 		let mut book = AddressBook::new(8, now);
-		book.connected(addr(1, 1), false, now);
+		tried(&mut book, addr(1, 1), now);
 		book.learned(addr(2, 1), now);
-		book.connected(addr(3, 1), false, now);
+		tried(&mut book, addr(3, 1), now);
 		book.failed(&addr(3, 1), now);
 		let every = [0, 1, 2];
 		let none = |_: &SocketAddrV4| false;
@@ -949,7 +1039,7 @@ mod tests {
 		assert!(dialing(60).is_terrible(t));
 		// Connected before: kept through 9 failures, and 10 if its last
 		// success was within the week.
-		book.connected(addr(2, 1), true, now);
+		book.connected(addr(2, 1), now);
 		for _ in 0..10 {
 			book.failed(&addr(2, 1), now);
 		}
@@ -966,7 +1056,7 @@ mod tests {
 		let now = Instant::now();
 		let mut book = AddressBook::new(16, now);
 		for n in 1..=3 {
-			book.connected(addr(n, 1), false, now);
+			tried(&mut book, addr(n, 1), now);
 		}
 		book.learned(addr(9, 1), now);
 		let mut out = Vec::new();
@@ -1111,7 +1201,7 @@ mod tests {
 		assert!(!tmp_path(&path).exists());
 		// A smaller book replaces it whole.
 		let mut one = AddressBook::new(8, now);
-		one.connected(addr(9, 9), false, now);
+		tried(&mut one, addr(9, 9), now);
 		one.encode(file.buffer());
 		file.write().unwrap();
 		let written = read(&path).unwrap().unwrap();
@@ -1132,7 +1222,7 @@ mod tests {
 		let before = fs::read(&path).unwrap();
 		// Something in the way of the temporary file: the write fails.
 		fs::create_dir(tmp_path(&path)).unwrap();
-		book.connected(addr(9, 9), false, now);
+		tried(&mut book, addr(9, 9), now);
 		book.encode(file.buffer());
 		let e = file.write().unwrap_err();
 		assert_eq!(
@@ -1235,7 +1325,11 @@ mod tests {
 		let now = Instant::now();
 		let mut book = AddressBook::new(64, now);
 		for i in 0..64 {
-			book.connected(addr(i, 3737), i % 2 == 0, now);
+			if i % 2 == 0 {
+				book.connected(addr(i, 3737), now);
+			} else {
+				tried(&mut book, addr(i, 3737), now);
+			}
 		}
 		let path = dir.join("peers.dat");
 		let mut file = BookFile::new(path, book.max_file_size(), SEEN_STEP, now);

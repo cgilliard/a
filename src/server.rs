@@ -4,7 +4,7 @@ use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
-use crate::peers::{Cookie, HelloEvent, Peers, PingReply};
+use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply};
 use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
@@ -157,9 +157,11 @@ impl Server {
 		let stats = Arc::new(Counters::default());
 		let mut table = Peers::new(config.peer_limits(), fixed_peers, Instant::now(), &stats);
 		let addresses_loaded = address_book::load(table.address_book_mut(), &paths.peers_file)?;
-		// Our own address, if the listener names one, is never dialed.
-		if !local_addr.ip().is_unspecified() {
-			table.add_own_address(local_addr);
+		// Our port, for judging the address peers report; and our own
+		// address, if the listener names one, is never dialed.
+		table.set_listener(local_addr);
+		if let Some(external) = config.external {
+			table.set_external(external);
 		}
 		table.queue_anchors();
 		// Looked up now, before the node is ready: a lookup blocks and
@@ -260,6 +262,10 @@ impl Server {
 		setting("peers_write_interval", &Span(config.peers_write_interval));
 		setting("addresses_loaded", &Count(addresses_loaded as u64));
 		setting("listener", &local_addr);
+		match config.external {
+			Some(external) => setting("external", &external),
+			None => setting("external", &"none"),
+		}
 		setting("peers", &List(&config.peers));
 		setting("seeds", &Names(startup.seed_names));
 		setting("seed_addresses", &List(startup.seed_addrs));
@@ -538,7 +544,8 @@ impl Server {
 			.unwrap()
 			.on_get_peers(&from, id, &mut addrs, start)?;
 		let mut answer = [0u8; MAX_PACKET_SIZE];
-		let len = packet::peers(id, &addrs[..n], &mut answer);
+		// With the address we see the asker at, so it learns its own.
+		let len = packet::peers(id, from, &addrs[..n], &mut answer);
 		self.reply(request, &answer[..len], Type::Peers);
 		if self.debug {
 			self.logger
@@ -550,16 +557,25 @@ impl Server {
 	/// A `PEERS`: the answer to our `GET_PEERS` to an outbound peer. The
 	/// addresses we don't know go in the address book.
 	fn on_peers(&mut self, request: &Request) -> Result<Handled, &'static str> {
-		let addrs = packet::peer_addresses(request.packet).ok_or("wrong size")?;
+		let (seen, addrs) = packet::peers_payload(request.packet).ok_or("wrong size")?;
 		let (from, id, start) = (request.from, request.header.id, request.start);
-		let added = self
+		let taken = self
 			.peers
 			.lock()
 			.unwrap()
-			.on_peers(&from, id, addrs, start)?;
+			.on_peers(&from, id, seen, addrs, start)?;
 		if self.debug {
-			self.logger
-				.log_all(format_args!("learned {} from {from}", Addresses(added)));
+			self.logger.log_all(format_args!(
+				"learned {} from {from}",
+				Addresses(taken.added)
+			));
+		}
+		// Rare: once, and whenever our address changes.
+		if let Some(ours) = taken.our_address {
+			self.logger.log_all(OurAddressLine {
+				ours,
+				listen_port: self.local_addr.port(),
+			});
 		}
 		Ok(Handled::Logged)
 	}
@@ -680,6 +696,30 @@ impl fmt::Display for Quoted<'_> {
 	}
 }
 
+/// The log line when our address becomes known or changes:
+/// `our address: 203.0.113.5:3737, advertised`, or, if a NAT rewrote the
+/// port (here, we listen on 3737),
+/// `port mismatch: [203.0.113.5:33812, 3737]. Not Advertising.`
+struct OurAddressLine {
+	ours: OurAddress,
+	listen_port: u16,
+}
+
+impl fmt::Display for OurAddressLine {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let OurAddress { addr, advertised } = self.ours;
+		if advertised {
+			write!(f, "our address: {addr}, advertised")
+		} else {
+			write!(
+				f,
+				"port mismatch: [{addr}, {}]. Not Advertising.",
+				self.listen_port
+			)
+		}
+	}
+}
+
 /// What `bind` found at startup, for the startup log.
 struct Startup<'a> {
 	started_at: SystemTime,
@@ -769,7 +809,7 @@ mod tests {
 	use crate::error::PeersFileProblem;
 	use crate::logger::LogName;
 	use crate::packet::{NONCE_SIZE, PING_SIZE};
-	use crate::peers::{Due, PING_AFTER, RoundTrip, State};
+	use crate::peers::{Due, OurAddress, PING_AFTER, RoundTrip, State};
 	use crate::stats::Connections;
 	use crate::test_support::allocations_during;
 	use std::fs;
@@ -1220,7 +1260,12 @@ mod tests {
 		config.config_files = vec!["node.conf".into(), "more peers.conf".into()];
 		// An address, and a name (which unit tests don't look up).
 		config.seeds = Some(vec!["203.0.113.9:3737".into(), "seed.example:3737".into()]);
-		let server = spawn(Server::bind(&config).unwrap());
+		config.external = Some("203.0.113.77:3737".parse().unwrap());
+		let server = Server::bind(&config).unwrap();
+		// --external is our address from the start.
+		let ours = server.peers.lock().unwrap().our_address().unwrap();
+		assert_eq!((Some(ours.addr), ours.advertised), (config.external, true));
+		let server = spawn(server);
 		let addr = server.addr;
 		server.stop();
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
@@ -1263,6 +1308,7 @@ mod tests {
 				setting("peers_write_interval", "1 min".into()),
 				setting("addresses_loaded", "0".into()),
 				setting("listener", addr.to_string()),
+				setting("external", "203.0.113.77:3737".into()),
 				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
 				setting("seeds", "203.0.113.9:3737, seed.example:3737".into()),
 				setting("seed_addresses", "203.0.113.9:3737".into()),
@@ -1297,8 +1343,8 @@ mod tests {
 		let now = Instant::now();
 		// A peers file from an earlier run, with two addresses.
 		let mut book = AddressBook::new(MAX_ADDRESSES, now);
-		book.connected("203.0.113.5:3737".parse().unwrap(), true, now);
-		book.connected("198.51.100.7:4000".parse().unwrap(), false, now);
+		book.connected("203.0.113.5:3737".parse().unwrap(), now);
+		book.connected("198.51.100.7:4000".parse().unwrap(), now);
 		let mut file = Vec::new();
 		book.encode(&mut file);
 		address_book::seal(&mut file);
@@ -1309,6 +1355,9 @@ mod tests {
 		assert_eq!(server.peers.lock().unwrap().address_book().len(), 2);
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(log.contains("] addresses_loaded:        2\n"), "{log}");
+		// No --external: our address is whatever peers report, later.
+		assert!(log.contains("] external:                none\n"), "{log}");
+		assert_eq!(server.peers.lock().unwrap().our_address(), None);
 		drop(server);
 		// Damaged: the node doesn't start, and says why.
 		file[50] ^= 1;
@@ -1321,6 +1370,29 @@ mod tests {
 			}
 		);
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_log_says_what_our_address_is_and_whether_its_advertised() {
+		let line = |addr: &str, advertised| {
+			let ours = OurAddress {
+				addr: addr.parse().unwrap(),
+				advertised,
+			};
+			OurAddressLine {
+				ours,
+				listen_port: 3738,
+			}
+			.to_string()
+		};
+		assert_eq!(
+			line("203.0.113.5:3738", true),
+			"our address: 203.0.113.5:3738, advertised"
+		);
+		assert_eq!(
+			line("203.0.113.5:9181", false),
+			"port mismatch: [203.0.113.5:9181, 3738]. Not Advertising."
+		);
 	}
 
 	#[test]
@@ -1341,8 +1413,10 @@ mod tests {
 		let (answer, _) = next_packet(&peer);
 		let header = Header::parse(&answer).unwrap();
 		assert_eq!((header.kind, header.id), (Type::Peers, server_id));
-		let addrs: Vec<_> = packet::peer_addresses(&answer).unwrap().collect();
-		assert_eq!(addrs, [peer_addr]);
+		// It says where it sees the asker, and lists what it shares.
+		let (seen, addrs) = packet::peers_payload(&answer).unwrap();
+		assert_eq!(seen, peer_addr);
+		assert_eq!(addrs.collect::<Vec<_>>(), [peer_addr]);
 		// Once per connection.
 		server.on_packet(&packet::get_peers(server_id), peer_addr, now);
 		let log = logged(&dir);
@@ -1376,7 +1450,7 @@ mod tests {
 		}));
 		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 		let mut answer = [0u8; MAX_PACKET_SIZE];
-		let len = packet::peers(HIGH_ID, &[local(5000), local(5001)], &mut answer);
+		let len = packet::peers(HIGH_ID, ELSEWHERE, &[local(5000), local(5001)], &mut answer);
 		// Cut short: dropped.
 		server.on_packet(&answer[..len - 1], peer_addr, now);
 		server.on_packet(&answer[..len], peer_addr, now);
@@ -1391,6 +1465,51 @@ mod tests {
 		] {
 			assert!(log.contains(&line), "{line}: {log:?}");
 		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn our_address_is_logged_once_two_peers_agree_on_it() {
+		let dir = temp_dir("server_our_address");
+		let (p1, p2) = (client(), client());
+		let fixed = [address_of(&p1), address_of(&p2)];
+		let now = Instant::now();
+		// Not --debug: this is logged regardless.
+		let config = NodeConfig {
+			peers: fixed.to_vec(),
+			..test_config(&dir, false)
+		};
+		let mut server = Server::bind(&config).unwrap();
+		// Both answer the server's introductions, and are asked for addresses.
+		let mut due = Vec::new();
+		server
+			.peers
+			.lock()
+			.unwrap()
+			.due(now, &mut due, &mut Vec::new());
+		for d in &due {
+			let Due::Hello { to, id } = *d else {
+				panic!("expected introductions: {due:?}");
+			};
+			server.on_packet(&packet::hello(HIGH_ID, id), to, now);
+		}
+		due.clear();
+		server
+			.peers
+			.lock()
+			.unwrap()
+			.due(now, &mut due, &mut Vec::new());
+		assert_eq!(due.len(), 2, "{due:?}");
+		// Both see the server at the same address, on its port.
+		let ours = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), server.local_addr.port());
+		let mut answer = [0u8; MAX_PACKET_SIZE];
+		let len = packet::peers(HIGH_ID, ours, &[], &mut answer);
+		server.on_packet(&answer[..len], fixed[0], now);
+		let line = format!("our address: {ours}, advertised");
+		assert!(!logged(&dir).contains(&line));
+		server.on_packet(&answer[..len], fixed[1], now);
+		let log = logged(&dir);
+		assert!(log.contains(&line), "{log:?}");
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -1413,7 +1532,7 @@ mod tests {
 			.map(|n| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10_000 + n))
 			.collect();
 		let mut answer = [0u8; MAX_PACKET_SIZE];
-		let len = packet::peers(HIGH_ID, &addrs, &mut answer);
+		let len = packet::peers(HIGH_ID, ELSEWHERE, &addrs, &mut answer);
 		let n = allocations_during(|| server.on_packet(&answer[..len], peer_addr, now));
 		assert_eq!(n, 0);
 		assert_eq!(
@@ -1478,6 +1597,7 @@ mod tests {
 		// More than an ANNOUNCE holds: dropped.
 		let len = packet::peers(
 			server_id,
+			ELSEWHERE,
 			&(5020..5031).map(local).collect::<Vec<_>>(),
 			&mut packet,
 		);
@@ -1501,8 +1621,11 @@ mod tests {
 		let anchor: SocketAddrV4 = "203.0.113.5:3737".parse().unwrap();
 		let other: SocketAddrV4 = "198.51.100.7:4000".parse().unwrap();
 		let mut book = AddressBook::new(MAX_ADDRESSES, now);
-		book.connected(other, false, now);
-		book.connected(anchor, true, now);
+		// Both connected to; only the anchor still connected when the file
+		// was written.
+		book.connected(other, now);
+		book.disconnected(&other);
+		book.connected(anchor, now);
 		let mut file = Vec::new();
 		book.encode(&mut file);
 		address_book::seal(&mut file);
@@ -1563,7 +1686,7 @@ mod tests {
 			.refresh_shared(&[], Instant::now());
 		let get_peers = packet::get_peers(server_id);
 		let mut unasked = [0u8; MAX_PACKET_SIZE];
-		let len = packet::peers(LOW_ID, &[peer_addr; MAX_PEERS], &mut unasked);
+		let len = packet::peers(LOW_ID, ELSEWHERE, &[peer_addr; MAX_PEERS], &mut unasked);
 		let unasked = &unasked[..len];
 		let mut announce = [0u8; MAX_PACKET_SIZE];
 		let new: Vec<_> = (0..10)
@@ -1691,6 +1814,9 @@ mod tests {
 		server.stop();
 		let _ = fs::remove_dir_all(dir);
 	}
+
+	/// Where a `PEERS` says it sees us, in tests not about that.
+	const ELSEWHERE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 99), 9);
 
 	/// The biggest challenge there is. A test peer using it is never the
 	/// pinger: the server's random challenge is smaller, except with

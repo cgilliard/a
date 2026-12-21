@@ -22,10 +22,16 @@
 //! refreshes an address, and our outbound connections are its anchors. Our
 //! outbound connections are to fixed peers (`--peer`) and to addresses the dialer
 //! picks from the book (`dial`). Connected outbound peers are asked once for
-//! the addresses they know (`GET_PEERS`), which go in the book untried. An
-//! address that becomes tried for the first time, or is new to us from a
-//! peer's `ANNOUNCE`, is queued to be passed on (`ANNOUNCE`s, sent by the
-//! timer).
+//! the addresses they know (`GET_PEERS`), which go in the book untried, and
+//! each tells us the address it sees us at. Once two agree, that's our
+//! address; if it's reachable (see `observed`), we tell it to each peer
+//! once connected, then daily (`Due::Advertise`). An inbound peer's address
+//! by itself isn't added to the book: it's where the peer sent from, which
+//! a NAT may have rewritten, not necessarily where it can be reached; the
+//! peer tells us its own address if it's reachable, which makes it tried
+//! (it vouches for it; see `on_announce`). An address that becomes tried
+//! for the first time by our dialing it, or is new to us from a peer's
+//! `ANNOUNCE`, is queued to be passed on (`ANNOUNCE`s, sent by the timer).
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
 use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
@@ -86,6 +92,12 @@ pub const RESTART_LOG_GAP: Duration = Duration::from_secs(60);
 /// minutes.
 pub const DEAD_AFTER: Duration = Duration::from_secs(20 * 60);
 
+/// Our address, if we advertise it, goes to each peer once connected, then
+/// this often, so a peer that restarted with an empty book, or forgot it,
+/// learns it again. (Bitcoin advertises its own to each peer about daily
+/// too.)
+pub const ADVERTISE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The dialer gives up on an address that hasn't answered this many
 /// introductions (sent 1, 2 and 4 seconds apart, so after about 7 seconds),
 /// records the failure, and picks another.
@@ -98,6 +110,14 @@ pub const SHARE_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 /// The most of our own addresses we remember (see `Peers::found_ourselves`).
 const MAX_OWN_ADDRESSES: usize = 8;
+
+/// How many peers' reports of our address we keep: the latest from each, up
+/// to this many peers.
+const MAX_OBSERVATIONS: usize = 16;
+
+/// How many peers must report the same address before it's ours: so one
+/// lying peer can't decide it.
+pub const OBSERVATIONS_TO_AGREE: usize = 2;
 
 /// The most addresses waiting to be announced; more are dropped.
 pub const ANNOUNCE_QUEUE: usize = 64;
@@ -231,6 +251,10 @@ struct Peer {
 	/// Connected: we've answered the peer's `GET_PEERS`, which we do once
 	/// per connection.
 	sent_peers: bool,
+	/// Connected: when to tell the peer our address next, if we advertise
+	/// it. `None`: as soon as we do (a new connection or instance, or our
+	/// address changed).
+	advertise_at: Option<Instant>,
 	/// Connected: the peer's allowance for announcing addresses, as the time
 	/// its next address would be due if it kept to `ANNOUNCE_RATE` (a
 	/// "generic cell rate" token bucket in one field). An address is taken if
@@ -257,6 +281,7 @@ impl Peer {
 			intro_answered: None,
 			exchange: Exchange::NotAsked,
 			sent_peers: false,
+			advertise_at: None,
 			announce_at: now,
 		}
 	}
@@ -277,6 +302,23 @@ pub enum Cookie {
 	/// For a HELLO with an echo: whether the echo is a cookie we gave this
 	/// sender for this challenge, and it's still good.
 	Echoed(bool),
+}
+
+/// Our address, as our peers see it (or as `--external` says).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OurAddress {
+	pub addr: SocketAddrV4,
+	/// Whether we advertise it: no NAT rewrote its port (or it's
+	/// `--external`).
+	pub advertised: bool,
+}
+
+/// What came of a `PEERS`: how many addresses were new to the book, and our
+/// address, if this answer made it known (or changed it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeersTaken {
+	pub added: usize,
+	pub our_address: Option<OurAddress>,
 }
 
 /// What came of an `ANNOUNCE`: addresses taken (within the sender's
@@ -394,6 +436,14 @@ pub enum Due {
 	/// A `GET_PEERS` for a newly connected outbound peer, carrying its
 	/// challenge.
 	GetPeers { to: SocketAddrV4, id: [u8; 16] },
+	/// An `ANNOUNCE` of our address (`addr`), carrying the peer's challenge:
+	/// to each connected peer, then every `ADVERTISE_EVERY`, if we
+	/// advertise it, so the peer can vouch for it.
+	Advertise {
+		to: SocketAddrV4,
+		id: [u8; 16],
+		addr: SocketAddrV4,
+	},
 	/// The dialer gave up on an address: no answer to `DIAL_TRIES`
 	/// introductions.
 	GaveUp { peer: SocketAddrV4 },
@@ -424,11 +474,22 @@ pub struct Peers {
 	/// The seeds' addresses, looked up at startup (`set_seeds`). Never added
 	/// to the book.
 	seeds: Vec<SocketAddrV4>,
+	/// The port we listen on (`set_listener`). A reported address of ours
+	/// with another port was rewritten by a NAT: nobody can dial us at it.
+	listen_port: u16,
+	/// What our outbound peers report seeing us at, in their `PEERS`: (the
+	/// peer, our address as it sees it), its latest, from up to
+	/// `MAX_OBSERVATIONS` peers.
+	observations: Vec<(SocketAddrV4, SocketAddrV4)>,
+	/// Our address, once known, and whether we advertise it.
+	our_address: Option<OurAddress>,
+	/// `--external` was given: our address is that, whatever peers report.
+	external: bool,
 	/// The addresses we answer `GET_PEERS` with (`refresh_shared`), when
-	/// they were picked, and how big the book was then.
+	/// they were picked, and the book's `became_tried` then.
 	shared: Vec<SocketAddrV4>,
 	shared_at: Option<Instant>,
-	shared_from: usize,
+	shared_from: u64,
 	/// Addresses waiting to be announced, oldest first, each with where it
 	/// came from (never sent back there): at most `ANNOUNCE_QUEUE`. The
 	/// timer takes them a batch at a time (`take_announcements`).
@@ -524,6 +585,10 @@ impl Peers {
 			anchors: Vec::with_capacity(limits.max_outbound),
 			own: Vec::with_capacity(MAX_OWN_ADDRESSES),
 			seeds: Vec::with_capacity(MAX_SEED_ADDRESSES),
+			listen_port: 0,
+			observations: Vec::with_capacity(MAX_OBSERVATIONS),
+			our_address: None,
+			external: false,
 			shared: Vec::with_capacity(MAX_PEERS),
 			shared_at: None,
 			shared_from: 0,
@@ -535,10 +600,11 @@ impl Peers {
 		self.limits
 	}
 
-	/// The most items one `due` call can produce: two per entry (a dropped
-	/// fixed peer and its new introduction, or a `PING` and a `GET_PEERS`).
+	/// The most items one `due` call can produce: three per entry (a
+	/// dropped fixed peer and its new introduction, or a `PING`, a
+	/// `GET_PEERS` and our address).
 	pub fn max_due(&self) -> usize {
-		2 * self.max_entries
+		3 * self.max_entries
 	}
 
 	/// The most `PING`s one `due` call can send: one per entry.
@@ -628,7 +694,9 @@ impl Peers {
 				peer.intro_answered = None;
 				peer.sent_peers = false;
 				peer.exchange = Exchange::NotAsked;
-				if peer.kind != Kind::Seed && self.book.connected(from, peer.kind.outbound(), now) {
+				peer.advertise_at = None;
+				let dialed = matches!(peer.kind, Kind::Fixed | Kind::Dialed);
+				if dialed && self.book.connected(from, now) {
 					queue_announcement(&mut self.announce, &self.stats, from, from);
 				}
 				let log = !too_soon(peer.last_hello_in, now, RESTART_LOG_GAP);
@@ -691,9 +759,6 @@ impl Peers {
 		let peer = Peer::new(State::Connected, Kind::Inbound, our_id, their_id, now);
 		self.map.insert(from, peer);
 		self.stats.inbound_connected();
-		if !self.seeds.contains(&from) && self.book.connected(from, false, now) {
-			queue_announcement(&mut self.announce, &self.stats, from, from);
-		}
 		self.inbound_counts.add(ip);
 		outcome(None, HelloEvent::Connected)
 	}
@@ -848,7 +913,8 @@ impl Peers {
 	}
 
 	/// The timer's work, once a second: adds to `out` the introductions,
-	/// `PING`s and `GET_PEERS` that are due, drops connected peers not heard
+	/// `PING`s, `GET_PEERS` and advertisements of our address that are
+	/// due, drops connected peers not heard
 	/// from in `DEAD_AFTER` (introducing to fixed peers again), and gives up on
 	/// dialed addresses that didn't answer, adding those events too. Adds at
 	/// most `max_due` items, so `out` never grows if it has that capacity.
@@ -861,6 +927,7 @@ impl Peers {
 		let stats = &self.stats;
 		let inbound_counts = &mut self.inbound_counts;
 		let book = &mut self.book;
+		let advertised = self.our_address.filter(|o| o.advertised).map(|o| o.addr);
 		self.map.retain(|&to, peer| match peer.state {
 			State::Introducing => {
 				let wait = retry_interval(peer.attempts);
@@ -946,6 +1013,18 @@ impl Peers {
 							id: peer.their_id,
 						});
 						peer.exchange = Exchange::Asked;
+					}
+					// Our address, to every peer: it vouches for it (see
+					// `AddressBook::vouched`), and shares it from then on.
+					if let Some(addr) = advertised
+						&& peer.advertise_at.is_none_or(|t| now >= t)
+					{
+						out.push(Due::Advertise {
+							to,
+							id: peer.their_id,
+							addr,
+						});
+						peer.advertise_at = Some(now + ADVERTISE_EVERY);
 					}
 				}
 				true
@@ -1127,9 +1206,10 @@ impl Peers {
 		&mut self,
 		from: &SocketAddrV4,
 		id: [u8; 16],
+		seen: SocketAddrV4,
 		addrs: impl Iterator<Item = SocketAddrV4>,
 		now: Instant,
-	) -> Result<usize, &'static str> {
+	) -> Result<PeersTaken, &'static str> {
 		let peer = self.connected_peer(from)?;
 		if id != peer.their_id {
 			return Err("not an answer to our GET_PEERS");
@@ -1150,7 +1230,79 @@ impl Peers {
 				added += 1;
 			}
 		}
-		Ok(added)
+		let our_address = self.observed(*from, seen);
+		Ok(PeersTaken { added, our_address })
+	}
+
+	/// The port we listen on; and, if the listener names an address, that's
+	/// one of ours.
+	pub fn set_listener(&mut self, listener: SocketAddrV4) {
+		self.listen_port = listener.port();
+		if !listener.ip().is_unspecified() {
+			self.add_own_address(listener);
+		}
+	}
+
+	/// `--external`: our address is `addr`, and it's advertised, whatever
+	/// peers report.
+	pub fn set_external(&mut self, addr: SocketAddrV4) {
+		self.external = true;
+		self.our_address = Some(OurAddress {
+			addr,
+			advertised: true,
+		});
+		self.add_own_address(addr);
+	}
+
+	/// Our address, if known.
+	pub fn our_address(&self) -> Option<OurAddress> {
+		self.our_address
+	}
+
+	/// Outbound peer `by` reports seeing us at `seen`. Once
+	/// `OBSERVATIONS_TO_AGREE` peers report the same address, it's ours: one
+	/// of our own addresses from then on (never dialed, or added to the
+	/// book), and, if no NAT rewrote its port (it's the port we listen on),
+	/// advertised: every connected peer is told it at the next `due`.
+	/// Returns our address if that made it new, for the log. With
+	/// `--external`, our address stays that; an agreed address is only
+	/// remembered as ours.
+	fn observed(&mut self, by: SocketAddrV4, seen: SocketAddrV4) -> Option<OurAddress> {
+		if seen.port() == 0 || seen.ip().is_unspecified() {
+			return None;
+		}
+		match self.observations.iter_mut().find(|(peer, _)| *peer == by) {
+			Some(observation) => observation.1 = seen,
+			None => {
+				if self.observations.len() == MAX_OBSERVATIONS {
+					self.observations.remove(0);
+				}
+				self.observations.push((by, seen));
+			}
+		}
+		let seen_by = self.observations.iter().filter(|o| o.1 == seen).count();
+		if seen_by < OBSERVATIONS_TO_AGREE {
+			return None;
+		}
+		if self.our_address.is_some_and(|ours| ours.addr == seen) {
+			return None;
+		}
+		self.add_own_address(seen);
+		if self.external {
+			return None;
+		}
+		let ours = OurAddress {
+			addr: seen,
+			advertised: seen.port() == self.listen_port,
+		};
+		self.our_address = Some(ours);
+		// Everyone told the old one, if any, is told the new one.
+		if ours.advertised {
+			for peer in self.map.values_mut() {
+				peer.advertise_at = None;
+			}
+		}
+		Some(ours)
 	}
 
 	/// Handles an `ANNOUNCE` from `from`, carrying `id`, listing `addrs`: it
@@ -1158,7 +1310,10 @@ impl Peers {
 	/// uses up some of the peer's allowance (`ANNOUNCE_RATE`,
 	/// `ANNOUNCE_BURST`); ones beyond it are dropped. Those taken go through
 	/// the same filters as a `PEERS`'s; each new to the book goes in untried
-	/// and is queued to be passed on, never back to `from`.
+	/// and is queued to be passed on, never back to `from`. Except `from`
+	/// itself: the peer advertising its own address, the one it's connected
+	/// from, vouches for it, so it goes in tried (see `AddressBook::vouched`),
+	/// and is shared in `PEERS` from then on.
 	pub fn on_announce(
 		&mut self,
 		from: &SocketAddrV4,
@@ -1185,11 +1340,16 @@ impl Peers {
 			}
 			peer.announce_at = due + ANNOUNCE_RATE;
 			announced.taken += 1;
-			if usable(addr, local_sender)
-				&& !self.own.contains(&addr)
-				&& !self.seeds.contains(&addr)
-				&& self.book.learned(addr, now)
+			if !usable(addr, local_sender) || self.own.contains(&addr) || self.seeds.contains(&addr)
 			{
+				continue;
+			}
+			let new = if addr == *from {
+				self.book.vouched(addr, now)
+			} else {
+				self.book.learned(addr, now)
+			};
+			if new {
 				announced.new += 1;
 				queue_announcement(&mut self.announce, &self.stats, addr, *from);
 			}
@@ -1233,18 +1393,19 @@ impl Peers {
 	/// The timer's, now and then: picks the addresses to answer `GET_PEERS`
 	/// with afresh, from the book at the random positions `picks` (see
 	/// `AddressBook::sample`), if the last pick is `SHARE_REFRESH` old, or
-	/// wasn't full and the book has grown since.
+	/// wasn't full and an address has become tried since (only tried ones
+	/// are shared).
 	pub fn refresh_shared(&mut self, picks: &[u32], now: Instant) {
 		let stale = self
 			.shared_at
 			.is_none_or(|t| now.saturating_duration_since(t) >= SHARE_REFRESH);
-		let short = self.shared.len() < MAX_PEERS && self.book.len() > self.shared_from;
+		let short = self.shared.len() < MAX_PEERS && self.book.became_tried() > self.shared_from;
 		if !stale && !short {
 			return;
 		}
 		self.book.sample(picks, now, MAX_PEERS, &mut self.shared);
 		self.shared_at = Some(now);
-		self.shared_from = self.book.len();
+		self.shared_from = self.book.became_tried();
 	}
 
 	/// The addresses we answer `GET_PEERS` with, for now.
@@ -1355,11 +1516,11 @@ fn move_to(
 			}
 			Kind::Dialed => {
 				stats.dial_connected();
-				book.connected(addr, true, now)
+				book.connected(addr, now)
 			}
 			_ => {
 				stats.fixed_connected();
-				book.connected(addr, true, now)
+				book.connected(addr, now)
 			}
 		},
 		// Only fixed peers go back to introducing.
@@ -1428,6 +1589,10 @@ mod tests {
 	const B_ID: [u8; 16] = [2; 16];
 	/// No cookie: for HELLOs where the cookie mustn't matter.
 	const NO_COOKIE: Cookie = Cookie::Echoed(false);
+	/// Where a `PEERS` says it sees us, in tests not about that: an address
+	/// no test otherwise uses, on no port a test listens on.
+	const ELSEWHERE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 99), 9);
+
 	/// The nonce in every PING `due` sends, unless a test gives its own.
 	const NONCE: [u8; NONCE_SIZE] = [5; NONCE_SIZE];
 
@@ -1507,20 +1672,22 @@ mod tests {
 	}
 
 	#[test]
-	fn handshakes_fill_the_address_book_and_connected_fixed_peers_are_anchors() {
+	fn handshakes_we_dial_fill_the_address_book_and_fixed_peers_are_anchors() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		// A fixed peer comes from the config, and gets in once it answers.
 		assert!(a.address_book().is_empty());
 		handshake(&mut a, &mut b, now);
-		// A connected out to B: an anchor. B has an inbound peer.
+		// A connected out to B: an anchor. B has an inbound peer, whose
+		// address stays out of B's book: it's where A sent from, which a NAT
+		// may have rewritten, not necessarily where A can be reached.
 		let fixed_peer = a.address_book().get(&B).unwrap();
 		assert!(fixed_peer.tried && fixed_peer.anchor);
-		let inbound = b.address_book().get(&A).unwrap();
-		assert!(inbound.tried && !inbound.anchor);
+		assert_eq!(b.state(&A), Some(State::Connected));
+		assert!(b.address_book().is_empty());
 		// Both go quiet. A drops B and introduces itself again: B is
-		// remembered, but no longer an anchor. B removes A, and remembers it.
+		// remembered, but no longer an anchor. B removes A.
 		let t = now + DEAD_AFTER;
 		assert!(due(&mut a, t).contains(&Due::Dropped {
 			peer: B,
@@ -1530,7 +1697,7 @@ mod tests {
 		assert!(fixed_peer.tried && !fixed_peer.anchor);
 		due(&mut b, t);
 		assert_eq!(b.state(&A), None);
-		assert!(b.address_book().get(&A).is_some());
+		assert!(b.address_book().is_empty());
 	}
 
 	#[test]
@@ -2482,23 +2649,32 @@ mod tests {
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		let before = *b.address_book().get(&A).unwrap();
-		// A restarts 90 seconds later and completes a new handshake.
+		let before = *a.address_book().get(&B).unwrap();
+		// B restarts 90 seconds later; A's introduction carries on, and B's
+		// new instance answers it with a new challenge.
 		let t = now + secs(90);
-		let new_a_id = [7; 16];
+		let new_b_id = [8; 16];
 		assert_eq!(
-			b.on_hello(A, new_a_id, NO_ECHO, NO_COOKIE, t),
-			answered((B_ID, new_a_id))
+			a.on_hello(B, new_b_id, NO_ECHO, NO_COOKIE, t),
+			answered((A_ID, new_b_id))
 		);
+		assert_eq!(
+			a.on_hello(B, new_b_id, A_ID, NO_COOKIE, t).event,
+			HelloEvent::Restarted { log: true }
+		);
+		let after = a.address_book().get(&B).unwrap();
+		assert_eq!(after.last_success, before.last_success + 90);
+		assert_eq!(after.last_seen, before.last_seen + 90);
+		// Still a fixed peer we dialed: an anchor.
+		assert!(after.anchor);
+		// On B's side, A restarting doesn't put A in the book: it's inbound.
+		let new_a_id = [7; 16];
+		b.on_hello(A, new_a_id, NO_ECHO, NO_COOKIE, t);
 		assert_eq!(
 			b.on_hello(A, new_a_id, B_ID, NO_COOKIE, t).event,
 			HelloEvent::Restarted { log: true }
 		);
-		let after = b.address_book().get(&A).unwrap();
-		assert_eq!(after.last_success, before.last_success + 90);
-		assert_eq!(after.last_seen, before.last_seen + 90);
-		// Still inbound, so not an anchor.
-		assert!(!after.anchor);
+		assert!(b.address_book().is_empty());
 	}
 
 	#[test]
@@ -2604,9 +2780,12 @@ mod tests {
 			enough_peers: 8,
 		};
 		let mut peers = Peers::new(limits, fixed_peers.iter().copied(), now, &Arc::default());
+		// An address to advertise, so every new connection is told it.
+		peers.set_external(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 77), 3737));
 		let mut out = Vec::with_capacity(peers.max_due());
 		let mut nonces = Vec::with_capacity(peers.max_pings());
 		let stranger = |n: u32| SocketAddrV4::new(Ipv4Addr::from_bits(0x0B00_0000 + n), 3737);
+		let mut advertised = 0;
 		let n = allocations_during(|| {
 			// Many rounds of strangers connecting up to the limit, then all
 			// being dropped: lots of inserts and removals.
@@ -2625,6 +2804,10 @@ mod tests {
 				out.clear();
 				nonces.resize(nonces.capacity(), [7; NONCE_SIZE]);
 				peers.due(t + PING_AFTER, &mut out, &mut nonces);
+				advertised += out
+					.iter()
+					.filter(|d| matches!(d, Due::Advertise { .. }))
+					.count();
 				// Some of those just pinged answer with a RESET, and are
 				// removed.
 				for i in (0..40).step_by(2) {
@@ -2639,6 +2822,8 @@ mod tests {
 		});
 		assert_eq!(n, 0);
 		assert!(out.capacity() <= peers.max_due());
+		// Each new connection was told our address.
+		assert!(advertised >= 50 * 20, "{advertised}");
 		// Every stranger was dropped in the end, so the counts are back to
 		// empty: nothing was counted twice or missed.
 		assert_eq!(peers.counts().0, 0);
@@ -2665,7 +2850,7 @@ mod tests {
 			let now = Instant::now();
 			let mut a = table(&[(seed(1), A_ID)], now);
 			a.add_own_address(seed(2));
-			a.address_book_mut().connected(seed(3), true, now);
+			a.address_book_mut().connected(seed(3), now);
 			a.set_seeds(&[seed(1), seed(2), seed(3), seed(4), seed(4)]);
 			assert_eq!(a.seed_count(), 2);
 			assert_eq!(a.seeds, [seed(3), seed(4)]);
@@ -2720,7 +2905,9 @@ mod tests {
 				[Due::GetPeers { to: B, id: B_ID }]
 			);
 			// Its PEERS: its own address is left out.
-			let got = a.on_peers(&B, B_ID, [B, C].into_iter(), now);
+			let got = a
+				.on_peers(&B, B_ID, ELSEWHERE, [B, C].into_iter(), now)
+				.map(|t| t.added);
 			assert_eq!(got, Ok(1));
 			assert!(a.address_book().get(&B).is_none());
 			// Silent: dropped, not introduced to again (until the next round).
@@ -2794,7 +2981,11 @@ mod tests {
 			a.set_seeds(&[seed(1)]);
 			// From a PEERS or an ANNOUNCE.
 			due_all(&mut a, now, NONCE);
-			assert_eq!(a.on_peers(&B, B_ID, [seed(1)].into_iter(), now), Ok(0));
+			assert_eq!(
+				a.on_peers(&B, B_ID, ELSEWHERE, [seed(1)].into_iter(), now)
+					.map(|t| t.added),
+				Ok(0)
+			);
 			let got = a.on_announce(&B, A_ID, [seed(1)].into_iter(), now);
 			assert_eq!(got.map(|g| (g.taken, g.new)), Ok((1, 0)));
 			assert!(a.address_book().get(&seed(1)).is_none());
@@ -2951,11 +3142,13 @@ mod tests {
 			let now = Instant::now();
 			// Anchors from the peers file: outbound connections when it was
 			// written. One is now a fixed peer, so it's left to the fixed peer's entry.
+			// addr(1) was connected to, but not then.
 			let fixed_peer = addr(3);
 			let mut a = table(&[(fixed_peer, A_ID)], now);
-			a.address_book_mut().connected(addr(1), false, now);
-			a.address_book_mut().connected(addr(2), true, now);
-			a.address_book_mut().connected(fixed_peer, true, now);
+			a.address_book_mut().connected(addr(1), now);
+			a.address_book_mut().disconnected(&addr(1));
+			a.address_book_mut().connected(addr(2), now);
+			a.address_book_mut().connected(fixed_peer, now);
 			a.queue_anchors();
 			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(2)));
 			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(1)));
@@ -3018,7 +3211,8 @@ mod tests {
 			let mut a = table(&[(B, A_ID)], now);
 			let mut b = table(&[], now);
 			handshake(&mut a, &mut b, now);
-			// B shares the addresses it has connected to: so far, only A.
+			// B shares the addresses it has connected to: here, C.
+			b.address_book_mut().connected(C, now);
 			b.refresh_shared(&[], now);
 			let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
 			// It must carry B's challenge to A (its cookie).
@@ -3027,7 +3221,7 @@ mod tests {
 				Err("not our challenge")
 			);
 			assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
-			assert_eq!(out[0], A);
+			assert_eq!(out[0], C);
 			assert_eq!(
 				b.on_get_peers(&A, B_ID, &mut out, now),
 				Err("already answered")
@@ -3047,26 +3241,34 @@ mod tests {
 			// Before asking, a PEERS isn't wanted.
 			let list = [C, B, addr(1)];
 			assert_eq!(
-				a.on_peers(&B, B_ID, list.into_iter(), now),
+				a.on_peers(&B, B_ID, ELSEWHERE, list.into_iter(), now)
+					.map(|t| t.added),
 				Err("no GET_PEERS waiting for it")
 			);
 			due_all(&mut a, now, NONCE);
 			assert_eq!(
-				a.on_peers(&B, A_ID, list.into_iter(), now),
+				a.on_peers(&B, A_ID, ELSEWHERE, list.into_iter(), now)
+					.map(|t| t.added),
 				Err("not an answer to our GET_PEERS")
 			);
 			// B is already in the book: two new.
-			assert_eq!(a.on_peers(&B, B_ID, list.into_iter(), now), Ok(2));
+			assert_eq!(
+				a.on_peers(&B, B_ID, ELSEWHERE, list.into_iter(), now)
+					.map(|t| t.added),
+				Ok(2)
+			);
 			let c = a.address_book().get(&C).unwrap();
 			assert!(!c.tried && !c.anchor && c.last_success == 0);
 			// One answer per request.
 			assert_eq!(
-				a.on_peers(&B, B_ID, list.into_iter(), now),
+				a.on_peers(&B, B_ID, ELSEWHERE, list.into_iter(), now)
+					.map(|t| t.added),
 				Err("no GET_PEERS waiting for it")
 			);
 			// B never asked A.
 			assert_eq!(
-				b.on_peers(&A, A_ID, list.into_iter(), now),
+				b.on_peers(&A, A_ID, ELSEWHERE, list.into_iter(), now)
+					.map(|t| t.added),
 				Err("no GET_PEERS waiting for it")
 			);
 		}
@@ -3093,7 +3295,11 @@ mod tests {
 				// Ours.
 				addr(99),
 			];
-			assert_eq!(a.on_peers(&p, [3; 16], list.into_iter(), now), Ok(1));
+			assert_eq!(
+				a.on_peers(&p, [3; 16], ELSEWHERE, list.into_iter(), now)
+					.map(|t| t.added),
+				Ok(1)
+			);
 			assert!(a.address_book().get(&addr(1)).is_some());
 			// From a local peer, local addresses are fine.
 			assert!(usable(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3737), true));
@@ -3118,17 +3324,18 @@ mod tests {
 			let mut a = table(&[(B, A_ID)], now);
 			let mut b = table(&[], now);
 			handshake(&mut a, &mut b, now);
-			// A new inbound address, and a fixed peer's first connection: each
-			// announced, never to itself.
-			assert_eq!(queued(&mut b), [(A, A)]);
+			// A fixed peer's first connection: announced, never to itself. An
+			// inbound peer: not, as it isn't in the book.
 			assert_eq!(queued(&mut a), [(B, B)]);
-			assert_eq!(b.stats.queued_announcements(), 0);
-			// A reconnecting later is already tried: not again.
-			let t = now + DEAD_AFTER;
-			due(&mut b, t);
-			assert_eq!(b.state(&A), None);
-			connect_stranger(&mut b, A, t);
 			assert_eq!(queued(&mut b), []);
+			assert_eq!(a.stats.queued_announcements(), 0);
+			// A reconnecting to B later (B went quiet; A dropped it and
+			// introduces itself again): B is already tried, so not again.
+			let t = now + DEAD_AFTER;
+			let mut b = table(&[], t);
+			handshake(&mut a, &mut b, t);
+			assert_eq!(a.state(&B), Some(State::Connected));
+			assert_eq!(queued(&mut a), []);
 			// A dial to an untried address that answers: announced too.
 			let mut c = table(&[], now);
 			c.address_book_mut().learned(B, now);
@@ -3185,9 +3392,12 @@ mod tests {
 			for n in 1..=3 {
 				connect_stranger(&mut b, public(198, 51, 100, n, 3737), now);
 			}
-			// The three new inbound addresses, and 9 more from one of them.
+			// 9 new addresses from one of them, 3 from another.
 			let from = public(198, 51, 100, 1, 3737);
 			b.on_announce(&from, B_ID, (1..=9).map(addr), now).unwrap();
+			let from = public(198, 51, 100, 2, 3737);
+			b.on_announce(&from, B_ID, (10..=12).map(addr), now)
+				.unwrap();
 			assert_eq!(b.stats.queued_announcements(), 12);
 			let (mut batch, mut to) = (Vec::new(), Vec::new());
 			let mut sizes = Vec::new();
@@ -3210,6 +3420,8 @@ mod tests {
 			// One peer: one to send to. None: the batch goes nowhere.
 			let mut one = table(&[], now);
 			connect_stranger(&mut one, public(198, 51, 100, 1, 3737), now);
+			one.address_book_mut().learned(addr(1), now);
+			queue_announcement(&mut one.announce, &one.stats, addr(1), addr(1));
 			one.take_announcements([3, 3], &mut batch, &mut to);
 			assert_eq!((batch.len(), to.len()), (1, 1));
 			let mut none = table(&[], now);
@@ -3226,6 +3438,7 @@ mod tests {
 			let mut a = table(&[(B, A_ID)], now);
 			let mut b = table(&[], now);
 			handshake(&mut a, &mut b, now);
+			b.address_book_mut().connected(C, now);
 			b.refresh_shared(&[], now);
 			let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
 			// The first instance of A asks, is answered, and uses up its
@@ -3279,21 +3492,87 @@ mod tests {
 		}
 
 		#[test]
-		fn shared_addresses_are_picked_afresh_hourly_or_as_the_book_grows() {
+		fn shared_addresses_are_picked_afresh_hourly_or_as_more_become_tried() {
 			let now = Instant::now();
 			let mut a = table(&[], now);
 			a.refresh_shared(&[], now);
 			assert_eq!(a.shared(), []);
-			// The book grew: picked again at the next look.
-			a.address_book_mut().connected(addr(1), false, now);
+			// An address became tried: picked again at the next look.
+			a.address_book_mut().connected(addr(1), now);
 			a.refresh_shared(&[], now + secs(60));
 			assert_eq!(a.shared(), [addr(1)]);
-			// It didn't grow: the same list, until it's an hour old.
+			// None did (one went, one came untried, which isn't shared): the
+			// same list, until it's an hour old.
 			a.address_book_mut().forget(&addr(1));
+			a.address_book_mut().learned(addr(2), now);
 			a.refresh_shared(&[], now + secs(120));
 			assert_eq!(a.shared(), [addr(1)]);
-			a.refresh_shared(&[], now + secs(60) + SHARE_REFRESH);
+			// An untried one becoming tried counts, though the book didn't
+			// grow.
+			a.address_book_mut().connected(addr(2), now);
+			a.refresh_shared(&[], now + secs(180));
+			assert_eq!(a.shared(), [addr(2)]);
+			a.address_book_mut().forget(&addr(2));
+			a.refresh_shared(&[], now + secs(180) + SHARE_REFRESH);
 			assert_eq!(a.shared(), []);
+		}
+
+		#[test]
+		fn a_peer_announcing_its_own_address_vouches_for_it() {
+			let now = Instant::now();
+			let mut b = table(&[], now);
+			let x = public(198, 51, 100, 1, 3737);
+			connect_stranger(&mut b, x, now);
+			assert!(b.address_book().is_empty());
+			// An inbound peer advertises itself, and passes on another.
+			let got = b.on_announce(&x, B_ID, [x, addr(1)].into_iter(), now);
+			assert_eq!(got.unwrap().new, 2);
+			// Its own address, where it's connected from: tried, but not an
+			// anchor (we didn't connect to it). The other: untried.
+			let vouched = b.address_book().get(&x).unwrap();
+			assert!(vouched.tried && !vouched.anchor);
+			assert!(!b.address_book().get(&addr(1)).unwrap().tried);
+			// Both passed on, as new; never back to it.
+			assert_eq!(b.announce, [(x, x), (addr(1), x)]);
+			// It's shared in PEERS from now on; the other isn't.
+			b.refresh_shared(&[], now);
+			assert_eq!(b.shared(), [x]);
+			// Advertising itself again (daily): nothing new to pass on.
+			let later = now + secs(60);
+			let got = b.on_announce(&x, B_ID, [x].into_iter(), later);
+			assert_eq!(got.unwrap().new, 0);
+			assert_eq!(b.announce.len(), 2);
+			// Another peer can't vouch for it: addr(1) stays untried, though
+			// y names it, and y's own address isn't vouched for by x.
+			let y = public(198, 51, 100, 2, 3737);
+			connect_stranger(&mut b, y, later);
+			b.on_announce(&y, B_ID, [addr(1)].into_iter(), later)
+				.unwrap();
+			b.on_announce(&x, B_ID, [y].into_iter(), later + secs(10))
+				.unwrap();
+			assert!(!b.address_book().get(&addr(1)).unwrap().tried);
+			assert!(!b.address_book().get(&y).unwrap().tried);
+		}
+
+		#[test]
+		fn an_address_learned_first_is_vouched_for_later() {
+			let now = Instant::now();
+			let mut b = table(&[], now);
+			let (x, y) = (public(198, 51, 100, 1, 3737), public(198, 51, 100, 2, 3737));
+			connect_stranger(&mut b, x, now);
+			connect_stranger(&mut b, y, now);
+			// y passes x on before x advertises itself to us.
+			b.on_announce(&y, B_ID, [x].into_iter(), now).unwrap();
+			b.refresh_shared(&[], now);
+			assert_eq!(b.shared(), []);
+			// Then x does: tried, though not new (it isn't passed on again),
+			// and shared at the next look.
+			let got = b.on_announce(&x, B_ID, [x].into_iter(), now).unwrap();
+			assert_eq!(got.new, 0);
+			assert_eq!(b.announce, [(x, y)]);
+			assert!(b.address_book().get(&x).unwrap().tried);
+			b.refresh_shared(&[], now + secs(10));
+			assert_eq!(b.shared(), [x]);
 		}
 	}
 
@@ -3438,7 +3717,10 @@ mod tests {
 							Due::Hello { to, id } => (to, Msg::Hello(id, NO_ECHO)),
 							Due::Ping { to, id, nonce } => (to, Msg::Ping(id, nonce)),
 							// Not part of restarting.
-							Due::Dropped { .. } | Due::GetPeers { .. } | Due::GaveUp { .. } => {
+							Due::Dropped { .. }
+							| Due::GetPeers { .. }
+							| Due::Advertise { .. }
+							| Due::GaveUp { .. } => {
 								continue;
 							}
 						};
@@ -3615,6 +3897,229 @@ mod tests {
 				}
 			}
 			assert_eq!(checked, 160);
+		}
+	}
+
+	mod our_address {
+		use super::*;
+		use std::iter;
+
+		const C_ID: [u8; 16] = [3; 16];
+		const LISTENER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737);
+		/// Where our peers see us.
+		const SEEN: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 3737);
+		/// Where our peers see us, behind a NAT that rewrites ports.
+		const REWRITTEN: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 33812);
+
+		fn peer(n: u8) -> SocketAddrV4 {
+			public(203, 0, 113, n, 3737)
+		}
+
+		/// A, listening on port 3737, connected out to fixed peers B and C,
+		/// and waiting for their `PEERS`.
+		fn asking_b_and_c(now: Instant) -> Peers {
+			let mut a = table(&[(B, A_ID), (C, A_ID)], now);
+			a.set_listener(LISTENER);
+			due(&mut a, now);
+			a.on_hello(B, B_ID, A_ID, NO_COOKIE, now);
+			a.on_hello(C, C_ID, A_ID, NO_COOKIE, now);
+			let asked = due_all(&mut a, now, NONCE);
+			assert!(asked.contains(&Due::GetPeers { to: B, id: B_ID }));
+			assert!(asked.contains(&Due::GetPeers { to: C, id: C_ID }));
+			a.announce.clear();
+			a
+		}
+
+		/// Whom `due` tells our address at `now`, and what it says, in
+		/// order. Each carries the peer's challenge.
+		fn advertised(a: &mut Peers, now: Instant) -> Vec<(SocketAddrV4, SocketAddrV4)> {
+			let due = due_all(a, now, NONCE);
+			let mut told: Vec<_> = due
+				.into_iter()
+				.filter_map(|d| match d {
+					Due::Advertise { to, id, addr } => {
+						assert_eq!(Some(id), a.map.get(&to).map(|p| p.their_id));
+						Some((to, addr))
+					}
+					_ => None,
+				})
+				.collect();
+			told.sort();
+			told
+		}
+
+		#[test]
+		fn two_peers_agreeing_make_it_ours_and_its_advertised() {
+			let now = Instant::now();
+			let mut a = asking_b_and_c(now);
+			// Learned (say, from a seed), before we knew it was us.
+			a.address_book_mut().learned(SEEN, now);
+			// One peer's word isn't enough.
+			let taken = a.on_peers(&B, B_ID, SEEN, iter::empty(), now).unwrap();
+			assert_eq!(taken.our_address, None);
+			assert_eq!(a.our_address(), None);
+			assert!(a.address_book().get(&SEEN).is_some());
+			// A second agrees: it's ours, and no NAT changed its port.
+			let taken = a.on_peers(&C, C_ID, SEEN, iter::empty(), now).unwrap();
+			let ours = OurAddress {
+				addr: SEEN,
+				advertised: true,
+			};
+			assert_eq!(taken.our_address, Some(ours));
+			assert_eq!(a.our_address(), Some(ours));
+			// Each peer is told it (not gossiped: they pass it on); never
+			// dialed, or taken from a PEERS.
+			assert_eq!(advertised(&mut a, now), [(B, SEEN), (C, SEEN)]);
+			assert_eq!(a.announce, []);
+			assert!(a.own.contains(&SEEN));
+			assert!(a.address_book().get(&SEEN).is_none());
+		}
+
+		#[test]
+		fn a_rewritten_port_is_ours_but_not_advertised() {
+			let now = Instant::now();
+			let mut a = asking_b_and_c(now);
+			a.on_peers(&B, B_ID, REWRITTEN, iter::empty(), now).unwrap();
+			let taken = a.on_peers(&C, C_ID, REWRITTEN, iter::empty(), now);
+			let ours = OurAddress {
+				addr: REWRITTEN,
+				advertised: false,
+			};
+			assert_eq!(taken.unwrap().our_address, Some(ours));
+			assert_eq!(advertised(&mut a, now), []);
+			assert_eq!(a.announce, []);
+			// Still ours: it's in no PEERS or ANNOUNCE we take.
+			assert!(a.own.contains(&REWRITTEN));
+		}
+
+		#[test]
+		fn each_peer_counts_once_with_its_latest_report() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.set_listener(LISTENER);
+			// One peer saying it twice isn't two.
+			assert_eq!(a.observed(peer(1), SEEN), None);
+			assert_eq!(a.observed(peer(1), SEEN), None);
+			// It changes its mind; another says what it used to.
+			assert_eq!(a.observed(peer(1), REWRITTEN), None);
+			assert_eq!(a.observed(peer(2), SEEN), None);
+			// A third agrees with the second: that's ours.
+			assert_eq!(a.observed(peer(3), SEEN).unwrap().addr, SEEN);
+			// More agreeing: no news.
+			assert_eq!(a.observed(peer(4), SEEN), None);
+			assert_eq!(a.our_address().unwrap().addr, SEEN);
+			// Our address changes when two agree on another.
+			let moved = public(198, 51, 100, 10, 3737);
+			assert_eq!(a.observed(peer(2), moved), None);
+			assert_eq!(a.our_address().unwrap().addr, SEEN);
+			assert_eq!(a.observed(peer(3), moved).unwrap().addr, moved);
+			// Both stay ours; one peer's word never was.
+			assert!(a.own.contains(&SEEN) && a.own.contains(&moved));
+			assert!(!a.own.contains(&REWRITTEN));
+			// Nothing at all isn't an address.
+			let nowhere = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737);
+			let no_port = SocketAddrV4::new(*SEEN.ip(), 0);
+			for bad in [nowhere, no_port] {
+				for n in 5..=6 {
+					assert_eq!(a.observed(peer(n), bad), None);
+				}
+				assert!(!a.own.contains(&bad));
+			}
+		}
+
+		#[test]
+		fn only_the_latest_16_peers_reports_are_kept() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.set_listener(LISTENER);
+			a.observed(peer(1), SEEN);
+			// 16 others, each somewhere else: the first report is forgotten.
+			for n in 2..=17 {
+				a.observed(peer(n), public(192, 0, 2, n, 3737));
+			}
+			assert_eq!(a.observations.len(), MAX_OBSERVATIONS);
+			assert_eq!(a.observed(peer(18), SEEN), None);
+			// The latest are kept.
+			assert!(a.observed(peer(19), public(192, 0, 2, 17, 3737)).is_some());
+		}
+
+		#[test]
+		fn an_external_address_is_ours_and_advertised_whatever_peers_say() {
+			let now = Instant::now();
+			let mut a = asking_b_and_c(now);
+			let external = public(203, 0, 113, 77, 3737);
+			a.address_book_mut().learned(external, now);
+			a.set_external(external);
+			let ours = OurAddress {
+				addr: external,
+				advertised: true,
+			};
+			assert_eq!(a.our_address(), Some(ours));
+			assert!(a.own.contains(&external));
+			assert!(a.address_book().get(&external).is_none());
+			// Told to each peer.
+			assert_eq!(advertised(&mut a, now), [(B, external), (C, external)]);
+			// Peers agreeing on another address: that's ours too, but it's
+			// neither our address nor told.
+			a.on_peers(&B, B_ID, SEEN, iter::empty(), now).unwrap();
+			let taken = a.on_peers(&C, C_ID, SEEN, iter::empty(), now).unwrap();
+			assert_eq!(taken.our_address, None);
+			assert_eq!(a.our_address(), Some(ours));
+			assert!(a.own.contains(&SEEN));
+			assert_eq!(advertised(&mut a, now), []);
+		}
+
+		#[test]
+		fn each_peer_is_told_our_address_once_connected_then_daily() {
+			let now = Instant::now();
+			let mut a = asking_b_and_c(now);
+			// Nothing to tell yet.
+			assert_eq!(advertised(&mut a, now), []);
+			a.on_peers(&B, B_ID, SEEN, iter::empty(), now).unwrap();
+			a.on_peers(&C, C_ID, SEEN, iter::empty(), now).unwrap();
+			// Each peer once, outbound or inbound (here, x connecting later).
+			assert_eq!(advertised(&mut a, now), [(B, SEEN), (C, SEEN)]);
+			assert_eq!(advertised(&mut a, now + secs(1)), []);
+			let x = public(198, 51, 100, 1, 3737);
+			connect_stranger(&mut a, x, now + secs(2));
+			assert_eq!(advertised(&mut a, now + secs(2)), [(x, SEEN)]);
+			// B restarts: its new instance is told again.
+			let t = now + secs(60);
+			let new_b_id = [8; 16];
+			a.on_hello(B, new_b_id, NO_ECHO, NO_COOKIE, t);
+			assert_eq!(
+				a.on_hello(B, new_b_id, A_ID, NO_COOKIE, t).event,
+				HelloEvent::Restarted { log: true }
+			);
+			assert_eq!(advertised(&mut a, t), [(B, SEEN)]);
+			// Our address changes: everyone is told the new one at once.
+			let moved = public(198, 51, 100, 10, 3737);
+			a.observed(peer(1), moved);
+			assert!(a.observed(peer(2), moved).is_some());
+			assert_eq!(advertised(&mut a, t), [(B, moved), (C, moved), (x, moved)]);
+			// Then each a day after it was last told (all still heard from).
+			let day = t + ADVERTISE_EVERY;
+			for peer in a.map.values_mut() {
+				peer.last_heard = day;
+			}
+			assert_eq!(advertised(&mut a, day - secs(1)), []);
+			assert_eq!(
+				advertised(&mut a, day),
+				[(B, moved), (C, moved), (x, moved)]
+			);
+		}
+
+		#[test]
+		fn the_listener_gives_our_port_and_any_address() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.set_listener(LISTENER);
+			assert_eq!(a.listen_port, 3737);
+			assert!(a.own.is_empty());
+			let named = public(203, 0, 113, 50, 4000);
+			a.set_listener(named);
+			assert_eq!(a.listen_port, 4000);
+			assert_eq!(a.own, [named]);
 		}
 	}
 }

@@ -102,6 +102,8 @@ pub enum Code {
 	ListenerPermissionDenied,
 	InvalidPeerAddress,
 	PeerIsIpv6,
+	InvalidExternalAddress,
+	ExternalIsIpv6,
 	InvalidMaxPeers,
 	InvalidMaxOutboundPeers,
 	/// `--max-outbound-peers` is more than `--max-peers`.
@@ -204,6 +206,10 @@ impl fmt::Display for Code {
 				f.write_str("--peer expects an address like 203.0.113.5:3737")
 			}
 			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
+			Code::InvalidExternalAddress => {
+				f.write_str("--external expects an address like 203.0.113.5:3737")
+			}
+			Code::ExternalIsIpv6 => f.write_str("--external must be IPv4; IPv6 isn't supported"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
 			Code::InvalidMaxOutboundPeers => {
 				f.write_str("--max-outbound-peers expects a number from 0 to 65535")
@@ -431,6 +437,14 @@ mod tests {
 				"--peer must be IPv4; IPv6 isn't supported",
 			),
 			(
+				Code::InvalidExternalAddress,
+				"--external expects an address like 203.0.113.5:3737",
+			),
+			(
+				Code::ExternalIsIpv6,
+				"--external must be IPv4; IPv6 isn't supported",
+			),
+			(
 				Code::InvalidMaxPeers,
 				"--max-peers expects a number from 1 to 65535",
 			),
@@ -565,6 +579,8 @@ mod tests {
 				| Code::ListenerPermissionDenied
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
+				| Code::InvalidExternalAddress
+				| Code::ExternalIsIpv6
 				| Code::InvalidMaxPeers
 				| Code::InvalidMaxOutboundPeers
 				| Code::MaxOutboundOverMaxPeers

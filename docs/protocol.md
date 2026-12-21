@@ -161,7 +161,7 @@ any state:
 | 2 | `PONG` | 1, exactly 30 bytes | Reader | Reply to `PING`, repeating its ID and nonce: the same size, so never bigger. The pinger records its round trip. *(Implemented.)* |
 | 3 | `HELLO` | 1, exactly 38 bytes | Reader answers; timer thread sends introductions | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello). *(Implemented.)* |
 | 4 | `GET_PEERS` | 1, exactly 1,400 bytes (padded) | Timer thread sends; reader replies with `PEERS` | Ask a connected peer for addresses of other peers, carrying its challenge: once per outbound connection; answered once per connection. See [Peer exchange](#peer-exchange-get_peers--peers). *(Implemented.)* |
-| 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 229 addresses, answering a `GET_PEERS` and repeating its ID. *(Implemented.)* |
+| 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 228 addresses, answering a `GET_PEERS` and repeating its ID, and the address the `GET_PEERS` came from. *(Implemented.)* |
 | 6 | `BLOCK_FRAGMENT` | 1..max | Workers | Part of a block |
 | 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
 | 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` from an address we have no entry for, header only (22 bytes), repeating the `PING`'s ID; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
@@ -539,12 +539,17 @@ itself again), and outbound peers are chosen from the book, as well as the
 - **What's in it:** each address (IPv4 and port) with flags, failed
   attempts since its last success, and the times (Unix seconds) it was last
   seen, last connected and last tried. Flags:
-  - **tried:** we completed a handshake with it. Every completed handshake
-    adds or refreshes one, both ways: a node sends everything from its
-    listening socket, so the address an inbound peer connects from is
-    usually where it listens. (A peer behind NAT gives one that won't work
-    later; failed attempts weed those out.) Addresses learned from `PEERS`
-    come in untried.
+  - **tried:** we connected to it (a connection we made, to a fixed peer
+    or a dial, completed), or its node **vouched** for it: a connected peer
+    announced the very address it's connected to us from. The handshake
+    proved it's there, and a node advertises its address only once two
+    peers agree on it and no NAT rewrote the port, so that's as good as
+    connecting to it. **An inbound connection by itself doesn't count**, as
+    in Bitcoin: the address an inbound peer connects from may have been
+    rewritten by a NAT (a home router typically sends from a port of its
+    own choosing), so it isn't necessarily where the peer can be reached
+    (see [Our address](#our-address)). Other addresses learned from `PEERS`
+    and `ANNOUNCE` come in untried.
   - **anchor:** one of our outbound connections when the file was written.
     At startup these are dialed first, once each, so a restart doesn't hand
     an attacker the chance to replace our outbound peers. Bitcoin keeps its
@@ -555,9 +560,9 @@ itself again), and outbound peers are chosen from the book, as well as the
   random by position, and an index by address. Room is allocated at startup
   (about 6 MiB of address space, touched only as it fills), so it never
   allocates afterwards. The peer table owns it and updates it under the
-  same lock, on rare events only: a completed handshake (inbound, outbound
-  or a restart), an outbound connection starting or ending (its anchor
-  flag), a dial starting or failing, and a `PEERS` answer. A connected
+  same lock, on rare events only: a connection we made completing (or its
+  peer restarting) or ending (its anchor flag), a dial starting or failing,
+  a `PEERS` answer, an `ANNOUNCE`, and our own address becoming known. A connected
   peer's last-seen time is refreshed only once it's 20 minutes behind
   (`SEEN_STEP`), so steady connections don't rewrite the file.
 - **Forgetting** (Bitcoin's rules, near enough): an address is dropped when
@@ -712,14 +717,17 @@ find its addresses dead.
   first packet. Peer exchange is rare, so the padding costs little.
 - **Answering:** the reader answers a connected peer's `GET_PEERS` that
   carries our challenge, once per connection, with a `PEERS` repeating its
-  ID (the asker's challenge to us), like a `PONG`. Any connected peer, not
+  ID (the asker's challenge to us), like a `PONG`, and saying where the
+  `GET_PEERS` came from: the asker's address as we see it (see
+  [Our address](#our-address)). Any connected peer, not
   just inbound ones as in Bitcoin: two nodes that list each other as fixed peers
   are both outbound, and would otherwise never answer each other.
-- **What we share:** up to 229 addresses, picked at random by the timer
+- **What we share:** up to 228 addresses, picked at random by the timer
   from the **tried** addresses that aren't terrible: an address nobody has
-  connected to spreads no further than the peer that made it up. The list
-  is picked afresh hourly, or sooner if it wasn't full and the book has
-  grown (checked every 10 seconds), so a peer reconnecting to ask again
+  connected to, or its node vouched for, spreads no further than the peer
+  that made it up. (Bitcoin shares untried addresses too.) The list is
+  picked afresh hourly, or sooner if it wasn't full and an address has
+  become tried since (checked every 10 seconds), so a peer reconnecting to ask again
   learns little more of our book. (Bitcoin keeps its answers for about a
   day.) The reader copies the list under the lock; picking it, with random
   numbers, is the timer's job.
@@ -728,16 +736,80 @@ find its addresses dead.
   except ones that can't be a peer's (no address or port, multicast,
   broadcast), our own, and local ones (loopback, private, link-local) from
   a peer that isn't local itself. Known addresses are left as they are.
-- **Payload:** a 2-byte count, then 6 bytes per address (4-byte IPv4, 2-byte
-  port), big-endian like the header. At most 229 fit in one packet.
+- **Payload:** the address the `GET_PEERS` came from (6 bytes: 4-byte IPv4,
+  2-byte port), then a 2-byte count, then 6 bytes per address, all
+  big-endian like the header. At most 228 fit in one packet.
 - **Poisoning, meanwhile:** through `PEERS`, an attacker needs to be one of
   our outbound peers, and then gets one `PEERS` per connection, of at most
-  229 untried addresses. Through `ANNOUNCE` (below), any connected peer can
+  228 untried addresses. Through `ANNOUNCE` (below), any connected peer can
   add addresses, but only 10 at once and then one per 10 seconds. Untried
   addresses never push out tried ones, aren't shared, and are forgotten
   after 3 failed dials; the dialer prefers tried addresses; anchors are
   never pushed out. Buckets and per-/16 outbound limits will close the rest
   (see above).
+
+### Our address
+
+**Decided, implemented** (`Peers::observed`, `set_external`, and
+`Due::Advertise` from `Peers::due`). Bitcoin's approach: a node
+learns its address from what its peers see, and advertises it only if
+others can reach it.
+
+- **Why:** behind a home router, a node listening on port 3737 is usually
+  seen as the router's public IP with a port the router chose (say
+  `:33812`). That mapping works only for hosts the node has already sent
+  to, and only while the router keeps it. Adding an inbound peer's address
+  to the book, and passing it on, spread such addresses: dialing one from
+  elsewhere fails. So inbound addresses stay out of the book, and each node
+  speaks for itself.
+- **Learning it:** every `PEERS` says where its `GET_PEERS` came from. Each
+  outbound connection asks, so every outbound peer reports, seeds
+  included. We keep the latest report from each of up to 16 peers. Once
+  **2 peers agree** on an address, it's ours; one peer can't decide it. If
+  2 later agree on another, that's ours instead.
+- **Reachable or not:** if the reported port is the one we listen on, no NAT
+  rewrote it, so we **advertise** it. If not, we don't (and say so in the
+  main log); the node still works, connecting out, but others learn of it
+  only by its connecting to them.
+- **Advertising:** each connected peer, outbound or inbound, gets an
+  `ANNOUNCE` of our address from us: at the timer's next tick once both
+  the connection and our address exist, then every 24 hours
+  (`ADVERTISE_EVERY`), so a peer that forgot it learns it again. A
+  restarted peer (a new instance) is told again, and if our address
+  changes, every peer is told the new one at once. Like Bitcoin, which
+  sends its address to each peer soon after connecting, then about daily.
+  Each peer passes it on if it's new to its book, like any announcement
+  (see below). The schedule is a time per peer, checked in the timer's
+  existing pass over the peers (like the one `GET_PEERS` per connection),
+  so it costs no extra lock or scan.
+- **Ours either way:** every address agreed on is remembered as one of our
+  own, advertised or not: never dialed, and left out of `PEERS` and
+  `ANNOUNCE`s we take in. So a node no longer dials its own NAT address
+  when a peer hands it back.
+- **`--external <ip:port>`:** an operator who knows the node's public address
+  (a port forward, a fixed IP) gives it, like Bitcoin's `-externalip`. It's
+  our address from the start, advertised whatever peers report; addresses
+  they agree on are still remembered as ours.
+- **Vouching:** a peer that receives our advertisement over our connection
+  to it, from the address advertised, marks it **tried**, so it's shared in
+  its `PEERS` answers too, not just gossiped once. (Without this, a node
+  connected only to the seeds would never be handed out by them: they'd
+  know its address only untried, and the dialer doesn't dial a connected
+  peer, so it would never become tried. A node would then only ever hear
+  of reachable nodes that joined after it.) Telling every peer, rather
+  than a few, is what makes this work: only a peer told directly can
+  vouch, so a seed that restarted, or a node that connects to us later,
+  learns it at once instead of within a day. An address can only be vouched
+  for by a node at it, so made-up addresses still never get into a `PEERS`.
+- **The main log** says when our address becomes known or changes:
+  `our address: 203.0.113.5:3737, advertised`, or, if a NAT rewrote the
+  port (the second value is the port we listen on),
+  `port mismatch: [203.0.113.5:33812, 3737]. Not Advertising.`
+- **Known gap:** a NAT that keeps the port but drops unsolicited packets
+  passes the check, so its address is advertised though strangers can't
+  reach it; their dials fail and it's forgotten after 3. Bitcoin has the
+  same gap, and closes it with UPnP or NAT-PMP port mapping, which we
+  could add later.
 
 ### Address gossip (ANNOUNCE)
 
@@ -748,11 +820,13 @@ node's address would spread only as other nodes happened to connect to its
 neighbours and ask them. Bitcoin has the same push alongside its pull.
 
 - **What starts it:** an address becoming tried in our book for the first
-  time: a new node completing a handshake with us (when A connects to B for
-  the first time, B announces A), or a dial to an untried address that
-  answers. The node doesn't announce itself: it may not know its public
-  address (listening on `0.0.0.0`, behind NAT), while the node it connected
-  to sees exactly the address others would use.
+  time: a fixed peer's
+  first connection, or a dial to an untried address that answers. Not an
+  inbound peer: it may be behind a NAT, so it announces itself, if it can
+  be reached. A node's own address it sends itself, to each of its peers
+  (see [Our address](#our-address)); from that node, it goes in our book
+  tried ([vouched for](#our-address)). Either way, it's passed on only if
+  it's new to the book.
 - **Passing it on:** an address from someone's `ANNOUNCE` that's new to our
   book goes in untried and is announced in turn, never back to where it
   came from. One already known, or that the book has no room for, isn't
@@ -766,22 +840,23 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
   one `ANNOUNCE` with the batch, less any address that came from it or is
   its own. The queue's length is kept in the stat counts, so until a batch
   is due the timer takes no lock.
-- **Receiving:** from any connected peer, inbound too (spreading needs it),
+- **Receiving:** from any connected peer, inbound too (a node's own
+  address comes from it),
   carrying our challenge, with at most 10 addresses. Each peer has an
   allowance: 10 addresses at once, then one per 10 seconds, kept as a
   single "next due" time per peer (a token bucket in one field). Addresses
   beyond it are dropped. Bitcoin limits addresses per peer to the same
   average rate. Those taken get the same filters as a `PEERS`'s, and go in
   untried. No reply, so no amplification.
-- **Payload:** the same as a `PEERS`: a 2-byte count, then 6 bytes per
-  address.
+- **Payload:** like a `PEERS`, less the address at the start: a 2-byte
+  count, then 6 bytes per address.
 - **The stat log** counts `AddrIn` (addresses taken from `ANNOUNCE`s) and
   `AddrNew` (of those, new to the book).
-- **Known costs:** a new inbound peer behind NAT is announced, though others
-  may not reach it (unless its router keeps the mapping open); their dials
-  fail and the address is forgotten after 3 failures. All addresses in a
-  batch go to the same 2 peers (Bitcoin picks per address); spreading still
-  grows exponentially.
+- **Known costs:** all addresses in a batch go to the same 2 peers (Bitcoin
+  picks per address); spreading still grows exponentially. Our own address
+  uses a little of each peer's allowance: if a full batch of 10 goes to a
+  peer in the same second, its last address is over the allowance and
+  dropped.
 
 ## Configuration
 
@@ -1210,7 +1285,8 @@ types implemented (fragments are dropped until implemented).
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, one `PEERS` per connection, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
-| Poisoning the address book | Limited: an outbound peer we asked can add 229 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. Fixed peers and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
+| Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, so one per address it really holds, within the inbound limits (2 per IP, 8 per /16). Fixed peers and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
+| Lying about our address (in `PEERS`) | Limited: it takes 2 of the outbound peers we chose agreeing. A wrong address would be advertised (if it has our port) and remembered as ours, so never dialed; the cost is a useless advertisement and one address we'd skip. `--external` overrides it. |
 | Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
 | Cutting us off from the network (eclipse) | Hard: fixed peers have reserved slots, anchors are reconnected first after a restart, and the dialer prefers addresses we've connected to. Per-/16 outbound diversity is still to come. |
 
@@ -1295,11 +1371,12 @@ and correctness comes from always being able to recover from that.
 | IPv4-only listener in `NodeConfig`, with `ListenerIsIpv6` error | done |
 | `NodeConfig::log`: the server creates its own logger | done |
 | Data directory: `.lock` held while running (a second node on it fails with `DataDirInUse`); `state/` created at startup | done |
-| Address book: every completed handshake (inbound and outbound) adds or refreshes an address; connected fixed peers are anchors; saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
+| Address book: every connection we make adds or refreshes an address, an anchor while connected (inbound peers' addresses stay out); saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
 | Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves | done |
 | Address book: forgetting (30 days unseen, 3 failures never connected, 10 failures with no success in a week); replacing entries when full (untried never pushes out tried; anchors never pushed out) | done |
-| `GET_PEERS` / `PEERS`: one request per outbound connection, padded to 1,400 bytes; answered once per connection with up to 229 tried addresses (picked hourly, or as the book grows); answers' addresses added untried, filtered | done |
-| `ANNOUNCE`: addresses newly tried, or new from an `ANNOUNCE`, passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
+| `GET_PEERS` / `PEERS`: one request per outbound connection, padded to 1,400 bytes; answered once per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
+| Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to each peer once connected, then daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
+| `ANNOUNCE`: our address to each peer; addresses newly tried by connecting out, or new from an `ANNOUNCE`, passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
 | Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough; never in the address book | done |
 | `--peer` entries renamed fixed peers (were "seeds") | done |
 | Address book: Bitcoin-style buckets; at most one outbound connection per /16 | later |

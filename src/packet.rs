@@ -44,8 +44,10 @@ pub const PEER_ENTRY_SIZE: usize = 6;
 /// A `PEERS`'s count of addresses, before them.
 const PEER_COUNT_SIZE: usize = 2;
 
-/// The most addresses one `PEERS` holds: (1,400 - 22 - 2) / 6 = 229.
-pub const MAX_PEERS: usize = (MAX_PAYLOAD_SIZE - PEER_COUNT_SIZE) / PEER_ENTRY_SIZE;
+/// The most addresses one `PEERS` holds, after the address it was sent to
+/// and the count: (1,400 - 22 - 6 - 2) / 6 = 228.
+pub const MAX_PEERS: usize =
+	(MAX_PAYLOAD_SIZE - PEER_ENTRY_SIZE - PEER_COUNT_SIZE) / PEER_ENTRY_SIZE;
 
 /// The most addresses one `ANNOUNCE` holds: a batch, sent when this many are
 /// waiting (or every 30 seconds).
@@ -267,10 +269,22 @@ pub fn get_peers(id: [u8; 16]) -> [u8; GET_PEERS_SIZE] {
 }
 
 /// A `PEERS` answering a `GET_PEERS`, into `out`: the header repeating its
-/// ID, the count of addresses, then each address and port, big-endian like
-/// the header. Only the first `MAX_PEERS` addresses fit. Returns its length.
-pub fn peers(id: [u8; 16], addrs: &[SocketAddrV4], out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
-	with_addresses(Type::Peers, id, &addrs[..addrs.len().min(MAX_PEERS)], out)
+/// ID; `seen`, the address the `GET_PEERS` came from, as we see it (so the
+/// asker learns how others see it); then the count of addresses and each
+/// address and port, all big-endian like the header. Only the first
+/// `MAX_PEERS` addresses fit. Returns its length.
+pub fn peers(
+	id: [u8; 16],
+	seen: SocketAddrV4,
+	addrs: &[SocketAddrV4],
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Peers, id).to_bytes());
+	write_address(&mut out[HEADER_SIZE..], seen);
+	let addrs = &addrs[..addrs.len().min(MAX_PEERS)];
+	write_addresses(&mut out[HEADER_SIZE + PEER_ENTRY_SIZE..], addrs)
+		+ HEADER_SIZE
+		+ PEER_ENTRY_SIZE
 }
 
 /// An `ANNOUNCE` to a connected peer, into `out`: the header carrying its
@@ -292,42 +306,58 @@ fn with_addresses(
 	out: &mut [u8; MAX_PACKET_SIZE],
 ) -> usize {
 	out[..HEADER_SIZE].copy_from_slice(&Header::single(kind, id).to_bytes());
-	let mut at = HEADER_SIZE;
-	out[at..at + PEER_COUNT_SIZE].copy_from_slice(&(addrs.len() as u16).to_be_bytes());
-	at += PEER_COUNT_SIZE;
-	for addr in addrs {
-		out[at..at + 4].copy_from_slice(&addr.ip().octets());
-		out[at + 4..at + PEER_ENTRY_SIZE].copy_from_slice(&addr.port().to_be_bytes());
+	HEADER_SIZE + write_addresses(&mut out[HEADER_SIZE..], addrs)
+}
+
+/// The count, then each address, into the start of `out`. Returns how many
+/// bytes that took.
+fn write_addresses(out: &mut [u8], addrs: &[SocketAddrV4]) -> usize {
+	out[..PEER_COUNT_SIZE].copy_from_slice(&(addrs.len() as u16).to_be_bytes());
+	let mut at = PEER_COUNT_SIZE;
+	for &addr in addrs {
+		write_address(&mut out[at..], addr);
 		at += PEER_ENTRY_SIZE;
 	}
 	at
 }
 
-/// The addresses in a `PEERS`, or `None` if its length doesn't match its
-/// count, or the count is over `MAX_PEERS`. Only looks at the length and the
-/// payload; check the header first.
-pub fn peer_addresses(packet: &[u8]) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
-	addresses(packet, MAX_PEERS)
+fn write_address(out: &mut [u8], addr: SocketAddrV4) {
+	out[..4].copy_from_slice(&addr.ip().octets());
+	out[4..PEER_ENTRY_SIZE].copy_from_slice(&addr.port().to_be_bytes());
 }
 
-/// The addresses in an `ANNOUNCE`, like `peer_addresses`, but at most
-/// `MAX_ANNOUNCED`.
-pub fn announced_addresses(packet: &[u8]) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
-	addresses(packet, MAX_ANNOUNCED)
+fn read_address(entry: &[u8; PEER_ENTRY_SIZE]) -> SocketAddrV4 {
+	let ip = Ipv4Addr::new(entry[0], entry[1], entry[2], entry[3]);
+	SocketAddrV4::new(ip, u16::from_be_bytes([entry[4], entry[5]]))
 }
 
-fn addresses(packet: &[u8], max: usize) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
+/// What a `PEERS` holds: the address it was sent to, as its sender saw it,
+/// and the addresses. `None` if its length doesn't match its count, or the
+/// count is over `MAX_PEERS`. Only looks at the length and the payload;
+/// check the header first.
+pub fn peers_payload(
+	packet: &[u8],
+) -> Option<(SocketAddrV4, impl Iterator<Item = SocketAddrV4> + '_)> {
 	let payload = packet.get(HEADER_SIZE..)?;
+	let (seen, rest) = payload.split_first_chunk::<PEER_ENTRY_SIZE>()?;
+	Some((read_address(seen), addresses(rest, MAX_PEERS)?))
+}
+
+/// The addresses in an `ANNOUNCE`: `None` if its length doesn't match its
+/// count, or the count is over `MAX_ANNOUNCED`.
+pub fn announced_addresses(packet: &[u8]) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
+	addresses(packet.get(HEADER_SIZE..)?, MAX_ANNOUNCED)
+}
+
+/// A count, then that many addresses, exactly filling `payload`.
+fn addresses(payload: &[u8], max: usize) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
 	let (count, entries) = payload.split_first_chunk::<PEER_COUNT_SIZE>()?;
 	let count = u16::from_be_bytes(*count) as usize;
 	if count > max || entries.len() != count * PEER_ENTRY_SIZE {
 		return None;
 	}
 	let (entries, _) = entries.as_chunks::<PEER_ENTRY_SIZE>();
-	Some(entries.iter().map(|e| {
-		let ip = Ipv4Addr::new(e[0], e[1], e[2], e[3]);
-		SocketAddrV4::new(ip, u16::from_be_bytes([e[4], e[5]]))
-	}))
+	Some(entries.iter().map(read_address))
 }
 
 /// A `PING`'s or `PONG`'s nonce, or `None` if the packet isn't exactly
@@ -530,31 +560,37 @@ mod tests {
 			Header::single(Type::GetPeers, ID)
 		);
 		assert!(request[HEADER_SIZE..].iter().all(|&b| b == 0));
+		let seen: SocketAddrV4 = "192.0.2.1:33812".parse().unwrap();
 		let addrs: [SocketAddrV4; 2] = [
 			"203.0.113.5:3737".parse().unwrap(),
 			"198.51.100.7:258".parse().unwrap(),
 		];
 		let mut out = [0u8; MAX_PACKET_SIZE];
-		let len = peers(ID, &addrs, &mut out);
-		assert_eq!(len, HEADER_SIZE + 2 + 2 * 6);
+		let len = peers(ID, seen, &addrs, &mut out);
+		assert_eq!(len, HEADER_SIZE + 6 + 2 + 2 * 6);
 		let packet = &out[..len];
 		assert_eq!(
 			Header::parse(packet).unwrap(),
 			Header::single(Type::Peers, ID)
 		);
+		// Where the GET_PEERS came from, then the count and addresses.
 		assert_eq!(
 			packet[HEADER_SIZE..],
-			[0, 2, 203, 0, 113, 5, 0x0e, 0x99, 198, 51, 100, 7, 1, 2]
+			[
+				192, 0, 2, 1, 0x84, 0x14, 0, 2, 203, 0, 113, 5, 0x0e, 0x99, 198, 51, 100, 7, 1, 2
+			]
 		);
-		assert_eq!(peer_addresses(packet).unwrap().collect::<Vec<_>>(), addrs);
+		let (got_seen, got) = peers_payload(packet).unwrap();
+		assert_eq!(got_seen, seen);
+		assert_eq!(got.collect::<Vec<_>>(), addrs);
 		// None at all.
-		let len = peers(ID, &[], &mut out);
-		assert_eq!(len, HEADER_SIZE + 2);
-		assert_eq!(peer_addresses(&out[..len]).unwrap().count(), 0);
+		let len = peers(ID, seen, &[], &mut out);
+		assert_eq!(len, HEADER_SIZE + 6 + 2);
+		assert_eq!(peers_payload(&out[..len]).unwrap().1.count(), 0);
 	}
 
 	#[test]
-	fn announce_carries_up_to_10_addresses_like_peers() {
+	fn announce_carries_up_to_10_addresses() {
 		let addrs: Vec<_> = (1..=12u8)
 			.map(|n| SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, n), 3737))
 			.collect();
@@ -568,33 +604,35 @@ mod tests {
 		);
 		let got: Vec<_> = announced_addresses(packet).unwrap().collect();
 		assert_eq!(got, addrs[..10]);
-		// The same payload as a PEERS, which may hold more.
-		let len = peers(ID, &addrs, &mut out);
-		assert!(announced_addresses(&out[..len]).is_none());
-		assert_eq!(peer_addresses(&out[..len]).unwrap().count(), 12);
+		// More than 10: not an ANNOUNCE.
+		let mut over = out[..len].to_vec();
+		over[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&11u16.to_be_bytes());
+		over.extend_from_slice(&[1; 6]);
+		assert!(announced_addresses(&over).is_none());
 	}
 
 	#[test]
 	fn a_full_peers_fits_and_bad_ones_are_rejected() {
-		assert_eq!(MAX_PEERS, 229);
+		assert_eq!(MAX_PEERS, 228);
+		let seen = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 1);
 		let many = vec![SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 1); 300];
 		let mut out = [0u8; MAX_PACKET_SIZE];
-		// Only the first 229 go in, and the packet fits.
-		let len = peers(ID, &many, &mut out);
-		assert_eq!(len, HEADER_SIZE + 2 + 229 * 6);
+		// Only the first 228 go in, and the packet fits.
+		let len = peers(ID, seen, &many, &mut out);
+		assert_eq!(len, HEADER_SIZE + 6 + 2 + 228 * 6);
 		assert!(len <= GET_PEERS_SIZE);
-		assert_eq!(peer_addresses(&out[..len]).unwrap().count(), 229);
+		assert_eq!(peers_payload(&out[..len]).unwrap().1.count(), 228);
 		// The length must match the count exactly.
-		assert!(peer_addresses(&out[..len - 1]).is_none());
+		assert!(peers_payload(&out[..len - 1]).is_none());
 		let mut longer = out[..len].to_vec();
 		longer.push(0);
-		assert!(peer_addresses(&longer).is_none());
-		// No room for a count, or a count over the most.
-		assert!(peer_addresses(&out[..HEADER_SIZE + 1]).is_none());
+		assert!(peers_payload(&longer).is_none());
+		// No room for the address and a count, or a count over the most.
+		assert!(peers_payload(&out[..HEADER_SIZE + 7]).is_none());
 		let mut over = out[..len].to_vec();
-		over[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&230u16.to_be_bytes());
+		over[HEADER_SIZE + 6..HEADER_SIZE + 8].copy_from_slice(&229u16.to_be_bytes());
 		over.extend_from_slice(&[0; 6]);
-		assert!(peer_addresses(&over).is_none());
+		assert!(peers_payload(&over).is_none());
 	}
 
 	#[test]
