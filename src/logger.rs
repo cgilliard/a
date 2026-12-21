@@ -485,6 +485,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
 	use std::thread;
 	use std::time::Duration;
@@ -526,14 +527,6 @@ mod tests {
 		(logger, main, stderr)
 	}
 
-	/// A fresh, empty directory unique to this test run.
-	fn temp_dir(name: &str) -> PathBuf {
-		let dir = std::env::temp_dir().join(format!("tabminer-{}-{name}", std::process::id()));
-		let _ = fs::remove_dir_all(&dir);
-		fs::create_dir_all(&dir).unwrap();
-		dir
-	}
-
 	fn file_config(path: PathBuf) -> LogConfig {
 		LogConfig {
 			path: Some(path),
@@ -554,47 +547,6 @@ mod tests {
 
 	fn timestamp(t: SystemTime) -> String {
 		Timestamp(t).to_string()
-	}
-
-	// Counts heap allocations per thread, so tests can check that logging
-	// doesn't allocate. Per thread because tests run in parallel.
-	thread_local! {
-		static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-	}
-
-	struct CountingAlloc;
-
-	fn count_allocation() {
-		let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
-	}
-
-	// SAFETY: forwards every call unchanged to the system allocator.
-	unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
-		unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-			count_allocation();
-			unsafe { std::alloc::System.alloc(layout) }
-		}
-		unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-			unsafe { std::alloc::System.dealloc(ptr, layout) }
-		}
-		unsafe fn realloc(
-			&self,
-			ptr: *mut u8,
-			layout: std::alloc::Layout,
-			new_size: usize,
-		) -> *mut u8 {
-			count_allocation();
-			unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
-		}
-	}
-
-	#[global_allocator]
-	static GLOBAL: CountingAlloc = CountingAlloc;
-
-	fn allocations_during(f: impl FnOnce()) -> usize {
-		let before = ALLOCATIONS.with(|n| n.get());
-		f();
-		ALLOCATIONS.with(|n| n.get()) - before
 	}
 
 	/// A logger that discards everything, so only the logger's own

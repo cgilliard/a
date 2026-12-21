@@ -1,4 +1,8 @@
 pub mod config;
 pub mod error;
 pub mod logger;
+pub mod packet;
 pub mod server;
+
+#[cfg(test)]
+mod test_support;

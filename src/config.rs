@@ -1,9 +1,14 @@
 use crate::error::{Code, Error};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use crate::logger::LogConfig;
+use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 
 pub struct NodeConfig {
-	pub listener: SocketAddr,
+	/// IPv4 only: the node never listens on or talks to IPv6.
+	pub listener: SocketAddrV4,
 	pub debug: bool,
+	/// The server's logger. Defaults to stdout, without locking, since only
+	/// the reader thread logs for now.
+	pub log: LogConfig,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -13,8 +18,12 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
 	fn default() -> Self {
 		Self {
-			listener: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737)),
+			listener: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737),
 			debug: false,
+			log: LogConfig {
+				sync: false,
+				..LogConfig::default()
+			},
 			help: false,
 			version: false,
 		}
@@ -27,7 +36,7 @@ usage: tabminer [options]
 
 options:
   -d, --debug                 enable debug output
-  -l, --listener <ip:port>    address to listen on
+  -l, --listener <ip:port>    IPv4 address and UDP port to listen on
   -h, --help                  print this help and exit
   -V, --version               print the version and exit";
 
@@ -58,9 +67,13 @@ options:
 					let value = args
 						.next()
 						.ok_or_else(|| Error::new(Code::MissingListenerValue))?;
-					config.listener = value
-						.parse()
-						.map_err(|_| Error::new(Code::InvalidListenerAddress))?;
+					config.listener = value.parse().map_err(|_| {
+						Error::new(if value.parse::<SocketAddrV6>().is_ok() {
+							Code::ListenerIsIpv6
+						} else {
+							Code::InvalidListenerAddress
+						})
+					})?;
 				}
 				_ => return Err(Error::new(Code::UnknownArgument(arg.clone()))),
 			}
@@ -154,9 +167,14 @@ mod tests {
 	}
 
 	#[test]
-	fn parses_ipv6_listener() {
-		let c = parse(&["--listener", "[::1]:9000"]).unwrap();
-		assert_eq!(c.listener, "[::1]:9000".parse().unwrap());
+	fn ipv6_listener_is_rejected() {
+		for addr in ["[::1]:9000", "[::]:3737", "[::ffff:127.0.0.1]:9000"] {
+			assert_eq!(
+				parse_err(&["--listener", addr]),
+				Code::ListenerIsIpv6,
+				"{addr}"
+			);
+		}
 	}
 
 	#[test]

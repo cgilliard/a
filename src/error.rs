@@ -7,6 +7,10 @@ pub enum Code {
 	UnknownArgument(String),
 	MissingListenerValue,
 	InvalidListenerAddress,
+	ListenerIsIpv6,
+	ListenerAddressInUse,
+	ListenerAddressNotAvailable,
+	ListenerPermissionDenied,
 	LoggerNotSync,
 	LogDirNotFound,
 	LogFilePermissionDenied,
@@ -28,6 +32,14 @@ impl fmt::Display for Code {
 			Code::MissingListenerValue => f.write_str("--listener requires a value"),
 			Code::InvalidListenerAddress => {
 				f.write_str("--listener expects an address like 0.0.0.0:3737")
+			}
+			Code::ListenerIsIpv6 => f.write_str("--listener must be IPv4; IPv6 isn't supported"),
+			Code::ListenerAddressInUse => f.write_str("listener address is already in use"),
+			Code::ListenerAddressNotAvailable => {
+				f.write_str("listener IP address isn't assigned to this machine")
+			}
+			Code::ListenerPermissionDenied => {
+				f.write_str("permission denied binding the listener address")
 			}
 			Code::LoggerNotSync => f.write_str(
 				"logger is not sync; create it with LogConfig { sync: true } to share it",
@@ -132,6 +144,22 @@ mod tests {
 				"--listener expects an address like 0.0.0.0:3737",
 			),
 			(
+				Code::ListenerIsIpv6,
+				"--listener must be IPv4; IPv6 isn't supported",
+			),
+			(
+				Code::ListenerAddressInUse,
+				"listener address is already in use",
+			),
+			(
+				Code::ListenerAddressNotAvailable,
+				"listener IP address isn't assigned to this machine",
+			),
+			(
+				Code::ListenerPermissionDenied,
+				"permission denied binding the listener address",
+			),
+			(
 				Code::LoggerNotSync,
 				"logger is not sync; create it with LogConfig { sync: true } to share it",
 			),
@@ -153,6 +181,10 @@ mod tests {
 				Code::UnknownArgument(_)
 				| Code::MissingListenerValue
 				| Code::InvalidListenerAddress
+				| Code::ListenerIsIpv6
+				| Code::ListenerAddressInUse
+				| Code::ListenerAddressNotAvailable
+				| Code::ListenerPermissionDenied
 				| Code::LoggerNotSync
 				| Code::LogDirNotFound
 				| Code::LogFilePermissionDenied

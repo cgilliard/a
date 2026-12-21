@@ -20,7 +20,13 @@ fn main() -> ExitCode {
 		println!("{}", NodeConfig::VERSION);
 		return ExitCode::SUCCESS;
 	}
-	let s = Server::new(config);
-	s.start();
+	let mut server = match Server::bind(&config) {
+		Ok(server) => server,
+		Err(e) => {
+			eprintln!("error: {e}");
+			return ExitCode::FAILURE;
+		}
+	};
+	server.run();
 	ExitCode::SUCCESS
 }
