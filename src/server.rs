@@ -814,6 +814,7 @@ mod tests {
 	use crate::logger::LogName;
 	use crate::packet::{NONCE_SIZE, PING_SIZE};
 	use crate::peers::{Due, OurAddress, PING_AFTER, RoundTrip, State};
+	use crate::request_log::POLL_INTERVAL;
 	use crate::stats::Connections;
 	use crate::test_support::allocations_during;
 	use std::fs;
@@ -2066,9 +2067,11 @@ mod tests {
 			..test_config(&dir, false)
 		};
 		let mut server = Server::bind(&config).unwrap();
-		// Ten strangers complete handshakes, each a request, far faster than
-		// the request-log thread (which wakes every 100 ms) empties a queue
-		// of one.
+		// Ten strangers complete handshakes, each a request, faster than the
+		// request-log thread empties a queue of one. How many it takes
+		// depends on when it wakes (every 100 ms, then taking all it can),
+		// so the test checks the accounting: every request is either logged
+		// or counted as dropped.
 		for i in 0..10 {
 			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000 + i);
 			let now = Instant::now();
@@ -2078,7 +2081,18 @@ mod tests {
 		}
 		let totals = server.stats.totals();
 		assert_eq!(totals.requests, 10);
-		assert!(totals.log_dropped >= 8, "{totals:?}");
+		let dropped = totals.log_dropped as usize;
+		assert!(dropped >= 1, "{totals:?}");
+		let path = dir.join("request.log");
+		let lines = || {
+			let log = fs::read_to_string(&path).unwrap_or_default();
+			log.lines().count()
+		};
+		wait_until("the rest logged", || lines() == 10 - dropped);
+		// And no more: the thread writes all it has each round.
+		thread::sleep(POLL_INTERVAL);
+		assert_eq!(lines(), 10 - dropped, "{totals:?}");
+		drop(server);
 		let _ = fs::remove_dir_all(dir);
 	}
 

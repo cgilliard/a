@@ -1375,8 +1375,11 @@ mod tests {
 		drop(peers);
 		let mut due = Vec::with_capacity(16);
 		assert!(!timer.tick(&mut due, now));
-		// Nothing sent, nothing logged.
-		fixed_peer.set_nonblocking(true).unwrap();
+		// Nothing sent (waiting a little, as a packet over loopback can take
+		// a moment to arrive on some systems), nothing logged.
+		fixed_peer
+			.set_read_timeout(Some(Duration::from_millis(100)))
+			.unwrap();
 		assert!(fixed_peer.recv_from(&mut [0u8; 100]).is_err());
 		assert!(logged(&dir).is_empty());
 		let _ = fs::remove_dir_all(dir);
