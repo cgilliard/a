@@ -6,10 +6,10 @@
 //! intervals the totals since startup, under a header:
 //!
 //! ```text
-//! Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops
-//! [2026-12-16 03:52:30:428] 1,983      66,689     3,765.0        4      2       0       0          0          0      0
-//! ----------------------------------------------------------------------------------------------------------------------------
-//! 10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0
+//! Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops_AddrIn___AddrNew
+//! [2026-12-16 03:52:30:428] 1,983      66,689     3,765.0        4      2       0       0          0          0      0         12       3
+//! ---------------------------------------------------------------------------------------------------------------------------------------------
+//! 10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0         0        0
 //! ```
 //!
 //! The counters are atomics, so the reader and timer update them without a
@@ -33,7 +33,7 @@ pub const SUMMARY_EVERY: u32 = 6;
 
 /// The columns, each with its width: a value is padded to its column's
 /// width, with at least one space after it. The last has no padding.
-const COLUMNS: [(&str, usize); 10] = [
+const COLUMNS: [(&str, usize); 12] = [
 	("Requests", 11),
 	("Packets", 11),
 	("AvgLatency(us)", 15),
@@ -43,7 +43,9 @@ const COLUMNS: [(&str, usize); 10] = [
 	("SendErrors", 11),
 	("LogDropped", 11),
 	("Held", 7),
-	("PeerDrops", 0),
+	("PeerDrops", 10),
+	("AddrIn", 9),
+	("AddrNew", 0),
 ];
 
 /// The width of a line's label: the same as a log line's timestamp header,
@@ -68,6 +70,14 @@ pub struct Counters {
 	held: AtomicU64,
 	/// Reader and timer: connections dropped, for silence or a `RESET`.
 	peer_drops: AtomicU64,
+	/// Reader only: addresses accepted from `ANNOUNCE`s (within each peer's
+	/// rate limit).
+	addr_in: AtomicU64,
+	/// Reader only: of those, the ones new to the address book.
+	addr_new: AtomicU64,
+	/// Peer table: addresses waiting to be announced. Not in the stat log:
+	/// the timer reads it, without the lock, to see whether a batch is due.
+	queued_announcements: AtomicUsize,
 	/// Peer table: connected strangers. This and the next two are how many
 	/// there are now, not totals. Only the table's methods change them, with
 	/// its lock held, so they never race, and a plain load and store is
@@ -115,6 +125,23 @@ impl Counters {
 	/// Any thread: a connection dropped.
 	pub fn peer_drop(&self) {
 		self.peer_drops.fetch_add(1, Relaxed);
+	}
+
+	/// Reader only: an `ANNOUNCE` from which `accepted` addresses were taken,
+	/// `new` of them new to the address book.
+	pub fn announced(&self, accepted: usize, new: usize) {
+		bump(&self.addr_in, accepted as u64);
+		bump(&self.addr_new, new as u64);
+	}
+
+	/// Peer table, with its lock held: how many addresses are waiting to be
+	/// announced now.
+	pub fn set_queued_announcements(&self, n: usize) {
+		self.queued_announcements.store(n, Relaxed);
+	}
+
+	pub fn queued_announcements(&self) -> usize {
+		self.queued_announcements.load(Relaxed)
 	}
 
 	/// Peer table, at startup: the seeds, all to be introduced to.
@@ -192,6 +219,8 @@ impl Counters {
 			send_errors: self.send_errors.load(Relaxed),
 			held: self.held.load(Relaxed),
 			peer_drops: self.peer_drops.load(Relaxed),
+			addr_in: self.addr_in.load(Relaxed),
+			addr_new: self.addr_new.load(Relaxed),
 		}
 	}
 }
@@ -228,6 +257,8 @@ pub struct Totals {
 	pub send_errors: u64,
 	pub held: u64,
 	pub peer_drops: u64,
+	pub addr_in: u64,
+	pub addr_new: u64,
 }
 
 impl std::ops::Sub for Totals {
@@ -242,6 +273,8 @@ impl std::ops::Sub for Totals {
 			send_errors: self.send_errors.wrapping_sub(earlier.send_errors),
 			held: self.held.wrapping_sub(earlier.held),
 			peer_drops: self.peer_drops.wrapping_sub(earlier.peer_drops),
+			addr_in: self.addr_in.wrapping_sub(earlier.addr_in),
+			addr_new: self.addr_new.wrapping_sub(earlier.addr_new),
 		}
 	}
 }
@@ -380,7 +413,8 @@ struct Separator;
 
 impl fmt::Display for Separator {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let width = LABEL_WIDTH + COLUMNS.iter().map(|c| c.1).sum::<usize>() + COLUMNS[9].0.len();
+		let last = COLUMNS[COLUMNS.len() - 1].0;
+		let width = LABEL_WIDTH + COLUMNS.iter().map(|c| c.1).sum::<usize>() + last.len();
 		for _ in 0..width {
 			f.write_char('-')?;
 		}
@@ -431,7 +465,7 @@ impl fmt::Display for Values {
 			nanos: t.latency_nanos,
 			requests: t.requests,
 		};
-		let columns: [&dyn fmt::Display; 10] = [
+		let columns: [&dyn fmt::Display; 12] = [
 			&Count(t.requests),
 			&Count(t.packets),
 			&latency,
@@ -442,6 +476,8 @@ impl fmt::Display for Values {
 			&Count(t.log_dropped),
 			&Count(t.held),
 			&Count(t.peer_drops),
+			&Count(t.addr_in),
+			&Count(t.addr_new),
 		];
 		for (value, (_, width)) in columns.into_iter().zip(COLUMNS) {
 			write!(f, "{}", Padded(value, width))?;
@@ -555,9 +591,9 @@ mod tests {
 				uptime: Duration::from_secs(60)
 			}
 			.to_string(),
-			"Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops"
+			"Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops_AddrIn___AddrNew"
 		);
-		assert_eq!(Separator.to_string(), "-".repeat(124));
+		assert_eq!(Separator.to_string(), "-".repeat(141));
 		// 4 peers, 2 of them inbound.
 		let peers = Connections {
 			inbound: 2,
@@ -568,11 +604,13 @@ mod tests {
 			packets: 66_689,
 			requests: 1_983,
 			latency_nanos: 1_983 * 3_765_000,
+			addr_in: 1_204,
+			addr_new: 37,
 			..Totals::default()
 		};
 		assert_eq!(
 			values(totals, peers),
-			"1,983      66,689     3,765.0        4      2       0       0          0          0      0"
+			"1,983      66,689     3,765.0        4      2       0       0          0          0      0         1,204    37"
 		);
 		// An interval, labeled with its length and end, in UTC.
 		let end = UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 3 * 3600 + 52 * 60 + 40);
@@ -588,7 +626,7 @@ mod tests {
 		};
 		assert_eq!(
 			format!("{}{}", Padded(label, LABEL_WIDTH), values(totals, peers)),
-			"10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0"
+			"10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0         0        0"
 		);
 		// No requests: no average.
 		assert!(
@@ -632,6 +670,7 @@ mod tests {
 		c.send_error();
 		c.held();
 		c.peer_drop();
+		c.announced(7, 3);
 		let first = c.totals();
 		assert_eq!(
 			first,
@@ -643,18 +682,25 @@ mod tests {
 				send_errors: 1,
 				held: 1,
 				peer_drops: 1,
+				addr_in: 7,
+				addr_new: 3,
 			}
 		);
 		c.packet();
 		c.peer_drop();
+		c.announced(2, 0);
 		assert_eq!(
 			c.totals() - first,
 			Totals {
 				packets: 1,
 				peer_drops: 1,
+				addr_in: 2,
 				..Totals::default()
 			}
 		);
+		// Not a column: the queue's length now.
+		c.set_queued_announcements(4);
+		assert_eq!(c.queued_announcements(), 4);
 	}
 
 	#[test]

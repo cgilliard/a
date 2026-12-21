@@ -47,6 +47,10 @@ const PEER_COUNT_SIZE: usize = 2;
 /// The most addresses one `PEERS` holds: (1,400 - 22 - 2) / 6 = 229.
 pub const MAX_PEERS: usize = (MAX_PAYLOAD_SIZE - PEER_COUNT_SIZE) / PEER_ENTRY_SIZE;
 
+/// The most addresses one `ANNOUNCE` holds: a batch, sent when this many are
+/// waiting (or every 30 seconds).
+pub const MAX_ANNOUNCED: usize = 10;
+
 /// Message types. The values are part of the wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -62,6 +66,9 @@ pub enum Type {
 	/// entry for, repeating its ID. It tells the sender the connection is
 	/// gone at our end (we restarted, say), as TCP's reset does.
 	Reset = 8,
+	/// Addresses passed on unasked: new to the sender, so likely new to
+	/// others. See `docs/protocol.md`, "Address gossip (ANNOUNCE)".
+	Announce = 9,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -79,6 +86,7 @@ impl Type {
 			6 => Type::BlockFragment,
 			7 => Type::TxFragment,
 			8 => Type::Reset,
+			9 => Type::Announce,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -108,6 +116,7 @@ impl fmt::Display for Type {
 			Type::BlockFragment => "BLOCK_FRAGMENT",
 			Type::TxFragment => "TX_FRAGMENT",
 			Type::Reset => "RESET",
+			Type::Announce => "ANNOUNCE",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -261,8 +270,28 @@ pub fn get_peers(id: [u8; 16]) -> [u8; GET_PEERS_SIZE] {
 /// ID, the count of addresses, then each address and port, big-endian like
 /// the header. Only the first `MAX_PEERS` addresses fit. Returns its length.
 pub fn peers(id: [u8; 16], addrs: &[SocketAddrV4], out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
-	let addrs = &addrs[..addrs.len().min(MAX_PEERS)];
-	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Peers, id).to_bytes());
+	with_addresses(Type::Peers, id, &addrs[..addrs.len().min(MAX_PEERS)], out)
+}
+
+/// An `ANNOUNCE` to a connected peer, into `out`: the header carrying its
+/// challenge, then the addresses as in a `PEERS`. Only the first
+/// `MAX_ANNOUNCED` addresses go in. Returns its length.
+pub fn announce(id: [u8; 16], addrs: &[SocketAddrV4], out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
+	with_addresses(
+		Type::Announce,
+		id,
+		&addrs[..addrs.len().min(MAX_ANNOUNCED)],
+		out,
+	)
+}
+
+fn with_addresses(
+	kind: Type,
+	id: [u8; 16],
+	addrs: &[SocketAddrV4],
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(kind, id).to_bytes());
 	let mut at = HEADER_SIZE;
 	out[at..at + PEER_COUNT_SIZE].copy_from_slice(&(addrs.len() as u16).to_be_bytes());
 	at += PEER_COUNT_SIZE;
@@ -278,10 +307,20 @@ pub fn peers(id: [u8; 16], addrs: &[SocketAddrV4], out: &mut [u8; MAX_PACKET_SIZ
 /// count, or the count is over `MAX_PEERS`. Only looks at the length and the
 /// payload; check the header first.
 pub fn peer_addresses(packet: &[u8]) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
+	addresses(packet, MAX_PEERS)
+}
+
+/// The addresses in an `ANNOUNCE`, like `peer_addresses`, but at most
+/// `MAX_ANNOUNCED`.
+pub fn announced_addresses(packet: &[u8]) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
+	addresses(packet, MAX_ANNOUNCED)
+}
+
+fn addresses(packet: &[u8], max: usize) -> Option<impl Iterator<Item = SocketAddrV4> + '_> {
 	let payload = packet.get(HEADER_SIZE..)?;
 	let (count, entries) = payload.split_first_chunk::<PEER_COUNT_SIZE>()?;
 	let count = u16::from_be_bytes(*count) as usize;
-	if count > MAX_PEERS || entries.len() != count * PEER_ENTRY_SIZE {
+	if count > max || entries.len() != count * PEER_ENTRY_SIZE {
 		return None;
 	}
 	let (entries, _) = entries.as_chunks::<PEER_ENTRY_SIZE>();
@@ -376,7 +415,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 9, 200] {
+		for unknown in [0, 10, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -430,6 +469,7 @@ mod tests {
 			Type::Peers,
 			Type::TxFragment,
 			Type::Reset,
+			Type::Announce,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -442,13 +482,14 @@ mod tests {
 				"PEERS",
 				"TX_FRAGMENT",
 				"RESET",
+				"ANNOUNCE",
 				"TEST_STOP"
 			]
 		);
 		let errors = [
 			HeaderError::TooShort,
 			HeaderError::UnsupportedVersion(2),
-			HeaderError::UnknownType(9),
+			HeaderError::UnknownType(10),
 			HeaderError::ZeroCount,
 			HeaderError::CountTooLarge,
 			HeaderError::SeqOutOfRange,
@@ -459,7 +500,7 @@ mod tests {
 			[
 				"too short for a header",
 				"unsupported version 2",
-				"unknown type 9",
+				"unknown type 10",
 				"count is 0",
 				"count too large for its type",
 				"seq not less than count",
@@ -510,6 +551,27 @@ mod tests {
 		let len = peers(ID, &[], &mut out);
 		assert_eq!(len, HEADER_SIZE + 2);
 		assert_eq!(peer_addresses(&out[..len]).unwrap().count(), 0);
+	}
+
+	#[test]
+	fn announce_carries_up_to_10_addresses_like_peers() {
+		let addrs: Vec<_> = (1..=12u8)
+			.map(|n| SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, n), 3737))
+			.collect();
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let len = announce(ID, &addrs, &mut out);
+		assert_eq!(len, HEADER_SIZE + 2 + 10 * 6);
+		let packet = &out[..len];
+		assert_eq!(
+			Header::parse(packet).unwrap(),
+			Header::single(Type::Announce, ID)
+		);
+		let got: Vec<_> = announced_addresses(packet).unwrap().collect();
+		assert_eq!(got, addrs[..10]);
+		// The same payload as a PEERS, which may hold more.
+		let len = peers(ID, &addrs, &mut out);
+		assert!(announced_addresses(&out[..len]).is_none());
+		assert_eq!(peer_addresses(&out[..len]).unwrap().count(), 12);
 	}
 
 	#[test]

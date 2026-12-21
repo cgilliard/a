@@ -165,6 +165,7 @@ any state:
 | 6 | `BLOCK_FRAGMENT` | 1..max | Workers | Part of a block |
 | 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
 | 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` from an address we have no entry for, header only (22 bytes), repeating the `PING`'s ID; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
+| 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
 **Open**: announcing blocks and transactions, requesting them, and reporting
@@ -437,12 +438,14 @@ second and does the timed work itself, rather than waking the reader:
   again;
 - it's the [dialer](#dialer), and asks each new outbound connection for
   addresses;
+- it passes new addresses on in `ANNOUNCE`s, a batch at a time;
 - it picks the addresses we share, and saves the address book.
 
 Each tick is a list of jobs, each a function that takes the lock for itself,
 and only when it has something to do: dialing (only when the stat counts,
-read without the lock, show room), the connections, the shared addresses
-(every 10 seconds) and the address book (every `--peers-write-interval`).
+read without the lock, show room), the connections, announcing (when a
+batch is due, also from the stat counts), the shared addresses (every 10
+seconds) and the address book (every `--peers-write-interval`).
 
 **Nonces are drawn before locking.** Each `PING`'s nonce is stored in the
 peer table, but the lock is never held while generating random numbers.
@@ -670,12 +673,58 @@ from the address book.
   a peer that isn't local itself. Known addresses are left as they are.
 - **Payload:** a 2-byte count, then 6 bytes per address (4-byte IPv4, 2-byte
   port), big-endian like the header. At most 229 fit in one packet.
-- **Poisoning, meanwhile:** an attacker needs to be one of our outbound
-  peers, and then gets one `PEERS` per connection, of at most 229 untried
-  addresses. Untried addresses never push out tried ones, aren't shared,
-  and are forgotten after 3 failed dials; the dialer prefers tried
-  addresses; anchors are never pushed out. Buckets and per-/16 outbound
-  limits will close the rest (see above).
+- **Poisoning, meanwhile:** through `PEERS`, an attacker needs to be one of
+  our outbound peers, and then gets one `PEERS` per connection, of at most
+  229 untried addresses. Through `ANNOUNCE` (below), any connected peer can
+  add addresses, but only 10 at once and then one per 10 seconds. Untried
+  addresses never push out tried ones, aren't shared, and are forgotten
+  after 3 failed dials; the dialer prefers tried addresses; anchors are
+  never pushed out. Buckets and per-/16 outbound limits will close the rest
+  (see above).
+
+### Address gossip (ANNOUNCE)
+
+**Decided, implemented** (`Peers::on_announce`, `take_announcements`; the
+timer's `announce` job). `GET_PEERS` lets a node learn about the network;
+`ANNOUNCE` lets the network learn about a node, quickly. Without it, a new
+node's address would spread only as other nodes happened to connect to its
+neighbours and ask them. Bitcoin has the same push alongside its pull.
+
+- **What starts it:** an address becoming tried in our book for the first
+  time: a new node completing a handshake with us (when A connects to B for
+  the first time, B announces A), or a dial to an untried address that
+  answers. The node doesn't announce itself: it may not know its public
+  address (listening on `0.0.0.0`, behind NAT), while the node it connected
+  to sees exactly the address others would use.
+- **Passing it on:** an address from someone's `ANNOUNCE` that's new to our
+  book goes in untried and is announced in turn, never back to where it
+  came from. One already known, or that the book has no room for, isn't
+  passed on, so each node passes an address on at most once and the
+  spreading stops by itself: about two packets per node per new address.
+- **Sending:** the reader queues addresses (each with where it came from)
+  in a queue of 64 in the peer table; when it's full, more are dropped. The
+  timer sends a batch of up to 10 once 10 are waiting, or 30 seconds after
+  the last batch if any are (Bitcoin's average is 30 seconds too), to 2
+  random connected peers (random numbers drawn before locking). Each gets
+  one `ANNOUNCE` with the batch, less any address that came from it or is
+  its own. The queue's length is kept in the stat counts, so until a batch
+  is due the timer takes no lock.
+- **Receiving:** from any connected peer, inbound too (spreading needs it),
+  carrying our challenge, with at most 10 addresses. Each peer has an
+  allowance: 10 addresses at once, then one per 10 seconds, kept as a
+  single "next due" time per peer (a token bucket in one field). Addresses
+  beyond it are dropped. Bitcoin limits addresses per peer to the same
+  average rate. Those taken get the same filters as a `PEERS`'s, and go in
+  untried. No reply, so no amplification.
+- **Payload:** the same as a `PEERS`: a 2-byte count, then 6 bytes per
+  address.
+- **The stat log** counts `AddrIn` (addresses taken from `ANNOUNCE`s) and
+  `AddrNew` (of those, new to the book).
+- **Known costs:** a new inbound peer behind NAT is announced, though others
+  may not reach it (unless its router keeps the mapping open); their dials
+  fail and the address is forgotten after 3 failures. All addresses in a
+  batch go to the same 2 peers (Bitcoin picks per address); spreading still
+  grows exponentially.
 
 ## Configuration
 
@@ -806,10 +855,10 @@ named on the command line with `@<file>`:
   at startup:
 
   ```text
-  Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops
-  [2026-12-16 03:52:30:428] 1,983      66,689     3,765.0        4      2       0       0          0          0      0
-  ----------------------------------------------------------------------------------------------------------------------------
-  10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0
+  Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops_AddrIn___AddrNew
+  [2026-12-16 03:52:30:428] 1,983      66,689     3,765.0        4      2       0       0          0          0      0         12       3
+  ---------------------------------------------------------------------------------------------------------------------------------------------
+  10s ending 03:52:40:      25         25         243.7          4      2       0       0          0          0      0         0        0
   ```
 
   | Column | Meaning |
@@ -824,6 +873,8 @@ named on the command line with `@<file>`:
   | `LogDropped` | request-log entries dropped because its queue was full |
   | `Held` | error lines held back by throttling (once a minute per kind) |
   | `PeerDrops` | connections dropped, for silence or a `RESET` |
+  | `AddrIn` | addresses taken from `ANNOUNCE`s, within each peer's allowance |
+  | `AddrNew` | of those, new to the address book (each passed on in turn) |
 
   - **Summaries are cumulative** (their latency is weighted by requests);
     interval lines are just that interval. The three peer columns are the
@@ -1102,7 +1153,8 @@ types implemented (fragments are dropped until implemented).
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, one `PEERS` per connection, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
-| Poisoning the address book | Limited: only an outbound peer we asked can add addresses, 229 untried ones per connection, which never push out tried ones, aren't shared, and are forgotten after 3 failed dials. Seeds and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
+| Poisoning the address book | Limited: an outbound peer we asked can add 229 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. Seeds and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
+| Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
 | Cutting us off from the network (eclipse) | Hard: seeds have reserved slots, anchors are reconnected first after a restart, and the dialer prefers addresses we've connected to. Per-/16 outbound diversity is still to come. |
 
 **The remaining gap: inbound slot exhaustion.** A bot that completes the
@@ -1190,6 +1242,7 @@ and correctness comes from always being able to recover from that.
 | Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves | done |
 | Address book: forgetting (30 days unseen, 3 failures never connected, 10 failures with no success in a week); replacing entries when full (untried never pushes out tried; anchors never pushed out) | done |
 | `GET_PEERS` / `PEERS`: one request per outbound connection, padded to 1,400 bytes; answered once per connection with up to 229 tried addresses (picked hourly, or as the book grows); answers' addresses added untried, filtered | done |
+| `ANNOUNCE`: addresses newly tried, or new from an `ANNOUNCE`, passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
 | Address book: Bitcoin-style buckets; at most one outbound connection per /16 | later |
 | Config files (`@<file>`): one option per line as on the command line, read in order, the command line overriding them; an option set twice in files is an error (except `--peer`); errors give the file and line | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |

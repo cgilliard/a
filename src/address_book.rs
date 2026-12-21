@@ -289,11 +289,14 @@ impl AddressBook {
 
 	/// A handshake with `addr` completed: it's tried, and seen and
 	/// successful now, with no failures. If we connected to it
-	/// (`outbound`), it's an anchor while connected.
-	pub fn connected(&mut self, addr: SocketAddrV4, outbound: bool, now: Instant) {
+	/// (`outbound`), it's an anchor while connected. Returns whether it's
+	/// newly tried: it wasn't in the book, or was untried (learned from a
+	/// peer, never connected to). That's when it's announced to other peers.
+	pub fn connected(&mut self, addr: SocketAddrV4, outbound: bool, now: Instant) -> bool {
 		let t = self.unix(now);
 		match self.get_mut(&addr) {
 			Some(entry) => {
+				let newly_tried = !entry.tried;
 				*entry = Entry {
 					tried: true,
 					anchor: entry.anchor || outbound,
@@ -303,6 +306,7 @@ impl AddressBook {
 					last_attempt: entry.last_attempt,
 				};
 				self.changed = true;
+				newly_tried
 			}
 			None => {
 				let entry = Entry {
@@ -313,7 +317,7 @@ impl AddressBook {
 					last_success: t,
 					last_attempt: 0,
 				};
-				self.add(addr, entry, t);
+				self.add(addr, entry, t)
 			}
 		}
 	}

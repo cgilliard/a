@@ -95,6 +95,16 @@ impl fmt::Display for Count {
 	}
 }
 
+/// `1 address`, `2 addresses`.
+pub struct Addresses(pub usize);
+
+impl fmt::Display for Addresses {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let s = if self.0 == 1 { "" } else { "es" };
+		write!(f, "{} address{s}", self.0)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

@@ -16,8 +16,9 @@
 //!
 //! It's also the dialer: when there's room for another outbound connection,
 //! it picks an address from the address book and introduces itself, at most
-//! one a tick (see `Peers::dial`). And now and then it picks the addresses
-//! the reader answers `GET_PEERS` with.
+//! one a tick (see `Peers::dial`). Now and then it picks the addresses the
+//! reader answers `GET_PEERS` with, and it passes on queued addresses to two
+//! random peers in `ANNOUNCE`s, a batch at a time.
 //!
 //! Every `--peers-write-interval` it also saves the address book, if it
 //! changed: encoded into a buffer under the lock, then written to the peers
@@ -33,13 +34,13 @@
 use crate::address_book::BookFile;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
-use crate::packet::{self, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
+use crate::packet::{self, MAX_ANNOUNCED, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
 use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers};
 use crate::rand::Rng;
 use crate::stats::Counters;
-use crate::units::Span;
+use crate::units::{Addresses, Span};
 use std::io;
-use std::net::{SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,6 +64,11 @@ pub const SHARE_CHECK: Duration = Duration::from_secs(10);
 /// Random positions for picking the addresses we share: twice as many as
 /// fit in a `PEERS`, since some won't do.
 const SHARE_PICKS: usize = 2 * MAX_PEERS;
+
+/// Queued addresses are announced in a batch once `MAX_ANNOUNCED` are
+/// waiting, or this long after the last batch if any are. (Bitcoin sends
+/// its peers addresses every 30 seconds on average too.)
+pub const ANNOUNCE_EVERY: Duration = Duration::from_secs(30);
 
 /// Everything the timer thread uses.
 pub struct Timer {
@@ -103,6 +109,12 @@ pub struct Timer {
 	/// random positions.
 	next_share: Option<Instant>,
 	share_picks: [u32; SHARE_PICKS],
+	/// The last batch of announcements, and room for the next: its
+	/// addresses (each with where it came from), and the two peers it goes
+	/// to (each with its challenge).
+	last_announce: Option<Instant>,
+	announce_batch: Vec<(SocketAddrV4, SocketAddrV4)>,
+	announce_to: Vec<(SocketAddrV4, [u8; 16])>,
 }
 
 impl Timer {
@@ -136,6 +148,9 @@ impl Timer {
 			dial_picks: [0; DIAL_PICKS],
 			next_share: None,
 			share_picks: [0; SHARE_PICKS],
+			last_announce: None,
+			announce_batch: Vec::with_capacity(MAX_ANNOUNCED),
+			announce_to: Vec::with_capacity(2),
 		}
 	}
 
@@ -166,9 +181,52 @@ impl Timer {
 		};
 		self.dial(&peers, now);
 		self.maintain_connections(&peers, due, now);
+		self.announce(&peers, now);
 		self.share_addresses(&peers, now);
 		self.save_address_book(&peers, now);
 		true
+	}
+
+	/// Passes queued addresses on to two random connected peers, a batch at
+	/// a time: once `MAX_ANNOUNCED` are waiting, or `ANNOUNCE_EVERY` after
+	/// the last batch if any are. The queue's length is in the stat counts,
+	/// so until a batch is due this takes no lock. Each peer gets one
+	/// `ANNOUNCE` with the batch, less any address that came from it or is
+	/// its own.
+	fn announce(&mut self, peers: &Mutex<Peers>, now: Instant) {
+		let queued = self.stats.queued_announcements();
+		let waited = self
+			.last_announce
+			.is_none_or(|t| now.saturating_duration_since(t) >= ANNOUNCE_EVERY);
+		if queued == 0 || (queued < MAX_ANNOUNCED && !waited) {
+			return;
+		}
+		self.last_announce = Some(now);
+		// Random numbers are drawn before locking.
+		let picks = [
+			u32::from_le_bytes(self.rng.bytes()),
+			u32::from_le_bytes(self.rng.bytes()),
+		];
+		peers.lock().unwrap().take_announcements(
+			picks,
+			&mut self.announce_batch,
+			&mut self.announce_to,
+		);
+		let mut packet = [0u8; MAX_PACKET_SIZE];
+		let mut addrs = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_ANNOUNCED];
+		for i in 0..self.announce_to.len() {
+			let (to, id) = self.announce_to[i];
+			let n = addresses_for(to, &self.announce_batch, &mut addrs);
+			if n == 0 {
+				continue;
+			}
+			let len = packet::announce(id, &addrs[..n], &mut packet);
+			self.send(&packet[..len], Type::Announce, to);
+			if self.debug {
+				self.logger
+					.log_all(format_args!("announced {} to {to}", Addresses(n)));
+			}
+		}
 	}
 
 	/// The dialer: if there's room for another outbound connection, starts
@@ -303,6 +361,24 @@ impl Timer {
 		self.logger
 			.log(format_args!("send to {to} failed: {error}{held_back}"));
 	}
+}
+
+/// The addresses in `batch` (each with where it came from) for peer `to`:
+/// all but those that came from it, or are its own. Returns how many, put
+/// at the start of `out`.
+fn addresses_for(
+	to: SocketAddrV4,
+	batch: &[(SocketAddrV4, SocketAddrV4)],
+	out: &mut [SocketAddrV4; MAX_ANNOUNCED],
+) -> usize {
+	let mut n = 0;
+	for &(addr, source) in batch.iter().take(MAX_ANNOUNCED) {
+		if addr != to && source != to {
+			out[n] = addr;
+			n += 1;
+		}
+	}
+	n
 }
 
 /// Fills `out` with random numbers.
@@ -747,6 +823,110 @@ mod tests {
 		poison(&peers);
 		timer.share_addresses(&peers, now + SHARE_CHECK - Duration::from_secs(1));
 		assert!(panics(|| timer.share_addresses(&peers, now + SHARE_CHECK)));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// The addresses in the next `ANNOUNCE` `socket` gets, skipping other
+	/// packets, or `None` if none comes soon.
+	fn next_announce(socket: &UdpSocket) -> Option<Vec<SocketAddrV4>> {
+		socket
+			.set_read_timeout(Some(Duration::from_millis(200)))
+			.unwrap();
+		let mut buf = [0u8; MAX_PACKET_SIZE];
+		while let Ok((len, _)) = socket.recv_from(&mut buf) {
+			let header = Header::parse(&buf[..len]).unwrap();
+			if header.kind == Type::Announce {
+				return Some(packet::announced_addresses(&buf[..len]).unwrap().collect());
+			}
+		}
+		None
+	}
+
+	#[test]
+	fn queued_addresses_are_announced_in_batches() {
+		let dir = temp_dir("timer_announces");
+		let now = Instant::now();
+		let (p1, p1_addr) = socket();
+		let (p2, p2_addr) = socket();
+		let seeds = [(p1_addr, [1; 16]), (p2_addr, [2; 16])];
+		let (mut timer, peers) = timer(&dir, &seeds, false, now);
+		// Both seeds answer: two newly tried addresses, queued.
+		for (addr, id) in seeds {
+			peers
+				.lock()
+				.unwrap()
+				.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+		}
+		let mut due = Vec::with_capacity(16);
+		// The first batch goes at once: each peer gets the other, never
+		// itself.
+		timer.tick(&mut due, now);
+		assert_eq!(next_announce(&p1), Some(vec![p2_addr]));
+		assert_eq!(next_announce(&p2), Some(vec![p1_addr]));
+		// Three new addresses from p1: they wait for 30 seconds...
+		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+		let three = [local(5001), local(5002), local(5003)];
+		let our_id = peers.lock().unwrap().our_id(&p1_addr).unwrap();
+		peers
+			.lock()
+			.unwrap()
+			.on_announce(&p1_addr, our_id, three.into_iter(), now)
+			.unwrap();
+		timer.tick(&mut due, now + Duration::from_secs(1));
+		assert_eq!(next_announce(&p2), None);
+		// ...then go to p2 only: they came from p1.
+		let n = allocations_during(|| {
+			timer.tick(&mut due, now + ANNOUNCE_EVERY);
+		});
+		assert_eq!(n, 0);
+		assert_eq!(next_announce(&p2), Some(three.to_vec()));
+		assert_eq!(next_announce(&p1), None);
+		// Ten waiting: at once.
+		let ten: Vec<_> = (6001..=6010).map(local).collect();
+		let later = now + ANNOUNCE_EVERY + Duration::from_secs(100);
+		peers
+			.lock()
+			.unwrap()
+			.on_announce(&p1_addr, our_id, ten.iter().copied(), later)
+			.unwrap();
+		timer.tick(&mut due, later + Duration::from_secs(1));
+		assert_eq!(next_announce(&p2), Some(ten));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_peer_is_never_sent_its_own_address_or_ones_it_sent() {
+		let a = |n| SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, n), 3737);
+		// a(1) learned from a(2), a(2)'s own (it connected), a(3) from a(4).
+		let batch = [(a(1), a(2)), (a(2), a(2)), (a(3), a(4))];
+		let mut out = [a(0); MAX_ANNOUNCED];
+		let n = addresses_for(a(2), &batch, &mut out);
+		assert_eq!(out[..n], [a(3)]);
+		let n = addresses_for(a(3), &batch, &mut out);
+		assert_eq!(out[..n], [a(1), a(2)]);
+		let n = addresses_for(a(9), &batch, &mut out);
+		assert_eq!(out[..n], [a(1), a(2), a(3)]);
+	}
+
+	#[test]
+	fn the_announce_job_takes_no_lock_until_a_batch_is_due() {
+		let dir = temp_dir("timer_announce_lock");
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[], false, now);
+		poison(&peers);
+		// Nothing queued.
+		timer.announce(&peers, now);
+		// One queued: the first batch goes at once.
+		timer.stats.set_queued_announcements(1);
+		assert!(panics(|| timer.announce(&peers, now)));
+		// Then a batch waits for 30 seconds, or 10 queued.
+		timer.announce(&peers, now + ANNOUNCE_EVERY - Duration::from_secs(1));
+		assert!(panics(|| timer.announce(&peers, now + ANNOUNCE_EVERY)));
+		let soon = now + ANNOUNCE_EVERY + Duration::from_secs(1);
+		timer.stats.set_queued_announcements(9);
+		timer.announce(&peers, soon);
+		timer.stats.set_queued_announcements(10);
+		assert!(panics(|| timer.announce(&peers, soon)));
 		let _ = fs::remove_dir_all(dir);
 	}
 

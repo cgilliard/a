@@ -22,10 +22,13 @@
 //! refreshes an address, and our outbound connections are its anchors. Our
 //! outbound connections are to seeds (`--peer`) and to addresses the dialer
 //! picks from the book (`dial`). Connected outbound peers are asked once for
-//! the addresses they know (`GET_PEERS`), which go in the book untried.
+//! the addresses they know (`GET_PEERS`), which go in the book untried. An
+//! address that becomes tried for the first time, or is new to us from a
+//! peer's `ANNOUNCE`, is queued to be passed on (`ANNOUNCE`s, sent by the
+//! timer).
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
-use crate::packet::{MAX_PEERS, NO_ECHO, NONCE_SIZE};
+use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::stats::Counters;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -94,6 +97,17 @@ pub const SHARE_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 /// The most of our own addresses we remember (see `Peers::found_ourselves`).
 const MAX_OWN_ADDRESSES: usize = 8;
+
+/// The most addresses waiting to be announced; more are dropped.
+pub const ANNOUNCE_QUEUE: usize = 64;
+
+/// Each peer may announce one address per this long, on average...
+pub const ANNOUNCE_RATE: Duration = Duration::from_secs(10);
+
+/// ...and this many at once (one full `ANNOUNCE`). Addresses beyond a peer's
+/// allowance are dropped. Bitcoin limits addresses from each peer to the
+/// same average rate.
+pub const ANNOUNCE_BURST: u32 = MAX_ANNOUNCED as u32;
 
 /// The connection limits (see `NodeConfig`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +222,11 @@ struct Peer {
 	/// Connected: we've answered the peer's `GET_PEERS`, which we do once
 	/// per connection.
 	sent_peers: bool,
+	/// Connected: the peer's allowance for announcing addresses, as the time
+	/// its next address would be due if it kept to `ANNOUNCE_RATE` (a
+	/// "generic cell rate" token bucket in one field). An address is taken if
+	/// that's no more than `ANNOUNCE_BURST - 1` addresses ahead of now.
+	announce_at: Instant,
 }
 
 impl Peer {
@@ -229,6 +248,7 @@ impl Peer {
 			intro_answered: None,
 			exchange: Exchange::NotAsked,
 			sent_peers: false,
+			announce_at: now,
 		}
 	}
 
@@ -248,6 +268,16 @@ pub enum Cookie {
 	/// For a HELLO with an echo: whether the echo is a cookie we gave this
 	/// sender for this challenge, and it's still good.
 	Echoed(bool),
+}
+
+/// What came of an `ANNOUNCE`: addresses taken (within the sender's
+/// allowance), how many of those were new to the book, and how many were
+/// dropped for being beyond it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Announced {
+	pub taken: usize,
+	pub new: usize,
+	pub dropped: usize,
 }
 
 /// What the reader does after a HELLO.
@@ -387,6 +417,10 @@ pub struct Peers {
 	shared: Vec<SocketAddrV4>,
 	shared_at: Option<Instant>,
 	shared_from: usize,
+	/// Addresses waiting to be announced, oldest first, each with where it
+	/// came from (never sent back there): at most `ANNOUNCE_QUEUE`. The
+	/// timer takes them a batch at a time (`take_announcements`).
+	announce: Vec<(SocketAddrV4, SocketAddrV4)>,
 }
 
 /// Inbound connections per IP address and per /16 network, kept up to date
@@ -479,6 +513,7 @@ impl Peers {
 			shared: Vec::with_capacity(MAX_PEERS),
 			shared_at: None,
 			shared_from: 0,
+			announce: Vec::with_capacity(ANNOUNCE_QUEUE),
 		}
 	}
 
@@ -573,7 +608,9 @@ impl Peers {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
-				self.book.connected(from, peer.kind.outbound(), now);
+				if self.book.connected(from, peer.kind.outbound(), now) {
+					queue_announcement(&mut self.announce, &self.stats, from, from);
+				}
 				let log = !too_soon(peer.last_hello_in, now, RESTART_LOG_GAP);
 				if log {
 					peer.last_hello_in = Some(now);
@@ -591,7 +628,7 @@ impl Peers {
 			State::Introducing => {
 				let owe_final = peer.their_id != id;
 				peer.their_id = id;
-				move_to(
+				let newly_tried = move_to(
 					peer,
 					from,
 					State::Connected,
@@ -600,6 +637,9 @@ impl Peers {
 					&mut self.book,
 				);
 				let reply = owe_final.then_some((peer.our_id, id));
+				if newly_tried {
+					queue_announcement(&mut self.announce, &self.stats, from, from);
+				}
 				outcome(reply, HelloEvent::Connected)
 			}
 		}
@@ -631,7 +671,9 @@ impl Peers {
 		let peer = Peer::new(State::Connected, Kind::Inbound, our_id, their_id, now);
 		self.map.insert(from, peer);
 		self.stats.inbound_connected();
-		self.book.connected(from, false, now);
+		if self.book.connected(from, false, now) {
+			queue_announcement(&mut self.announce, &self.stats, from, from);
+		}
 		self.inbound_counts.add(ip);
 		outcome(None, HelloEvent::Connected)
 	}
@@ -1010,6 +1052,82 @@ impl Peers {
 		Ok(added)
 	}
 
+	/// Handles an `ANNOUNCE` from `from`, carrying `id`, listing `addrs`: it
+	/// must come from a connected peer and carry our challenge. Each address
+	/// uses up some of the peer's allowance (`ANNOUNCE_RATE`,
+	/// `ANNOUNCE_BURST`); ones beyond it are dropped. Those taken go through
+	/// the same filters as a `PEERS`'s; each new to the book goes in untried
+	/// and is queued to be passed on, never back to `from`.
+	pub fn on_announce(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		addrs: impl Iterator<Item = SocketAddrV4>,
+		now: Instant,
+	) -> Result<Announced, &'static str> {
+		let peer = match self.map.get_mut(from) {
+			Some(peer) if peer.state == State::Connected => peer,
+			_ => return Err("not connected"),
+		};
+		if id != peer.our_id {
+			return Err("not our challenge");
+		}
+		peer.last_heard = now;
+		let local_sender = is_local(*from.ip());
+		let ahead = ANNOUNCE_RATE * (ANNOUNCE_BURST - 1);
+		let mut announced = Announced::default();
+		for addr in addrs {
+			let due = peer.announce_at.max(now);
+			if due.saturating_duration_since(now) > ahead {
+				announced.dropped += 1;
+				continue;
+			}
+			peer.announce_at = due + ANNOUNCE_RATE;
+			announced.taken += 1;
+			if usable(addr, local_sender)
+				&& !self.own.contains(&addr)
+				&& self.book.learned(addr, now)
+			{
+				announced.new += 1;
+				queue_announcement(&mut self.announce, &self.stats, addr, *from);
+			}
+		}
+		Ok(announced)
+	}
+
+	/// The timer's, when a batch is due: takes up to `MAX_ANNOUNCED` queued
+	/// addresses, oldest first, into `batch` (each with where it came from),
+	/// and picks two connected peers to send them to, with the random numbers
+	/// `picks` (drawn before locking), into `to` (each with its challenge).
+	/// With no connected peers, the batch goes nowhere.
+	pub fn take_announcements(
+		&mut self,
+		picks: [u32; 2],
+		batch: &mut Vec<(SocketAddrV4, SocketAddrV4)>,
+		to: &mut Vec<(SocketAddrV4, [u8; 16])>,
+	) {
+		batch.clear();
+		to.clear();
+		let n = self.announce.len().min(MAX_ANNOUNCED);
+		batch.extend(self.announce.drain(..n));
+		self.stats.set_queued_announcements(self.announce.len());
+		let c = self.stats.connections();
+		let connected = c.inbound + c.outbound;
+		if connected == 0 {
+			return;
+		}
+		// Two different positions among the connected peers.
+		let first = picks[0] as usize % connected;
+		let second =
+			(connected > 1).then(|| (first + 1 + picks[1] as usize % (connected - 1)) % connected);
+		let peers = self.map.iter().filter(|(_, p)| p.state == State::Connected);
+		for (i, (&addr, peer)) in peers.enumerate() {
+			if i == first || Some(i) == second {
+				to.push((addr, peer.their_id));
+			}
+		}
+	}
+
 	/// The timer's, now and then: picks the addresses to answer `GET_PEERS`
 	/// with afresh, from the book at the random positions `picks` (see
 	/// `AddressBook::sample`), if the last pick is `SHARE_REFRESH` old, or
@@ -1116,7 +1234,8 @@ fn too_soon(last: Option<Instant>, now: Instant, gap: Duration) -> bool {
 
 /// Moves the outbound peer at `addr` between introducing and connected (a
 /// dialed one only to connected), keeping the counts and the address book
-/// right, and starting the new state afresh.
+/// right, and starting the new state afresh. Returns whether that made the
+/// address newly tried (see `AddressBook::connected`).
 fn move_to(
 	peer: &mut Peer,
 	addr: SocketAddrV4,
@@ -1124,22 +1243,23 @@ fn move_to(
 	now: Instant,
 	stats: &Counters,
 	book: &mut AddressBook,
-) {
-	match state {
+) -> bool {
+	let newly_tried = match state {
 		State::Connected => {
 			if peer.kind == Kind::Dialed {
 				stats.dial_connected();
 			} else {
 				stats.seed_connected();
 			}
-			book.connected(addr, true, now);
+			book.connected(addr, true, now)
 		}
 		// Only seeds go back to introducing.
 		State::Introducing => {
 			stats.seed_disconnected();
 			book.disconnected(&addr);
+			false
 		}
-	}
+	};
 	// While introducing, `their_id` is the last introduction we answered:
 	// none yet, after a drop. Keeping the old challenge there would make an
 	// answer carrying it again look like one we'd already echoed, and we'd
@@ -1152,6 +1272,21 @@ fn move_to(
 		attempts: 0,
 		..Peer::new(state, peer.kind, peer.our_id, their_id, now)
 	};
+	newly_tried
+}
+
+/// Queues `addr` to be announced to other peers, never to `source` (the
+/// peer it came from, or the address itself). Dropped if the queue is full.
+fn queue_announcement(
+	queue: &mut Vec<(SocketAddrV4, SocketAddrV4)>,
+	stats: &Counters,
+	addr: SocketAddrV4,
+	source: SocketAddrV4,
+) {
+	if queue.len() < ANNOUNCE_QUEUE {
+		queue.push((addr, source));
+		stats.set_queued_announcements(queue.len());
+	}
 }
 
 /// Updates the counts for an inbound peer being removed.
@@ -2689,6 +2824,138 @@ mod tests {
 			// From a local peer, local addresses are fine.
 			assert!(usable(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3737), true));
 			assert!(!usable(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), true));
+		}
+
+		/// What's queued to be announced, emptied a batch at a time.
+		fn queued(t: &mut Peers) -> Vec<(SocketAddrV4, SocketAddrV4)> {
+			let (mut all, mut batch, mut to) = (Vec::new(), Vec::new(), Vec::new());
+			loop {
+				t.take_announcements([0, 0], &mut batch, &mut to);
+				if batch.is_empty() {
+					return all;
+				}
+				all.append(&mut batch);
+			}
+		}
+
+		#[test]
+		fn addresses_that_become_tried_are_queued_to_be_announced() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			// A new inbound address, and a seed's first connection: each
+			// announced, never to itself.
+			assert_eq!(queued(&mut b), [(A, A)]);
+			assert_eq!(queued(&mut a), [(B, B)]);
+			assert_eq!(b.stats.queued_announcements(), 0);
+			// A reconnecting later is already tried: not again.
+			let t = now + DEAD_AFTER;
+			due(&mut b, t);
+			assert_eq!(b.state(&A), None);
+			connect_stranger(&mut b, A, t);
+			assert_eq!(queued(&mut b), []);
+			// A dial to an untried address that answers: announced too.
+			let mut c = table(&[], now);
+			c.address_book_mut().learned(B, now);
+			c.dial(&EVERY, A_ID, now);
+			let mut b = table(&[], now);
+			handshake(&mut c, &mut b, now);
+			assert_eq!(queued(&mut c), [(B, B)]);
+		}
+
+		#[test]
+		fn announced_addresses_are_rate_limited_per_peer() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			queued(&mut b);
+			let list = |from: u8, n: u8| (from..from + n).map(addr).collect::<Vec<_>>();
+			let announce = |b: &mut Peers, addrs: &[SocketAddrV4], t| {
+				b.on_announce(&A, B_ID, addrs.iter().copied(), t)
+			};
+			// Ten at once; then none until 10 seconds on, then one.
+			let got = announce(&mut b, &list(1, 10), now).unwrap();
+			assert_eq!((got.taken, got.new, got.dropped), (10, 10, 0));
+			let got = announce(&mut b, &list(11, 2), now + secs(9)).unwrap();
+			assert_eq!((got.taken, got.dropped), (0, 2));
+			let got = announce(&mut b, &list(11, 2), now + secs(10)).unwrap();
+			assert_eq!((got.taken, got.new, got.dropped), (1, 1, 1));
+			// After a long quiet, ten again, but no more.
+			let got = announce(&mut b, &list(20, 12), now + secs(1000)).unwrap();
+			assert_eq!((got.taken, got.dropped), (10, 2));
+			// The new ones are queued, to be passed on but never back to A.
+			let q = queued(&mut b);
+			assert_eq!(q.len(), 21);
+			assert!(q.iter().all(|&(_, source)| source == A));
+			// Ones it already knows aren't new, or passed on.
+			let got = announce(&mut b, &list(1, 1), now + secs(2000)).unwrap();
+			assert_eq!((got.taken, got.new), (1, 0));
+			assert_eq!(queued(&mut b), []);
+			// It must be connected and carry our challenge.
+			assert_eq!(
+				b.on_announce(&A, A_ID, list(1, 1).into_iter(), now),
+				Err("not our challenge")
+			);
+			assert_eq!(
+				b.on_announce(&C, B_ID, list(1, 1).into_iter(), now),
+				Err("not connected")
+			);
+		}
+
+		#[test]
+		fn a_batch_goes_to_two_different_connected_peers() {
+			let now = Instant::now();
+			let mut b = table(&[], now);
+			for n in 1..=3 {
+				connect_stranger(&mut b, public(198, 51, 100, n, 3737), now);
+			}
+			// The three new inbound addresses, and 9 more from one of them.
+			let from = public(198, 51, 100, 1, 3737);
+			b.on_announce(&from, B_ID, (1..=9).map(addr), now).unwrap();
+			assert_eq!(b.stats.queued_announcements(), 12);
+			let (mut batch, mut to) = (Vec::new(), Vec::new());
+			let mut sizes = Vec::new();
+			for picks in [[0, 0], [1, 1], [2, 0], [5, 7]] {
+				b.take_announcements(picks, &mut batch, &mut to);
+				if batch.is_empty() {
+					break;
+				}
+				sizes.push(batch.len());
+				assert_eq!(to.len(), 2);
+				assert_ne!(to[0].0, to[1].0);
+				for (peer, id) in &to {
+					assert!(b.is_connected(peer));
+					assert_eq!(Some(*id), b.map.get(peer).map(|p| p.their_id));
+				}
+			}
+			// Ten in the first batch; two in the next.
+			assert_eq!(sizes, [10, 2]);
+			assert_eq!(b.stats.queued_announcements(), 0);
+			// One peer: one to send to. None: the batch goes nowhere.
+			let mut one = table(&[], now);
+			connect_stranger(&mut one, public(198, 51, 100, 1, 3737), now);
+			one.take_announcements([3, 3], &mut batch, &mut to);
+			assert_eq!((batch.len(), to.len()), (1, 1));
+			let mut none = table(&[], now);
+			none.address_book_mut().learned(addr(1), now);
+			queue_announcement(&mut none.announce, &none.stats, addr(1), addr(1));
+			none.take_announcements([0, 0], &mut batch, &mut to);
+			assert_eq!((batch.len(), to.len()), (1, 0));
+			assert_eq!(none.stats.queued_announcements(), 0);
+		}
+
+		#[test]
+		fn the_announce_queue_drops_what_it_has_no_room_for() {
+			let now = Instant::now();
+			let mut b = table(&[], now);
+			for n in 0..ANNOUNCE_QUEUE as u16 + 5 {
+				let a = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 1000 + n);
+				queue_announcement(&mut b.announce, &b.stats, a, a);
+			}
+			assert_eq!(b.stats.queued_announcements(), ANNOUNCE_QUEUE);
+			assert_eq!(queued(&mut b).len(), ANNOUNCE_QUEUE);
 		}
 
 		#[test]

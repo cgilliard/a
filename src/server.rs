@@ -11,7 +11,7 @@ use crate::request::Request;
 use crate::request_log::RequestLog;
 use crate::stats::{Counters, StatLog};
 use crate::timer::Timer;
-use crate::units::{Count, Size, Span};
+use crate::units::{Addresses, Count, Size, Span};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -369,6 +369,7 @@ impl Server {
 			Type::Reset => self.on_reset(&request),
 			Type::GetPeers => self.on_get_peers(&mut request),
 			Type::Peers => self.on_peers(&request),
+			Type::Announce => self.on_announce(&request),
 			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
 				Err(if connected {
@@ -540,6 +541,30 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
+	/// An `ANNOUNCE`: addresses a connected peer passes on unasked, within
+	/// its allowance. New ones go in the address book, and are passed on in
+	/// turn by the timer.
+	fn on_announce(&mut self, request: &Request) -> Result<Handled, &'static str> {
+		let addrs = packet::announced_addresses(request.packet).ok_or("wrong size")?;
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		let announced = self
+			.peers
+			.lock()
+			.unwrap()
+			.on_announce(&from, id, addrs, start)?;
+		self.stats.announced(announced.taken, announced.new);
+		if self.debug {
+			let total = announced.taken + announced.dropped;
+			self.logger.log_all(format_args!(
+				"{from} announced {}: {} new, {} over its allowance",
+				Addresses(total),
+				announced.new,
+				announced.dropped
+			));
+		}
+		Ok(Handled::Logged)
+	}
+
 	fn reply(&mut self, request: &mut Request, packet: &[u8], kind: Type) {
 		request.response = Some(kind);
 		self.send(packet, kind, request.from);
@@ -647,16 +672,6 @@ impl fmt::Display for QuotedList<'_> {
 			write!(f, "{}", Quoted(path))?;
 		}
 		Ok(())
-	}
-}
-
-/// `1 address`, `2 addresses`.
-struct Addresses(usize);
-
-impl fmt::Display for Addresses {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let s = if self.0 == 1 { "" } else { "es" };
-		write!(f, "{} address{s}", self.0)
 	}
 }
 
@@ -1364,6 +1379,44 @@ mod tests {
 	}
 
 	#[test]
+	fn an_announce_adds_new_addresses_within_the_allowance() {
+		let dir = temp_dir("server_announce");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = seeded_server(&dir, &peer, now);
+		let server_id = server.peers.lock().unwrap().our_id(&peer_addr).unwrap();
+		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+		let mut packet = [0u8; MAX_PACKET_SIZE];
+		let len = packet::announce(server_id, &[local(5001), local(5002)], &mut packet);
+		server.on_packet(&packet[..len], peer_addr, now);
+		// Ten more: eight fit the allowance, one of which it already knows.
+		let ten: Vec<_> = (5002..5012).map(local).collect();
+		let len = packet::announce(server_id, &ten, &mut packet);
+		server.on_packet(&packet[..len], peer_addr, now);
+		let totals = server.stats.totals();
+		assert_eq!((totals.addr_in, totals.addr_new), (10, 9));
+		assert_eq!(server.peers.lock().unwrap().address_book().len(), 10);
+		// More than an ANNOUNCE holds: dropped.
+		let len = packet::peers(
+			server_id,
+			&(5020..5031).map(local).collect::<Vec<_>>(),
+			&mut packet,
+		);
+		packet[1] = Type::Announce as u8;
+		server.on_packet(&packet[..len], peer_addr, now);
+		let log = logged(&dir);
+		for line in [
+			format!("{peer_addr} announced 2 addresses: 2 new, 0 over its allowance"),
+			format!("{peer_addr} announced 10 addresses: 7 new, 2 over its allowance"),
+			format!("dropped ANNOUNCE from {peer_addr}: wrong size"),
+		] {
+			assert!(log.contains(&line), "{line}: {log:?}");
+		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn startup_queues_the_anchors_to_dial_first() {
 		let dir = temp_dir("server_anchors");
 		let now = Instant::now();
@@ -1434,6 +1487,12 @@ mod tests {
 		let mut unasked = [0u8; MAX_PACKET_SIZE];
 		let len = packet::peers(LOW_ID, &[peer_addr; MAX_PEERS], &mut unasked);
 		let unasked = &unasked[..len];
+		let mut announce = [0u8; MAX_PACKET_SIZE];
+		let new: Vec<_> = (0..10)
+			.map(|n| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9000 + n))
+			.collect();
+		let len = packet::announce(server_id, &new, &mut announce);
+		let announce = &announce[..len];
 		let n = allocations_during(|| {
 			for _ in 0..100 {
 				server.on_packet(&good_ping, peer_addr, Instant::now()); // answered with a PONG
@@ -1443,6 +1502,7 @@ mod tests {
 				server.on_packet(&packet::pong([9; 16], NONCE), peer_addr, Instant::now()); // unexpected
 				server.on_packet(&get_peers, peer_addr, Instant::now()); // a PEERS, then once answered
 				server.on_packet(unasked, peer_addr, Instant::now()); // we never asked
+				server.on_packet(announce, peer_addr, Instant::now()); // new, then known or over the allowance
 				server.on_packet(
 					&packet(Type::BlockFragment, [4; 16]),
 					peer_addr,
@@ -1525,7 +1585,13 @@ mod tests {
 		let dir = temp_dir("strangers");
 		let server = spawn(bind(&dir, false));
 		let stranger = client();
-		for kind in [Type::Pong, Type::GetPeers, Type::Peers, Type::Reset] {
+		for kind in [
+			Type::Pong,
+			Type::GetPeers,
+			Type::Peers,
+			Type::Reset,
+			Type::Announce,
+		] {
 			stranger
 				.send_to(&packet(kind, [1; 16]), server.addr)
 				.unwrap();
