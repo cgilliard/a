@@ -618,10 +618,16 @@ impl Peers {
 			{
 				dropped("not after an introduction")
 			}
+			// The peer restarted. The connection carries on (the pinger's
+			// schedule, the limits on it, such as its ANNOUNCE allowance),
+			// but the new instance hasn't asked us for addresses, or been
+			// asked: once per connection means once per instance.
 			State::Connected => {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
+				peer.sent_peers = false;
+				peer.exchange = Exchange::NotAsked;
 				if peer.kind != Kind::Seed && self.book.connected(from, peer.kind.outbound(), now) {
 					queue_announcement(&mut self.announce, &self.stats, from, from);
 				}
@@ -3212,6 +3218,52 @@ mod tests {
 			none.take_announcements([0, 0], &mut batch, &mut to);
 			assert_eq!((batch.len(), to.len()), (1, 0));
 			assert_eq!(none.stats.queued_announcements(), 0);
+		}
+
+		#[test]
+		fn a_restarted_peer_exchanges_addresses_again_but_keeps_its_allowance() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			b.refresh_shared(&[], now);
+			let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
+			// The first instance of A asks, is answered, and uses up its
+			// announcing allowance. A asked B (its outbound peer) too.
+			assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
+			let got = b.on_announce(&A, B_ID, (1..=10).map(addr), now).unwrap();
+			assert_eq!(got.taken, 10);
+			assert_eq!(
+				due_all(&mut a, now, NONCE),
+				[Due::GetPeers { to: B, id: B_ID }]
+			);
+			// A restarts a minute later: a new challenge, its introduction
+			// answered with B's, and the HELLO with its new challenge.
+			let t = now + secs(60);
+			let new_a_id = [7; 16];
+			b.on_hello(A, new_a_id, NO_ECHO, NO_COOKIE, t);
+			assert_eq!(
+				b.on_hello(A, new_a_id, B_ID, NO_COOKIE, t).event,
+				HelloEvent::Restarted { log: true }
+			);
+			// Its GET_PEERS is answered again...
+			assert_eq!(b.on_get_peers(&A, B_ID, &mut out, t), Ok(1));
+			// ...but restarting didn't refill its allowance: only the 6
+			// addresses' worth the 60 seconds since brought back.
+			let got = b.on_announce(&A, B_ID, (11..=20).map(addr), t).unwrap();
+			assert_eq!((got.taken, got.dropped), (6, 4));
+			// And from A's side: B restarting means asking B again.
+			let new_b_id = [8; 16];
+			a.on_hello(B, new_b_id, NO_ECHO, NO_COOKIE, t);
+			assert_eq!(
+				a.on_hello(B, new_b_id, A_ID, NO_COOKIE, t).event,
+				HelloEvent::Restarted { log: true }
+			);
+			// (A PING is due too: A's schedule carries on.)
+			assert!(due_all(&mut a, t, NONCE).contains(&Due::GetPeers {
+				to: B,
+				id: new_b_id
+			}));
 		}
 
 		#[test]

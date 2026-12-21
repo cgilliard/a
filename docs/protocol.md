@@ -694,9 +694,16 @@ find its addresses dead.
 **Decided, implemented** (`src/packet.rs`, `Peers::on_get_peers` and
 `on_peers`).
 
-- **Asking:** each new outbound connection (fixed peer or dialed) is sent one
-  `GET_PEERS`, carrying the peer's challenge. Like Bitcoin, we ask only the
-  peers we chose, not the ones that chose us.
+- **Asking:** each new outbound connection (fixed peer, dialed, or seed) is
+  sent one `GET_PEERS`, carrying the peer's challenge. Like Bitcoin, we ask
+  only the peers we chose, not the ones that chose us.
+- **Once per connection means once per instance:** when a connected peer
+  restarts (see [Liveness](#liveness-ping-and-pong)), the
+  connection carries on, but both "asked" and "answered" start over: the
+  new instance gets an answer to its `GET_PEERS`, and we ask it again if
+  it's outbound. (Before, a peer restarting within 20 minutes found its
+  `GET_PEERS` ignored as already answered.) Its `ANNOUNCE` allowance
+  carries on, so restarting doesn't refill it.
 - **Amplification:** a `PEERS` answer is bigger than a minimal request,
   which would let a forged request aim a bigger answer at a victim. So
   `GET_PEERS` is **padded to the full 1,400 bytes** and anything shorter is
