@@ -21,8 +21,9 @@
 //! up to date under the same lock: every connection we make adds or
 //! refreshes an address, and our outbound connections are its anchors. Our
 //! outbound connections are to fixed peers (`--peer`) and to addresses the dialer
-//! picks from the book (`dial`). Connected outbound peers are asked once for
-//! the addresses they know (`GET_PEERS`), which go in the book untried, and
+//! picks from the book (`dial`). Connected outbound peers are asked for the
+//! addresses they know (`GET_PEERS`; again while no answer comes, as it may
+//! be lost), which go in the book untried, and
 //! each tells us the address it sees us at. Once two agree, that's our
 //! address; if it's reachable (see `observed`), we tell it to each
 //! outbound peer once connected, and to every peer daily
@@ -95,11 +96,25 @@ pub const RESTART_LOG_GAP: Duration = Duration::from_secs(60);
 pub const DEAD_AFTER: Duration = Duration::from_secs(20 * 60);
 
 /// Our address, if we advertise it, goes to each outbound peer once
-/// connected, to each inbound one this long after (it dialed our address,
-/// so it has it), then to every peer this often, so a peer that forgot it
-/// learns it again. (Bitcoin advertises its own to each peer about daily
-/// too.)
+/// connected (and again, see `ADVERTISE_AGAIN`), to each inbound one this
+/// long after (it dialed our address, so it has it), then to every peer
+/// this often, so a peer that forgot it learns it again. (Bitcoin
+/// advertises its own to each peer about daily too.)
 pub const ADVERTISE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// After telling a peer our address the first time, the waits before
+/// telling it again, until `ADVERTISE_EVERY` takes over: so 1 minute and 10
+/// minutes after the first. An `ANNOUNCE` gets no reply, so a lost one would
+/// go unnoticed; three make losing all of them unlikely.
+const ADVERTISE_AGAIN: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(9 * 60)];
+
+/// How many times we send a connected outbound peer `GET_PEERS` while no
+/// `PEERS` comes (the request or the answer can be lost), `GET_PEERS_RETRY`
+/// apart; and how many a peer's `GET_PEERS` we answer per connection.
+pub const GET_PEERS_TRIES: u8 = 3;
+
+/// How long we wait for a `PEERS` before asking again.
+pub const GET_PEERS_RETRY: Duration = Duration::from_secs(5);
 
 /// The dialer gives up on an address that hasn't answered this many
 /// introductions (sent 1, 2 and 4 seconds apart, so after about 7 seconds),
@@ -198,12 +213,17 @@ impl Kind {
 	}
 }
 
-/// Asking a connected outbound peer for addresses, once per connection.
+/// Asking a connected outbound peer for addresses: answered once per
+/// connection, asked up to `GET_PEERS_TRIES` times until then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exchange {
 	NotAsked,
-	/// `GET_PEERS` sent; its `PEERS` is accepted once.
-	Asked,
+	/// `GET_PEERS` sent `tries` times, the last at `at`; a `PEERS` is
+	/// accepted once.
+	Asked {
+		at: Instant,
+		tries: u8,
+	},
 	Answered,
 }
 
@@ -249,15 +269,18 @@ struct Peer {
 	/// slow link, answers to resent introductions can carry different
 	/// cookies), which mustn't replace the challenge we connected with.
 	intro_answered: Option<Instant>,
-	/// Connected, outbound: our `GET_PEERS`, once per connection.
+	/// Connected, outbound: our `GET_PEERS`, answered once per connection.
 	exchange: Exchange,
-	/// Connected: we've answered the peer's `GET_PEERS`, which we do once
-	/// per connection.
-	sent_peers: bool,
+	/// Connected: how many of the peer's `GET_PEERS` we've answered, up to
+	/// `GET_PEERS_TRIES` per connection (it asks again if our `PEERS` is
+	/// lost).
+	peers_answered: u8,
 	/// Connected: when to tell the peer our address next, if we advertise
-	/// it. `None`: as soon as we do (a new outbound connection or instance,
-	/// or our address changed); see `first_advertise`.
+	/// it (`None`: as soon as we do), and how many times we've told it since
+	/// that schedule started: a new connection or instance, or our address
+	/// changing (see `start_advertising`).
 	advertise_at: Option<Instant>,
+	advertised: u8,
 	/// Connected: the peer's allowance for announcing addresses, as the time
 	/// its next address would be due if it kept to `ANNOUNCE_RATE` (a
 	/// "generic cell rate" token bucket in one field). An address is taken if
@@ -266,6 +289,21 @@ struct Peer {
 }
 
 impl Peer {
+	/// A new connection or instance: when it's first told our address. An
+	/// outbound peer at once (then again, see `ADVERTISE_AGAIN`), since it
+	/// may not know how to reach us (Bitcoin does the same); an inbound one
+	/// only a day on, and then daily, since it dialed our address to
+	/// connect, so it has it.
+	fn start_advertising(&mut self, now: Instant) {
+		if self.kind.outbound() {
+			self.advertise_at = None;
+			self.advertised = 0;
+		} else {
+			self.advertise_at = Some(now + ADVERTISE_EVERY);
+			self.advertised = ADVERTISE_AGAIN.len() as u8;
+		}
+	}
+
 	fn new(state: State, kind: Kind, our_id: [u8; 16], their_id: [u8; 16], now: Instant) -> Self {
 		Self {
 			state,
@@ -283,8 +321,9 @@ impl Peer {
 			last_hello_in: None,
 			intro_answered: None,
 			exchange: Exchange::NotAsked,
-			sent_peers: false,
+			peers_answered: 0,
 			advertise_at: None,
+			advertised: 0,
 			announce_at: now,
 		}
 	}
@@ -714,14 +753,14 @@ impl Peers {
 			// The peer restarted. The connection carries on (the pinger's
 			// schedule, the limits on it, such as its ANNOUNCE allowance),
 			// but the new instance hasn't asked us for addresses, or been
-			// asked: once per connection means once per instance.
+			// asked: per connection means per instance.
 			State::Connected => {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
-				peer.sent_peers = false;
+				peer.peers_answered = 0;
 				peer.exchange = Exchange::NotAsked;
-				peer.advertise_at = first_advertise(peer.kind, now);
+				peer.start_advertising(now);
 				if matches!(peer.kind, Kind::Fixed | Kind::Dialed) {
 					self.book.connected(from, now);
 				}
@@ -780,7 +819,7 @@ impl Peers {
 			}
 		}
 		let mut peer = Peer::new(State::Connected, Kind::Inbound, our_id, their_id, now);
-		peer.advertise_at = first_advertise(Kind::Inbound, now);
+		peer.start_advertising(now);
 		self.map.insert(from, peer);
 		self.stats.inbound_connected();
 		self.inbound_counts.add(ip);
@@ -1030,13 +1069,27 @@ impl Peers {
 						peer.waiting_ping = Some(SentPing { at: now, nonce });
 					}
 					// A new outbound connection: ask for the addresses it
-					// knows, once.
-					if peer.kind.outbound() && peer.exchange == Exchange::NotAsked {
+					// knows; again while no answer comes (the request or
+					// the answer may have been lost), up to GET_PEERS_TRIES
+					// times.
+					let ask = match peer.exchange {
+						Exchange::NotAsked => Some(1),
+						Exchange::Asked { at, tries }
+							if tries < GET_PEERS_TRIES
+								&& now.saturating_duration_since(at) >= GET_PEERS_RETRY =>
+						{
+							Some(tries + 1)
+						}
+						_ => None,
+					};
+					if peer.kind.outbound()
+						&& let Some(tries) = ask
+					{
 						out.push(Due::GetPeers {
 							to,
 							id: peer.their_id,
 						});
-						peer.exchange = Exchange::Asked;
+						peer.exchange = Exchange::Asked { at: now, tries };
 					}
 					// Our address, to every peer: it vouches for it (see
 					// `AddressBook::vouched`), and shares it from then on.
@@ -1048,7 +1101,12 @@ impl Peers {
 							id: peer.their_id,
 							addr,
 						});
-						peer.advertise_at = Some(now + ADVERTISE_EVERY);
+						let wait = ADVERTISE_AGAIN
+							.get(usize::from(peer.advertised))
+							.copied()
+							.unwrap_or(ADVERTISE_EVERY);
+						peer.advertised = peer.advertised.saturating_add(1);
+						peer.advertise_at = Some(now + wait);
 					}
 				}
 				true
@@ -1197,9 +1255,10 @@ impl Peers {
 	}
 
 	/// Handles a `GET_PEERS` from `from`, carrying `id`: from a connected
-	/// peer, carrying our challenge, and its first since connecting (one
-	/// answer per connection). Copies the addresses to answer with (see
-	/// `refresh_shared`) into `out`, and returns how many.
+	/// peer, carrying our challenge, and no more than `GET_PEERS_TRIES`
+	/// since connecting (it asks again if our answer is lost). Copies the
+	/// addresses to answer with (see `refresh_shared`) into `out`, and
+	/// returns how many.
 	pub fn on_get_peers(
 		&mut self,
 		from: &SocketAddrV4,
@@ -1211,10 +1270,10 @@ impl Peers {
 		if id != peer.our_id {
 			return Err("not our challenge");
 		}
-		if peer.sent_peers {
-			return Err("already answered");
+		if peer.peers_answered >= GET_PEERS_TRIES {
+			return Err("already answered 3 times");
 		}
-		peer.sent_peers = true;
+		peer.peers_answered += 1;
 		peer.last_heard = now;
 		let n = self.shared.len();
 		out[..n].copy_from_slice(&self.shared);
@@ -1238,7 +1297,7 @@ impl Peers {
 		if id != peer.their_id {
 			return Err("not an answer to our GET_PEERS");
 		}
-		if peer.exchange != Exchange::Asked {
+		if !matches!(peer.exchange, Exchange::Asked { .. }) {
 			return Err("no GET_PEERS waiting for it");
 		}
 		peer.exchange = Exchange::Answered;
@@ -1325,6 +1384,7 @@ impl Peers {
 		if ours.advertised {
 			for peer in self.map.values_mut() {
 				peer.advertise_at = None;
+				peer.advertised = 0;
 			}
 		}
 		Some(ours)
@@ -1569,14 +1629,6 @@ fn move_to(
 		attempts: 0,
 		..Peer::new(state, peer.kind, peer.our_id, their_id, now)
 	};
-}
-
-/// When a newly connected peer (or a connected peer's new instance) is
-/// first told our address: an outbound one at once, since it may not know
-/// how to reach us (Bitcoin does the same); an inbound one only a day on,
-/// since it dialed our address to connect, so it has it.
-fn first_advertise(kind: Kind, now: Instant) -> Option<Instant> {
-	(!kind.outbound()).then(|| now + ADVERTISE_EVERY)
 }
 
 /// Queues `addr` to be announced to other peers, never to `source` (the
@@ -3232,7 +3284,7 @@ mod tests {
 		}
 
 		#[test]
-		fn outbound_connections_are_asked_for_addresses_once() {
+		fn outbound_connections_are_asked_for_addresses() {
 			let now = Instant::now();
 			let mut a = table(&[(B, A_ID)], now);
 			let mut b = table(&[], now);
@@ -3241,13 +3293,52 @@ mod tests {
 				due_all(&mut a, now, NONCE),
 				[Due::GetPeers { to: B, id: B_ID }]
 			);
+			// Not again until GET_PEERS_RETRY, without an answer (see below).
 			assert_eq!(due_all(&mut a, now + secs(1), NONCE), []);
 			// B's side is inbound: B doesn't ask.
 			assert_eq!(due_all(&mut b, now, NONCE), []);
 		}
 
 		#[test]
-		fn get_peers_is_answered_once_per_connection() {
+		fn get_peers_is_asked_again_until_answered_3_times_at_most() {
+			let now = Instant::now();
+			let asks = |a: &mut Peers, t: Instant| {
+				let due = due_all(a, t, NONCE);
+				due.iter()
+					.filter(|d| matches!(d, Due::GetPeers { to: B, id: B_ID }))
+					.count()
+			};
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			// No PEERS comes: asked again every GET_PEERS_RETRY, 3 times in
+			// all.
+			assert_eq!(asks(&mut a, now), 1);
+			assert_eq!(asks(&mut a, now + GET_PEERS_RETRY - secs(1)), 0);
+			assert_eq!(asks(&mut a, now + GET_PEERS_RETRY), 1);
+			assert_eq!(asks(&mut a, now + GET_PEERS_RETRY * 2), 1);
+			assert_eq!(asks(&mut a, now + GET_PEERS_RETRY * 3), 0);
+			// A late answer is still taken, once.
+			let late = now + secs(20);
+			let taken = a.on_peers(&B, B_ID, ELSEWHERE, [C].into_iter(), late);
+			assert_eq!(taken.map(|t| t.added), Ok(1));
+			assert_eq!(
+				a.on_peers(&B, B_ID, ELSEWHERE, [C].into_iter(), late)
+					.map(|t| t.added),
+				Err("no GET_PEERS waiting for it")
+			);
+			// Answered in time: not asked again.
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			assert_eq!(asks(&mut a, now), 1);
+			a.on_peers(&B, B_ID, ELSEWHERE, std::iter::empty(), now + secs(1))
+				.unwrap();
+			assert_eq!(asks(&mut a, now + GET_PEERS_RETRY * 2), 0);
+		}
+
+		#[test]
+		fn get_peers_is_answered_up_to_3_times_per_connection() {
 			let now = Instant::now();
 			let mut a = table(&[(B, A_ID)], now);
 			let mut b = table(&[], now);
@@ -3261,11 +3352,14 @@ mod tests {
 				b.on_get_peers(&A, A_ID, &mut out, now),
 				Err("not our challenge")
 			);
-			assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
-			assert_eq!(out[0], C);
+			// Up to 3 times: the asker asks again if our answer is lost.
+			for _ in 0..3 {
+				assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
+				assert_eq!(out[0], C);
+			}
 			assert_eq!(
 				b.on_get_peers(&A, B_ID, &mut out, now),
-				Err("already answered")
+				Err("already answered 3 times")
 			);
 			assert_eq!(
 				b.on_get_peers(&C, B_ID, &mut out, now),
@@ -3532,9 +3626,13 @@ mod tests {
 			b.address_book_mut().connected(C, now);
 			b.refresh_shared(&[], now);
 			let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
-			// The first instance of A asks, is answered, and uses up its
-			// announcing allowance. A asked B (its outbound peer) too.
-			assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
+			// The first instance of A asks, is answered (as many times as it
+			// may be), and uses up its announcing allowance. A asked B (its
+			// outbound peer) too.
+			for _ in 0..GET_PEERS_TRIES {
+				assert_eq!(b.on_get_peers(&A, B_ID, &mut out, now), Ok(1));
+			}
+			assert!(b.on_get_peers(&A, B_ID, &mut out, now).is_err());
 			let got = b.on_announce(&A, B_ID, (1..=10).map(addr), now).unwrap();
 			assert_eq!(got.taken, 10);
 			assert_eq!(
@@ -4162,25 +4260,33 @@ mod tests {
 		}
 
 		#[test]
-		fn each_peer_is_told_our_address_once_connected_then_daily() {
+		fn each_peer_is_told_our_address_three_times_then_daily() {
+			/// Whom `due` tells our address at `t`, every peer heard from
+			/// just now (so none is dropped for silence).
+			fn told(a: &mut Peers, t: Instant) -> Vec<(SocketAddrV4, SocketAddrV4)> {
+				for peer in a.map.values_mut() {
+					peer.last_heard = t;
+				}
+				advertised(a, t)
+			}
 			let now = Instant::now();
 			let mut a = asking_b_and_c(now);
 			// Nothing to tell yet.
-			assert_eq!(advertised(&mut a, now), []);
+			assert_eq!(told(&mut a, now), []);
 			a.on_peers(&B, B_ID, SEEN, iter::empty(), now).unwrap();
 			a.on_peers(&C, C_ID, SEEN, iter::empty(), now).unwrap();
-			// Each outbound peer once, at once.
-			assert_eq!(advertised(&mut a, now), [(B, SEEN), (C, SEEN)]);
-			assert_eq!(advertised(&mut a, now + secs(1)), []);
+			// Each outbound peer at once.
+			assert_eq!(told(&mut a, now), [(B, SEEN), (C, SEEN)]);
+			assert_eq!(told(&mut a, now + secs(1)), []);
 			// An inbound one (x, connecting later) dialed our address, so it
 			// has it: it's told a day on.
 			let x = public(198, 51, 100, 1, 3737);
 			connect_stranger(&mut a, x, now + secs(2));
-			assert_eq!(advertised(&mut a, now + secs(2)), []);
-			let x_day = now + secs(2) + ADVERTISE_EVERY;
-			// B restarts: its new instance is told again. x restarting (it
-			// introduces itself again) dialed us again: not.
-			let t = now + secs(60);
+			assert_eq!(told(&mut a, now + secs(2)), []);
+			// B restarts: its new instance is told at once, and its repeats
+			// start over. x restarting (it introduces itself again) dialed us
+			// again: not, and its day starts over.
+			let t = now + secs(30);
 			let new_b_id = [8; 16];
 			a.on_hello(B, new_b_id, NO_ECHO, NO_COOKIE, t);
 			assert_eq!(
@@ -4193,25 +4299,32 @@ mod tests {
 				a.on_hello(x, new_x_id, B_ID, NO_COOKIE, t).event,
 				HelloEvent::Restarted { log: true }
 			);
-			assert_eq!(advertised(&mut a, t), [(B, SEEN)]);
-			// (Restarting put x's day off: a day from the restart.)
-			assert_eq!(a.map[&x].advertise_at, Some(t + ADVERTISE_EVERY));
-			assert!(x_day < t + ADVERTISE_EVERY);
-			// Our address changes: everyone is told the new one at once.
+			assert_eq!(told(&mut a, t), [(B, SEEN)]);
+			// Each outbound peer again 1 minute and 10 minutes after the
+			// first time, in case one was lost.
+			assert_eq!(told(&mut a, now + secs(60)), [(C, SEEN)]);
+			assert_eq!(told(&mut a, t + secs(60)), [(B, SEEN)]);
+			assert_eq!(told(&mut a, now + secs(599)), []);
+			assert_eq!(told(&mut a, now + secs(600)), [(C, SEEN)]);
+			assert_eq!(told(&mut a, t + secs(600)), [(B, SEEN)]);
+			// Then daily, x too.
+			let day = ADVERTISE_EVERY;
+			assert_eq!(told(&mut a, t + day - secs(1)), []);
+			assert_eq!(told(&mut a, t + day), [(x, SEEN)]);
+			assert_eq!(told(&mut a, now + secs(600) + day), [(C, SEEN)]);
+			assert_eq!(told(&mut a, t + secs(600) + day), [(B, SEEN)]);
+			// Our address changes: everyone is told the new one at once, and
+			// again 1 and 10 minutes on.
+			let u = t + secs(601) + day;
 			let moved = public(198, 51, 100, 10, 3737);
 			a.observed(peer(1), moved);
 			assert!(a.observed(peer(2), moved).is_some());
-			assert_eq!(advertised(&mut a, t), [(B, moved), (C, moved), (x, moved)]);
-			// Then each a day after it was last told (all still heard from).
-			let day = t + ADVERTISE_EVERY;
-			for peer in a.map.values_mut() {
-				peer.last_heard = day;
-			}
-			assert_eq!(advertised(&mut a, day - secs(1)), []);
-			assert_eq!(
-				advertised(&mut a, day),
-				[(B, moved), (C, moved), (x, moved)]
-			);
+			let all = [(B, moved), (C, moved), (x, moved)];
+			assert_eq!(told(&mut a, u), all);
+			assert_eq!(told(&mut a, u + secs(60)), all);
+			assert_eq!(told(&mut a, u + secs(600)), all);
+			assert_eq!(told(&mut a, u + secs(600) + day - secs(1)), []);
+			assert_eq!(told(&mut a, u + secs(600) + day), all);
 		}
 
 		#[test]

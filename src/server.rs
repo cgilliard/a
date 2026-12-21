@@ -530,11 +530,10 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
-	/// Sends `packet` back to the request's sender, and records it as the
-	/// request's response.
 	/// A `GET_PEERS`: padded to the largest packet, from a connected peer,
-	/// answered once per connection with a `PEERS` of the addresses we share,
-	/// repeating its ID. The answer is never bigger than the request.
+	/// answered (up to `GET_PEERS_TRIES` times per connection, in case an
+	/// answer is lost) with a `PEERS` of the addresses we share, repeating
+	/// its ID. The answer is never bigger than the request.
 	fn on_get_peers(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
 		if request.packet.len() != GET_PEERS_SIZE {
 			return Err("wrong size");
@@ -607,6 +606,8 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
+	/// Sends `packet` back to the request's sender, and records it as the
+	/// request's response.
 	fn reply(&mut self, request: &mut Request, packet: &[u8], kind: Type) {
 		request.response = Some(kind);
 		self.send(packet, kind, request.from);
@@ -1399,7 +1400,7 @@ mod tests {
 	}
 
 	#[test]
-	fn get_peers_gets_one_peers_answer_per_connection() {
+	fn get_peers_gets_up_to_3_peers_answers_per_connection() {
 		let dir = temp_dir("server_get_peers");
 		let peer = client();
 		let peer_addr = address_of(&peer);
@@ -1420,13 +1421,16 @@ mod tests {
 		let (seen, addrs) = packet::peers_payload(&answer).unwrap();
 		assert_eq!(seen, peer_addr);
 		assert_eq!(addrs.collect::<Vec<_>>(), [peer_addr]);
-		// Once per connection.
-		server.on_packet(&packet::get_peers(server_id), peer_addr, now);
+		// Up to 3 times per connection (asked again if an answer is lost).
+		for _ in 0..3 {
+			server.on_packet(&packet::get_peers(server_id), peer_addr, now);
+		}
 		let log = logged(&dir);
+		let sent = format!("sent 1 address to {peer_addr}");
+		assert_eq!(log.iter().filter(|l| **l == sent).count(), 3, "{log:?}");
 		for line in [
 			format!("dropped GET_PEERS from {peer_addr}: wrong size"),
-			format!("sent 1 address to {peer_addr}"),
-			format!("dropped GET_PEERS from {peer_addr}: already answered"),
+			format!("dropped GET_PEERS from {peer_addr}: already answered 3 times"),
 		] {
 			assert!(log.contains(&line), "{line}: {log:?}");
 		}

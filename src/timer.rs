@@ -635,23 +635,28 @@ mod tests {
 		let mut due = Vec::with_capacity(16);
 		let mut nonces = Vec::new();
 		let mut buf = [0u8; MAX_PACKET_SIZE];
-		for n in 1..=3 {
+		fixed_peer
+			.set_read_timeout(Some(Duration::from_millis(200)))
+			.unwrap();
+		for n in 1..=4 {
 			timer.tick(&mut due, now + PING_AFTER * n);
 			let (len, _) = fixed_peer.recv_from(&mut buf).unwrap();
 			assert_eq!(len, PING_SIZE);
 			let header = Header::parse(&buf[..len]).unwrap();
 			assert_eq!((header.kind, header.id), (Type::Ping, [6; 16]));
 			nonces.push(packet::nonce(&buf[..len]).unwrap());
-			// The first time, it also asks the new connection for addresses:
-			// a GET_PEERS, padded to the largest packet.
-			if n == 1 {
+			// It also asks the new connection for addresses: a GET_PEERS,
+			// padded to the largest packet. The peer never answers, so it's
+			// asked again, 3 times in all.
+			if n <= 3 {
 				let (len, _) = fixed_peer.recv_from(&mut buf).unwrap();
 				assert_eq!(len, GET_PEERS_SIZE);
 				let header = Header::parse(&buf[..len]).unwrap();
 				assert_eq!((header.kind, header.id), (Type::GetPeers, [6; 16]));
 			}
 		}
-		assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2]);
+		assert!(fixed_peer.recv_from(&mut buf).is_err());
+		assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2] && nonces[2] != nonces[3]);
 		let _ = fs::remove_dir_all(dir);
 	}
 

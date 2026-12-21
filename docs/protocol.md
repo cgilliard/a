@@ -160,7 +160,7 @@ any state:
 | 1 | `PING` | 1, exactly 30 bytes | Timer thread sends; reader replies with `PONG` or `RESET` | Every 25 seconds, from the side of each connected pair with the smaller challenge, and from the other side as a probe when one is overdue; see [Liveness](#liveness-ping-and-pong). Carries the receiver's challenge as its ID, then an 8-byte random nonce. Answered with a `PONG` for connected peers, a `RESET` for addresses we have no entry for. *(Implemented.)* |
 | 2 | `PONG` | 1, exactly 30 bytes | Reader | Reply to `PING`, repeating its ID and nonce: the same size, so never bigger. The pinger records its round trip. *(Implemented.)* |
 | 3 | `HELLO` | 1, exactly 38 bytes | Reader answers; timer thread sends introductions | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello). *(Implemented.)* |
-| 4 | `GET_PEERS` | 1, exactly 1,400 bytes (padded) | Timer thread sends; reader replies with `PEERS` | Ask a connected peer for addresses of other peers, carrying its challenge: once per outbound connection; answered once per connection. See [Peer exchange](#peer-exchange-get_peers--peers). *(Implemented.)* |
+| 4 | `GET_PEERS` | 1, exactly 1,400 bytes (padded) | Timer thread sends; reader replies with `PEERS` | Ask a connected peer for addresses of other peers, carrying its challenge: per outbound connection, sent again every 5 seconds while no `PEERS` comes, 3 times at most; answered up to 3 times per connection. See [Peer exchange](#peer-exchange-get_peers--peers). *(Implemented.)* |
 | 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 228 addresses, answering a `GET_PEERS` and repeating its ID, and the address the `GET_PEERS` came from. *(Implemented.)* |
 | 6 | `BLOCK_FRAGMENT` | 1..max | Workers | Part of a block |
 | 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
@@ -714,9 +714,16 @@ find its addresses dead.
 `on_peers`).
 
 - **Asking:** each new outbound connection (fixed peer, dialed, or seed) is
-  sent one `GET_PEERS`, carrying the peer's challenge. Like Bitcoin, we ask
+  sent a `GET_PEERS`, carrying the peer's challenge. Like Bitcoin, we ask
   only the peers we chose, not the ones that chose us.
-- **Once per connection means once per instance:** when a connected peer
+- **Lost packets:** this is UDP, so the `GET_PEERS` or its `PEERS` can be
+  lost, and then we'd learn nothing from that peer for the whole
+  connection (it happened between a home node and Scaleway). So while no
+  `PEERS` has come, it's asked again every 5 seconds (`GET_PEERS_RETRY`), 3
+  times at most (`GET_PEERS_TRIES`); and a peer's `GET_PEERS` is answered
+  up to 3 times per connection, in case our answer is what was lost. Only
+  the first `PEERS` is taken; one arriving after it is dropped.
+- **Per connection means per instance:** when a connected peer
   restarts (see [Liveness](#liveness-ping-and-pong)), the
   connection carries on, but both "asked" and "answered" start over: the
   new instance gets an answer to its `GET_PEERS`, and we ask it again if
@@ -730,7 +737,7 @@ find its addresses dead.
   rule, so the reader answers by itself. QUIC uses the same trick for its
   first packet. Peer exchange is rare, so the padding costs little.
 - **Answering:** the reader answers a connected peer's `GET_PEERS` that
-  carries our challenge, once per connection, with a `PEERS` repeating its
+  carries our challenge, up to 3 times per connection, with a `PEERS` repeating its
   ID (the asker's challenge to us), like a `PONG`, and saying where the
   `GET_PEERS` came from: the asker's address as we see it (see
   [Our address](#our-address)). Any connected peer, not
@@ -754,8 +761,8 @@ find its addresses dead.
   2-byte port), then a 2-byte count, then 6 bytes per address, all
   big-endian like the header. At most 228 fit in one packet.
 - **Poisoning, meanwhile:** through `PEERS`, an attacker needs to be one of
-  our outbound peers, and then gets one `PEERS` per connection, of at most
-  228 untried addresses. Through `ANNOUNCE` (below), any connected peer can
+  our outbound peers, and then gets one `PEERS` taken per connection, of at
+  most 228 untried addresses. Through `ANNOUNCE` (below), any connected peer can
   add addresses, but only 10 at once and then one per 10 seconds. Untried
   addresses never push out tried ones, aren't shared, and are forgotten
   after 3 failed dials; the dialer prefers tried addresses; anchors are
@@ -787,12 +794,16 @@ others can reach it.
   only by its connecting to them.
 - **Advertising:** each outbound peer gets an `ANNOUNCE` of our address
   from us at the timer's next tick once both the connection and our
-  address exist; it may not know how to reach us. An inbound peer dialed
-  our address to connect, so it has it (tried, in its book): it's told
-  only 24 hours later. Then every peer is told every 24 hours
-  (`ADVERTISE_EVERY`), so one that forgot it learns it again. An outbound
-  peer that restarted (a new instance) is told again; if our address
-  changes, every peer is told the new one at once. Like Bitcoin, which
+  address exist; it may not know how to reach us. An `ANNOUNCE` gets no
+  reply, so a lost one would go unnoticed (and a seed that missed it
+  couldn't vouch for us for a day): it's sent again 1 minute and 10
+  minutes after the first (`ADVERTISE_AGAIN`), 30 bytes each, and repeats
+  cost the receiver nothing ("0 new"). An inbound peer dialed our address
+  to connect, so it has it (tried, in its book): it's told only 24 hours
+  later. Then every peer is told every 24 hours (`ADVERTISE_EVERY`), so one
+  that forgot it learns it again. An outbound peer that restarted (a new
+  instance) is told again, three times; if our address changes, every peer
+  is told the new one at once, three times. Like Bitcoin, which
   sends its address to the peers it connected to right after connecting
   (its comment: "we have no guarantee that an outbound peer is even aware
   of how to reach us"), then to every peer about daily.
@@ -1297,7 +1308,7 @@ types implemented (fragments are dropped until implemented).
 | Forged `PING`, `PONG`, `RESET` or HELLO echo from a connected peer's address | Dropped: each must carry a challenge the attacker never saw. A forged `RESET` can't disconnect anyone. |
 | A forged introduction "from" a connected peer, to knock it offline | Changes nothing. The real peer gets our answer and drops it; hijacking would need the peer's challenge. |
 | Using `PING` for reflection | Same as introductions: a stranger's 30-byte `PING` gets a 22-byte `RESET`, so reflection without amplification. Nothing is stored. |
-| Using `GET_PEERS` for amplification | Not possible: it's only answered for a connected peer carrying our challenge, once per connection, and padded to 1,400 bytes, so the `PEERS` is never bigger. |
+| Using `GET_PEERS` for amplification | Not possible: it's only answered for a connected peer carrying our challenge, up to 3 times per connection, and padded to 1,400 bytes, so the `PEERS` is never bigger. |
 | Faking a short round trip (to win eviction's protection, later) | Not possible: a `PONG` must repeat its `PING`'s random nonce, so it can't be sent ahead of the `PING`. |
 | Forged local addresses (`10.x`, `127.x`) to dodge the per-address limits | Can't complete a handshake: the cookie goes to the forged address, which the attacker can't receive. |
 | Hash flooding our tables | std's `HashMap` uses SipHash with a random key per process. |
@@ -1311,7 +1322,7 @@ types implemented (fragments are dropped until implemented).
 | Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 5 lines a minute per peer, about 2 KB/s with every slot taken by bots), and main-log errors are throttled. |
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
 | Filling the request-log queue | Not possible at a few entries a second. |
-| Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, one `PEERS` per connection, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
+| Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, so one per address it really holds, within the inbound limits (2 per IP, 8 per /16). Fixed peers and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
 | Lying about our address (in `PEERS`) | Limited: it takes 2 of the outbound peers we chose agreeing. A wrong address would be advertised (if it has our port) and remembered as ours, so never dialed; the cost is a useless advertisement and one address we'd skip. `--external` overrides it. |
 | Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
@@ -1401,7 +1412,7 @@ and correctness comes from always being able to recover from that.
 | Address book: every connection we make adds or refreshes an address, an anchor while connected (inbound peers' addresses stay out); saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
 | Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves | done |
 | Address book: forgetting (30 days unseen, 3 failures never connected, 10 failures with no success in a week); replacing entries when full (untried never pushes out tried; anchors never pushed out) | done |
-| `GET_PEERS` / `PEERS`: one request per outbound connection, padded to 1,400 bytes; answered once per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
+| `GET_PEERS` / `PEERS`: asked per outbound connection, again every 5 seconds while unanswered (3 times at most), padded to 1,400 bytes; answered up to 3 times per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
 | Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to outbound peers once connected, to all daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
 | `ANNOUNCE`: our address (see above); addresses new from an `ANNOUNCE` passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
 | Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough; never in the address book | done |
