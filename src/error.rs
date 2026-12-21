@@ -16,6 +16,11 @@ pub enum Code {
 	InvalidPeerAddress,
 	PeerIsIpv6,
 	InvalidMaxPeers,
+	InvalidMaxOutboundPeers,
+	/// `--max-outbound-peers` is more than `--max-peers`.
+	MaxOutboundOverMaxPeers,
+	InvalidMaxInboundPerIp,
+	InvalidMaxInboundPer16,
 	InvalidRequestLogQueue,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
@@ -78,6 +83,18 @@ impl fmt::Display for Code {
 			}
 			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
+			Code::InvalidMaxOutboundPeers => {
+				f.write_str("--max-outbound-peers expects a number from 0 to 65535")
+			}
+			Code::MaxOutboundOverMaxPeers => {
+				f.write_str("--max-outbound-peers can't be more than --max-peers")
+			}
+			Code::InvalidMaxInboundPerIp => {
+				f.write_str("--max-inbound-per-ip expects a number from 1 to 65535")
+			}
+			Code::InvalidMaxInboundPer16 => {
+				f.write_str("--max-inbound-per-16 expects a number from 1 to 65535")
+			}
 			Code::InvalidRequestLogQueue => {
 				f.write_str("--request-log-queue expects a number from 1 to 1048576")
 			}
@@ -241,6 +258,22 @@ mod tests {
 				"--max-peers expects a number from 1 to 65535",
 			),
 			(
+				Code::InvalidMaxOutboundPeers,
+				"--max-outbound-peers expects a number from 0 to 65535",
+			),
+			(
+				Code::MaxOutboundOverMaxPeers,
+				"--max-outbound-peers can't be more than --max-peers",
+			),
+			(
+				Code::InvalidMaxInboundPerIp,
+				"--max-inbound-per-ip expects a number from 1 to 65535",
+			),
+			(
+				Code::InvalidMaxInboundPer16,
+				"--max-inbound-per-16 expects a number from 1 to 65535",
+			),
+			(
 				Code::InvalidRequestLogQueue,
 				"--request-log-queue expects a number from 1 to 1048576",
 			),
@@ -317,6 +350,10 @@ mod tests {
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
 				| Code::InvalidMaxPeers
+				| Code::InvalidMaxOutboundPeers
+				| Code::MaxOutboundOverMaxPeers
+				| Code::InvalidMaxInboundPerIp
+				| Code::InvalidMaxInboundPer16
 				| Code::InvalidRequestLogQueue
 				| Code::InvalidSize(_)
 				| Code::InvalidDuration(_)

@@ -1,5 +1,6 @@
 use crate::error::{Code, Error};
 use crate::logger::{LogConfig, LogName};
+use crate::peers::Limits;
 use crate::units::{parse_duration, parse_size};
 use std::fs;
 use std::io;
@@ -36,9 +37,18 @@ pub struct NodeConfig {
 	/// Peers to connect to at startup (`-p, --peer`, repeatable). The node
 	/// keeps trying them until they answer, and reconnects if they drop.
 	pub peers: Vec<SocketAddrV4>,
-	/// Most peers to be connected to at once. Half-finished handshakes have a
-	/// separate limit of the same size.
+	/// Most peers to be connected to at once, inbound and outbound.
 	pub max_peers: usize,
+	/// `--max-outbound-peers`: room kept for the connections we start (to
+	/// seeds, for now). Inbound connections get the rest of `max_peers`.
+	/// `None` means the default: 16, or `max_peers` if that's smaller.
+	pub max_outbound_peers: Option<usize>,
+	/// `--max-inbound-per-ip`: most inbound connections from one IP address.
+	pub max_inbound_per_ip: usize,
+	/// `--max-inbound-per-16`: most inbound connections from one /16
+	/// network. Neither per-address limit applies to local addresses
+	/// (loopback, private and link-local ranges).
+	pub max_inbound_per_16: usize,
 	pub debug: bool,
 	/// `--data-dir`: where the node keeps its data, and its logs unless
 	/// `--logs-dir` or a log's own path says otherwise. Created at startup if
@@ -71,6 +81,9 @@ impl Default for NodeConfig {
 			listener: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737),
 			peers: Vec::new(),
 			max_peers: Self::DEFAULT_MAX_PEERS,
+			max_outbound_peers: None,
+			max_inbound_per_ip: Self::DEFAULT_MAX_INBOUND_PER_IP,
+			max_inbound_per_16: Self::DEFAULT_MAX_INBOUND_PER_16,
 			debug: false,
 			data_dir: None,
 			logs_dir: None,
@@ -119,6 +132,14 @@ options:
                                   (default 0.0.0.0:3737)
   -p, --peer <ip:port>            IPv4 address of a peer to connect to (repeatable)
       --max-peers <n>             most peers to be connected to at once (default 256)
+      --max-outbound-peers <n>    of those, room kept for the connections this node
+                                  starts (default 16)
+      --max-inbound-per-ip <n>    most inbound connections from one IP address
+                                  (default 2)
+      --max-inbound-per-16 <n>    most inbound connections from one /16 network
+                                  (default 8). Neither limit applies to local
+                                  addresses: 127.x, 10.x, 172.16-31.x, 192.168.x,
+                                  169.254.x
       --data-dir <dir>            where the node keeps its data, and its logs unless
                                   set below; created if missing (default ~/.tabminer;
                                   macOS: ~/Library/Application Support/Tabminer;
@@ -144,6 +165,16 @@ options:
 	/// Bitcoin Core's current default is 200 connections; see
 	/// `docs/protocol.md`, "Connecting (HELLO)".
 	pub const DEFAULT_MAX_PEERS: usize = 256;
+
+	/// Bitcoin Core keeps 10 outbound connections (8 full-relay, 2
+	/// block-relay-only).
+	pub const DEFAULT_MAX_OUTBOUND_PEERS: usize = 16;
+
+	pub const DEFAULT_MAX_INBOUND_PER_IP: usize = 2;
+
+	/// So filling the 240 inbound slots takes addresses in at least 30
+	/// networks.
+	pub const DEFAULT_MAX_INBOUND_PER_16: usize = 8;
 
 	/// Each queue slot is 32 bytes (a 24-byte entry plus the channel's
 	/// counter), so this is 256 KiB.
@@ -198,6 +229,27 @@ options:
 						_ => return Err(Error::new(Code::InvalidMaxPeers)),
 					};
 				}
+				"--max-outbound-peers" => {
+					config.max_outbound_peers =
+						match value(args.next(), "--max-outbound-peers")?.parse::<u16>() {
+							Ok(n) => Some(usize::from(n)),
+							_ => return Err(Error::new(Code::InvalidMaxOutboundPeers)),
+						};
+				}
+				"--max-inbound-per-ip" => {
+					config.max_inbound_per_ip =
+						match value(args.next(), "--max-inbound-per-ip")?.parse::<u16>() {
+							Ok(n) if n > 0 => usize::from(n),
+							_ => return Err(Error::new(Code::InvalidMaxInboundPerIp)),
+						};
+				}
+				"--max-inbound-per-16" => {
+					config.max_inbound_per_16 =
+						match value(args.next(), "--max-inbound-per-16")?.parse::<u16>() {
+							Ok(n) if n > 0 => usize::from(n),
+							_ => return Err(Error::new(Code::InvalidMaxInboundPer16)),
+						};
+				}
 				"--request-log-queue" => {
 					config.request_log_queue =
 						match value(args.next(), "--request-log-queue")?.parse::<usize>() {
@@ -227,7 +279,26 @@ options:
 				}
 			}
 		}
+		if config
+			.max_outbound_peers
+			.is_some_and(|n| n > config.max_peers)
+		{
+			return Err(Error::new(Code::MaxOutboundOverMaxPeers));
+		}
 		Ok(config)
+	}
+
+	/// The connection limits for the peer table, with the outbound default
+	/// applied.
+	pub fn peer_limits(&self) -> Limits {
+		Limits {
+			max_peers: self.max_peers,
+			max_outbound: self
+				.max_outbound_peers
+				.unwrap_or(Self::DEFAULT_MAX_OUTBOUND_PEERS.min(self.max_peers)),
+			max_inbound_per_ip: self.max_inbound_per_ip,
+			max_inbound_per_16: self.max_inbound_per_16,
+		}
 	}
 
 	pub fn log(&self, name: LogName) -> &LogOptions {
@@ -653,6 +724,9 @@ mod tests {
 			"--listener",
 			"--peer",
 			"--max-peers",
+			"--max-outbound-peers",
+			"--max-inbound-per-ip",
+			"--max-inbound-per-16",
 			"--request-log-queue",
 			"--data-dir",
 			"--logs-dir",
@@ -724,6 +798,43 @@ mod tests {
 		// Even with every log's path given: the data directory is for data.
 		let all_logs = ["--main-log", "a", "--request-log", "b", "--stat-log", "c"];
 		assert_eq!(code(paths(&all_logs, None)), Code::DataDirUnknown);
+	}
+
+	#[test]
+	fn connection_limits() {
+		let limits = |args: &[&str]| parse(args).unwrap().peer_limits();
+		let l = limits(&[]);
+		assert_eq!(
+			(l.max_peers, l.max_outbound, l.max_inbound_per_ip),
+			(256, 16, 2)
+		);
+		assert_eq!(l.max_inbound_per_16, 8);
+		assert_eq!(limits(&["--max-inbound-per-16", "3"]).max_inbound_per_16, 3);
+		// The outbound default never exceeds --max-peers.
+		assert_eq!(limits(&["--max-peers", "8"]).max_outbound, 8);
+		let l = limits(&["--max-outbound-peers", "4", "--max-inbound-per-ip", "9"]);
+		assert_eq!((l.max_outbound, l.max_inbound_per_ip), (4, 9));
+		assert_eq!(limits(&["--max-outbound-peers", "0"]).max_outbound, 0);
+		assert_eq!(
+			parse_err(&["--max-peers", "8", "--max-outbound-peers", "9"]),
+			Code::MaxOutboundOverMaxPeers
+		);
+		for bad in ["-1", "65536", "x"] {
+			assert_eq!(
+				parse_err(&["--max-outbound-peers", bad]),
+				Code::InvalidMaxOutboundPeers
+			);
+		}
+		for bad in ["0", "65536", "x"] {
+			assert_eq!(
+				parse_err(&["--max-inbound-per-ip", bad]),
+				Code::InvalidMaxInboundPerIp
+			);
+			assert_eq!(
+				parse_err(&["--max-inbound-per-16", bad]),
+				Code::InvalidMaxInboundPer16
+			);
+		}
 	}
 
 	#[test]

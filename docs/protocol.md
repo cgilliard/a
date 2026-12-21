@@ -172,7 +172,7 @@ which thread handles each.
 
 ### Connecting (HELLO)
 
-**Decided, implemented** (`src/peers.rs`, `src/server.rs`). UDP source
+**Decided, implemented** (`src/peers.rs`, `src/cookie.rs`, `src/server.rs`). UDP source
 addresses can be forged, so a single HELLO proves nothing about where it came
 from. So the handshake echoes each side's random challenge back. Every HELLO
 is exactly 38 bytes: the header, whose ID is the sender's challenge, then the
@@ -189,14 +189,33 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 - **Attackers who can't see the traffic can't complete it**, since they never
   see the other side's challenge. Someone on the path still can, which is the
   same limit as everything else (see [Security](#security-model)).
-- **Challenges:** each side picks one random 16-byte ID per peer, when the
-  peer's table entry is created, as the ID of every HELLO it sends that peer
-  (**Proposed**). Resent introductions keep the same ID, so a late answer to
-  an earlier one still counts, and the timer thread never needs random
-  numbers while holding the table's lock. Once connected, both sides know
-  both challenges and nobody else does (unless they're on the path), so
-  `PING`s carry the receiver's challenge too: see
-  [Liveness](#liveness-ping-and-pong).
+- **Challenges:** our challenge to a seed is a random 16-byte ID, chosen
+  once and used for every HELLO we send it, so a late answer to an earlier
+  introduction still counts. Our challenge to a stranger is a **cookie**
+  (below). Once connected, both sides know both challenges and nobody else
+  does (unless they're on the path), so `PING`s carry the receiver's
+  challenge too: see [Liveness](#liveness-ping-and-pong).
+- **Stateless handshakes: cookies** (**Decided, implemented**, like TCP's
+  SYN cookies). Answering a stranger's introduction stores nothing. Our
+  challenge to it is the first 16 bytes of a keyed Blake3 hash of its
+  address, its challenge and the current 30-second time window; the key is
+  random per process and only the reader has it. When the stranger's final
+  HELLO echoes the cookie back, the reader recomputes it (current or
+  previous window) and only then adds the peer, directly as connected.
+  - So forged introductions, however many, take no room: taking a slot
+    costs a round trip from an address that really receives our packets.
+    Before this, about 50 forged packets a second could fill all the
+    half-finished handshake slots and block new inbound connections.
+  - A stranger has **30 to 60 seconds** to send its final HELLO: room for
+    slow links, like geostationary satellite or congested cellular, whose
+    round trips can take several seconds. Bitcoin Core gives a peer 60
+    seconds to complete its handshake.
+  - About 130 ns per cookie, computed before taking the peer table's lock.
+    It needs no table space, so the table is half the size it was.
+  - Nobody off the path can forge a final HELLO, which would need the key.
+    Someone who saw an answer could replay the final HELLO, from a forged
+    address, until the cookie expires; per-IP limits cap what that gets
+    them.
 - **Connected** means each side has echoed the other's challenge. **Strangers
   may only send HELLO** (**Proposed**, changed from "HELLO and `PING`");
   anything else from an address that isn't connected is dropped. That gives
@@ -204,41 +223,64 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   side forgets the other (a restart, a lost final HELLO), the other side
   stops hearing from it and drops the connection, instead of believing in a
   connection only it has.
-- **Rules for an incoming HELLO** (**Proposed**):
+- **Rules for an incoming HELLO** (**Decided**):
   - An **introduction** always gets an answer echoing its ID, but **never
-    changes an existing entry**. Otherwise anyone could forge one with a
-    peer's address and knock that peer offline. From a stranger, it starts
-    a new entry, if fewer than `max_peers` handshakes are in progress.
-  - A HELLO **echoing our challenge** proves the sender's address and
-    completes the handshake, if fewer than `max_peers` peers are connected.
-    If we sent the introduction, that HELLO is the answer, which carries a
-    challenge for us, so we send the final HELLO, unless we've already
-    echoed that challenge. That happens when both sides introduce themselves
-    at once: the introductions cross, each side's answer to the other's
-    introduction echoes the other's challenge, and both sides connect with
-    four HELLOs instead of six.
-  - A HELLO echoing anything else is dropped.
-  - From a connected peer, a HELLO echoing our challenge is accepted only
-    if it carries a *new* challenge (the peer restarted), and at most once a
-    minute (**Decided**). Repeats of the final HELLO are dropped.
+    changes an existing entry's state**. Otherwise anyone could forge one
+    with a peer's address and knock that peer offline. From a stranger, the
+    answer carries a cookie, and nothing is stored.
+  - From a stranger, a HELLO **echoing a good cookie** completes the
+    handshake: it becomes an inbound connection, if the inbound and per-IP
+    limits allow.
+  - From a seed we're introducing ourselves to, a HELLO **echoing our
+    challenge** is the answer: it connects, if the outbound limit allows,
+    and we send the final HELLO, unless we've already echoed that
+    challenge. That happens when both sides introduce themselves at once:
+    the introductions cross, each side's answer to the other's introduction
+    echoes the other's challenge, and both sides connect with four HELLOs
+    instead of six.
+  - From a connected peer, a HELLO echoing our challenge with a *new*
+    challenge means the peer restarted. It's accepted only within 60
+    seconds of the peer introducing itself again, and at most once a
+    minute. Without the introduction first, it's a late copy of an answer
+    to our own introduction (on a slow link, answers to resent
+    introductions can carry different cookies), which mustn't replace the
+    challenge we connected with. Repeats of the final HELLO are dropped.
+  - Anything else is dropped.
 - **Who to connect to** (**Decided, implemented**): seed peers from a
   repeatable `-p, --peer <ip:port>` option (IPv4 only, like `--listener`).
   The timer thread introduces the node to each one when it starts, keeps
   retrying until they answer, and reconnects whenever they drop. Seeds are
   never forgotten.
-- **Peer limit** (**Decided, implemented**): `max_peers`, default **256**,
-  with a `--max-peers <n>` option (1 to 65,535). For comparison, Bitcoin
-  Core's current default is 200 connections (8 full-relay and 2
-  block-relay-only outbound, the rest inbound); for many years it was 125.
-- **Half-finished handshakes** have their own limit, also `max_peers`, so a
-  HELLO flood can never push out connected peers (**Decided**). They share
-  one table with connected peers but are counted separately. (Seeds count
-  toward it but aren't limited by it.)
-- **Timing** (**Proposed**; constants in `src/peers.rs`):
+- **Connection limits** (**Decided, implemented**):
+  - `--max-peers`, default **256**: connections in all. For comparison,
+    Bitcoin Core's current default is 200; for many years it was 125.
+  - `--max-outbound-peers`, default **16** (or `--max-peers`, if that's
+    smaller): room kept for the connections we start (to seeds, for now), so
+    strangers filling the inbound slots can't cut us off from the network
+    (an eclipse attack). Inbound connections get the rest: 240 by default.
+    Bitcoin Core keeps 10 outbound (8 full-relay, 2 block-relay-only).
+  - `--max-inbound-per-ip`, default **2**: one host with one IP can't hold
+    more, however many ports it uses.
+  - `--max-inbound-per-16`, default **8**: at most this many inbound
+    connections from one /16 network, so filling the 240 inbound slots takes
+    addresses in at least 30 networks, not just many servers rented from one
+    provider. Bitcoin Core groups addresses the same way (its "network
+    groups": the /16, or the owning network with `-asmap`).
+  - Both per-address limits only work because a completed handshake proves
+    the address. Neither applies to **local addresses** (loopback, private
+    and link-local ranges: 127.x, 10.x, 172.16–31.x, 192.168.x, 169.254.x),
+    which can only complete a handshake from this machine or its own
+    network, so local test networks of many nodes just work.
+  - **Later**, with block and transaction relay:
+    - when inbound is full, evict an existing peer to make room, as Bitcoin
+      does: protect peers that are diverse, fast or useful, then evict the
+      newest from the most-represented /16;
+    - when we pick our own peers (from `PEERS`), at most one outbound
+      connection per /16, as Bitcoin does. Seeds stay exempt.
+- **Timing** (**Decided**; constants in `src/peers.rs` and `src/cookie.rs`):
   - Introductions are resent after 1, 2, 4, ... seconds, up to once a minute.
   - Answers are **never resent**, so a forged introduction gets exactly one
-    packet back. An answered introduction whose final HELLO doesn't arrive
-    within **5 seconds** is forgotten.
+    packet back. A stranger's cookie is good for 30 to 60 seconds.
   - `PING`s every 2 minutes and dropping after 20 minutes of silence: see
     [Liveness](#liveness-ping-and-pong).
 - **Persistence** (**Decided**): the peer table lives in memory for now;
@@ -291,7 +333,6 @@ second and does the timed work itself, rather than waking the reader:
 
 - it resends introductions that got no answer;
 - it sends `PING`s every 2 minutes to the peers it's the pinger for;
-- it forgets half-finished handshakes that expired;
 - it drops peers that stopped answering, and introduces the node to seeds
   again.
 
@@ -693,17 +734,14 @@ and correctness comes from always being able to recover from that.
 3. **Message types and payload formats**: announcing and requesting blocks
    and transactions, reporting missing fragments and acknowledging, and what
    `HELLO` carries besides its echo (e.g. the sender's chain tip).
-4. **Connections**: how `HELLO`s are rate-limited. A flood of forged
-   introductions can fill the half-finished handshake limit for 5 seconds at
-   a time, blocking new inbound connections (not existing ones, and not the
-   node's own introductions); TCP solves the same problem with SYN cookies.
-   Also, if a peer restarts and forgets us (or our final HELLO is lost), we
-   only notice after 20 minutes of silence. A possible fix: a node that gets
-   a `PING` from someone it doesn't know replies with a short "I don't know
-   you" message repeating the `PING`'s ID, which nobody off the path could
-   forge since the ID is the challenge it once picked.
-   (Decided: the peer limit, 256 by default, and the timing in
-   [Connecting](#connecting-hello), which is Proposed.)
+4. **Connections**: if a peer restarts and forgets us (or our final HELLO
+   is lost), we only notice after 20 minutes of silence. A possible fix: a
+   node that gets a `PING` from someone it doesn't know replies with a short
+   "I don't know you" message repeating the `PING`'s ID, which nobody off the
+   path could forge since the ID is the challenge it once picked. Also
+   open: evicting an inbound peer to make room when inbound is full.
+   (Decided: stateless handshakes with cookies, the connection limits, and
+   the timing in [Connecting](#connecting-hello).)
    - **Peer exchange**: how many addresses `PEERS` sends and which ones, and
      how the address book resists poisoning.
 5. **Retransmission**: window size, how missing fragments are reported,

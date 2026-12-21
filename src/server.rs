@@ -1,8 +1,9 @@
 use crate::config::{NodeConfig, Paths};
+use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
-use crate::peers::{HelloEvent, Peers};
+use crate::peers::{Cookie, HelloEvent, Peers};
 use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
@@ -80,8 +81,9 @@ pub struct Server {
 	/// Shared with the timer thread. Locked briefly, never across a system
 	/// call; see `peers`.
 	peers: Arc<Mutex<Peers>>,
-	/// The reader's own generator, for new peers' IDs.
-	rng: Rng,
+	/// Our challenges to strangers, computed rather than stored (see
+	/// `cookie`). Only the reader uses the key, so no lock.
+	cookies: Cookies,
 	/// Everything the timer thread needs, until `run` starts it.
 	timer: Option<Timer>,
 	/// The queue to the request-log thread, which `bind` starts.
@@ -144,10 +146,11 @@ impl Server {
 		};
 		let seeds = config.peers.iter().map(|&addr| (addr, rng.bytes()));
 		let peers = Arc::new(Mutex::new(Peers::new(
-			config.max_peers,
+			config.peer_limits(),
 			seeds,
 			Instant::now(),
 		)));
+		let cookies = Cookies::new(rng.bytes(), Instant::now());
 		let timer = Timer::new(
 			socket.try_clone().map_err(|e| unknown_io_error(&e))?,
 			Arc::clone(&peers),
@@ -160,7 +163,7 @@ impl Server {
 			logger,
 			debug: config.debug,
 			peers,
-			rng,
+			cookies,
 			timer: Some(timer),
 			requests,
 			send_errors: Throttle::new(ERROR_INTERVAL),
@@ -203,7 +206,17 @@ impl Server {
 		setting("request_log_queue", &Count(config.request_log_queue as u64));
 		setting("listener", &local_addr);
 		setting("peers", &List(&config.peers));
-		setting("max_peers", &Count(config.max_peers as u64));
+		let limits = config.peer_limits();
+		setting("max_peers", &Count(limits.max_peers as u64));
+		setting("max_outbound_peers", &Count(limits.max_outbound as u64));
+		setting(
+			"max_inbound_per_ip",
+			&Count(limits.max_inbound_per_ip as u64),
+		);
+		setting(
+			"max_inbound_per_16",
+			&Count(limits.max_inbound_per_16 as u64),
+		);
 		setting("debug", &config.debug);
 		if config.debug {
 			log.log_all_warning("--debug set. Must not be set in prod environment.");
@@ -337,19 +350,20 @@ impl Server {
 	/// answer is never bigger than what it answers.
 	fn on_hello(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
 		let echo = packet::hello_echo(request.packet).ok_or("wrong size")?;
-		// An introduction may start a new entry, which needs a fresh ID.
-		// Drawn before locking, so the lock stays short.
-		let fresh_id = if echo == NO_ECHO {
-			self.rng.bytes()
-		} else {
-			NO_ECHO
-		};
 		let (from, id, start) = (request.from, request.header.id, request.start);
+		// The cookie work, in case the sender is a stranger. Done before
+		// taking the lock, so the lock stays short: the cookie to answer an
+		// introduction with, or whether an echo is one of our cookies.
+		let cookie = if echo == NO_ECHO {
+			Cookie::Answer(self.cookies.make(from, id, start))
+		} else {
+			Cookie::Echoed(self.cookies.check(from, id, echo, start))
+		};
 		let outcome = self
 			.peers
 			.lock()
 			.unwrap()
-			.on_hello(from, id, echo, fresh_id, start);
+			.on_hello(from, id, echo, cookie, start);
 		match outcome.event {
 			HelloEvent::Dropped(reason) => return Err(reason),
 			HelloEvent::Connected if self.debug => {
@@ -985,6 +999,9 @@ mod tests {
 				setting("listener", addr.to_string()),
 				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
 				setting("max_peers", "256".into()),
+				setting("max_outbound_peers", "16".into()),
+				setting("max_inbound_per_ip", "2".into()),
+				setting("max_inbound_per_16", "8".into()),
 				setting("debug", "true".into()),
 				"WARNING: --debug set. Must not be set in prod environment.".into(),
 				SEPARATOR.to_string(),
@@ -1118,14 +1135,52 @@ mod tests {
 				.unwrap();
 		}
 		// None of those get a reply, so the first reply is the HELLO's.
-		let server_id = introduce(&stranger, server.addr, [2; 16]);
+		// (`introduce` checks that.) The answer leaves no trace: the server
+		// stores nothing for a stranger until it completes the handshake.
+		introduce(&stranger, server.addr, [2; 16]);
+		assert_eq!(
+			server.peers.lock().unwrap().state(&address_of(&stranger)),
+			None
+		);
 		// Still not connected, so a PING still gets nothing: the next reply
-		// is the answer to a second introduction, with the same server ID.
+		// is the answer to a second introduction.
 		stranger
 			.send_to(&packet(Type::Ping, [3; 16]), server.addr)
 			.unwrap();
-		assert_eq!(introduce(&stranger, server.addr, [2; 16]), server_id);
+		introduce(&stranger, server.addr, [2; 16]);
 		assert!(!server.is_connected(address_of(&stranger)));
+		server.stop();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_final_hello_must_echo_the_real_cookie() {
+		let dir = temp_dir("cookies");
+		let server = spawn(bind(&dir, false));
+		let stranger = client();
+		let me = address_of(&stranger);
+		// Echoing a made-up cookie connects nothing, even after a real
+		// introduction.
+		let cookie = introduce(&stranger, server.addr, LOW_ID);
+		let mut forged = cookie;
+		forged[0] ^= 1;
+		stranger
+			.send_to(&packet::hello(LOW_ID, forged), server.addr)
+			.unwrap();
+		// Nor does echoing the real cookie with another challenge, since the
+		// cookie covers the challenge too.
+		stranger
+			.send_to(&packet::hello([9; 16], cookie), server.addr)
+			.unwrap();
+		// The reader handles packets in order, so once this introduction is
+		// answered, the two before it have been handled.
+		introduce(&stranger, server.addr, LOW_ID);
+		assert!(!server.is_connected(me));
+		// The real one connects.
+		stranger
+			.send_to(&packet::hello(LOW_ID, cookie), server.addr)
+			.unwrap();
+		wait_until("connected", || server.is_connected(me));
 		server.stop();
 		let _ = fs::remove_dir_all(dir);
 	}

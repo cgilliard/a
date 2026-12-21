@@ -12,7 +12,7 @@
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, Header, NO_ECHO, Type};
-use crate::peers::{DEAD_AFTER, Due, HANDSHAKE_TIMEOUT, Peers};
+use crate::peers::{DEAD_AFTER, Due, Peers};
 use crate::units::Span;
 use std::net::{SocketAddrV4, UdpSocket};
 #[cfg(test)]
@@ -30,8 +30,8 @@ pub struct Timer {
 	peers: Arc<Mutex<Peers>>,
 	/// A clone of the main log's logger.
 	logger: Logger,
-	/// With `--debug`, every packet sent, every dropped peer and every
-	/// expired handshake is logged, to the main log and stderr.
+	/// With `--debug`, every packet sent and every dropped peer is logged, to
+	/// the main log and stderr.
 	debug: bool,
 	/// Failed sends are logged at most once per `ERROR_INTERVAL`.
 	send_errors: Throttle,
@@ -88,11 +88,6 @@ impl Timer {
 					if seed { "; introducing again" } else { "" }
 				)),
 				Due::Dropped { .. } => {}
-				Due::Expired { peer } if self.debug => self.logger.log_all(format_args!(
-					"forgot handshake with {peer}: no final HELLO within {}",
-					Span(HANDSHAKE_TIMEOUT)
-				)),
-				Due::Expired { .. } => {}
 			}
 		}
 	}
@@ -125,10 +120,18 @@ mod tests {
 	use super::*;
 	use crate::logger::LogConfig;
 	use crate::packet::{HELLO_SIZE, hello_echo};
+	use crate::peers::{Cookie, Limits};
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
 	use std::net::{Ipv4Addr, SocketAddr};
 	use std::path::Path;
+
+	const LIMITS: Limits = Limits {
+		max_peers: 8,
+		max_outbound: 4,
+		max_inbound_per_ip: 2,
+		max_inbound_per_16: 8,
+	};
 
 	fn socket() -> (UdpSocket, SocketAddrV4) {
 		let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -149,7 +152,7 @@ mod tests {
 		};
 		Timer::new(
 			socket().0,
-			Arc::new(Mutex::new(Peers::new(8, seeds.iter().copied(), now))),
+			Arc::new(Mutex::new(Peers::new(LIMITS, seeds.iter().copied(), now))),
 			Logger::without_stderr(config).unwrap(),
 			debug,
 		)
@@ -187,42 +190,34 @@ mod tests {
 	}
 
 	#[test]
-	fn drops_and_expiries_are_logged_only_with_debug() {
+	fn drops_are_logged_only_with_debug() {
 		let dir = temp_dir("timer_logs");
 		let (_seed_socket, seed) = socket();
-		let stranger = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
 		let now = Instant::now();
 		let mut timer = timer(&dir, &[(seed, [5; 16])], false, now);
-		// The seed answers our introduction, and a stranger introduces itself
-		// but never finishes.
-		let handshakes = |timer: &Timer, at| {
+		// The seed answers our introduction: connected.
+		let connect = |timer: &Timer, at| {
 			let mut peers = timer.peers.lock().unwrap();
-			peers.on_hello(seed, [6; 16], [5; 16], [0; 16], at);
+			peers.on_hello(seed, [6; 16], [5; 16], Cookie::Echoed(false), at);
 			assert!(peers.is_connected(&seed));
-			peers.on_hello(stranger, [7; 16], NO_ECHO, [8; 16], at);
 		};
-		handshakes(&timer, now);
+		connect(&timer, now);
 		let mut due = Vec::with_capacity(16);
-		// Without --debug, the expired handshake and the dropped seed happen,
-		// but nothing is logged.
-		timer.tick(&mut due, now + HANDSHAKE_TIMEOUT);
-		assert_eq!(due, [Due::Expired { peer: stranger }]);
+		// Without --debug, the seed is dropped, but nothing is logged.
 		timer.tick(&mut due, now + DEAD_AFTER);
 		assert!(due.contains(&Due::Dropped {
 			peer: seed,
 			seed: true
 		}));
 		assert!(logged(&dir).is_empty());
-		// With it, both are, along with the new introduction to the seed.
+		// With it, the drop is, along with the new introduction to the seed.
 		timer.debug = true;
 		let later = now + DEAD_AFTER;
-		handshakes(&timer, later);
-		timer.tick(&mut due, later + HANDSHAKE_TIMEOUT);
+		connect(&timer, later);
 		timer.tick(&mut due, later + DEAD_AFTER);
 		assert_eq!(
 			logged(&dir),
 			[
-				format!("forgot handshake with {stranger}: no final HELLO within 5 sec"),
 				format!(
 					"dropped peer {seed}: nothing heard from it in {}; introducing again",
 					Span(DEAD_AFTER)
