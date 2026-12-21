@@ -303,11 +303,8 @@ impl AddressBook {
 
 	/// A connection we made to `addr` completed: it's tried, an anchor
 	/// while connected, and seen and successful now, with no failures.
-	/// Returns whether it's newly tried: it wasn't in the book, or was
-	/// untried (learned from a peer, never connected to). That's when it's
-	/// announced to other peers.
-	pub fn connected(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
-		self.succeeded(addr, true, now).0
+	pub fn connected(&mut self, addr: SocketAddrV4, now: Instant) {
+		self.succeeded(addr, true, now);
 	}
 
 	/// The peer at `addr`, connected to us from there, announced it as its
@@ -318,13 +315,13 @@ impl AddressBook {
 	/// not an anchor (we didn't connect out to it). Returns whether it's new
 	/// to the book, like `learned`.
 	pub fn vouched(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
-		self.succeeded(addr, false, now).1
+		self.succeeded(addr, false, now)
 	}
 
 	/// `addr` is tried, and seen and successful now; an anchor if `anchor`
-	/// (or already one). Returns whether it's newly tried, and whether it's
-	/// new to the book.
-	fn succeeded(&mut self, addr: SocketAddrV4, anchor: bool, now: Instant) -> (bool, bool) {
+	/// (or already one). Counts it in `became_tried` if it's newly tried.
+	/// Returns whether it's new to the book.
+	fn succeeded(&mut self, addr: SocketAddrV4, anchor: bool, now: Instant) -> bool {
 		let t = self.unix(now);
 		let (newly_tried, new) = match self.get_mut(&addr) {
 			Some(entry) => {
@@ -356,7 +353,7 @@ impl AddressBook {
 		if newly_tried {
 			self.became_tried += 1;
 		}
-		(newly_tried, new)
+		new
 	}
 
 	/// A peer told us about `addr` (in a `PEERS`): added as untried, seen
@@ -866,7 +863,7 @@ mod tests {
 		assert!(!book.vouched(addr(1, 3737), later));
 		assert_eq!(book.became_tried(), 3);
 		// Connecting to a vouched address makes it an anchor, not newly tried.
-		assert!(!book.connected(addr(1, 3737), later));
+		book.connected(addr(1, 3737), later);
 		assert!(book.get(&addr(1, 3737)).unwrap().anchor);
 		assert_eq!(book.became_tried(), 3);
 	}

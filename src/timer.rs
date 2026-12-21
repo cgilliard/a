@@ -1106,7 +1106,8 @@ mod tests {
 		let (p2, p2_addr) = socket();
 		let fixed_peers = [(p1_addr, [1; 16]), (p2_addr, [2; 16])];
 		let (mut timer, peers) = timer(&dir, &fixed_peers, false, now);
-		// Both fixed peers answer: two newly tried addresses, queued.
+		// Both fixed peers answer: nothing to announce (connecting
+		// announces nothing).
 		for (addr, id) in fixed_peers {
 			peers
 				.lock()
@@ -1114,29 +1115,36 @@ mod tests {
 				.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
 		}
 		let mut due = Vec::with_capacity(16);
-		// The first batch goes at once: each peer gets the other, never
-		// itself.
 		timer.tick(&mut due, now);
-		assert_eq!(next_announce(&p1), Some(vec![p2_addr]));
-		assert_eq!(next_announce(&p2), Some(vec![p1_addr]));
-		// Three new addresses from p1: they wait for 30 seconds...
+		assert_eq!(timer.stats.queued_announcements(), 0);
+		// Three new addresses from p1: the first batch goes at once, to p2
+		// only (they came from p1)...
 		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 		let three = [local(5001), local(5002), local(5003)];
 		let our_id = peers.lock().unwrap().our_id(&p1_addr).unwrap();
+		let t = now + Duration::from_secs(1);
 		peers
 			.lock()
 			.unwrap()
-			.on_announce(&p1_addr, our_id, three.into_iter(), now)
+			.on_announce(&p1_addr, our_id, three.into_iter(), t)
 			.unwrap();
-		timer.tick(&mut due, now + Duration::from_secs(1));
-		assert_eq!(next_announce(&p2), None);
-		// ...then go to p2 only: they came from p1.
-		let n = allocations_during(|| {
-			timer.tick(&mut due, now + ANNOUNCE_EVERY);
-		});
-		assert_eq!(n, 0);
+		timer.tick(&mut due, t);
 		assert_eq!(next_announce(&p2), Some(three.to_vec()));
 		assert_eq!(next_announce(&p1), None);
+		// ...the next waits for 30 seconds after it.
+		let two = [local(5004), local(5005)];
+		peers
+			.lock()
+			.unwrap()
+			.on_announce(&p1_addr, our_id, two.into_iter(), t)
+			.unwrap();
+		timer.tick(&mut due, t + Duration::from_secs(1));
+		assert_eq!(next_announce(&p2), None);
+		let n = allocations_during(|| {
+			timer.tick(&mut due, t + ANNOUNCE_EVERY);
+		});
+		assert_eq!(n, 0);
+		assert_eq!(next_announce(&p2), Some(two.to_vec()));
 		// Ten waiting: at once.
 		let ten: Vec<_> = (6001..=6010).map(local).collect();
 		let later = now + ANNOUNCE_EVERY + Duration::from_secs(100);

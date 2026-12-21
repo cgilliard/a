@@ -785,13 +785,17 @@ others can reach it.
   rewrote it, so we **advertise** it. If not, we don't (and say so in the
   main log); the node still works, connecting out, but others learn of it
   only by its connecting to them.
-- **Advertising:** each connected peer, outbound or inbound, gets an
-  `ANNOUNCE` of our address from us: at the timer's next tick once both
-  the connection and our address exist, then every 24 hours
-  (`ADVERTISE_EVERY`), so a peer that forgot it learns it again. A
-  restarted peer (a new instance) is told again, and if our address
+- **Advertising:** each outbound peer gets an `ANNOUNCE` of our address
+  from us at the timer's next tick once both the connection and our
+  address exist; it may not know how to reach us. An inbound peer dialed
+  our address to connect, so it has it (tried, in its book): it's told
+  only 24 hours later. Then every peer is told every 24 hours
+  (`ADVERTISE_EVERY`), so one that forgot it learns it again. An outbound
+  peer that restarted (a new instance) is told again; if our address
   changes, every peer is told the new one at once. Like Bitcoin, which
-  sends its address to each peer soon after connecting, then about daily.
+  sends its address to the peers it connected to right after connecting
+  (its comment: "we have no guarantee that an outbound peer is even aware
+  of how to reach us"), then to every peer about daily.
   Each peer passes it on if it's new to its book, like any announcement
   (see below). The schedule is a time per peer, checked in the timer's
   existing pass over the peers (like the one `GET_PEERS` per connection),
@@ -810,10 +814,10 @@ others can reach it.
   connected only to the seeds would never be handed out by them: they'd
   know its address only untried, and the dialer doesn't dial a connected
   peer, so it would never become tried. A node would then only ever hear
-  of reachable nodes that joined after it.) Telling every peer, rather
-  than a few, is what makes this work: only a peer told directly can
-  vouch, so a seed that restarted, or a node that connects to us later,
-  learns it at once instead of within a day. An address can only be vouched
+  of reachable nodes that joined after it.) Telling every peer we connect
+  to, rather than a few, is what makes this work: only a peer told
+  directly can vouch, so a seed that restarted learns it as soon as we
+  reconnect to it, instead of within a day. An address can only be vouched
   for by a node at it, so made-up addresses still never get into a `PEERS`.
 - **The main log** says when our address becomes known or changes:
   `our address: 203.0.113.5:3737, advertised`, or, if a NAT rewrote the
@@ -833,14 +837,14 @@ timer's `announce` job). `GET_PEERS` lets a node learn about the network;
 node's address would spread only as other nodes happened to connect to its
 neighbours and ask them. Bitcoin has the same push alongside its pull.
 
-- **What starts it:** an address becoming tried in our book for the first
-  time: a fixed peer's
-  first connection, or a dial to an untried address that answers. Not an
-  inbound peer: it may be behind a NAT, so it announces itself, if it can
-  be reached. A node's own address it sends itself, to each of its peers
-  (see [Our address](#our-address)); from that node, it goes in our book
-  tried ([vouched for](#our-address)). Either way, it's passed on only if
-  it's new to the book.
+- **What starts it:** a node's own address, which it sends itself (see
+  [Our address](#our-address)); from that node, it goes in our book tried
+  ([vouched for](#our-address)). Connecting to an address announces
+  nothing: one we dialed we learned from the network, which has it, and a
+  fixed peer that can be reached advertises itself; an inbound peer may be
+  behind a NAT. (Before nodes advertised themselves, an address becoming
+  tried was announced; that only sent addresses back to the nodes we'd
+  learned them from.)
 - **Passing it on:** an address from someone's `ANNOUNCE` that's new to our
   book goes in untried and is announced in turn, never back to where it
   came from. One already known, or that the book has no room for, isn't
@@ -1398,8 +1402,8 @@ and correctness comes from always being able to recover from that.
 | Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves | done |
 | Address book: forgetting (30 days unseen, 3 failures never connected, 10 failures with no success in a week); replacing entries when full (untried never pushes out tried; anchors never pushed out) | done |
 | `GET_PEERS` / `PEERS`: one request per outbound connection, padded to 1,400 bytes; answered once per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
-| Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to each peer once connected, then daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
-| `ANNOUNCE`: our address to each peer; addresses newly tried by connecting out, or new from an `ANNOUNCE`, passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
+| Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to outbound peers once connected, to all daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
+| `ANNOUNCE`: our address (see above); addresses new from an `ANNOUNCE` passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
 | Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough; never in the address book | done |
 | `--peer` entries renamed fixed peers (were "seeds") | done |
 | Address book: Bitcoin-style buckets; at most one outbound connection per /16 | later |
