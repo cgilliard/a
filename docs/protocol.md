@@ -628,8 +628,17 @@ from the address book.
 
 - **When:** each tick, if there's room: every fixed peer has its slot,
   connected or not, and the rest of `--max-outbound-peers` isn't all taken
-  by connections, dials and seeds. The timer tells from the stat counts, which need
-  no lock, and dials at most one address a tick. Having found nothing to
+  by connections, dials and seeds. The timer tells from the stat counts,
+  which need no lock.
+- **How many:** short of `--enough-peers` other outbound connections
+  (connected or under way, fixed peers included; not the seeds), enough at
+  once to get there, up to 16 a tick (`MAX_DIAL_BURST`), all under one
+  lock; otherwise one a tick, up to `--max-outbound-peers`. So a fresh node
+  dials 8 of the addresses in the seeds' first `PEERS` at the next tick,
+  and is connected to 8 peers about 2 seconds after starting, if they
+  answer; one that doesn't is given up on after about 7 seconds, and
+  replaced at the next tick. Introductions are 38 bytes, so a burst of
+  them costs nothing much; past the first 8 there's no hurry. Having found nothing to
   dial, it waits 10 seconds (`DIAL_IDLE`) before looking again, so it
   doesn't take the lock each second to find nothing; unless addresses
   arrive meanwhile (a `PEERS` or `ANNOUNCE` adding to the book, counted in

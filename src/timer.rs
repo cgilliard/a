@@ -63,6 +63,11 @@ pub const DIAL_IDLE: Duration = Duration::from_secs(10);
 /// pick the best of them.
 const DIAL_PICKS: usize = 16;
 
+/// The most dials started in one tick. Short of `--enough-peers`, the
+/// dialer starts enough at once to get there (a fresh node, say), up to
+/// this many; otherwise one a tick.
+const MAX_DIAL_BURST: usize = 16;
+
 /// How often the addresses we share are checked, to be picked afresh if
 /// they're due (see `Peers::refresh_shared`): often, so a peer asking soon
 /// after an address becomes tried (in a young node's book, say) gets it.
@@ -112,10 +117,12 @@ pub struct Timer {
 	limits: Limits,
 	/// The dialer's next look (`None`: at once), the stat counts'
 	/// `addresses_learned` at its last look (new ones mean looking at once),
-	/// and its random positions in the book.
+	/// and, for each dial of a tick, its random positions in the book and
+	/// its challenge.
 	next_dial: Option<Instant>,
 	learned_at_look: u64,
-	dial_picks: [u32; DIAL_PICKS],
+	dial_picks: [[u32; DIAL_PICKS]; MAX_DIAL_BURST],
+	dial_ids: [[u8; 16]; MAX_DIAL_BURST],
 	/// The next check of the addresses we share (`None`: at once), and its
 	/// random positions.
 	next_share: Option<Instant>,
@@ -172,7 +179,8 @@ impl Timer {
 			limits,
 			next_dial: None,
 			learned_at_look: 0,
-			dial_picks: [0; DIAL_PICKS],
+			dial_picks: [[0; DIAL_PICKS]; MAX_DIAL_BURST],
+			dial_ids: [[0; 16]; MAX_DIAL_BURST],
 			next_share: None,
 			share_picks: [0; SHARE_PICKS],
 			seed_count,
@@ -310,38 +318,63 @@ impl Timer {
 		}
 	}
 
-	/// The dialer: if there's room for another outbound connection, starts
-	/// one to an address from the address book (its introduction goes out
-	/// with the rest of this tick's), one a tick while it finds them.
-	/// Whether there's room comes from the stat counts, with no lock; after
-	/// finding nothing to dial, it waits `DIAL_IDLE` before looking again,
-	/// unless addresses arrive meanwhile (from a `PEERS` or an `ANNOUNCE`:
-	/// also in the stat counts), when it looks at the next tick.
+	/// The dialer: if there's room for more outbound connections, starts
+	/// some to addresses from the address book (their introductions go out
+	/// with the rest of this tick's). Short of `--enough-peers` other
+	/// outbound connections (connected or under way; not the seeds), it
+	/// starts enough at once to get there, up to `MAX_DIAL_BURST`, all under
+	/// one lock; otherwise one a tick, up to `--max-outbound-peers`. Whether
+	/// there's room, and how many, comes from the stat counts, with no lock.
+	/// After finding nothing to dial, it waits `DIAL_IDLE` before looking
+	/// again, unless addresses arrive meanwhile (from a `PEERS` or an
+	/// `ANNOUNCE`: also in the stat counts), when it looks at the next tick.
 	fn dial(&mut self, peers: &Mutex<Peers>, now: Instant) {
 		let learned = self.stats.addresses_learned();
 		if self.next_dial.is_some_and(|t| now < t) && learned == self.learned_at_look {
 			return;
 		}
 		let c = self.stats.connections();
-		if c.outbound + c.introducing + c.dialing >= self.limits.max_outbound {
+		let taken = c.outbound + c.introducing + c.dialing;
+		if taken >= self.limits.max_outbound {
 			return;
 		}
+		// The seeds, connected or being dialed, are counted in `outbound`
+		// and `dialing`; the rest are the others.
+		let others = taken.saturating_sub(self.stats.seeds_active());
+		let n = self
+			.limits
+			.enough_peers
+			.saturating_sub(others)
+			.max(1)
+			.min(self.limits.max_outbound - taken)
+			.min(MAX_DIAL_BURST);
 		// Read before looking, so addresses arriving while it looks bring
 		// another look.
 		self.learned_at_look = learned;
 		// Random numbers are drawn before locking.
-		random_u32s(&mut self.rng, &mut self.dial_picks);
-		let our_id = self.rng.bytes();
-		let dialed = peers.lock().unwrap().dial(&self.dial_picks, our_id, now);
-		match dialed {
-			Some(addr) => {
-				// There may be more: look again next tick.
-				self.next_dial = None;
-				if self.debug {
-					self.logger.log_all(format_args!("dialing {addr}"));
-				}
+		for i in 0..n {
+			random_u32s(&mut self.rng, &mut self.dial_picks[i]);
+			self.dial_ids[i] = self.rng.bytes();
+		}
+		let mut dialed = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_DIAL_BURST];
+		let mut started = 0;
+		{
+			let mut peers = peers.lock().unwrap();
+			while started < n
+				&& let Some(addr) =
+					peers.dial(&self.dial_picks[started], self.dial_ids[started], now)
+			{
+				dialed[started] = addr;
+				started += 1;
 			}
-			None => self.next_dial = Some(now + DIAL_IDLE),
+		}
+		// All found: there may be more, so look again next tick. Otherwise
+		// the book has nothing more to dial for now.
+		self.next_dial = (started < n).then_some(now + DIAL_IDLE);
+		if self.debug {
+			for addr in &dialed[..started] {
+				self.logger.log_all(format_args!("dialing {addr}"));
+			}
 		}
 	}
 
@@ -919,22 +952,79 @@ mod tests {
 				t,
 			)
 			.unwrap();
-		// The next two ticks dial them, one each (introductions are resent
-		// too, so count the addresses introduced to).
+		// The next tick dials both (short of --enough-peers: at once).
+		timer.tick(&mut due, now + Duration::from_secs(2));
 		let mut buf = [0u8; MAX_PACKET_SIZE];
-		let mut introduced = [false; 2];
-		for s in 2..=3 {
-			timer.tick(&mut due, now + Duration::from_secs(s));
-			for (i, target) in [&t1, &t2].into_iter().enumerate() {
-				target.set_nonblocking(true).unwrap();
-				while let Ok((len, _)) = target.recv_from(&mut buf) {
-					assert_eq!(Header::parse(&buf[..len]).unwrap().kind, Type::Hello);
-					introduced[i] = true;
-				}
-			}
-			let n = introduced.iter().filter(|&&b| b).count();
-			assert_eq!(n as u64, s - 1, "tick {s}");
+		for target in [&t1, &t2] {
+			target
+				.set_read_timeout(Some(Duration::from_millis(200)))
+				.unwrap();
+			let (len, _) = target.recv_from(&mut buf).unwrap();
+			assert_eq!(Header::parse(&buf[..len]).unwrap().kind, Type::Hello);
 		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn short_of_enough_peers_the_dialer_dials_enough_at_once() {
+		let dir = temp_dir("timer_dial_burst");
+		let now = Instant::now();
+		let secs = Duration::from_secs;
+		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+		let limits = Limits {
+			max_peers: 64,
+			max_outbound: 16,
+			enough_peers: 8,
+			..LIMITS
+		};
+		let seeds = [local(44_001), local(44_002)];
+		let (mut timer, peers) = timer_with(&dir, &[], &seeds, &[], limits, false, now);
+		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
+		let dialing = |timer: &Timer| timer.stats.connections().dialing;
+		// An empty book: the seeds are dialed at once, and nothing else.
+		timer.tick(&mut due, now);
+		assert_eq!(dialing(&timer), 2);
+		// Addresses arrive (as from a seed's PEERS): 8 dialed at once, the
+		// seeds not counted among them...
+		{
+			let mut peers = peers.lock().unwrap();
+			for n in 0..20 {
+				peers.address_book_mut().learned(local(45_000 + n), now);
+			}
+		}
+		timer.stats.learned(20);
+		timer.tick(&mut due, now + secs(1));
+		assert_eq!(dialing(&timer), 2 + 8);
+		// ...then one a tick, up to --max-outbound-peers.
+		timer.tick(&mut due, now + secs(2));
+		assert_eq!(dialing(&timer), 2 + 9);
+		timer.tick(&mut due, now + secs(3));
+		assert_eq!(dialing(&timer), 2 + 10);
+		// Fixed peers still being introduced to count among the 8.
+		let fixed_peers: Vec<_> = (1..=3u8)
+			.map(|n| (local(46_000 + u16::from(n)), [n; 16]))
+			.collect();
+		let book: Vec<_> = (0..20).map(|n| local(47_000 + n)).collect();
+		let (mut timer, peers) = timer_with(&dir, &fixed_peers, &[], &book, limits, false, now);
+		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
+		timer.tick(&mut due, now);
+		assert_eq!(timer.stats.connections().introducing, 3);
+		assert_eq!(dialing(&timer), 5);
+		// Fewer slots than that: as many as there's room for; and when the
+		// dials are given up on (none answer), they're replaced at the next
+		// tick, not after an idle wait.
+		let small = Limits {
+			max_outbound: 4,
+			..limits
+		};
+		let (mut timer, peers) = timer_with(&dir, &[], &[], &book, small, false, now);
+		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
+		for s in 0..=7 {
+			timer.tick(&mut due, now + secs(s));
+			assert_eq!(dialing(&timer), if s < 7 { 4 } else { 0 }, "tick {s}");
+		}
+		timer.tick(&mut due, now + secs(8));
+		assert_eq!(dialing(&timer), 4);
 		let _ = fs::remove_dir_all(dir);
 	}
 
