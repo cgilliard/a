@@ -34,6 +34,13 @@ pub const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// also pings every 2 minutes.
 pub const PING_AFTER: Duration = Duration::from_secs(2 * 60);
 
+/// The shortest time between two `PING`s we accept from a peer, and between
+/// two HELLOs with a new challenge (the peer restarted). The pinger sends
+/// one every `PING_AFTER`, so this leaves room for jitter. Anything sooner
+/// is dropped unanswered, so a connected peer can't make us answer or log
+/// packets as fast as it can send them.
+pub const MIN_REPEAT: Duration = Duration::from_secs(60);
+
 /// A connected peer we haven't heard from for this long is dropped (a seed
 /// is introduced to again): about ten missed `PING`s or `PONG`s. Bitcoin
 /// Core's timeout is also 20 minutes.
@@ -72,6 +79,15 @@ struct Peer {
 	last_sent: Option<Instant>,
 	/// Introductions sent in this state, for the backoff.
 	attempts: u32,
+	/// Connected, and we're the pinger: a `PING` we sent is waiting for its
+	/// `PONG`. Only then is a `PONG` accepted, one per `PING`.
+	ping_outstanding: bool,
+	/// Connected, and we're the ponger: the last `PING` we accepted. The
+	/// next must come at least `MIN_REPEAT` later.
+	last_ping_in: Option<Instant>,
+	/// Connected: the last HELLO we accepted with a new challenge. The next
+	/// must come at least `MIN_REPEAT` later.
+	last_hello_in: Option<Instant>,
 }
 
 impl Peer {
@@ -97,8 +113,9 @@ pub enum HelloEvent {
 	Answered,
 	/// The handshake completed.
 	Connected,
-	/// From a connected peer, echoing our challenge: changes nothing.
-	AlreadyConnected,
+	/// From a connected peer that restarted: echoing our challenge, with a
+	/// new challenge of its own.
+	Restarted,
 	/// Ignored, for this reason.
 	Dropped(&'static str),
 }
@@ -158,6 +175,9 @@ impl Peers {
 					last_heard: now,
 					last_sent: None,
 					attempts: 0,
+					ping_outstanding: false,
+					last_ping_in: None,
+					last_hello_in: None,
 				},
 			);
 		}
@@ -228,6 +248,9 @@ impl Peers {
 					last_heard: now,
 					last_sent: None,
 					attempts: 0,
+					ping_outstanding: false,
+					last_ping_in: None,
+					last_hello_in: None,
 				},
 			);
 			self.handshaking += 1;
@@ -240,11 +263,16 @@ impl Peers {
 			return dropped("echo doesn't match");
 		}
 		match peer.state {
+			// The same challenge again is a repeat, which changes nothing; a new
+			// one means the peer restarted. Either way, at most one per
+			// MIN_REPEAT, so a peer can't make us log HELLOs without limit.
+			State::Connected if id == peer.their_id => dropped("repeated HELLO"),
+			State::Connected if too_soon(peer.last_hello_in, now) => dropped("too soon"),
 			State::Connected => {
-				// A peer that restarted has a new challenge.
 				peer.their_id = id;
 				peer.last_heard = now;
-				outcome(None, HelloEvent::AlreadyConnected)
+				peer.last_hello_in = Some(now);
+				outcome(None, HelloEvent::Restarted)
 			}
 			State::Answered | State::Introducing if self.connected >= self.max_peers => {
 				// No room. Forget a stranger; a seed keeps retrying.
@@ -270,9 +298,11 @@ impl Peers {
 		}
 	}
 
-	/// Handles a `PING`: it must come from a connected peer and carry our
-	/// challenge. It counts as hearing from the peer; the caller answers with
-	/// a `PONG` carrying the same ID. Returns why not, if not.
+	/// Handles a `PING`: it must come from a connected peer that is the
+	/// pinger (its challenge is the smaller one), carry our challenge, and
+	/// come at least `MIN_REPEAT` after the last one. It counts as hearing
+	/// from the peer; the caller answers with a `PONG` carrying the same ID.
+	/// Returns why not, if not.
 	pub fn on_ping(
 		&mut self,
 		from: &SocketAddrV4,
@@ -283,13 +313,21 @@ impl Peers {
 		if id != peer.our_id {
 			return Err("wrong ID");
 		}
+		if peer.we_ping() {
+			return Err("not the pinger");
+		}
+		if too_soon(peer.last_ping_in, now) {
+			return Err("too soon");
+		}
 		peer.last_heard = now;
+		peer.last_ping_in = Some(now);
 		Ok(())
 	}
 
-	/// Handles a `PONG`: it must come from a connected peer and carry the ID
-	/// of our `PING`s to it, the peer's challenge. It counts as hearing from
-	/// the peer. Returns why not, if not.
+	/// Handles a `PONG`: it must come from a connected peer, answer a `PING`
+	/// of ours that's still waiting (one `PONG` per `PING`), and carry its
+	/// ID, the peer's challenge. It counts as hearing from the peer. Returns
+	/// why not, if not.
 	pub fn on_pong(
 		&mut self,
 		from: &SocketAddrV4,
@@ -300,7 +338,11 @@ impl Peers {
 		if id != peer.their_id {
 			return Err("not an answer to our PING");
 		}
+		if !peer.ping_outstanding {
+			return Err("no PING waiting for it");
+		}
 		peer.last_heard = now;
+		peer.ping_outstanding = false;
 		Ok(())
 	}
 
@@ -375,6 +417,7 @@ impl Peers {
 						id: peer.their_id,
 					});
 					peer.last_sent = Some(now);
+					peer.ping_outstanding = true;
 				}
 				true
 			}
@@ -395,6 +438,11 @@ fn retry_interval(attempts: u32) -> Duration {
 	doubling.min(MAX_RETRY_INTERVAL)
 }
 
+/// Whether `last` was less than `MIN_REPEAT` before `now`.
+fn too_soon(last: Option<Instant>, now: Instant) -> bool {
+	last.is_some_and(|t| now.saturating_duration_since(t) < MIN_REPEAT)
+}
+
 /// Moves `peer` to `state`, keeping the counts right.
 fn move_to(
 	peer: &mut Peer,
@@ -413,6 +461,9 @@ fn move_to(
 	}
 	peer.state = state;
 	peer.attempts = 0;
+	peer.ping_outstanding = false;
+	peer.last_ping_in = None;
+	peer.last_hello_in = None;
 	if state == State::Connected {
 		peer.last_heard = now;
 		// The PING schedule starts at the handshake.
@@ -498,10 +549,10 @@ mod tests {
 		handshake(&mut a, &mut b, now);
 		assert_eq!(a.counts(), (1, 0));
 		assert_eq!(b.counts(), (1, 0));
-		// A repeated final HELLO changes nothing.
+		// A repeated final HELLO is dropped.
 		assert_eq!(
 			b.on_hello(A, A_ID, B_ID, UNUSED, now),
-			outcome(None, HelloEvent::AlreadyConnected)
+			dropped("repeated HELLO")
 		);
 	}
 
@@ -577,7 +628,7 @@ mod tests {
 		assert_eq!(a.state(&C), Some(State::Introducing));
 		assert_eq!(a.counts(), (1, 1));
 		// B's challenge is unchanged: our PINGs still carry it.
-		assert!(a.on_pong(&B, B_ID, now).is_ok());
+		assert!(due(&mut a, now + PING_AFTER).contains(&Due::Ping { to: B, id: B_ID }));
 		// When the real C answers, A still owes it the final HELLO.
 		assert_eq!(
 			a.on_hello(C, [4; 16], [3; 16], UNUSED, now),
@@ -690,16 +741,57 @@ mod tests {
 			due(&mut a, now + PING_AFTER),
 			[Due::Ping { to: B, id: B_ID }]
 		);
-		assert_eq!(b.on_ping(&A, B_ID, now), Ok(()));
-		assert_eq!(a.on_pong(&B, B_ID, now), Ok(()));
-		// A PING the other way would carry A's challenge. B never sends one,
-		// but A still answers it.
-		assert_eq!(a.on_ping(&B, A_ID, now), Ok(()));
+		let t = now + PING_AFTER;
+		assert_eq!(b.on_ping(&A, B_ID, t), Ok(()));
+		assert_eq!(a.on_pong(&B, B_ID, t), Ok(()));
 		// Anything else is rejected.
-		assert_eq!(b.on_ping(&A, A_ID, now), Err("wrong ID"));
-		assert_eq!(a.on_pong(&B, A_ID, now), Err("not an answer to our PING"));
-		assert_eq!(a.on_ping(&C, A_ID, now), Err("not connected"));
-		assert_eq!(a.on_pong(&C, B_ID, now), Err("not connected"));
+		assert_eq!(b.on_ping(&A, A_ID, t), Err("wrong ID"));
+		assert_eq!(a.on_pong(&B, A_ID, t), Err("not an answer to our PING"));
+		assert_eq!(a.on_ping(&C, A_ID, t), Err("not connected"));
+		assert_eq!(a.on_pong(&C, B_ID, t), Err("not connected"));
+	}
+
+	#[test]
+	fn only_the_pinger_may_ping_and_at_most_once_a_minute() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		// A is the pinger, so a PING from B is dropped, even with the right
+		// challenge.
+		assert_eq!(a.on_ping(&B, A_ID, now), Err("not the pinger"));
+		// B takes A's PINGs at most once per MIN_REPEAT; the first is fine.
+		assert_eq!(b.on_ping(&A, B_ID, now), Ok(()));
+		assert_eq!(b.on_ping(&A, B_ID, now + secs(1)), Err("too soon"));
+		let next = now + MIN_REPEAT;
+		assert_eq!(b.on_ping(&A, B_ID, next - secs(1)), Err("too soon"));
+		assert_eq!(b.on_ping(&A, B_ID, next), Ok(()));
+		// A dropped PING doesn't count as hearing from A.
+		assert_eq!(b.on_ping(&A, B_ID, next + secs(5)), Err("too soon"));
+		assert_eq!(
+			due(&mut b, next + DEAD_AFTER),
+			[Due::Dropped {
+				peer: A,
+				seed: false
+			}]
+		);
+	}
+
+	#[test]
+	fn a_pong_is_accepted_only_for_a_ping_waiting_for_it() {
+		let now = Instant::now();
+		let mut a = table(8, &[(B, A_ID)], now);
+		let mut b = table(8, &[], now);
+		handshake(&mut a, &mut b, now);
+		// No PING sent yet.
+		assert_eq!(a.on_pong(&B, B_ID, now), Err("no PING waiting for it"));
+		due(&mut a, now + PING_AFTER);
+		let t = now + PING_AFTER;
+		assert_eq!(a.on_pong(&B, B_ID, t), Ok(()));
+		// One PONG per PING.
+		assert_eq!(a.on_pong(&B, B_ID, t), Err("no PING waiting for it"));
+		due(&mut a, t + PING_AFTER);
+		assert_eq!(a.on_pong(&B, B_ID, t + PING_AFTER), Ok(()));
 	}
 
 	#[test]
@@ -734,12 +826,18 @@ mod tests {
 		handshake(&mut a, &mut b, now);
 		let ping_b = [Due::Ping { to: B, id: B_ID }];
 		assert_eq!(due(&mut a, now + PING_AFTER), ping_b);
-		// A late PONG, and a PING from B, don't move A's schedule: hearing
-		// from B mustn't stop A pinging, or B would stop hearing from A.
+		// A late PONG, and a restarted B's HELLO, don't move A's schedule:
+		// hearing from B mustn't stop A pinging, or B would stop hearing from
+		// A.
 		a.on_pong(&B, B_ID, now + secs(150)).unwrap();
-		a.on_ping(&B, A_ID, now + secs(200)).unwrap();
+		let restarted = a.on_hello(B, [9; 16], A_ID, UNUSED, now + secs(200));
+		assert_eq!(restarted.event, HelloEvent::Restarted);
 		assert_eq!(due(&mut a, now + PING_AFTER * 2 - secs(1)), []);
-		assert_eq!(due(&mut a, now + PING_AFTER * 2), ping_b);
+		// On schedule, carrying B's new challenge.
+		assert_eq!(
+			due(&mut a, now + PING_AFTER * 2),
+			[Due::Ping { to: B, id: [9; 16] }]
+		);
 	}
 
 	#[test]
@@ -810,8 +908,21 @@ mod tests {
 		assert_eq!(final_hello.reply, Some((new_a_id, B_ID)));
 		assert_eq!(
 			b.on_hello(A, new_a_id, B_ID, UNUSED, now).event,
-			HelloEvent::AlreadyConnected
+			HelloEvent::Restarted
 		);
+		// Another restart within MIN_REPEAT is dropped; after it, accepted.
+		let again = [8; 16];
+		assert_eq!(
+			b.on_hello(A, again, B_ID, UNUSED, now + secs(59)),
+			dropped("too soon")
+		);
+		let later = now + MIN_REPEAT;
+		assert_eq!(
+			b.on_hello(A, again, B_ID, UNUSED, later).event,
+			HelloEvent::Restarted
+		);
+		let b_id_back = b.on_hello(A, new_a_id, B_ID, UNUSED, later + MIN_REPEAT);
+		assert_eq!(b_id_back.event, HelloEvent::Restarted);
 		// B's PINGs now carry A's new challenge. It's bigger than B's, so B
 		// is now the side that pings first.
 		assert_eq!(

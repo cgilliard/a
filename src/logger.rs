@@ -442,6 +442,59 @@ impl Logger {
 	}
 }
 
+/// How often each kind of recurring error may be logged; see `Throttle`.
+pub const ERROR_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Lets a recurring log message through at most once per interval, and
+/// counts the ones it holds back, so a burst of errors (or someone causing
+/// them on purpose) can't flood the log. One per kind of message, owned by
+/// the thread that logs it, so it needs no lock or atomics.
+pub struct Throttle {
+	interval: Duration,
+	last: Option<Instant>,
+	held_back: u64,
+}
+
+impl Throttle {
+	pub const fn new(interval: Duration) -> Self {
+		Self {
+			interval,
+			last: None,
+			held_back: 0,
+		}
+	}
+
+	/// Whether to log an occurrence at `now`. If so, returns how many were
+	/// held back since the last one logged, to mention with it (see
+	/// `HeldBack`); if not, counts this one. Check this before building the
+	/// message (e.g. an `Error`, which can allocate), so held-back
+	/// occurrences cost nothing.
+	pub fn check(&mut self, now: Instant) -> Option<HeldBack> {
+		if self
+			.last
+			.is_some_and(|t| now.saturating_duration_since(t) < self.interval)
+		{
+			self.held_back += 1;
+			return None;
+		}
+		self.last = Some(now);
+		Some(HeldBack(std::mem::take(&mut self.held_back)))
+	}
+}
+
+/// How many occurrences a `Throttle` held back, for the end of a log line:
+/// nothing if none, else ` (1,234 more not logged)`.
+pub struct HeldBack(pub u64);
+
+impl fmt::Display for HeldBack {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self.0 {
+			0 => Ok(()),
+			n => write!(f, " ({} more not logged)", crate::units::Count(n)),
+		}
+	}
+}
+
 /// Terminal escape codes: red text, and back to normal.
 const RED: &str = "\x1b[31m";
 const RESET: &str = "\x1b[0m";
@@ -928,6 +981,29 @@ mod tests {
 		assert!(color_allowed(Some(OsStr::new(""))));
 		assert!(!color_allowed(Some(OsStr::new("1"))));
 		assert!(!color_allowed(Some(OsStr::new("0"))));
+	}
+
+	#[test]
+	fn throttle_lets_one_through_per_interval_and_counts_the_rest() {
+		let start = Instant::now();
+		let at = |s: u64| start + Duration::from_secs(s);
+		let mut throttle = Throttle::new(Duration::from_secs(60));
+		let shown = |h: Option<HeldBack>| h.map(|h| h.to_string());
+		assert_eq!(shown(throttle.check(at(0))), Some(String::new()));
+		for s in 1..60 {
+			assert_eq!(shown(throttle.check(at(s))), None, "{s}");
+		}
+		assert_eq!(
+			shown(throttle.check(at(60))),
+			Some(" (59 more not logged)".to_string())
+		);
+		// Counted from the last one let through, and reset each time.
+		assert_eq!(shown(throttle.check(at(119))), None);
+		assert_eq!(
+			shown(throttle.check(at(500))),
+			Some(" (1 more not logged)".to_string())
+		);
+		assert_eq!(HeldBack(1234).to_string(), " (1,234 more not logged)");
 	}
 
 	#[test]

@@ -1,6 +1,6 @@
 use crate::config::{NodeConfig, Paths};
 use crate::error::{Code, Error};
-use crate::logger::{Logger, UtcTime};
+use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
 use crate::peers::{HelloEvent, Peers};
 use crate::platform;
@@ -86,6 +86,10 @@ pub struct Server {
 	timer: Option<Timer>,
 	/// The queue to the request-log thread, which `bind` starts.
 	requests: RequestLog,
+	/// Failed sends and receives are logged at most once per
+	/// `ERROR_INTERVAL` each, so they can't flood the main log.
+	send_errors: Throttle,
+	recv_errors: Throttle,
 	/// When `bind` started, for the "Started in" time.
 	started: Instant,
 	#[cfg(test)]
@@ -144,12 +148,12 @@ impl Server {
 			seeds,
 			Instant::now(),
 		)));
-		let timer = Timer {
-			socket: socket.try_clone().map_err(|e| unknown_io_error(&e))?,
-			peers: Arc::clone(&peers),
-			logger: logger.try_clone()?,
-			debug: config.debug,
-		};
+		let timer = Timer::new(
+			socket.try_clone().map_err(|e| unknown_io_error(&e))?,
+			Arc::clone(&peers),
+			logger.try_clone()?,
+			config.debug,
+		);
 		let mut server = Self {
 			socket,
 			local_addr,
@@ -159,6 +163,8 @@ impl Server {
 			rng,
 			timer: Some(timer),
 			requests,
+			send_errors: Throttle::new(ERROR_INTERVAL),
+			recv_errors: Throttle::new(ERROR_INTERVAL),
 			started,
 			#[cfg(test)]
 			counters: Arc::default(),
@@ -317,18 +323,19 @@ impl Server {
 			}
 		};
 		match handled {
-			Ok(()) => self.requests.push(request.log_entry()),
+			Ok(Handled::Logged) => self.requests.push(request.log_entry()),
+			Ok(Handled::Unlogged) => {}
 			Err(reason) => self.dropped(&request, reason),
 		}
 	}
 
-	// The handlers return Ok if the reader acted on the packet, or the reason
+	// The handlers return how the reader acted on the packet, or the reason
 	// it's dropped. Each peer table lock is released at the end of its
 	// statement, before any send.
 
 	/// A HELLO: see `Peers::on_hello`. Every HELLO is the same size, so an
 	/// answer is never bigger than what it answers.
-	fn on_hello(&mut self, request: &mut Request) -> Result<(), &'static str> {
+	fn on_hello(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
 		let echo = packet::hello_echo(request.packet).ok_or("wrong size")?;
 		// An introduction may start a new entry, which needs a fresh ID.
 		// Drawn before locking, so the lock stays short.
@@ -353,24 +360,32 @@ impl Server {
 		if let Some((our_id, echo)) = outcome.reply {
 			self.reply(request, &packet::hello(our_id, echo), Type::Hello);
 		}
-		Ok(())
+		// An introduction is answered, but anyone can forge one, so it
+		// doesn't go in the request log. A HELLO echoing our challenge proves
+		// its sender's address, so it does.
+		Ok(match outcome.event {
+			HelloEvent::Answered => Handled::Unlogged,
+			_ => Handled::Logged,
+		})
 	}
 
-	/// A PING from a connected peer, carrying our challenge: answered with a
+	/// A PING from the pinger of a connected pair, carrying our challenge,
+	/// at most once per `MIN_REPEAT` (see `Peers::on_ping`): answered with a
 	/// header-only PONG repeating its ID, so the sender can match it up. At
 	/// 22 bytes, the PONG is never bigger than the PING.
-	fn on_ping(&mut self, request: &mut Request) -> Result<(), &'static str> {
+	fn on_ping(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
 		let (from, id, start) = (request.from, request.header.id, request.start);
 		self.peers.lock().unwrap().on_ping(&from, id, start)?;
 		let pong = Header::single(Type::Pong, id).to_bytes();
 		self.reply(request, &pong, Type::Pong);
-		Ok(())
+		Ok(Handled::Logged)
 	}
 
-	/// A PONG from a connected peer, answering our PING.
-	fn on_pong(&mut self, request: &Request) -> Result<(), &'static str> {
+	/// A PONG answering a PING of ours that's still waiting for one.
+	fn on_pong(&mut self, request: &Request) -> Result<Handled, &'static str> {
 		let (from, id, start) = (request.from, request.header.id, request.start);
-		self.peers.lock().unwrap().on_pong(&from, id, start)
+		self.peers.lock().unwrap().on_pong(&from, id, start)?;
+		Ok(Handled::Logged)
 	}
 
 	/// Sends `packet` back to the request's sender, and records it as the
@@ -388,9 +403,13 @@ impl Server {
 				}
 			}
 			Err(e) => {
-				let error = unknown_io_error(&e);
-				self.logger
-					.log(format_args!("send to {to} failed: {error}"));
+				// Checked first, so a held-back error doesn't even create an
+				// `Error` (which can allocate).
+				if let Some(held_back) = self.send_errors.check(Instant::now()) {
+					let error = unknown_io_error(&e);
+					self.logger
+						.log(format_args!("send to {to} failed: {error}{held_back}"));
+				}
 			}
 		}
 	}
@@ -418,11 +437,25 @@ impl Server {
 			io::ErrorKind::Interrupted => {}
 			_ if platform::is_icmp_error_report(e) => {}
 			_ => {
-				let error = unknown_io_error(e);
-				self.logger.log(format_args!("receive failed: {error}"));
+				if let Some(held_back) = self.recv_errors.check(Instant::now()) {
+					let error = unknown_io_error(e);
+					self.logger
+						.log(format_args!("receive failed: {error}{held_back}"));
+				}
 			}
 		}
 	}
+}
+
+/// How a handler acted on a request.
+enum Handled {
+	/// From a sender whose address is proven (it carried or echoed our
+	/// challenge): it goes in the request log.
+	Logged,
+	/// Answered, but from a sender whose address isn't proven (an
+	/// introduction). Anyone can forge those, so they stay out of the
+	/// request log.
+	Unlogged,
 }
 
 /// Unit tests only: a packet that ends the reader loop. Normal builds don't
@@ -648,11 +681,16 @@ mod tests {
 		Header::parse(&answer).unwrap().id
 	}
 
+	/// The smallest challenge that isn't all zeros (which means no echo). A
+	/// test client using it is always the pinger: the server's random
+	/// challenge is bigger, except with probability 2^-128.
+	const LOW_ID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
 	/// Connects `client` to the running server with the three HELLOs, as a
-	/// peer would. Returns the server's challenge, which `client`'s `PING`s
-	/// must carry.
+	/// peer would. `client` is the pinger (see `LOW_ID`). Returns the
+	/// server's challenge, which `client`'s `PING`s must carry.
 	fn connect(client: &UdpSocket, server: &Running) -> [u8; 16] {
-		let id = [0xC1; 16];
+		let id = LOW_ID;
 		let server_id = introduce(client, server.addr, id);
 		client
 			.send_to(&packet::hello(id, server_id), server.addr)
@@ -807,7 +845,8 @@ mod tests {
 		client.send_to(&packet(Type::Ping, [1; 16]), addr).unwrap();
 		client.send_to(&packet(Type::Hello, [2; 16]), addr).unwrap();
 		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
-		// Acted on: the introduction (answered), the final HELLO, a PING.
+		// The introduction is answered, but not logged: anyone can forge one.
+		// Logged: the final HELLO and a PING, which prove their sender.
 		let server_id = connect(&client, &server);
 		// Dropped: a HELLO echoing the wrong ID, a PING with the wrong ID.
 		client
@@ -823,7 +862,7 @@ mod tests {
 			let log = fs::read_to_string(&path).unwrap_or_default();
 			log.lines().map(str::to_string).collect::<Vec<_>>()
 		};
-		wait_until("3 request log lines", || lines().len() == 3);
+		wait_until("2 request log lines", || lines().len() == 2);
 		server.stop();
 		// Each line: timestamp, the request, then its latency.
 		let requests: Vec<String> = lines()
@@ -838,12 +877,11 @@ mod tests {
 		assert_eq!(
 			requests,
 			[
-				format!("{from} HELLO 3 -> HELLO"),
 				format!("{from} HELLO 3 -> none"),
 				format!("{from} PING 1 -> PONG"),
 			]
 		);
-		assert_eq!(lines().len(), 3);
+		assert_eq!(lines().len(), 2);
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -986,9 +1024,9 @@ mod tests {
 		let (peer_addr, stranger_addr) = (address_of(&peer), address_of(&stranger));
 		// Connect `peer` by hand. This also warms up anything set up lazily,
 		// like the platform's mutex.
-		server.on_packet(&packet::hello([1; 16], NO_ECHO), peer_addr, Instant::now());
+		server.on_packet(&packet::hello(LOW_ID, NO_ECHO), peer_addr, Instant::now());
 		let server_id = next_reply(&peer).0.id;
-		let final_hello = packet::hello([1; 16], server_id);
+		let final_hello = packet::hello(LOW_ID, server_id);
 		server.on_packet(&final_hello, peer_addr, Instant::now());
 		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
 		let ping = packet(Type::Ping, server_id);
@@ -1127,7 +1165,11 @@ mod tests {
 	fn other_receive_errors_are_logged() {
 		let dir = temp_dir("logged_errors");
 		let mut server = bind(&dir, false);
-		server.on_recv_error(&io::Error::other("boom"));
+		// A burst of them is logged once; the rest are held back and counted
+		// (see `Throttle`).
+		for _ in 0..5 {
+			server.on_recv_error(&io::Error::other("boom"));
+		}
 		assert_eq!(
 			logged(&dir),
 			[format!(

@@ -218,6 +218,9 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     introduction echoes the other's challenge, and both sides connect with
     four HELLOs instead of six.
   - A HELLO echoing anything else is dropped.
+  - From a connected peer, a HELLO echoing our challenge is accepted only
+    if it carries a *new* challenge (the peer restarted), and at most once a
+    minute (**Decided**). Repeats of the final HELLO are dropped.
 - **Who to connect to** (**Decided, implemented**): seed peers from a
   repeatable `-p, --peer <ip:port>` option (IPv4 only, like `--listener`).
   The timer thread introduces the node to each one when it starts, keeps
@@ -265,6 +268,18 @@ low: with 256 peers, about 4 packets a second.
 - **Unforgeable:** a `PING` carries the receiver's challenge, and the `PONG`
   repeats it. Only these, and HELLOs echoing our challenge, count as hearing
   from a peer, since nobody off the path can produce them.
+- **Per-peer limits** (**Decided**): the protocol's own rates are enforced,
+  so even a connected peer can't make us answer or log packets as fast as it
+  can send them:
+  - a `PING` is accepted only from the pinger, and at least a minute after
+    the last one (`MIN_REPEAT`; the pinger sends one every 2 minutes);
+  - a `PONG` is accepted only while one of our `PING`s is waiting for it:
+    one `PONG` per `PING`.
+
+  Anything else is dropped unanswered and unlogged. Measured: a connected
+  peer sending 400,000 packets in 1.2 seconds (introductions, valid
+  `PING`s, unsolicited `PONG`s, repeated HELLOs) produced two request log
+  lines. Dropped packets will be counted per peer for bans later.
 - **Known cost:** with UDP there's no connection reset, so if a peer
   restarts and forgets us (and we aren't its seed), we only notice after 20
   minutes. See the open questions.
@@ -307,10 +322,10 @@ so its packets come from the node's real address and port, where the replies
 must go.
 
 **Logging:** the timer writes to the main log, which is sync (shared behind a
-lock), through its own clone of the logger. Failed sends are always logged
-(file only). With `--debug`, every packet it sends, every dropped peer and
-every expired handshake is logged too, to the file and stderr. See
-[Logs](#logs).
+lock), through its own clone of the logger. Failed sends are logged (file
+only, at most once a minute; see [Logs](#logs)). With `--debug`, every packet
+it sends, every dropped peer and every expired handshake is logged too, to
+the file and stderr.
 
 ### Peer exchange (GET_PEERS / PEERS)
 
@@ -363,10 +378,20 @@ needs it. Until then the reader drops both types.
   ready! [Started in N ms]". On stderr, `WARNING` is red unless the
   `NO_COLOR` environment variable is set (see <https://no-color.org>); the
   file always gets plain text.
+- **Nothing an attacker sends can write to disk without limit**
+  (**Decided**): the request log only has lines for senders whose address
+  is proven, and their rates are limited (see
+  [Liveness](#liveness-ping-and-pong)). Without `--debug`, the main log only
+  gets error lines (a failed send or receive), each kind at most once a
+  minute, with a count of the ones held back. Deleting old archives is left
+  to the operator (e.g. a cron job): archive names sort by time, and the
+  write rate is bounded.
 - **The request log** (`src/request_log.rs`) has a line for each packet the
-  reader acts on: a PING it answers, a PONG it accepts, a HELLO it answers
-  or that completes a handshake. Dropped packets (floods, bad headers,
-  strangers, wrong IDs) aren't logged. The line is `ip:port TYPE N ->
+  reader acts on from a sender whose address is proven: a PING it answers, a
+  PONG it accepts, a HELLO echoing our challenge (completing a handshake, or
+  from a peer that restarted). Introductions are answered but not logged,
+  since anyone can forge one. Dropped packets (floods, bad headers,
+  strangers, wrong IDs, over the per-peer limits) aren't logged. The line is `ip:port TYPE N ->
   RESPONSE LATENCY`, e.g. `127.0.0.1:3738 PING 1 -> PONG 11us`. The latency
   runs from the reader waking up with the packet to handing the entry over.
   - The reader hands entries to the request-log thread through a fixed-size

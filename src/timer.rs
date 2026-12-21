@@ -10,7 +10,7 @@
 //! the main log, which is sync, through its own clone of the logger.
 
 use crate::error::{Code, Error};
-use crate::logger::Logger;
+use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, Header, NO_ECHO, Type};
 use crate::peers::{DEAD_AFTER, Due, HANDSHAKE_TIMEOUT, Peers};
 use crate::units::Span;
@@ -26,16 +26,28 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// Everything the timer thread uses.
 pub struct Timer {
 	/// A copy of the listening socket.
-	pub socket: UdpSocket,
-	pub peers: Arc<Mutex<Peers>>,
+	socket: UdpSocket,
+	peers: Arc<Mutex<Peers>>,
 	/// A clone of the main log's logger.
-	pub logger: Logger,
-	/// With `--debug`, every packet sent and every expired handshake is
-	/// logged, to the main log and stderr.
-	pub debug: bool,
+	logger: Logger,
+	/// With `--debug`, every packet sent, every dropped peer and every
+	/// expired handshake is logged, to the main log and stderr.
+	debug: bool,
+	/// Failed sends are logged at most once per `ERROR_INTERVAL`.
+	send_errors: Throttle,
 }
 
 impl Timer {
+	pub fn new(socket: UdpSocket, peers: Arc<Mutex<Peers>>, logger: Logger, debug: bool) -> Self {
+		Self {
+			socket,
+			peers,
+			logger,
+			debug,
+			send_errors: Throttle::new(ERROR_INTERVAL),
+		}
+	}
+
 	/// Starts the timer thread. It runs until the process exits (shutdown is
 	/// crash-only).
 	#[cfg(not(test))]
@@ -93,12 +105,16 @@ impl Timer {
 				}
 			}
 			Err(e) => {
-				let error = Error::new(Code::UnknownIOError {
-					kind: e.kind(),
-					errno: e.raw_os_error(),
-				});
-				self.logger
-					.log(format_args!("send to {to} failed: {error}"));
+				// Checked first, so a held-back error doesn't even create an
+				// `Error` (which can allocate).
+				if let Some(held_back) = self.send_errors.check(Instant::now()) {
+					let error = Error::new(Code::UnknownIOError {
+						kind: e.kind(),
+						errno: e.raw_os_error(),
+					});
+					self.logger
+						.log(format_args!("send to {to} failed: {error}{held_back}"));
+				}
 			}
 		}
 	}
@@ -131,12 +147,12 @@ mod tests {
 			path: Some(dir.join("main.log")),
 			..LogConfig::default()
 		};
-		Timer {
-			socket: socket().0,
-			peers: Arc::new(Mutex::new(Peers::new(8, seeds.iter().copied(), now))),
-			logger: Logger::without_stderr(config).unwrap(),
+		Timer::new(
+			socket().0,
+			Arc::new(Mutex::new(Peers::new(8, seeds.iter().copied(), now))),
+			Logger::without_stderr(config).unwrap(),
 			debug,
-		}
+		)
 	}
 
 	/// The main log's lines, without timestamps.
