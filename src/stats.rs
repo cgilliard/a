@@ -488,9 +488,13 @@ mod tests {
 	use std::fs;
 	use std::path::Path;
 
+	/// Not sync, like the node's stat log (its thread is the only writer).
+	/// A sync logger would take a `Mutex`, which on some platforms (macOS)
+	/// allocates on its first lock.
 	fn logger(dir: &Path) -> Logger {
 		Logger::new(LogConfig {
 			name: LogName::Stat,
+			sync: false,
 			path: Some(dir.join("stat.log")),
 			..LogConfig::default()
 		})
