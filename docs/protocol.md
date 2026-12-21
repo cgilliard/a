@@ -698,8 +698,15 @@ and correctness comes from always being able to recover from that.
 - **Unit tests stop the reader with a `TEST_STOP` packet.** The type and the
   check exist only under `cfg(test)`, so normal builds can't contain them. The
   test helper re-sends it until the server thread exits, since UDP can drop a
-  single packet. Integration and load tests run nodes as separate processes
-  and kill them, the same as production.
+  single packet. A packet is what stops it because the reader sleeps in
+  `recv_from`, and only an arriving packet wakes it. Integration and load
+  tests run nodes as separate processes and kill them, the same as
+  production.
+- **The other threads need no stop signal.** The timer thread holds only a
+  weak handle on the peer table, so it exits at its next tick once its
+  server is dropped. The request-log thread exits once the reader's end of
+  its queue is dropped. In a node neither happens, so they run until the
+  process is killed, like the reader.
 
 ## Current implementation
 

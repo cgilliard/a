@@ -1,13 +1,18 @@
 //! The timer thread. See `docs/protocol.md`, "Timer thread".
 //!
 //! Once a second it locks the peer table, collects what's due (introductions
-//! to resend, `PING`s to send) along with what it dropped or expired,
-//! unlocks, then sends and logs. Sending only copies packets into the OS's
-//! socket buffer, so it doesn't hold the thread up.
+//! to resend, `PING`s to send) along with the peers it dropped, unlocks,
+//! then sends and logs. Sending only copies packets into the OS's socket
+//! buffer, so it doesn't hold the thread up.
 //!
 //! It sends through its own copy of the listening socket, so packets come
 //! from the node's real address and port, where replies must go. It logs to
 //! the main log, which is sync, through its own clone of the logger.
+//!
+//! It runs as long as its server exists: it holds only a weak handle on the
+//! peer table, and exits at the first tick after the server (the table's
+//! owner) is gone. In a node, that's never, since shutdown is crash-only; in
+//! unit tests, it's soon after each test's server is dropped.
 
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
@@ -15,9 +20,7 @@ use crate::packet::{self, Header, NO_ECHO, Type};
 use crate::peers::{DEAD_AFTER, Due, Peers};
 use crate::units::Span;
 use std::net::{SocketAddrV4, UdpSocket};
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +30,9 @@ pub const TICK: Duration = Duration::from_secs(1);
 pub struct Timer {
 	/// A copy of the listening socket.
 	socket: UdpSocket,
-	peers: Arc<Mutex<Peers>>,
+	/// Weak, so the timer doesn't keep the table alive: when the server that
+	/// owns it is gone, the timer exits.
+	peers: Weak<Mutex<Peers>>,
 	/// A clone of the main log's logger.
 	logger: Logger,
 	/// With `--debug`, every packet sent and every dropped peer is logged, to
@@ -35,46 +40,51 @@ pub struct Timer {
 	debug: bool,
 	/// Failed sends are logged at most once per `ERROR_INTERVAL`.
 	send_errors: Throttle,
+	/// How long to sleep between ticks: `TICK`. A field so tests can make it
+	/// shorter.
+	interval: Duration,
 }
 
 impl Timer {
-	pub fn new(socket: UdpSocket, peers: Arc<Mutex<Peers>>, logger: Logger, debug: bool) -> Self {
+	pub fn new(socket: UdpSocket, peers: &Arc<Mutex<Peers>>, logger: Logger, debug: bool) -> Self {
 		Self {
 			socket,
-			peers,
+			peers: Arc::downgrade(peers),
 			logger,
 			debug,
 			send_errors: Throttle::new(ERROR_INTERVAL),
+			interval: TICK,
 		}
 	}
 
-	/// Starts the timer thread. It runs until the process exits (shutdown is
-	/// crash-only).
-	#[cfg(not(test))]
-	pub fn spawn(self) {
-		thread::spawn(move || self.run(|| false));
+	/// Starts the timer thread. It runs until the server that owns the peer
+	/// table is gone (in a node, until the process is killed).
+	pub fn spawn(self) -> thread::JoinHandle<()> {
+		thread::spawn(move || self.run())
 	}
 
-	/// Unit tests only: like the normal `spawn`, but the thread exits at its
-	/// next tick once `stop` is set.
-	#[cfg(test)]
-	pub fn spawn(self, stop: Arc<AtomicBool>) {
-		thread::spawn(move || self.run(|| stop.load(Ordering::Acquire)));
-	}
-
-	fn run(mut self, stopped: impl Fn() -> bool) {
+	fn run(mut self) {
+		let Some(peers) = self.peers.upgrade() else {
+			return;
+		};
 		// The only allocation: room for everything one tick can produce.
-		let mut due = Vec::with_capacity(self.peers.lock().unwrap().max_due());
-		while !stopped() {
-			self.tick(&mut due, Instant::now());
-			thread::sleep(TICK);
+		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
+		drop(peers);
+		while self.tick(&mut due, Instant::now()) {
+			thread::sleep(self.interval);
 		}
 	}
 
-	/// One tick: lock, collect, unlock, then send and log.
-	fn tick(&mut self, due: &mut Vec<Due>, now: Instant) {
+	/// One tick: lock, collect, unlock, then send and log. Returns false,
+	/// doing nothing, if the server is gone.
+	fn tick(&mut self, due: &mut Vec<Due>, now: Instant) -> bool {
+		// One atomic operation: a strong handle, just for this tick.
+		let Some(peers) = self.peers.upgrade() else {
+			return false;
+		};
 		due.clear();
-		self.peers.lock().unwrap().due(now, due);
+		peers.lock().unwrap().due(now, due);
+		drop(peers);
 		for &item in due.iter() {
 			match item {
 				Due::Hello { to, id } => self.send(&packet::hello(id, NO_ECHO), Type::Hello, to),
@@ -90,6 +100,7 @@ impl Timer {
 				Due::Dropped { .. } => {}
 			}
 		}
+		true
 	}
 
 	fn send(&mut self, packet: &[u8], kind: Type, to: SocketAddrV4) {
@@ -144,18 +155,21 @@ mod tests {
 		(socket, addr)
 	}
 
-	/// A timer with `seeds`, logging to `dir/main.log`.
-	fn timer(dir: &Path, seeds: &[(SocketAddrV4, [u8; 16])], debug: bool, now: Instant) -> Timer {
+	/// A timer with `seeds`, logging to `dir/main.log`, and the peer table it
+	/// works on, standing in for the server that owns it.
+	fn timer(
+		dir: &Path,
+		seeds: &[(SocketAddrV4, [u8; 16])],
+		debug: bool,
+		now: Instant,
+	) -> (Timer, Arc<Mutex<Peers>>) {
 		let config = LogConfig {
 			path: Some(dir.join("main.log")),
 			..LogConfig::default()
 		};
-		Timer::new(
-			socket().0,
-			Arc::new(Mutex::new(Peers::new(LIMITS, seeds.iter().copied(), now))),
-			Logger::without_stderr(config).unwrap(),
-			debug,
-		)
+		let peers = Arc::new(Mutex::new(Peers::new(LIMITS, seeds.iter().copied(), now)));
+		let logger = Logger::without_stderr(config).unwrap();
+		(Timer::new(socket().0, &peers, logger, debug), peers)
 	}
 
 	/// The main log's lines, without timestamps.
@@ -169,12 +183,12 @@ mod tests {
 		let dir = temp_dir("timer_sends");
 		let (seed, seed_addr) = socket();
 		let now = Instant::now();
-		let mut timer = timer(&dir, &[(seed_addr, [5; 16])], true, now);
+		let (mut timer, _peers) = timer(&dir, &[(seed_addr, [5; 16])], true, now);
 		let SocketAddr::V4(timer_addr) = timer.socket.local_addr().unwrap() else {
 			unreachable!()
 		};
 		let mut due = Vec::with_capacity(16);
-		timer.tick(&mut due, now);
+		assert!(timer.tick(&mut due, now));
 		let mut buf = [0u8; 100];
 		let (len, from) = seed.recv_from(&mut buf).unwrap();
 		assert_eq!(from, SocketAddr::V4(timer_addr));
@@ -194,14 +208,14 @@ mod tests {
 		let dir = temp_dir("timer_logs");
 		let (_seed_socket, seed) = socket();
 		let now = Instant::now();
-		let mut timer = timer(&dir, &[(seed, [5; 16])], false, now);
+		let (mut timer, peers) = timer(&dir, &[(seed, [5; 16])], false, now);
 		// The seed answers our introduction: connected.
-		let connect = |timer: &Timer, at| {
-			let mut peers = timer.peers.lock().unwrap();
+		let connect = |at| {
+			let mut peers = peers.lock().unwrap();
 			peers.on_hello(seed, [6; 16], [5; 16], Cookie::Echoed(false), at);
 			assert!(peers.is_connected(&seed));
 		};
-		connect(&timer, now);
+		connect(now);
 		let mut due = Vec::with_capacity(16);
 		// Without --debug, the seed is dropped, but nothing is logged.
 		timer.tick(&mut due, now + DEAD_AFTER);
@@ -213,7 +227,7 @@ mod tests {
 		// With it, the drop is, along with the new introduction to the seed.
 		timer.debug = true;
 		let later = now + DEAD_AFTER;
-		connect(&timer, later);
+		connect(later);
 		timer.tick(&mut due, later + DEAD_AFTER);
 		assert_eq!(
 			logged(&dir),
@@ -239,8 +253,8 @@ mod tests {
 			.collect();
 		let now = Instant::now();
 		for debug in [false, true] {
-			let mut timer = timer(&dir, &seeds, debug, now);
-			let mut due = Vec::with_capacity(timer.peers.lock().unwrap().max_due());
+			let (mut timer, peers) = timer(&dir, &seeds, debug, now);
+			let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
 			// Warm up once, in case the platform's mutex sets itself up lazily.
 			timer.tick(&mut due, now);
 			let n = allocations_during(|| {
@@ -254,19 +268,41 @@ mod tests {
 	}
 
 	#[test]
-	fn stops_when_told_to_in_tests() {
-		let dir = temp_dir("timer_stops");
-		let timer = timer(&dir, &[], false, Instant::now());
-		let peers = Arc::clone(&timer.peers);
-		let stop = Arc::new(AtomicBool::new(true));
-		// With `stop` already set, the thread exits without a tick, dropping
-		// its handle on the table.
-		timer.spawn(stop);
+	fn runs_while_the_server_exists_and_exits_once_it_is_gone() {
+		let dir = temp_dir("timer_exits");
+		let (seed, seed_addr) = socket();
+		let (mut timer, peers) = timer(&dir, &[(seed_addr, [5; 16])], false, Instant::now());
+		// So the test doesn't wait a whole second for the next tick.
+		timer.interval = Duration::from_millis(5);
+		let thread = timer.spawn();
+		// Running: its first tick introduces us to the seed.
+		let mut buf = [0u8; 100];
+		seed.recv_from(&mut buf).unwrap();
+		assert!(!thread.is_finished());
+		// The table's owner goes away; the thread exits at its next tick.
+		drop(peers);
 		let deadline = Instant::now() + Duration::from_secs(5);
-		while Arc::strong_count(&peers) > 1 {
-			assert!(Instant::now() < deadline, "timer thread didn't stop");
+		while !thread.is_finished() {
+			assert!(Instant::now() < deadline, "timer thread didn't exit");
 			thread::sleep(Duration::from_millis(1));
 		}
+		thread.join().unwrap();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_tick_after_the_server_is_gone_does_nothing() {
+		let dir = temp_dir("timer_gone");
+		let (seed, seed_addr) = socket();
+		let now = Instant::now();
+		let (mut timer, peers) = timer(&dir, &[(seed_addr, [5; 16])], true, now);
+		drop(peers);
+		let mut due = Vec::with_capacity(16);
+		assert!(!timer.tick(&mut due, now));
+		// Nothing sent, nothing logged.
+		seed.set_nonblocking(true).unwrap();
+		assert!(seed.recv_from(&mut [0u8; 100]).is_err());
+		assert!(logged(&dir).is_empty());
 		let _ = fs::remove_dir_all(dir);
 	}
 }

@@ -15,7 +15,7 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
@@ -96,9 +96,6 @@ pub struct Server {
 	started: Instant,
 	#[cfg(test)]
 	counters: Arc<TestCounters>,
-	/// Unit tests only: tells the timer thread to exit.
-	#[cfg(test)]
-	timer_stop: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -153,7 +150,7 @@ impl Server {
 		let cookies = Cookies::new(rng.bytes(), Instant::now());
 		let timer = Timer::new(
 			socket.try_clone().map_err(|e| unknown_io_error(&e))?,
-			Arc::clone(&peers),
+			&peers,
 			logger.try_clone()?,
 			config.debug,
 		);
@@ -171,8 +168,6 @@ impl Server {
 			started,
 			#[cfg(test)]
 			counters: Arc::default(),
-			#[cfg(test)]
-			timer_stop: Arc::default(),
 		};
 		server.log_startup(config, &paths, started_at);
 		Ok(server)
@@ -246,7 +241,7 @@ impl Server {
 	/// loop blocks in `recv_from` until a packet arrives, so an idle node uses
 	/// no CPU, and it runs until the process is killed: shutdown is
 	/// crash-only (see `docs/protocol.md`). In unit tests, a `TestStop` packet
-	/// ends it and the timer thread.
+	/// ends it; the timer thread then exits once the server is dropped.
 	///
 	/// Per packet, outside debug logging: one `recvfrom` system call, a size
 	/// check and a header check, a lookup in the peer table under its lock,
@@ -259,10 +254,8 @@ impl Server {
 			self.started.elapsed().as_millis()
 		));
 		if let Some(timer) = self.timer.take() {
-			#[cfg(not(test))]
+			// Runs as long as this server exists; see `timer`.
 			timer.spawn();
-			#[cfg(test)]
-			timer.spawn(Arc::clone(&self.timer_stop));
 		}
 		let mut buf = [0u8; RECV_BUFFER_SIZE];
 		loop {
@@ -273,7 +266,6 @@ impl Server {
 					let packet = &buf[..len];
 					#[cfg(test)]
 					if is_test_stop(packet) {
-						self.timer_stop.store(true, Ordering::Release);
 						self.logger.log("stopped");
 						return;
 					}
