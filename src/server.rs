@@ -570,9 +570,9 @@ impl Server {
 				Addresses(taken.added)
 			));
 		}
-		// Rare: once, and whenever our address changes.
+		// Rare: once, and whenever our address changes. The main log only.
 		if let Some(ours) = taken.our_address {
-			self.logger.log_all(OurAddressLine {
+			self.logger.log(OurAddressLine {
 				ours,
 				listen_port: self.local_addr.port(),
 			});
