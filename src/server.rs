@@ -9,6 +9,7 @@ use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
 use crate::request_log::RequestLog;
+use crate::seeds::{self, SeedProblem};
 use crate::stats::{Counters, StatLog};
 use crate::timer::Timer;
 use crate::units::{Addresses, Count, Size, Span};
@@ -152,15 +153,25 @@ impl Server {
 			// An IPv4 socket only has IPv4 addresses.
 			SocketAddr::V6(_) => unreachable!("IPv4 socket has an IPv6 address"),
 		};
-		let seeds = config.peers.iter().map(|&addr| (addr, rng.bytes()));
+		let fixed_peers = config.peers.iter().map(|&addr| (addr, rng.bytes()));
 		let stats = Arc::new(Counters::default());
-		let mut table = Peers::new(config.peer_limits(), seeds, Instant::now(), &stats);
+		let mut table = Peers::new(config.peer_limits(), fixed_peers, Instant::now(), &stats);
 		let addresses_loaded = address_book::load(table.address_book_mut(), &paths.peers_file)?;
 		// Our own address, if the listener names one, is never dialed.
 		if !local_addr.ip().is_unspecified() {
 			table.add_own_address(local_addr);
 		}
 		table.queue_anchors();
+		// Looked up now, before the node is ready: a lookup blocks and
+		// allocates.
+		let seed_names = config.seed_names();
+		// Unit tests never look names up: no network.
+		#[cfg(not(test))]
+		let lookup = seeds::lookup;
+		#[cfg(test)]
+		let lookup = seeds::lookup_addresses_only;
+		let (seed_addrs, seed_problems) = seeds::resolve(&seed_names, lookup);
+		table.set_seeds(&seed_addrs);
 		let book_file = BookFile::new(
 			paths.peers_file.clone(),
 			table.address_book().max_file_size(),
@@ -201,19 +212,25 @@ impl Server {
 			#[cfg(test)]
 			counters: Arc::default(),
 		};
-		server.log_startup(config, &paths, started_at, addresses_loaded);
+		let startup = Startup {
+			started_at,
+			addresses_loaded,
+			seed_names: &seed_names,
+			seed_addrs: &seed_addrs,
+			seed_problems: &seed_problems,
+		};
+		server.log_startup(config, &paths, &startup);
 		Ok(server)
 	}
 
 	/// Logs the configuration, to the main log and stderr: a line saying when
 	/// startup began, then every setting, then any warnings.
-	fn log_startup(
-		&mut self,
-		config: &NodeConfig,
-		paths: &Paths,
-		started_at: SystemTime,
-		addresses_loaded: usize,
-	) {
+	fn log_startup(&mut self, config: &NodeConfig, paths: &Paths, startup: &Startup) {
+		let Startup {
+			started_at,
+			addresses_loaded,
+			..
+		} = *startup;
 		let local_addr = self.local_addr;
 		let log = &mut self.logger;
 		log.log_all(format_args!(
@@ -244,6 +261,9 @@ impl Server {
 		setting("addresses_loaded", &Count(addresses_loaded as u64));
 		setting("listener", &local_addr);
 		setting("peers", &List(&config.peers));
+		setting("seeds", &Names(startup.seed_names));
+		setting("seed_addresses", &List(startup.seed_addrs));
+		setting("enough_peers", &Count(config.enough_peers as u64));
 		let limits = config.peer_limits();
 		setting("max_peers", &Count(limits.max_peers as u64));
 		setting("max_outbound_peers", &Count(limits.max_outbound as u64));
@@ -258,6 +278,9 @@ impl Server {
 		setting("debug", &config.debug);
 		if config.debug {
 			log.log_all_warning("--debug set. Must not be set in prod environment.");
+		}
+		for (name, problem) in startup.seed_problems {
+			log.log_all_warning(format_args!("seed {name} not used: {problem}"));
 		}
 		log.log_all_no_header(SEPARATOR);
 	}
@@ -483,16 +506,16 @@ impl Server {
 	}
 
 	/// A RESET answering a PING of ours: the peer doesn't know us, so the
-	/// connection is dropped (see `Peers::on_reset`). A seed is introduced
+	/// connection is dropped (see `Peers::on_reset`). A fixed peer is introduced
 	/// to again at the timer's next tick.
 	fn on_reset(&mut self, request: &Request) -> Result<Handled, &'static str> {
 		let (from, id, start) = (request.from, request.header.id, request.start);
-		let seed = self.peers.lock().unwrap().on_reset(&from, id, start)?;
+		let fixed = self.peers.lock().unwrap().on_reset(&from, id, start)?;
 		self.stats.peer_drop();
 		if self.debug {
 			self.logger.log_all(format_args!(
 				"dropped peer {from}: it doesn't know us{}",
-				if seed { "; introducing again" } else { "" }
+				if fixed { "; introducing again" } else { "" }
 			));
 		}
 		Ok(Handled::Logged)
@@ -657,6 +680,33 @@ impl fmt::Display for Quoted<'_> {
 	}
 }
 
+/// What `bind` found at startup, for the startup log.
+struct Startup<'a> {
+	started_at: SystemTime,
+	addresses_loaded: usize,
+	seed_names: &'a [&'a str],
+	seed_addrs: &'a [SocketAddrV4],
+	seed_problems: &'a [(&'a str, SeedProblem)],
+}
+
+/// Names separated by commas, or `none`.
+struct Names<'a>(&'a [&'a str]);
+
+impl fmt::Display for Names<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.0.is_empty() {
+			return f.write_str("none");
+		}
+		for (i, name) in self.0.iter().enumerate() {
+			if i > 0 {
+				f.write_str(", ")?;
+			}
+			f.write_str(name)?;
+		}
+		Ok(())
+	}
+}
+
 /// Paths, quoted and separated by commas, or `none`.
 struct QuotedList<'a>(&'a [PathBuf]);
 
@@ -737,6 +787,8 @@ mod tests {
 	/// directory, so the logs go there too.
 	fn test_config(dir: &Path, debug: bool) -> NodeConfig {
 		NodeConfig {
+			// No seeds: they'd be dialed.
+			seeds: Some(Vec::new()),
 			listener: LOCALHOST_ANY_PORT,
 			debug,
 			data_dir: Some(dir.to_path_buf()),
@@ -1166,6 +1218,8 @@ mod tests {
 		config.stat_log.max_age = Duration::from_secs(30 * 60);
 		config.stat_log_interval = Duration::from_secs(30);
 		config.config_files = vec!["node.conf".into(), "more peers.conf".into()];
+		// An address, and a name (which unit tests don't look up).
+		config.seeds = Some(vec!["203.0.113.9:3737".into(), "seed.example:3737".into()]);
 		let server = spawn(Server::bind(&config).unwrap());
 		let addr = server.addr;
 		server.stop();
@@ -1210,12 +1264,16 @@ mod tests {
 				setting("addresses_loaded", "0".into()),
 				setting("listener", addr.to_string()),
 				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
+				setting("seeds", "203.0.113.9:3737, seed.example:3737".into()),
+				setting("seed_addresses", "203.0.113.9:3737".into()),
+				setting("enough_peers", "8".into()),
 				setting("max_peers", "256".into()),
 				setting("max_outbound_peers", "16".into()),
 				setting("max_inbound_per_ip", "2".into()),
 				setting("max_inbound_per_16", "8".into()),
 				setting("debug", "true".into()),
 				"WARNING: --debug set. Must not be set in prod environment.".into(),
+				"WARNING: seed seed.example:3737 not used: lookup failed: unit tests don't look names up".into(),
 				SEPARATOR.to_string(),
 			]
 		);
@@ -1271,7 +1329,7 @@ mod tests {
 		let peer = client();
 		let peer_addr = address_of(&peer);
 		let now = Instant::now();
-		let mut server = seeded_server(&dir, &peer, now);
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
 		// The server's final HELLO, completing the handshake.
 		assert_eq!(next_reply(&peer).0.kind, Type::Hello);
 		let server_id = server.peers.lock().unwrap().our_id(&peer_addr).unwrap();
@@ -1304,8 +1362,8 @@ mod tests {
 		let peer = client();
 		let peer_addr = address_of(&peer);
 		let now = Instant::now();
-		let mut server = seeded_server(&dir, &peer, now);
-		// The timer's next pass asks the seed for addresses.
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
+		// The timer's next pass asks the fixed peer for addresses.
 		let mut due = Vec::new();
 		server
 			.peers
@@ -1342,7 +1400,7 @@ mod tests {
 		let peer = client();
 		let peer_addr = address_of(&peer);
 		let now = Instant::now();
-		let mut server = seeded_server(&dir, &peer, now);
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
 		server.debug = false;
 		let mut due = Vec::new();
 		server
@@ -1366,6 +1424,26 @@ mod tests {
 	}
 
 	#[test]
+	fn the_seeds_looked_up_at_startup_go_to_the_peer_table() {
+		let dir = temp_dir("server_seeds");
+		let config = NodeConfig {
+			seeds: Some(vec![
+				"203.0.113.9:3737".into(),
+				"198.51.100.4:3737".into(),
+				"seed.example:3737".into(),
+			]),
+			..test_config(&dir, false)
+		};
+		let server = Server::bind(&config).unwrap();
+		assert_eq!(server.peers.lock().unwrap().seed_count(), 2);
+		drop(server);
+		// None: no seeds.
+		let server = bind(&dir, false);
+		assert_eq!(server.peers.lock().unwrap().seed_count(), 0);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn a_server_never_dials_its_own_address() {
 		let dir = temp_dir("server_own_address");
 		let server = bind(&dir, false);
@@ -1384,7 +1462,7 @@ mod tests {
 		let peer = client();
 		let peer_addr = address_of(&peer);
 		let now = Instant::now();
-		let mut server = seeded_server(&dir, &peer, now);
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
 		let server_id = server.peers.lock().unwrap().our_id(&peer_addr).unwrap();
 		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 		let mut packet = [0u8; MAX_PACKET_SIZE];
@@ -1619,11 +1697,11 @@ mod tests {
 	/// probability 2^-128.
 	const HIGH_ID: [u8; 16] = [0xFF; 16];
 
-	/// A server with `peer` as its seed, connected at `now` by the server's
+	/// A server with `peer` as its fixed peer, connected at `now` by the server's
 	/// own introduction, so the server is the pinger (see `HIGH_ID`). It isn't
 	/// running: tests call `on_packet` with times of their choosing. Debug
 	/// mode, so drops are logged.
-	fn seeded_server(dir: &Path, peer: &UdpSocket, now: Instant) -> Server {
+	fn server_with_fixed_peer(dir: &Path, peer: &UdpSocket, now: Instant) -> Server {
 		let peer_addr = address_of(peer);
 		let config = NodeConfig {
 			peers: vec![peer_addr],
@@ -1650,7 +1728,7 @@ mod tests {
 		let mut due = Vec::new();
 		let mut nonces = vec![NONCE];
 		server.peers.lock().unwrap().due(at, &mut due, &mut nonces);
-		// Its first pass also asks the seed for addresses.
+		// Its first pass also asks the fixed peer for addresses.
 		due.retain(|d| !matches!(d, Due::GetPeers { .. }));
 		assert_eq!(
 			due,
@@ -1668,7 +1746,7 @@ mod tests {
 		let peer = client();
 		let peer_addr = address_of(&peer);
 		let now = Instant::now();
-		let mut server = seeded_server(&dir, &peer, now);
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
 		let sent = now + PING_AFTER;
 		server_pings(&server, peer_addr, sent);
 		let rtt = Duration::from_millis(25);
@@ -1688,26 +1766,26 @@ mod tests {
 	}
 
 	#[test]
-	fn a_reset_drops_the_connection_and_a_seed_is_introduced_to_again() {
+	fn a_reset_drops_the_connection_and_a_fixed_peer_is_introduced_to_again() {
 		let dir = temp_dir("reset");
 		let peer = client();
 		let peer_addr = address_of(&peer);
 		let now = Instant::now();
-		let mut server = seeded_server(&dir, &peer, now);
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
 		let t = now + PING_AFTER;
 		server_pings(&server, peer_addr, t);
 		// The stat log's counts, kept by the peer table.
-		let seed = |outbound, introducing| Connections {
+		let fixed_peer = |outbound, introducing| Connections {
 			outbound,
 			introducing,
 			..Connections::default()
 		};
-		assert_eq!(server.stats.connections(), seed(1, 0));
+		assert_eq!(server.stats.connections(), fixed_peer(1, 0));
 		// The peer restarted and doesn't know the server, so it answers the
 		// PING with a RESET.
 		server.on_packet(&packet(Type::Reset, HIGH_ID), peer_addr, t);
 		assert_eq!(server.stats.totals().peer_drops, 1);
-		assert_eq!(server.stats.connections(), seed(0, 1));
+		assert_eq!(server.stats.connections(), fixed_peer(0, 1));
 		let mut peers = server.peers.lock().unwrap();
 		assert_eq!(peers.state(&peer_addr), Some(State::Introducing));
 		// The timer's next tick introduces the server again.

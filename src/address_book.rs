@@ -6,7 +6,7 @@
 //! sends everything from its listening socket, so the address a peer
 //! connects from is usually where it listens. `PEERS` messages will add
 //! more. The peer table owns the book and changes it under its lock, only on
-//! rare events (a handshake completing, a seed connecting or dropping). The
+//! rare events (a handshake completing, a fixed peer connecting or dropping). The
 //! timer thread writes it out, through `BookFile`.
 //!
 //! The file is replaced whole each time: written to `peers.dat.tmp`, synced
@@ -738,7 +738,7 @@ mod tests {
 		Ok(book)
 	}
 
-	/// A book of three: an inbound peer, a seed (an anchor), and a seed
+	/// A book of three: an inbound peer, a fixed peer (an anchor), and a fixed peer
 	/// that dropped.
 	fn three(now: Instant) -> AddressBook {
 		let mut book = AddressBook::new(8, now);
@@ -767,10 +767,13 @@ mod tests {
 				last_attempt: 0,
 			}
 		);
-		let seed = book.get(&addr(2, 4000)).unwrap();
-		assert!(seed.anchor);
-		assert_eq!((seed.last_seen, seed.last_success), (t + 5, t + 5));
-		// A seed that dropped is no longer an anchor, but it's remembered.
+		let fixed_peer = book.get(&addr(2, 4000)).unwrap();
+		assert!(fixed_peer.anchor);
+		assert_eq!(
+			(fixed_peer.last_seen, fixed_peer.last_success),
+			(t + 5, t + 5)
+		);
+		// A fixed peer that dropped is no longer an anchor, but it's remembered.
 		assert!(!book.get(&addr(3, 3737)).unwrap().anchor);
 		// An anchor stays one through an inbound handshake from it: it's
 		// still one to connect out to.

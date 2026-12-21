@@ -84,14 +84,21 @@ pub struct Counters {
 	/// enough. They're here, not in the table, so the stat thread can read
 	/// them without the lock.
 	inbound: AtomicUsize,
-	/// Peer table: our outbound connections, to seeds and to addresses the
+	/// Peer table: our outbound connections, to fixed peers and to addresses the
 	/// dialer chose.
 	outbound: AtomicUsize,
-	/// Peer table: seeds we're introducing ourselves to.
+	/// Peer table: fixed peers we're introducing ourselves to.
 	introducing: AtomicUsize,
-	/// Peer table: addresses the dialer is introducing us to. The timer reads
-	/// these counts, without the lock, to see whether there's room to dial.
+	/// Peer table: addresses the dialer is introducing us to, and seeds. The
+	/// timer reads these counts, without the lock, to see whether there's
+	/// room to dial.
 	dialing: AtomicUsize,
+	/// Peer table: seed entries, connected or being dialed, and of those the
+	/// connected ones (also counted in `outbound`). Not in the stat log: the
+	/// timer reads them, without the lock, to decide when to use the seeds
+	/// and when to let them go.
+	seeds_active: AtomicUsize,
+	seeds_connected: AtomicUsize,
 }
 
 impl Counters {
@@ -144,9 +151,9 @@ impl Counters {
 		self.queued_announcements.load(Relaxed)
 	}
 
-	/// Peer table, at startup: the seeds, all to be introduced to.
-	pub fn seeds(&self, seeds: usize) {
-		self.introducing.store(seeds, Relaxed);
+	/// Peer table, at startup: the fixed peers, all to be introduced to.
+	pub fn fixed_peers(&self, n: usize) {
+		self.introducing.store(n, Relaxed);
 	}
 
 	/// Peer table: a stranger connected.
@@ -159,21 +166,56 @@ impl Counters {
 		down(&self.inbound);
 	}
 
-	/// Peer table: a seed we were introducing ourselves to connected.
-	pub fn seed_connected(&self) {
+	/// Peer table: a fixed peer we were introducing ourselves to connected.
+	pub fn fixed_connected(&self) {
 		down(&self.introducing);
 		up(&self.outbound);
 	}
 
-	/// Peer table: a seed's connection dropped; we introduce ourselves again.
-	pub fn seed_disconnected(&self) {
+	/// Peer table: a fixed peer's connection dropped; we introduce ourselves again.
+	pub fn fixed_disconnected(&self) {
 		down(&self.outbound);
 		up(&self.introducing);
 	}
 
-	/// Peer table: a seed turned out to be our own address, and was removed.
-	pub fn seed_removed(&self) {
+	/// Peer table: a fixed peer turned out to be our own address, and was removed.
+	pub fn fixed_removed(&self) {
 		down(&self.introducing);
+	}
+
+	/// Peer table: we started introducing ourselves to a seed.
+	pub fn seed_dial_started(&self) {
+		up(&self.dialing);
+		up(&self.seeds_active);
+	}
+
+	/// Peer table: a seed answered; it's an outbound connection.
+	pub fn seed_connected(&self) {
+		down(&self.dialing);
+		up(&self.outbound);
+		up(&self.seeds_connected);
+	}
+
+	/// Peer table: a seed we were introducing ourselves to was given up on,
+	/// or let go.
+	pub fn seed_dial_ended(&self) {
+		down(&self.dialing);
+		down(&self.seeds_active);
+	}
+
+	/// Peer table: a connection to a seed ended (dropped, or let go).
+	pub fn seed_disconnected(&self) {
+		down(&self.outbound);
+		down(&self.seeds_connected);
+		down(&self.seeds_active);
+	}
+
+	pub fn seeds_active(&self) -> usize {
+		self.seeds_active.load(Relaxed)
+	}
+
+	pub fn seeds_connected(&self) -> usize {
+		self.seeds_connected.load(Relaxed)
 	}
 
 	/// Peer table: the dialer started introducing us to an address.
@@ -198,8 +240,8 @@ impl Counters {
 		down(&self.outbound);
 	}
 
-	/// The peer table's connections now. A line written while a seed moves
-	/// between the two seed counts may be off by one, for that line only.
+	/// The peer table's connections now. A line written while a fixed peer moves
+	/// between the two fixed peer counts may be off by one, for that line only.
 	pub fn connections(&self) -> Connections {
 		Connections {
 			inbound: self.inbound.load(Relaxed),
@@ -284,9 +326,9 @@ impl std::ops::Sub for Totals {
 pub struct Connections {
 	/// Strangers that connected to us.
 	pub inbound: usize,
-	/// Seeds and dialed addresses we connected to.
+	/// Fixed peers and dialed addresses we connected to.
 	pub outbound: usize,
-	/// Seeds we're introducing ourselves to.
+	/// Fixed peers we're introducing ourselves to.
 	pub introducing: usize,
 	/// Addresses the dialer is introducing us to.
 	pub dialing: usize,
@@ -706,9 +748,9 @@ mod tests {
 	#[test]
 	fn connections_move_between_counts() {
 		let c = Counters::default();
-		c.seeds(3);
-		c.seed_connected();
-		c.seed_connected();
+		c.fixed_peers(3);
+		c.fixed_connected();
+		c.fixed_connected();
 		c.inbound_connected();
 		c.inbound_connected();
 		assert_eq!(
@@ -720,7 +762,7 @@ mod tests {
 				dialing: 0,
 			}
 		);
-		c.seed_disconnected();
+		c.fixed_disconnected();
 		c.inbound_dropped();
 		assert_eq!(
 			c.connections(),
@@ -737,7 +779,7 @@ mod tests {
 			"{peers}"
 		);
 		// Dials: two start; one connects, one is given up on; the connection
-		// later drops. Seeking counts dials as well as seeds.
+		// later drops. Seeking counts dials as well as fixed peers.
 		c.dial_started();
 		c.dial_started();
 		assert_eq!(c.connections().dialing, 2);
@@ -758,7 +800,19 @@ mod tests {
 			}
 		);
 		c.dialed_disconnected();
-		c.seed_removed();
+		c.fixed_removed();
+		// Seeds: counted as dials while being dialed, as outbound when
+		// connected, and on their own as well.
+		c.seed_dial_started();
+		c.seed_dial_started();
+		assert_eq!((c.connections().dialing, c.seeds_active()), (2, 2));
+		c.seed_connected();
+		c.seed_dial_ended();
+		assert_eq!(c.connections().outbound, 2);
+		assert_eq!((c.seeds_active(), c.seeds_connected()), (1, 1));
+		c.seed_disconnected();
+		assert_eq!(c.connections().outbound, 1);
+		assert_eq!((c.seeds_active(), c.seeds_connected()), (0, 0));
 		assert_eq!(
 			(c.connections().outbound, c.connections().introducing),
 			(1, 1)
@@ -769,8 +823,8 @@ mod tests {
 	fn writes_a_line_each_interval_and_a_summary_every_six() {
 		let dir = temp_dir("stats_thread");
 		let counters = Arc::new(Counters::default());
-		// A seed, to introduce ourselves to.
-		counters.seeds(1);
+		// A fixed peer, to introduce ourselves to.
+		counters.fixed_peers(1);
 		// Counted before the thread starts, so in every summary.
 		counters.packet();
 		counters.request(Duration::from_micros(150));

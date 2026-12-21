@@ -1,6 +1,7 @@
 use crate::error::{Code, Error};
 use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
+use crate::seeds::DEFAULT_SEEDS;
 use crate::units::{parse_duration, parse_size};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -42,7 +43,7 @@ pub struct NodeConfig {
 	/// Most peers to be connected to at once, inbound and outbound.
 	pub max_peers: usize,
 	/// `--max-outbound-peers`: room kept for the connections we start (to
-	/// seeds, for now). Inbound connections get the rest of `max_peers`.
+	/// fixed peers, for now). Inbound connections get the rest of `max_peers`.
 	/// `None` means the default: 16, or `max_peers` if that's smaller.
 	pub max_outbound_peers: Option<usize>,
 	/// `--max-inbound-per-ip`: most inbound connections from one IP address.
@@ -51,6 +52,13 @@ pub struct NodeConfig {
 	/// network. Neither per-address limit applies to local addresses
 	/// (loopback, private and link-local ranges).
 	pub max_inbound_per_16: usize,
+	/// `--seed`: nodes to bootstrap from, as `host:port` (see `seeds`).
+	/// `None` means the built-in ones (`seeds::DEFAULT_SEEDS`); `--seed none`
+	/// makes it empty.
+	pub seeds: Option<Vec<String>>,
+	/// `--enough-peers`: how many outbound connections, besides seeds, are
+	/// enough: below it the seeds are used, and at it they're let go.
+	pub enough_peers: usize,
 	pub debug: bool,
 	/// `--data-dir`: where the node keeps its data, and its logs unless
 	/// `--logs-dir` or a log's own path says otherwise. Created at startup if
@@ -94,6 +102,8 @@ impl Default for NodeConfig {
 			max_outbound_peers: None,
 			max_inbound_per_ip: Self::DEFAULT_MAX_INBOUND_PER_IP,
 			max_inbound_per_16: Self::DEFAULT_MAX_INBOUND_PER_16,
+			seeds: None,
+			enough_peers: Self::DEFAULT_ENOUGH_PEERS,
 			debug: false,
 			data_dir: None,
 			logs_dir: None,
@@ -118,6 +128,8 @@ enum Opt {
 	Debug,
 	Listener,
 	Peer,
+	Seed,
+	EnoughPeers,
 	MaxPeers,
 	MaxOutboundPeers,
 	MaxInboundPerIp,
@@ -147,12 +159,14 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 23] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 25] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
 	("--listener", Some("-l"), Opt::Listener),
 	("--peer", Some("-p"), Opt::Peer),
+	("--seed", None, Opt::Seed),
+	("--enough-peers", None, Opt::EnoughPeers),
 	("--max-peers", None, Opt::MaxPeers),
 	("--max-outbound-peers", None, Opt::MaxOutboundPeers),
 	("--max-inbound-per-ip", None, Opt::MaxInboundPerIp),
@@ -263,14 +277,21 @@ usage: tabminer [options] [@<file>...]
 Options can also come from config files, one per line as on the command line
 (e.g. --peer 203.0.113.5:3737); lines starting with # are comments. Each
 @<file> is read in order. An option can be set only once across the files,
-except --peer, whose values add up. Options on the command line override the
-files' (--peer adds to them).
+except --peer and --seed, whose values add up. Options on the command line
+override the files' (--peer and --seed add to them).
 
 options:
   -d, --debug                     log every packet to the main log and stderr
   -l, --listener <ip:port>        IPv4 address and UDP port to listen on
                                   (default 0.0.0.0:3737)
-  -p, --peer <ip:port>            IPv4 address of a peer to connect to (repeatable)
+  -p, --peer <ip:port>            IPv4 address of a peer to stay connected to
+                                  (repeatable)
+      --seed <host:port>          a node to bootstrap from: a name or an IPv4
+                                  address, looked up at startup (repeatable;
+                                  replaces the built-in seeds; `none` for no seeds)
+      --enough-peers <n>          outbound connections, besides seeds, that are
+                                  enough: seeds are used below it, and let go at it
+                                  (default 8)
       --max-peers <n>             most peers to be connected to at once (default 256)
       --max-outbound-peers <n>    of those, room kept for the connections this node
                                   starts (default 16)
@@ -321,6 +342,9 @@ options:
 	/// So filling the 240 inbound slots takes addresses in at least 30
 	/// networks.
 	pub const DEFAULT_MAX_INBOUND_PER_16: usize = 8;
+
+	/// Half the default outbound slots.
+	pub const DEFAULT_ENOUGH_PEERS: usize = 8;
 
 	/// Each queue slot is 32 bytes (a 24-byte entry plus the channel's
 	/// counter), so this is 256 KiB.
@@ -452,7 +476,7 @@ options:
 			if !opt.takes_value() && !rest.is_empty() {
 				return Err(fail(Code::UnexpectedValue(flag)));
 			}
-			if opt != Opt::Peer {
+			if !matches!(opt, Opt::Peer | Opt::Seed) {
 				if let Some((_, first, line)) = set_by_files.iter().find(|s| s.0 == opt) {
 					return Err(fail(Code::DuplicateOption {
 						option: flag,
@@ -482,6 +506,17 @@ options:
 				self.listener =
 					ipv4_value(value, Code::InvalidListenerAddress, Code::ListenerIsIpv6)?;
 			}
+			Opt::Seed => {
+				// The first `--seed` replaces the built-in ones.
+				let seeds = self.seeds.get_or_insert_with(Vec::new);
+				if value != "none" {
+					let seed = seed_value(value)?;
+					if !seeds.iter().any(|s| s == seed) {
+						seeds.push(seed.to_string());
+					}
+				}
+			}
+			Opt::EnoughPeers => self.enough_peers = count(value, 0, Code::InvalidEnoughPeers)?,
 			Opt::Peer => {
 				let peer = ipv4_value(value, Code::InvalidPeerAddress, Code::PeerIsIpv6)?;
 				if !self.peers.contains(&peer) {
@@ -535,6 +570,7 @@ options:
 				.unwrap_or(Self::DEFAULT_MAX_OUTBOUND_PEERS.min(self.max_peers)),
 			max_inbound_per_ip: self.max_inbound_per_ip,
 			max_inbound_per_16: self.max_inbound_per_16,
+			enough_peers: self.enough_peers,
 		}
 	}
 
@@ -766,6 +802,27 @@ fn ipv4_value(value: &str, invalid: Code, ipv6: Code) -> Result<SocketAddrV4, Er
 			invalid
 		})
 	})
+}
+
+/// A `--seed` value: `host:port`, the host a name or an IPv4 address, the
+/// port not 0. Not looked up here: that's done once, at startup.
+fn seed_value(value: &str) -> Result<&str, Error> {
+	match value.rsplit_once(':') {
+		Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p != 0) => {
+			Ok(value)
+		}
+		_ => Err(Error::new(Code::InvalidSeed)),
+	}
+}
+
+/// The seeds to use: `--seed`'s, or the built-in ones.
+impl NodeConfig {
+	pub fn seed_names(&self) -> Vec<&str> {
+		match &self.seeds {
+			Some(seeds) => seeds.iter().map(String::as_str).collect(),
+			None => DEFAULT_SEEDS.to_vec(),
+		}
+	}
 }
 
 /// A number from `min` to 65,535, or `invalid`.
@@ -1076,6 +1133,8 @@ mod tests {
 			"--logs-dir",
 			"--stat-log-interval",
 			"--peers-write-interval",
+			"--seed",
+			"--enough-peers",
 		];
 		let log_flags: Vec<&str> = OPTIONS
 			.iter()
@@ -1191,6 +1250,57 @@ mod tests {
 			assert_eq!(
 				parse_err(&["--max-inbound-per-16", bad]),
 				Code::InvalidMaxInboundPer16
+			);
+		}
+	}
+
+	#[test]
+	fn seeds_are_built_in_unless_given() {
+		let names = |args: &[&str]| -> Vec<String> {
+			let c = parse(args).unwrap();
+			c.seed_names().into_iter().map(String::from).collect()
+		};
+		assert_eq!(names(&[]), DEFAULT_SEEDS);
+		// Given: they replace the built-in ones, each once.
+		assert_eq!(
+			names(&[
+				"--seed",
+				"a.example:1",
+				"--seed",
+				"203.0.113.5:3737",
+				"--seed",
+				"a.example:1"
+			]),
+			["a.example:1", "203.0.113.5:3737"]
+		);
+		// None at all.
+		assert!(names(&["--seed", "none"]).is_empty());
+		assert_eq!(
+			names(&["--seed", "none", "--seed", "a.example:1"]),
+			["a.example:1"]
+		);
+		for bad in [
+			"a.example",
+			":3737",
+			"a.example:0",
+			"a.example:port",
+			"a.example:70000",
+		] {
+			assert_eq!(parse_err(&["--seed", bad]), Code::InvalidSeed, "{bad}");
+		}
+	}
+
+	#[test]
+	fn enough_peers() {
+		let enough = |args: &[&str]| parse(args).unwrap().peer_limits().enough_peers;
+		assert_eq!(enough(&[]), 8);
+		assert_eq!(enough(&["--enough-peers", "3"]), 3);
+		assert_eq!(enough(&["--enough-peers", "0"]), 0);
+		for bad in ["-1", "lots", "65536"] {
+			assert_eq!(
+				parse_err(&["--enough-peers", bad]),
+				Code::InvalidEnoughPeers,
+				"{bad}"
 			);
 		}
 	}
@@ -1529,6 +1639,19 @@ mod tests {
 				assert_eq!(c.listener, addr("127.0.0.1:8081"));
 				assert_eq!(c.max_peers, 8);
 			}
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn seeds_add_up_across_config_files_too() {
+			let dir = temp_dir("config_file_seeds");
+			let a = write(&dir, "a.conf", "--seed a.example:1\n");
+			let b = write(&dir, "b.conf", "--seed b.example:2\n--seed a.example:1\n");
+			let c = parse(&[&a, &b, "--seed", "c.example:3"]).unwrap();
+			assert_eq!(
+				c.seed_names(),
+				["a.example:1", "b.example:2", "c.example:3"]
+			);
 			let _ = fs::remove_dir_all(dir);
 		}
 

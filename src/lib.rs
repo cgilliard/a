@@ -10,6 +10,7 @@ pub mod platform;
 pub mod rand;
 pub mod request;
 pub mod request_log;
+pub mod seeds;
 pub mod server;
 pub mod stats;
 pub mod timer;

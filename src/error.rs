@@ -108,6 +108,9 @@ pub enum Code {
 	MaxOutboundOverMaxPeers,
 	InvalidMaxInboundPerIp,
 	InvalidMaxInboundPer16,
+	/// `--seed` isn't `host:port` or `none`.
+	InvalidSeed,
+	InvalidEnoughPeers,
 	InvalidRequestLogQueue,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
@@ -183,7 +186,7 @@ impl fmt::Display for Code {
 			Code::UnexpectedValue(option) => write!(f, "{option} doesn't take a value"),
 			Code::DuplicateOption { option, path, line } => write!(
 				f,
-				"{option} is already set at {}:{line}; only --peer can be repeated in config files",
+				"{option} is already set at {}:{line}; only --peer and --seed can be repeated in config files",
 				path.display()
 			),
 			Code::InvalidListenerAddress => {
@@ -210,6 +213,12 @@ impl fmt::Display for Code {
 			}
 			Code::InvalidMaxInboundPerIp => {
 				f.write_str("--max-inbound-per-ip expects a number from 1 to 65535")
+			}
+			Code::InvalidSeed => {
+				f.write_str("--seed expects a host and port like tabernacle1.root.sx:3737, or none")
+			}
+			Code::InvalidEnoughPeers => {
+				f.write_str("--enough-peers expects a number from 0 to 65535")
 			}
 			Code::InvalidMaxInboundPer16 => {
 				f.write_str("--max-inbound-per-16 expects a number from 1 to 65535")
@@ -391,7 +400,7 @@ mod tests {
 					path: Path::new("base.conf").into(),
 					line: 2,
 				},
-				"--listener is already set at base.conf:2; only --peer can be repeated in config files",
+				"--listener is already set at base.conf:2; only --peer and --seed can be repeated in config files",
 			),
 			(
 				Code::InvalidListenerAddress,
@@ -440,6 +449,14 @@ mod tests {
 			(
 				Code::InvalidMaxInboundPer16,
 				"--max-inbound-per-16 expects a number from 1 to 65535",
+			),
+			(
+				Code::InvalidSeed,
+				"--seed expects a host and port like tabernacle1.root.sx:3737, or none",
+			),
+			(
+				Code::InvalidEnoughPeers,
+				"--enough-peers expects a number from 0 to 65535",
 			),
 			(
 				Code::InvalidRequestLogQueue,
@@ -553,6 +570,8 @@ mod tests {
 				| Code::MaxOutboundOverMaxPeers
 				| Code::InvalidMaxInboundPerIp
 				| Code::InvalidMaxInboundPer16
+				| Code::InvalidSeed
+				| Code::InvalidEnoughPeers
 				| Code::InvalidRequestLogQueue
 				| Code::InvalidSize(_)
 				| Code::InvalidDuration(_)

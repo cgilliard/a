@@ -14,6 +14,9 @@
 //! from the node's real address and port, where replies must go. It logs to
 //! the main log, which is sync, through its own clone of the logger.
 //!
+//! When we're short of peers, it dials the seeds, and once there are enough
+//! others, lets them go (see `seeds`).
+//!
 //! It's also the dialer: when there's room for another outbound connection,
 //! it picks an address from the address book and introduces itself, at most
 //! one a tick (see `Peers::dial`). Now and then it picks the addresses the
@@ -37,6 +40,7 @@ use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, MAX_ANNOUNCED, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
 use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers};
 use crate::rand::Rng;
+use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
 use crate::units::{Addresses, Span};
 use std::io;
@@ -46,6 +50,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TICK: Duration = Duration::from_secs(1);
+
+/// With fewer than `--enough-peers` outbound connections (besides seeds)
+/// for this long, the seeds are dialed; and no more often than this.
+pub const SEED_DELAY: Duration = Duration::from_secs(60);
 
 /// After finding nothing to dial, the dialer waits this long before looking
 /// again (rather than taking the lock every tick to find nothing).
@@ -109,6 +117,16 @@ pub struct Timer {
 	/// random positions.
 	next_share: Option<Instant>,
 	share_picks: [u32; SHARE_PICKS],
+	/// How many seed addresses there are, and whether to dial them at the
+	/// first tick (the address book was empty at startup).
+	seed_count: usize,
+	seed_at_once: bool,
+	/// Since when we've been short of peers, if we are, and when the seeds
+	/// were last dialed.
+	short_since: Option<Instant>,
+	last_seed_round: Option<Instant>,
+	/// Room for the seeds' challenges, drawn before locking.
+	seed_ids: [[u8; 16]; MAX_SEED_ADDRESSES],
 	/// The last batch of announcements, and room for the next: its
 	/// addresses (each with where it came from), and the two peers it goes
 	/// to (each with its challenge).
@@ -127,9 +145,14 @@ impl Timer {
 		stats: Arc<Counters>,
 		book: BookFile,
 	) -> Self {
-		let (max_pings, limits) = {
+		let (max_pings, limits, seed_count, book_empty) = {
 			let peers = peers.lock().unwrap();
-			(peers.max_pings(), peers.limits())
+			(
+				peers.max_pings(),
+				peers.limits(),
+				peers.seed_count(),
+				peers.address_book().is_empty(),
+			)
 		};
 		Self {
 			socket,
@@ -148,6 +171,11 @@ impl Timer {
 			dial_picks: [0; DIAL_PICKS],
 			next_share: None,
 			share_picks: [0; SHARE_PICKS],
+			seed_count,
+			seed_at_once: book_empty,
+			short_since: None,
+			last_seed_round: None,
+			seed_ids: [[0; 16]; MAX_SEED_ADDRESSES],
 			last_announce: None,
 			announce_batch: Vec::with_capacity(MAX_ANNOUNCED),
 			announce_to: Vec::with_capacity(2),
@@ -179,6 +207,7 @@ impl Timer {
 		let Some(peers) = self.peers.upgrade() else {
 			return false;
 		};
+		self.use_seeds(&peers, now);
 		self.dial(&peers, now);
 		self.maintain_connections(&peers, due, now);
 		self.announce(&peers, now);
@@ -226,6 +255,54 @@ impl Timer {
 				self.logger
 					.log_all(format_args!("announced {} to {to}", Addresses(n)));
 			}
+		}
+	}
+
+	/// The seeds: with fewer than `--enough-peers` outbound connections
+	/// (besides seeds) for `SEED_DELAY`, or at once if the address book was
+	/// empty at startup, every seed not already connected or being dialed is
+	/// dialed; no more than once per `SEED_DELAY`. With enough, they're let
+	/// go. The counts come from the stat counts, so this takes the lock only
+	/// to dial or let go.
+	fn use_seeds(&mut self, peers: &Mutex<Peers>, now: Instant) {
+		if self.seed_count == 0 {
+			return;
+		}
+		let c = self.stats.connections();
+		let others = c.outbound.saturating_sub(self.stats.seeds_connected());
+		let active = self.stats.seeds_active();
+		if others >= self.limits.enough_peers {
+			self.short_since = None;
+			if active > 0 {
+				let dropped = peers.lock().unwrap().drop_seeds();
+				if self.debug {
+					self.logger.log_all(format_args!(
+						"let go of {dropped} seeds: {others} other outbound peers"
+					));
+				}
+			}
+			return;
+		}
+		let since = *self.short_since.get_or_insert(now);
+		let waited = |t: Instant| now.saturating_duration_since(t) >= SEED_DELAY;
+		let due = self.seed_at_once || (waited(since) && self.last_seed_round.is_none_or(waited));
+		if !due || active >= self.seed_count {
+			return;
+		}
+		self.seed_at_once = false;
+		self.last_seed_round = Some(now);
+		// Random numbers are drawn before locking.
+		for id in &mut self.seed_ids[..self.seed_count] {
+			*id = self.rng.bytes();
+		}
+		let started = peers
+			.lock()
+			.unwrap()
+			.dial_seeds(&self.seed_ids[..self.seed_count], now);
+		if self.debug && started > 0 {
+			self.logger.log_all(format_args!(
+				"dialing {started} seeds: {others} other outbound peers"
+			));
 		}
 	}
 
@@ -290,13 +367,13 @@ impl Timer {
 						));
 					}
 				}
-				Due::Dropped { peer, seed } => {
+				Due::Dropped { peer, fixed } => {
 					self.stats.peer_drop();
 					if self.debug {
 						self.logger.log_all(format_args!(
 							"dropped peer {peer}: nothing heard from it in {}{}",
 							Span(DEAD_AFTER),
-							if seed { "; introducing again" } else { "" }
+							if fixed { "; introducing again" } else { "" }
 						));
 					}
 				}
@@ -408,6 +485,7 @@ mod tests {
 		max_outbound: 4,
 		max_inbound_per_ip: 2,
 		max_inbound_per_16: 8,
+		enough_peers: 8,
 	};
 
 	fn socket() -> (UdpSocket, SocketAddrV4) {
@@ -421,11 +499,24 @@ mod tests {
 		(socket, addr)
 	}
 
-	/// A timer with `seeds`, logging to `dir/main.log`, and the peer table it
-	/// works on, standing in for the server that owns it.
+	/// A timer with `fixed_peers`, logging to `dir/main.log`, and the peer
+	/// table it works on, standing in for the server that owns it.
 	fn timer(
 		dir: &Path,
-		seeds: &[(SocketAddrV4, [u8; 16])],
+		fixed_peers: &[(SocketAddrV4, [u8; 16])],
+		debug: bool,
+		now: Instant,
+	) -> (Timer, Arc<Mutex<Peers>>) {
+		timer_with(dir, fixed_peers, &[], &[], LIMITS, debug, now)
+	}
+
+	/// `timer`, with seeds, addresses already in the book, and limits.
+	fn timer_with(
+		dir: &Path,
+		fixed_peers: &[(SocketAddrV4, [u8; 16])],
+		seeds: &[SocketAddrV4],
+		book: &[SocketAddrV4],
+		limits: Limits,
 		debug: bool,
 		now: Instant,
 	) -> (Timer, Arc<Mutex<Peers>>) {
@@ -434,23 +525,23 @@ mod tests {
 			..LogConfig::default()
 		};
 		let stats = Arc::default();
-		let peers = Arc::new(Mutex::new(Peers::new(
-			LIMITS,
-			seeds.iter().copied(),
-			now,
-			&stats,
-		)));
+		let mut table = Peers::new(limits, fixed_peers.iter().copied(), now, &stats);
+		for &addr in book {
+			table.address_book_mut().learned(addr, now);
+		}
+		table.set_seeds(seeds);
+		let peers = Arc::new(Mutex::new(table));
 		let logger = Logger::without_stderr(config).unwrap();
 		let rng = Rng::new().unwrap();
 		let max_file_size = peers.lock().unwrap().address_book().max_file_size();
-		let book = BookFile::new(
+		let book_file = BookFile::new(
 			dir.join("peers.dat"),
 			max_file_size,
 			NodeConfig::DEFAULT_PEERS_WRITE_INTERVAL,
 			now,
 		);
 		(
-			Timer::new(socket().0, &peers, logger, debug, rng, stats, book),
+			Timer::new(socket().0, &peers, logger, debug, rng, stats, book_file),
 			peers,
 		)
 	}
@@ -464,22 +555,22 @@ mod tests {
 	#[test]
 	fn a_tick_sends_what_is_due_from_its_socket() {
 		let dir = temp_dir("timer_sends");
-		let (seed, seed_addr) = socket();
+		let (fixed_peer, fixed_peer_addr) = socket();
 		let now = Instant::now();
-		let (mut timer, _peers) = timer(&dir, &[(seed_addr, [5; 16])], true, now);
+		let (mut timer, _peers) = timer(&dir, &[(fixed_peer_addr, [5; 16])], true, now);
 		let SocketAddr::V4(timer_addr) = timer.socket.local_addr().unwrap() else {
 			unreachable!()
 		};
 		let mut due = Vec::with_capacity(16);
 		assert!(timer.tick(&mut due, now));
 		let mut buf = [0u8; 100];
-		let (len, from) = seed.recv_from(&mut buf).unwrap();
+		let (len, from) = fixed_peer.recv_from(&mut buf).unwrap();
 		assert_eq!(from, SocketAddr::V4(timer_addr));
 		assert_eq!(len, HELLO_SIZE);
 		let header = Header::parse(&buf[..len]).unwrap();
 		assert_eq!((header.kind, header.id), (Type::Hello, [5; 16]));
 		assert_eq!(hello_echo(&buf[..len]), Some(NO_ECHO));
-		assert_eq!(logged(&dir), [format!("sent HELLO to {seed_addr}")]);
+		assert_eq!(logged(&dir), [format!("sent HELLO to {fixed_peer_addr}")]);
 		// Not due again for another second.
 		timer.tick(&mut due, now);
 		assert!(due.is_empty());
@@ -489,21 +580,24 @@ mod tests {
 	#[test]
 	fn pings_carry_a_fresh_nonce() {
 		let dir = temp_dir("timer_nonces");
-		let (seed, seed_addr) = socket();
+		let (fixed_peer, fixed_peer_addr) = socket();
 		let now = Instant::now();
-		let (mut timer, peers) = timer(&dir, &[(seed_addr, [5; 16])], false, now);
-		// The seed answers our introduction; its challenge is bigger, so we
+		let (mut timer, peers) = timer(&dir, &[(fixed_peer_addr, [5; 16])], false, now);
+		// The fixed peer answers our introduction; its challenge is bigger, so we
 		// ping it.
-		peers
-			.lock()
-			.unwrap()
-			.on_hello(seed_addr, [6; 16], [5; 16], Cookie::Echoed(false), now);
+		peers.lock().unwrap().on_hello(
+			fixed_peer_addr,
+			[6; 16],
+			[5; 16],
+			Cookie::Echoed(false),
+			now,
+		);
 		let mut due = Vec::with_capacity(16);
 		let mut nonces = Vec::new();
 		let mut buf = [0u8; MAX_PACKET_SIZE];
 		for n in 1..=3 {
 			timer.tick(&mut due, now + PING_AFTER * n);
-			let (len, _) = seed.recv_from(&mut buf).unwrap();
+			let (len, _) = fixed_peer.recv_from(&mut buf).unwrap();
 			assert_eq!(len, PING_SIZE);
 			let header = Header::parse(&buf[..len]).unwrap();
 			assert_eq!((header.kind, header.id), (Type::Ping, [6; 16]));
@@ -511,7 +605,7 @@ mod tests {
 			// The first time, it also asks the new connection for addresses:
 			// a GET_PEERS, padded to the largest packet.
 			if n == 1 {
-				let (len, _) = seed.recv_from(&mut buf).unwrap();
+				let (len, _) = fixed_peer.recv_from(&mut buf).unwrap();
 				assert_eq!(len, GET_PEERS_SIZE);
 				let header = Header::parse(&buf[..len]).unwrap();
 				assert_eq!((header.kind, header.id), (Type::GetPeers, [6; 16]));
@@ -524,25 +618,25 @@ mod tests {
 	#[test]
 	fn drops_are_logged_only_with_debug() {
 		let dir = temp_dir("timer_logs");
-		let (_seed_socket, seed) = socket();
+		let (_fixed_peer_socket, fixed_peer) = socket();
 		let now = Instant::now();
-		let (mut timer, peers) = timer(&dir, &[(seed, [5; 16])], false, now);
-		// The seed answers our introduction: connected.
+		let (mut timer, peers) = timer(&dir, &[(fixed_peer, [5; 16])], false, now);
+		// The fixed peer answers our introduction: connected.
 		let connect = |at| {
 			let mut peers = peers.lock().unwrap();
-			peers.on_hello(seed, [6; 16], [5; 16], Cookie::Echoed(false), at);
-			assert!(peers.is_connected(&seed));
+			peers.on_hello(fixed_peer, [6; 16], [5; 16], Cookie::Echoed(false), at);
+			assert!(peers.is_connected(&fixed_peer));
 		};
 		connect(now);
 		let mut due = Vec::with_capacity(16);
-		// Without --debug, the seed is dropped, but nothing is logged.
+		// Without --debug, the fixed peer is dropped, but nothing is logged.
 		timer.tick(&mut due, now + DEAD_AFTER);
 		assert!(due.contains(&Due::Dropped {
-			peer: seed,
-			seed: true
+			peer: fixed_peer,
+			fixed: true
 		}));
 		assert!(logged(&dir).is_empty());
-		// With it, the drop is, along with the new introduction to the seed.
+		// With it, the drop is, along with the new introduction to the fixed peer.
 		timer.debug = true;
 		let later = now + DEAD_AFTER;
 		connect(later);
@@ -553,10 +647,10 @@ mod tests {
 			logged(&dir),
 			[
 				format!(
-					"dropped peer {seed}: nothing heard from it in {}; introducing again",
+					"dropped peer {fixed_peer}: nothing heard from it in {}; introducing again",
 					Span(DEAD_AFTER)
 				),
-				format!("sent HELLO to {seed}"),
+				format!("sent HELLO to {fixed_peer}"),
 			]
 		);
 		let _ = fs::remove_dir_all(dir);
@@ -579,7 +673,7 @@ mod tests {
 	#[test]
 	fn a_tick_does_not_allocate() {
 		let dir = temp_dir("timer_no_alloc");
-		let seeds: Vec<_> = (1..=4u8)
+		let fixed_peers: Vec<_> = (1..=4u8)
 			.map(|n| {
 				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_000 + u16::from(n));
 				(addr, [n; 16])
@@ -587,11 +681,11 @@ mod tests {
 			.collect();
 		let now = Instant::now();
 		for debug in [false, true] {
-			let (mut timer, peers) = timer(&dir, &seeds, debug, now);
-			// Two seeds answer, so the timer PINGs them (their challenges are
+			let (mut timer, peers) = timer(&dir, &fixed_peers, debug, now);
+			// Two fixed peers answer, so the timer PINGs them (their challenges are
 			// bigger) with nonces from its pool; the others keep being
 			// introduced to.
-			for &(addr, id) in &seeds[..2] {
+			for &(addr, id) in &fixed_peers[..2] {
 				let mut peers = peers.lock().unwrap();
 				peers.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
 				assert!(peers.is_connected(&addr));
@@ -648,14 +742,14 @@ mod tests {
 	#[test]
 	fn runs_while_the_server_exists_and_exits_once_it_is_gone() {
 		let dir = temp_dir("timer_exits");
-		let (seed, seed_addr) = socket();
-		let (mut timer, peers) = timer(&dir, &[(seed_addr, [5; 16])], false, Instant::now());
+		let (fixed_peer, fixed_peer_addr) = socket();
+		let (mut timer, peers) = timer(&dir, &[(fixed_peer_addr, [5; 16])], false, Instant::now());
 		// So the test doesn't wait a whole second for the next tick.
 		timer.interval = Duration::from_millis(5);
 		let thread = timer.spawn();
-		// Running: its first tick introduces us to the seed.
+		// Running: its first tick introduces us to the fixed peer.
 		let mut buf = [0u8; 100];
-		seed.recv_from(&mut buf).unwrap();
+		fixed_peer.recv_from(&mut buf).unwrap();
 		assert!(!thread.is_finished());
 		// The table's owner goes away; the thread exits at its next tick.
 		drop(peers);
@@ -672,8 +766,8 @@ mod tests {
 	fn saves_the_address_book_each_interval_if_it_changed() {
 		let dir = temp_dir("timer_saves_book");
 		let now = Instant::now();
-		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_101);
-		let (mut timer, peers) = timer(&dir, &[(seed, [1; 16])], false, now);
+		let fixed_peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_101);
+		let (mut timer, peers) = timer(&dir, &[(fixed_peer, [1; 16])], false, now);
 		let path = dir.join("peers.dat");
 		let tmp = address_book::tmp_path(&path);
 		let interval = NodeConfig::DEFAULT_PEERS_WRITE_INTERVAL;
@@ -687,12 +781,12 @@ mod tests {
 			book
 		};
 		let mut due = Vec::with_capacity(16);
-		connect(seed, [1; 16]);
+		connect(fixed_peer, [1; 16]);
 		// Not until the interval is up.
 		timer.tick(&mut due, now + interval - Duration::from_secs(1));
 		assert!(!path.exists());
 		timer.tick(&mut due, now + interval);
-		assert!(saved().get(&seed).unwrap().anchor);
+		assert!(saved().get(&fixed_peer).unwrap().anchor);
 		// Nothing changed by the next interval: not saved again.
 		fs::remove_file(&path).unwrap();
 		timer.tick(&mut due, now + 2 * interval);
@@ -791,8 +885,8 @@ mod tests {
 		poison(&peers);
 		idle.dial(&peers, now + DIAL_IDLE - Duration::from_secs(1));
 		assert!(panics(|| idle.dial(&peers, now + DIAL_IDLE)));
-		// The seeds fill the outbound slots: it never looks.
-		let seeds: Vec<_> = (1..=4u8)
+		// The fixed peers fill the outbound slots: it never looks.
+		let fixed_peers: Vec<_> = (1..=4u8)
 			.map(|n| {
 				(
 					SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41_000 + u16::from(n)),
@@ -800,7 +894,7 @@ mod tests {
 				)
 			})
 			.collect();
-		let (mut full, peers) = timer(&dir, &seeds, false, now);
+		let (mut full, peers) = timer(&dir, &fixed_peers, false, now);
 		poison(&peers);
 		full.dial(&peers, now);
 		full.dial(&peers, now + DIAL_IDLE);
@@ -848,10 +942,10 @@ mod tests {
 		let now = Instant::now();
 		let (p1, p1_addr) = socket();
 		let (p2, p2_addr) = socket();
-		let seeds = [(p1_addr, [1; 16]), (p2_addr, [2; 16])];
-		let (mut timer, peers) = timer(&dir, &seeds, false, now);
-		// Both seeds answer: two newly tried addresses, queued.
-		for (addr, id) in seeds {
+		let fixed_peers = [(p1_addr, [1; 16]), (p2_addr, [2; 16])];
+		let (mut timer, peers) = timer(&dir, &fixed_peers, false, now);
+		// Both fixed peers answer: two newly tried addresses, queued.
+		for (addr, id) in fixed_peers {
 			peers
 				.lock()
 				.unwrap()
@@ -931,6 +1025,109 @@ mod tests {
 	}
 
 	#[test]
+	fn seeds_are_dialed_at_once_when_the_book_is_empty() {
+		let dir = temp_dir("timer_seeds_at_once");
+		let now = Instant::now();
+		let (s1, s1_addr) = socket();
+		let (s2, s2_addr) = socket();
+		let (mut timer, peers) = timer_with(&dir, &[], &[s1_addr, s2_addr], &[], LIMITS, true, now);
+		let mut due = Vec::with_capacity(16);
+		timer.tick(&mut due, now);
+		let mut buf = [0u8; MAX_PACKET_SIZE];
+		for s in [&s1, &s2] {
+			let (len, _) = s.recv_from(&mut buf).unwrap();
+			assert_eq!(Header::parse(&buf[..len]).unwrap().kind, Type::Hello);
+		}
+		assert_eq!(timer.stats.seeds_active(), 2);
+		assert!(logged(&dir).contains(&"dialing 2 seeds: 0 other outbound peers".to_string()));
+		drop(peers);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn with_addresses_in_the_book_seeds_wait_a_minute_short_of_peers() {
+		let dir = temp_dir("timer_seeds_wait");
+		let now = Instant::now();
+		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_001);
+		let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_002);
+		let (mut timer, _peers) = timer_with(&dir, &[], &[seed], &[known], LIMITS, false, now);
+		let mut due = Vec::with_capacity(16);
+		timer.tick(&mut due, now);
+		assert_eq!(timer.stats.seeds_active(), 0);
+		timer.tick(&mut due, now + SEED_DELAY - Duration::from_secs(1));
+		assert_eq!(timer.stats.seeds_active(), 0);
+		timer.tick(&mut due, now + SEED_DELAY);
+		assert_eq!(timer.stats.seeds_active(), 1);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn seeds_are_let_go_once_there_are_enough_other_peers() {
+		let dir = temp_dir("timer_seeds_go");
+		let now = Instant::now();
+		let (_s, seed) = socket();
+		let (_f, fixed) = socket();
+		let limits = Limits {
+			enough_peers: 1,
+			..LIMITS
+		};
+		let (mut timer, peers) =
+			timer_with(&dir, &[(fixed, [1; 16])], &[seed], &[], limits, true, now);
+		let mut due = Vec::with_capacity(16);
+		// The seed is dialed, and answers: still short of other peers.
+		timer.tick(&mut due, now);
+		let seed_id = peers.lock().unwrap().our_id(&seed).unwrap();
+		peers
+			.lock()
+			.unwrap()
+			.on_hello(seed, [0xEE; 16], seed_id, Cookie::Echoed(false), now);
+		timer.tick(&mut due, now + Duration::from_secs(1));
+		assert_eq!(timer.stats.seeds_connected(), 1);
+		// The fixed peer answers: one other, which is enough.
+		peers
+			.lock()
+			.unwrap()
+			.on_hello(fixed, [0xDD; 16], [1; 16], Cookie::Echoed(false), now);
+		timer.tick(&mut due, now + Duration::from_secs(2));
+		assert_eq!(timer.stats.seeds_active(), 0);
+		assert!(peers.lock().unwrap().state(&seed).is_none());
+		assert!(logged(&dir).contains(&"let go of 1 seeds: 1 other outbound peers".to_string()));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_seed_job_takes_no_lock_until_there_is_something_to_do() {
+		let dir = temp_dir("timer_seeds_lock");
+		let now = Instant::now();
+		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_011);
+		let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_012);
+		// No seeds.
+		let (mut none, peers) = timer(&dir, &[], false, now);
+		poison(&peers);
+		none.use_seeds(&peers, now);
+		// Short of peers, but not for a minute yet.
+		let (mut short, peers) = timer_with(&dir, &[], &[seed], &[known], LIMITS, false, now);
+		poison(&peers);
+		short.use_seeds(&peers, now);
+		short.use_seeds(&peers, now + SEED_DELAY - Duration::from_secs(1));
+		assert!(panics(|| short.use_seeds(&peers, now + SEED_DELAY)));
+		// Every seed already dialed.
+		let (mut all, peers) = timer_with(&dir, &[], &[seed], &[], LIMITS, false, now);
+		all.use_seeds(&peers, now);
+		poison(&peers);
+		all.use_seeds(&peers, now + SEED_DELAY * 2);
+		// Enough peers, and no seeds to let go.
+		let limits = Limits {
+			enough_peers: 0,
+			..LIMITS
+		};
+		let (mut enough, peers) = timer_with(&dir, &[], &[seed], &[], limits, false, now);
+		poison(&peers);
+		enough.use_seeds(&peers, now);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn the_address_book_takes_no_lock_until_it_is_due() {
 		let dir = temp_dir("timer_book_lock");
 		let now = Instant::now();
@@ -949,15 +1146,15 @@ mod tests {
 	#[test]
 	fn a_tick_after_the_server_is_gone_does_nothing() {
 		let dir = temp_dir("timer_gone");
-		let (seed, seed_addr) = socket();
+		let (fixed_peer, fixed_peer_addr) = socket();
 		let now = Instant::now();
-		let (mut timer, peers) = timer(&dir, &[(seed_addr, [5; 16])], true, now);
+		let (mut timer, peers) = timer(&dir, &[(fixed_peer_addr, [5; 16])], true, now);
 		drop(peers);
 		let mut due = Vec::with_capacity(16);
 		assert!(!timer.tick(&mut due, now));
 		// Nothing sent, nothing logged.
-		seed.set_nonblocking(true).unwrap();
-		assert!(seed.recv_from(&mut [0u8; 100]).is_err());
+		fixed_peer.set_nonblocking(true).unwrap();
+		assert!(fixed_peer.recv_from(&mut [0u8; 100]).is_err());
 		assert!(logged(&dir).is_empty());
 		let _ = fs::remove_dir_all(dir);
 	}

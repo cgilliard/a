@@ -191,7 +191,8 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 - **Attackers who can't see the traffic can't complete it**, since they never
   see the other side's challenge. Someone on the path still can, which is the
   same limit as everything else (see [Security](#security-model)).
-- **Challenges:** our challenge to a seed is a random 16-byte ID, chosen
+- **Challenges:** our challenge to an address we introduce ourselves to (a
+  fixed peer, a seed, or one the dialer picked) is a random 16-byte ID, chosen
   once and used for every HELLO we send it, so a late answer to an earlier
   introduction still counts. Our challenge to a stranger is a **cookie**
   (below). Once connected, both sides know both challenges and nobody else
@@ -235,7 +236,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   - From a stranger, a HELLO **echoing a good cookie** completes the
     handshake: it becomes an inbound connection, if the inbound and per-IP
     limits allow.
-  - From a seed we're introducing ourselves to, a HELLO **echoing our
+  - From a fixed peer we're introducing ourselves to, a HELLO **echoing our
     challenge** is the answer: it connects, if the outbound limit allows,
     and we send the final HELLO, unless we've already echoed that
     challenge. That happens when both sides introduce themselves at once:
@@ -252,17 +253,21 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     introductions can carry different cookies), which mustn't replace the
     challenge we connected with. Repeats of the final HELLO are dropped.
   - Anything else is dropped.
-- **Who to connect to** (**Decided, implemented**): seed peers from a
-  repeatable `-p, --peer <ip:port>` option (IPv4 only, like `--listener`).
-  The timer thread introduces the node to each one when it starts, keeps
-  retrying until they answer, and reconnects whenever they drop. Seeds are
-  never forgotten. The rest of the outbound slots are filled by the
-  [dialer](#dialer), from the address book.
+- **Who to connect to** (**Decided, implemented**): three kinds of outbound
+  connection.
+  - **Fixed peers**, from a repeatable `-p, --peer <ip:port>` option (IPv4
+    only, like `--listener`), for peers the operator wants always connected
+    (like Bitcoin's `-addnode`). The timer thread introduces the node to
+    each one when it starts, keeps retrying until they answer, and
+    reconnects whenever they drop. Fixed peers are never forgotten.
+  - **The [dialer](#dialer)** fills the rest of the outbound slots from the
+    address book.
+  - **[Seeds](#seeds)** bootstrap a node that's short of peers.
 - **Connection limits** (**Decided, implemented**):
   - `--max-peers`, default **256**: connections in all. For comparison,
     Bitcoin Core's current default is 200; for many years it was 125.
   - `--max-outbound-peers`, default **16** (or `--max-peers`, if that's
-    smaller): room kept for the connections we start (to seeds, then
+    smaller): room kept for the connections we start (to fixed peers, then
     addresses the dialer picks), so
     strangers filling the inbound slots can't cut us off from the network
     (an eclipse attack). Inbound connections get the rest: 240 by default.
@@ -283,7 +288,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     - when inbound is full, evict an existing peer to make room: see
       [Inbound eviction](#inbound-eviction-planned);
     - when the dialer picks our peers, at most one outbound connection per
-      /16, as Bitcoin does. Seeds stay exempt.
+      /16, as Bitcoin does. Fixed peers stay exempt.
 - **Timing** (**Decided**; constants in `src/peers.rs` and `src/cookie.rs`):
   - Introductions are resent after 1, 2, 4, ... seconds, up to once a minute.
   - Answers are **never resent**, so a forged introduction gets exactly one
@@ -326,7 +331,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 - **One packet each way per round**, so both sides notice when the other is
   gone: the `PING` tells the ponger the pinger is still there, and the `PONG`
   tells the pinger the ponger is. Each side drops the other after 20 minutes
-  of silence (a seed is introduced to again).
+  of silence (a fixed peer is introduced to again).
 - **A fixed schedule:** the pinger sends a `PING` every 25 seconds from the
   handshake, whatever it hears in between. Otherwise, once blocks and
   transactions flow, traffic from the ponger could keep the pinger from
@@ -363,7 +368,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     that would have told us its new challenge was lost). Header only (22
     bytes, smaller than the 30-byte `PING`), repeating the `PING`'s ID, so
     the sender accepts it only if it's the ID it sent: a forged `PING` gets
-    a `RESET` the real peer ignores. Not to a seed we're introducing ourselves to, since our
+    a `RESET` the real peer ignores. Not to a fixed peer we're introducing ourselves to, since our
     introduction will reconnect us. Nothing is stored, and since anyone can
     forge a stranger's `PING`, it isn't request-logged. Being smaller than
     the `PING`, it allows reflection, as introductions do, but not
@@ -372,11 +377,11 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     waiting, and only repeating its ID: the peer's challenge, which nobody
     off the path knows, so a forged `RESET` changes nothing.
   - **Acted on** by dropping the connection at once, as if it had gone
-    silent. A seed is introduced to again at the timer's next tick, so the
+    silent. A fixed peer is introduced to again at the timer's next tick, so the
     connection is back within a round trip or two. An inbound peer is
     removed, freeing its place in the limits; it chose to connect to us, so
     reconnecting is up to it.
-  - **Example:** when a node restarts, its seeds reconnect at once anyway
+  - **Example:** when a node restarts, its fixed peers reconnect at once anyway
     (it introduces itself, and the restart rule in
     [Connecting](#connecting-hello) applies). But the peers that connected
     *to* it would each keep a dead connection for 20 minutes. With `RESET`,
@@ -406,7 +411,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   agrees again within 40 seconds of the last restart (`PROBE_AFTER`), or
   80 when a packet is lost (one more round), plus a few seconds for the
   handshake. A node that
-  has the other as a seed reconnects within seconds, however often it
+  has the other as a fixed peer reconnects within seconds, however often it
   restarts. Before the `RESET` for an out-of-date ID and accepting every
   restart, 20 of these cases took 20 minutes or never recovered.
 - **Round trips** (**Decided, implemented**): the pinger records each
@@ -434,7 +439,7 @@ second and does the timed work itself, rather than waking the reader:
 - it resends introductions that got no answer;
 - it sends `PING`s every 25 seconds to the peers it's the pinger for, and
   probes the others when their `PING` is overdue;
-- it drops peers that stopped answering, and introduces the node to seeds
+- it drops peers that stopped answering, and introduces the node to fixed peers
   again;
 - it's the [dialer](#dialer), and asks each new outbound connection for
   addresses;
@@ -527,9 +532,9 @@ we know, connected or not, with a little history, kept across restarts in
 `<data dir>/state/peers.dat`. This is Bitcoin Core's model: its `peers.dat`
 is also the address book, not a record of connections. Connections aren't
 saved or resumed. After a restart, inbound peers come back by themselves
-(their next `PING` gets a `RESET`, and one we're a seed for introduces
+(their next `PING` gets a `RESET`, and one we're a fixed peer for introduces
 itself again), and outbound peers are chosen from the book, as well as the
-`--peer` seeds.
+`--peer` fixed peers (and the [seeds](#seeds), if we're short of peers).
 
 - **What's in it:** each address (IPv4 and port) with flags, failed
   attempts since its last success, and the times (Unix seconds) it was last
@@ -613,38 +618,83 @@ itself again), and outbound peers are chosen from the book, as well as the
 ### Dialer
 
 **Decided, implemented** (`Peers::dial`, run by the timer). Our outbound
-connections are to the `--peer` seeds and to addresses the dialer picks
+connections are to the `--peer` fixed peers and to addresses the dialer picks
 from the address book.
 
-- **When:** each tick, if there's room: every seed has its slot, connected
-  or not, and the rest of `--max-outbound-peers` isn't all taken by
-  connections and dials. The timer tells from the stat counts, which need
+- **When:** each tick, if there's room: every fixed peer has its slot,
+  connected or not, and the rest of `--max-outbound-peers` isn't all taken
+  by connections, dials and seeds. The timer tells from the stat counts, which need
   no lock, and dials at most one address a tick. Having found nothing to
   dial, it waits 10 seconds (`DIAL_IDLE`) before looking again.
 - **Which:** anchors first, each once. Then the best of 16 random positions
   in the book (random numbers drawn before locking): tried before untried,
   then fewer failures, then the most recently seen. Skipped: addresses
-  already in the table (connected, being dialed, a seed), our own, and ones
+  already in the table (connected, being dialed, a fixed peer), our own,
+  seeds (never in the book anyway), and ones
   not due for another try: a minute after any attempt, and after failures
   10 minutes, doubling with each, up to a day.
-- **How:** an introduction, like a seed's, with a random challenge, resent
+- **How:** an introduction, like a fixed peer's, with a random challenge, resent
   after 1 and 2 seconds. No answer 4 seconds after the third (`DIAL_TRIES`):
   given up on, the failure recorded, and the dialer picks another. An
   answer makes it an outbound connection (and an anchor). When it drops,
   for silence or a `RESET`, its entry goes and the dialer picks again; a
-  seed would be introduced to again.
+  fixed peer would be introduced to again.
 - **Dialing ourselves** (our public address can come back to us in a
   `PEERS`): our introduction arrives back carrying our own challenge, which
   nobody else has. The entry goes, the address is forgotten, and it's never
   dialed or added again. The listener's address, if it names one, is
   treated as ours from the start.
 
+### Seeds
+
+**Decided, implemented** (`src/seeds.rs`; `Peers::dial_seeds`,
+`drop_seeds`; the timer's `use_seeds` job). Well-known nodes to bootstrap
+from: a new node's book is empty, and a node back after a long time may
+find its addresses dead.
+
+- **Which:** `tabernacle1.root.sx:3737` and `tabernacle2.root.sx:3737`
+  built in. `--seed <host:port>` (repeatable, in config files too) replaces
+  them; `--seed none` turns seeds off. A host is a name or an IPv4 address.
+- **Looked up once, at startup,** in `bind`, before the node is ready: a
+  lookup blocks (for seconds, if DNS is down) and allocates, which is fine
+  then and not later. Every IPv4 address of every name is used, up to 16 in
+  all. A name that fails, or has no IPv4 address, gets a warning in the
+  startup log, and the node carries on without it. (So a node running for
+  months keeps the addresses it started with.) Unit tests never look names
+  up.
+- **When:** with fewer than `--enough-peers` (default 8, half the default
+  outbound slots) outbound connections besides seeds, for a minute
+  (`SEED_DELAY`), every seed not already connected or being dialed is
+  dialed, at once, as far as the outbound slots allow; and again at most
+  once a minute while that lasts. On the first run, with an empty address
+  book, at once. A seed is introduced to like a dialed address: given up
+  on after 3 unanswered introductions (no failure recorded anywhere).
+- **As a peer:** a seed that answers is an ordinary outbound connection
+  (asked for addresses with `GET_PEERS`, counted in the outbound slots).
+  **Once there are enough other outbound connections, every seed is let
+  go**: its entry goes, and the seed finds out when its next `PING` or
+  probe gets a `RESET`. In a small network, with fewer than
+  `--enough-peers` others, the seeds stay as peers.
+- **Never in the address book:** a seed's address isn't added when it
+  connects (either way), and is left out of `PEERS` and `ANNOUNCE`s; any
+  already in the book is forgotten at startup. Otherwise the dialer would
+  make the seeds permanent peers of every node, filling their inbound
+  slots, and they'd be a single place to eclipse everyone from. (Bitcoin
+  uses its seeds only to bootstrap, too.) Seeds aren't announced either.
+- **The timer** decides from the stat counts (outbound connections, seeds
+  connected, seeds dialed), so it takes the lock only to dial or let go.
+- **Seed nodes themselves** are ordinary nodes: their books fill from every
+  handshake, which makes them the best address source. Their operators
+  raise `--max-peers`.
+- **Later:** separate built-in seeds per network, once there are test
+  networks.
+
 ### Peer exchange (GET_PEERS / PEERS)
 
 **Decided, implemented** (`src/packet.rs`, `Peers::on_get_peers` and
 `on_peers`).
 
-- **Asking:** each new outbound connection (seed or dialed) is sent one
+- **Asking:** each new outbound connection (fixed peer or dialed) is sent one
   `GET_PEERS`, carrying the peer's challenge. Like Bitcoin, we ask only the
   peers we chose, not the ones that chose us.
 - **Amplification:** a `PEERS` answer is bigger than a minimal request,
@@ -656,7 +706,7 @@ from the address book.
 - **Answering:** the reader answers a connected peer's `GET_PEERS` that
   carries our challenge, once per connection, with a `PEERS` repeating its
   ID (the asker's challenge to us), like a `PONG`. Any connected peer, not
-  just inbound ones as in Bitcoin: two nodes that list each other as seeds
+  just inbound ones as in Bitcoin: two nodes that list each other as fixed peers
   are both outbound, and would otherwise never answer each other.
 - **What we share:** up to 229 addresses, picked at random by the timer
   from the **tried** addresses that aren't terrible: an address nobody has
@@ -749,11 +799,11 @@ named on the command line with `@<file>`:
   and so is a UTF-8 byte order mark.
 - **Files are read in the order named.** An option set twice across the
   files, or twice in one, is an error that says where both are, except
-  `--peer`: peers from every file add up.
+  `--peer` and `--seed`: their values from every file add up.
 - **The command line overrides the files**, wherever the files are named:
   `--listener 0.0.0.0:8081` on the command line beats `--listener
   0.0.0.0:8080` in a file. On the command line itself, a repeated option's
-  last value wins. `--peer` adds to the files' peers.
+  last value wins. `--peer` and `--seed` add to the files' values.
 - **Relative paths are from the current directory**, in files as on the
   command line.
 - **Not in files:** `--help`, `--version` and `@<file>` (files can't load
@@ -868,7 +918,7 @@ named on the command line with `@<file>`:
   | `AvgLatency(us)` | average from the reader waking with a packet to handing its entry to the request log; `-` if no requests |
   | `Peers` | connected peers, now |
   | `Inbound` | of those, ones that connected to us |
-  | `Seeking` | seeds and dialed addresses we're introducing ourselves to, not yet connected |
+  | `Seeking` | fixed peers, dialed addresses and seeds we're introducing ourselves to, not yet connected |
   | `SendErrors` | failed sends, reader and timer |
   | `LogDropped` | request-log entries dropped because its queue was full |
   | `Held` | error lines held back by throttling (once a minute per kind) |
@@ -891,7 +941,7 @@ named on the command line with `@<file>`:
     the peer table's lock. The table keeps its counts of connections there
     rather than in itself, changing them only with its lock held, on
     connects, state changes and drops (never per `PING` or `PONG`), so a
-    plain load and store is enough. A line written while a seed moves
+    plain load and store is enough. A line written while a fixed peer moves
     between connected and introducing may be off by one, for that line.
   - **Its own thread, locking nothing,** with a weak handle on the counters,
     so it exits once their owners are gone (in tests): the server with its
@@ -1153,9 +1203,9 @@ types implemented (fragments are dropped until implemented).
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, one `PEERS` per connection, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
-| Poisoning the address book | Limited: an outbound peer we asked can add 229 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. Seeds and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
+| Poisoning the address book | Limited: an outbound peer we asked can add 229 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. Fixed peers and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
 | Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
-| Cutting us off from the network (eclipse) | Hard: seeds have reserved slots, anchors are reconnected first after a restart, and the dialer prefers addresses we've connected to. Per-/16 outbound diversity is still to come. |
+| Cutting us off from the network (eclipse) | Hard: fixed peers have reserved slots, anchors are reconnected first after a restart, and the dialer prefers addresses we've connected to. Per-/16 outbound diversity is still to come. |
 
 **The remaining gap: inbound slot exhaustion.** A bot that completes the
 handshake from a real address keeps its slot by showing minimal life: one
@@ -1199,7 +1249,7 @@ stable:
 rewarding it would let a botnet earn protection by spamming addresses,
 which is also how address books get poisoned. Addresses learned from peers
 get Bitcoin-style bucketing by source network instead, and when we choose
-outbound peers ourselves, at most one per /16 (seeds stay exempt).
+outbound peers ourselves, at most one per /16 (fixed peers stay exempt).
 
 ## Shutdown
 
@@ -1238,17 +1288,19 @@ and correctness comes from always being able to recover from that.
 | IPv4-only listener in `NodeConfig`, with `ListenerIsIpv6` error | done |
 | `NodeConfig::log`: the server creates its own logger | done |
 | Data directory: `.lock` held while running (a second node on it fails with `DataDirInUse`); `state/` created at startup | done |
-| Address book: every completed handshake (inbound and outbound) adds or refreshes an address; connected seeds are anchors; saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
+| Address book: every completed handshake (inbound and outbound) adds or refreshes an address; connected fixed peers are anchors; saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
 | Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves | done |
 | Address book: forgetting (30 days unseen, 3 failures never connected, 10 failures with no success in a week); replacing entries when full (untried never pushes out tried; anchors never pushed out) | done |
 | `GET_PEERS` / `PEERS`: one request per outbound connection, padded to 1,400 bytes; answered once per connection with up to 229 tried addresses (picked hourly, or as the book grows); answers' addresses added untried, filtered | done |
 | `ANNOUNCE`: addresses newly tried, or new from an `ANNOUNCE`, passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
+| Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough; never in the address book | done |
+| `--peer` entries renamed fixed peers (were "seeds") | done |
 | Address book: Bitcoin-style buckets; at most one outbound connection per /16 | later |
-| Config files (`@<file>`): one option per line as on the command line, read in order, the command line overriding them; an option set twice in files is an error (except `--peer`); errors give the file and line | done |
+| Config files (`@<file>`): one option per line as on the command line, read in order, the command line overriding them; an option set twice in files is an error (except `--peer` and `--seed`); errors give the file and line | done |
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
 | `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
 | `PING` answered with `PONG` by the reader, for connected peers only, with no allocation | done |
-| `RESET`: sent for a `PING` from an address with no entry; a connected peer's `RESET` drops the connection, and a seed is introduced to again | done |
+| `RESET`: sent for a `PING` from an address with no entry; a connected peer's `RESET` drops the connection, and a fixed peer is introduced to again | done |
 | `PING` nonce (8 random bytes, from a pool the timer fills before locking) that the `PONG` must repeat; `PING` and `PONG` exactly 30 bytes | done |
 | Round trips recorded from `PONG`s (latest and smallest, pinger only) | done |
 | Ponger's probe: a `PING` when the pinger's is overdue (40 seconds after the last), so a pinger that forgot us answers with a `RESET` | done |
