@@ -89,15 +89,8 @@ jobs:
           components: llvm-tools
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Run tests with coverage
-        run: cargo llvm-cov --locked --no-report
-      - name: Generate reports
-        run: |
-          cargo llvm-cov report --html
-          cargo llvm-cov report --lcov --output-path target/llvm-cov/lcov.info
-          cargo llvm-cov report --json --summary-only --output-path target/llvm-cov/summary.json
-      - name: Coverage summary
-        run: jq -r --arg root "$PWD/" -f .github/coverage-table.jq target/llvm-cov/summary.json
+      # The same script runs locally; see its header.
+      - run: scripts/coverage.sh
       - uses: actions/upload-artifact@v7
         with:
           name: coverage
