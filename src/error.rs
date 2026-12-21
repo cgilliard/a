@@ -1,3 +1,4 @@
+use crate::logger::LogName;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 use std::io;
@@ -5,22 +6,39 @@ use std::io;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Code {
 	UnknownArgument(String),
-	MissingListenerValue,
+	/// This option needs a value, but came last.
+	MissingValue(&'static str),
 	InvalidListenerAddress,
 	ListenerIsIpv6,
 	ListenerAddressInUse,
 	ListenerAddressNotAvailable,
 	ListenerPermissionDenied,
-	MissingPeerValue,
 	InvalidPeerAddress,
 	PeerIsIpv6,
-	MissingMaxPeersValue,
 	InvalidMaxPeers,
+	/// This option expects a size, like `10M`.
+	InvalidSize(&'static str),
+	/// This option expects a duration, like `1h`.
+	InvalidDuration(&'static str),
+	/// There's no default data directory: no home directory, or on Windows
+	/// no `%LOCALAPPDATA%`.
+	DataDirUnknown,
+	/// Something that isn't a directory has the data directory's path.
+	DataDirNotADirectory,
+	/// Not allowed to create the data directory.
+	DataDirPermissionDenied,
+	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
+	/// created.
+	LogsDirNotFound,
+	/// `--logs-dir` names something that isn't a directory.
+	LogsDirNotADirectory,
 	LoggerNotSync,
-	LogDirNotFound,
-	LogFilePermissionDenied,
-	LogFileIsDirectory,
-	LogRotatePermissionDenied,
+	/// The directory this log goes in doesn't exist.
+	LogDirNotFound(LogName),
+	LogFilePermissionDenied(LogName),
+	/// This log's path is a directory.
+	LogFileIsDirectory(LogName),
+	LogRotatePermissionDenied(LogName),
 	/// The OS's random number source isn't there (on Unix, `/dev/urandom`,
 	/// e.g. in a chroot or container without `/dev`).
 	EntropySourceNotFound,
@@ -42,7 +60,7 @@ impl fmt::Display for Code {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Code::UnknownArgument(arg) => write!(f, "unknown argument '{arg}'"),
-			Code::MissingListenerValue => f.write_str("--listener requires a value"),
+			Code::MissingValue(option) => write!(f, "{option} requires a value"),
 			Code::InvalidListenerAddress => {
 				f.write_str("--listener expects an address like 0.0.0.0:3737")
 			}
@@ -54,21 +72,36 @@ impl fmt::Display for Code {
 			Code::ListenerPermissionDenied => {
 				f.write_str("permission denied binding the listener address")
 			}
-			Code::MissingPeerValue => f.write_str("--peer requires a value"),
 			Code::InvalidPeerAddress => {
 				f.write_str("--peer expects an address like 203.0.113.5:3737")
 			}
 			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
-			Code::MissingMaxPeersValue => f.write_str("--max-peers requires a value"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
+			Code::InvalidSize(option) => {
+				write!(f, "{option} expects a size like 512K, 10M or 1G")
+			}
+			Code::InvalidDuration(option) => {
+				write!(f, "{option} expects a time like 90s, 30m, 1h or 7d")
+			}
+			Code::DataDirUnknown => f.write_str(
+				"can't find a home directory for the default data directory; set one with --data-dir",
+			),
+			Code::DataDirNotADirectory => {
+				f.write_str("data directory path exists but isn't a directory")
+			}
+			Code::DataDirPermissionDenied => {
+				f.write_str("permission denied creating the data directory")
+			}
+			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
+			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
 			Code::LoggerNotSync => f.write_str(
 				"logger is not sync; create it with LogConfig { sync: true } to share it",
 			),
-			Code::LogDirNotFound => f.write_str("log file directory does not exist"),
-			Code::LogFilePermissionDenied => f.write_str("permission denied opening log file"),
-			Code::LogFileIsDirectory => f.write_str("log file path is a directory"),
-			Code::LogRotatePermissionDenied => {
-				f.write_str("permission denied renaming log file to rotate it")
+			Code::LogDirNotFound(log) => write!(f, "{log} directory does not exist"),
+			Code::LogFilePermissionDenied(log) => write!(f, "permission denied opening {log}"),
+			Code::LogFileIsDirectory(log) => write!(f, "{log} path is a directory"),
+			Code::LogRotatePermissionDenied(log) => {
+				write!(f, "permission denied renaming {log} to rotate it")
 			}
 			Code::EntropySourceNotFound => f.write_str("OS random number source not found"),
 			Code::EntropySourcePermissionDenied => {
@@ -144,13 +177,13 @@ mod tests {
 
 	#[inline(never)]
 	fn open_config() -> Error {
-		Error::new(Code::MissingListenerValue)
+		Error::new(Code::MissingValue("--listener"))
 	}
 
 	#[test]
 	fn new_records_code_and_call_site() {
 		let e = open_config();
-		assert_eq!(e.code(), &Code::MissingListenerValue);
+		assert_eq!(e.code(), &Code::MissingValue("--listener"));
 		assert_eq!(e.to_string(), "--listener requires a value");
 		// The call site is only recorded when backtraces are enabled
 		// (RUST_LIB_BACKTRACE=1 or RUST_BACKTRACE=1, as in CI).
@@ -167,7 +200,10 @@ mod tests {
 				Code::UnknownArgument("--bogus".into()),
 				"unknown argument '--bogus'",
 			),
-			(Code::MissingListenerValue, "--listener requires a value"),
+			(
+				Code::MissingValue("--listener"),
+				"--listener requires a value",
+			),
 			(
 				Code::InvalidListenerAddress,
 				"--listener expects an address like 0.0.0.0:3737",
@@ -188,7 +224,6 @@ mod tests {
 				Code::ListenerPermissionDenied,
 				"permission denied binding the listener address",
 			),
-			(Code::MissingPeerValue, "--peer requires a value"),
 			(
 				Code::InvalidPeerAddress,
 				"--peer expects an address like 203.0.113.5:3737",
@@ -197,24 +232,54 @@ mod tests {
 				Code::PeerIsIpv6,
 				"--peer must be IPv4; IPv6 isn't supported",
 			),
-			(Code::MissingMaxPeersValue, "--max-peers requires a value"),
 			(
 				Code::InvalidMaxPeers,
 				"--max-peers expects a number from 1 to 65535",
 			),
 			(
+				Code::InvalidSize("--main-log-max-size"),
+				"--main-log-max-size expects a size like 512K, 10M or 1G",
+			),
+			(
+				Code::InvalidDuration("--stat-log-max-age"),
+				"--stat-log-max-age expects a time like 90s, 30m, 1h or 7d",
+			),
+			(
+				Code::DataDirUnknown,
+				"can't find a home directory for the default data directory; set one with --data-dir",
+			),
+			(
+				Code::DataDirNotADirectory,
+				"data directory path exists but isn't a directory",
+			),
+			(
+				Code::DataDirPermissionDenied,
+				"permission denied creating the data directory",
+			),
+			(Code::LogsDirNotFound, "--logs-dir directory does not exist"),
+			(
+				Code::LogsDirNotADirectory,
+				"--logs-dir path isn't a directory",
+			),
+			(
 				Code::LoggerNotSync,
 				"logger is not sync; create it with LogConfig { sync: true } to share it",
 			),
-			(Code::LogDirNotFound, "log file directory does not exist"),
 			(
-				Code::LogFilePermissionDenied,
-				"permission denied opening log file",
+				Code::LogDirNotFound(LogName::Main),
+				"main log directory does not exist",
 			),
-			(Code::LogFileIsDirectory, "log file path is a directory"),
 			(
-				Code::LogRotatePermissionDenied,
-				"permission denied renaming log file to rotate it",
+				Code::LogFilePermissionDenied(LogName::Request),
+				"permission denied opening request log",
+			),
+			(
+				Code::LogFileIsDirectory(LogName::Stat),
+				"stat log path is a directory",
+			),
+			(
+				Code::LogRotatePermissionDenied(LogName::Main),
+				"permission denied renaming main log to rotate it",
 			),
 			(
 				Code::EntropySourceNotFound,
@@ -235,22 +300,27 @@ mod tests {
 			// above. UnknownIOError has its own test below.
 			match code {
 				Code::UnknownArgument(_)
-				| Code::MissingListenerValue
+				| Code::MissingValue(_)
 				| Code::InvalidListenerAddress
 				| Code::ListenerIsIpv6
 				| Code::ListenerAddressInUse
 				| Code::ListenerAddressNotAvailable
 				| Code::ListenerPermissionDenied
-				| Code::MissingPeerValue
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
-				| Code::MissingMaxPeersValue
 				| Code::InvalidMaxPeers
+				| Code::InvalidSize(_)
+				| Code::InvalidDuration(_)
+				| Code::DataDirUnknown
+				| Code::DataDirNotADirectory
+				| Code::DataDirPermissionDenied
+				| Code::LogsDirNotFound
+				| Code::LogsDirNotADirectory
 				| Code::LoggerNotSync
-				| Code::LogDirNotFound
-				| Code::LogFilePermissionDenied
-				| Code::LogFileIsDirectory
-				| Code::LogRotatePermissionDenied
+				| Code::LogDirNotFound(_)
+				| Code::LogFilePermissionDenied(_)
+				| Code::LogFileIsDirectory(_)
+				| Code::LogRotatePermissionDenied(_)
 				| Code::EntropySourceNotFound
 				| Code::EntropySourcePermissionDenied
 				| Code::EntropySourceFailed(_)
@@ -265,10 +335,10 @@ mod tests {
 	#[test]
 	fn debug_without_a_backtrace_is_just_the_code() {
 		let e = Error {
-			code: Code::LogDirNotFound,
+			code: Code::LogDirNotFound(LogName::Main),
 			backtrace: Backtrace::disabled(),
 		};
-		assert_eq!(format!("{e:?}"), "LogDirNotFound");
+		assert_eq!(format!("{e:?}"), "LogDirNotFound(Main)");
 	}
 
 	#[inline(never)]

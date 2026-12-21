@@ -306,8 +306,11 @@ The timer sends through its own copy of the listening socket (`try_clone`),
 so its packets come from the node's real address and port, where the replies
 must go.
 
-**Logging from the timer thread is deferred**: how threads share the log is
-to be decided, so for now the timer logs nothing and ignores failed sends.
+**Logging:** the timer writes to the main log, which is sync (shared behind a
+lock), through its own clone of the logger. Failed sends are always logged
+(file only). With `--debug`, every packet it sends, every dropped peer and
+every expired handshake is logged too, to the file and stderr. See
+[Logs](#logs).
 
 ### Peer exchange (GET_PEERS / PEERS)
 
@@ -327,6 +330,40 @@ needs it. Until then the reader drops both types.
   where an attacker floods your address book with their own nodes to set up
   an eclipse attack, is a classic problem; Bitcoin's address manager spreads
   addresses across buckets by source network to resist it.
+
+## Logs
+
+**Decided, implemented** (`src/config.rs`, `src/logger.rs`).
+
+| Log | Default file | Sync | Written by |
+|---|---|---|---|
+| main | `main.log` | yes: shared, behind a lock | every thread: the reader, the timer, ... |
+| request | `request.log` | no: one owner, no lock | its own thread (later; configured but unused) |
+| stat | `stat.log` | no | its own thread (later; configured but unused) |
+
+- **Options per log:** its path (`--main-log`, `--request-log`,
+  `--stat-log`), `--<log>-max-age` (default 1 hour) and `--<log>-max-size`
+  (default 1 MiB). Sizes take `K`, `M` or `G` (powers of 1,024), e.g. `10M`;
+  ages take `s`, `m`, `h` or `d`, e.g. `30m`. Whether a log is sync is fixed
+  by the code, not configurable.
+- **Where a log goes**, in order of precedence: its own path; else
+  `<--logs-dir>/<name>.log`; else `<--data-dir>/<name>.log`. Relative paths
+  are relative to the current directory.
+- **The data directory** (`--data-dir`) defaults to Bitcoin Core's
+  conventions: `~/.tabminer` on Linux, `~/Library/Application
+  Support/Tabminer` on macOS, `%LOCALAPPDATA%\Tabminer` on Windows. It's
+  created at startup if missing. `--logs-dir`, by contrast, must already
+  exist. Startup also fails if a log's path is a directory or its directory
+  doesn't exist.
+- **What goes where:** debug messages go to the main log and stderr
+  (`log_all`); other messages, like a failed send, go to the file only
+  (`log`). For now nearly everything is debug; later, events like receiving a
+  block will be in the second group. At startup the node writes its whole configuration to the main log
+  and stderr, then any warnings (e.g. that `--debug` is set) and "Server is
+  ready! [Started in N ms]".
+- **The lock:** the reader takes the main log's lock only when it writes a
+  line. Without `--debug` that's rare events, so the per-packet path doesn't
+  lock; with `--debug` it's every packet, which is fine for diagnosing.
 
 ## Threads
 
@@ -579,7 +616,8 @@ and correctness comes from always being able to recover from that.
 | `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
 | `PING` answered with `PONG` by the reader, for connected peers only, with no allocation | done |
 | `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
-| Logging from the timer thread | deferred: how threads share the log is to be decided |
+| Logs: main, request and stat configured (path, max age, max size, `--logs-dir`, `--data-dir` with Bitcoin-style defaults); the main log is sync and shared by the reader and timer; startup configuration logged; debug lines to the file and stderr | done |
+| Request and stat logs, and their threads | later |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |

@@ -8,6 +8,7 @@ pub mod platform;
 pub mod rand;
 pub mod server;
 pub mod timer;
+pub mod units;
 
 #[cfg(test)]
 mod test_support;

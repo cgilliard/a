@@ -9,9 +9,40 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Which of the node's logs a logger writes. Its errors name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogName {
+	Main,
+	Request,
+	Stat,
+}
+
+impl LogName {
+	/// The file's name in the logs directory, e.g. `main.log`.
+	pub fn file_name(self) -> &'static str {
+		match self {
+			LogName::Main => "main.log",
+			LogName::Request => "request.log",
+			LogName::Stat => "stat.log",
+		}
+	}
+}
+
+impl fmt::Display for LogName {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			LogName::Main => "main log",
+			LogName::Request => "request log",
+			LogName::Stat => "stat log",
+		})
+	}
+}
+
 /// Options for a [`Logger`].
 #[derive(Clone, Debug)]
 pub struct LogConfig {
+	/// Which log this is, for error messages.
+	pub name: LogName,
 	/// Whether the logger can be shared between threads with
 	/// [`Logger::try_clone`]. A sync logger takes a lock on every write; a
 	/// non-sync logger has a single owner and writes without locking.
@@ -36,6 +67,7 @@ impl LogConfig {
 impl Default for LogConfig {
 	fn default() -> Self {
 		Self {
+			name: LogName::Main,
 			sync: true,
 			path: None,
 			max_age: Self::DEFAULT_MAX_AGE,
@@ -88,6 +120,7 @@ impl Writers {
 /// `request.log` to `request.<UTC time of rotation>.log`, and starts a new
 /// file at `path`.
 struct LogFile {
+	name: LogName,
 	file: File,
 	path: PathBuf,
 	archive: ArchiveName,
@@ -104,12 +137,13 @@ struct LogFile {
 }
 
 impl LogFile {
-	fn open(path: PathBuf, max_size: u64, max_age: Duration) -> Result<Self, Error> {
-		let file = open_log_file(&path)?;
+	fn open(name: LogName, path: PathBuf, max_size: u64, max_age: Duration) -> Result<Self, Error> {
+		let file = open_log_file(name, &path)?;
 		// An existing file is appended to, and counts toward max_size.
 		let size = file.metadata().map(|m| m.len()).unwrap_or(0);
 		let archive = ArchiveName::new(&path);
 		Ok(Self {
+			name,
 			file,
 			path,
 			archive,
@@ -161,24 +195,27 @@ impl LogFile {
 	fn rotate(&mut self) -> Result<(), Error> {
 		#[cfg(test)]
 		if self.fail_rotations {
-			return Err(rotate_error(&io::ErrorKind::PermissionDenied.into()));
+			return Err(rotate_error(
+				self.name,
+				&io::ErrorKind::PermissionDenied.into(),
+			));
 		}
 		let archive = self.archive.set(SystemTime::now());
 		match platform::rename(&self.path, archive) {
 			Ok(()) => {}
 			// Someone removed or moved the file; just start a new one.
 			Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-			Err(e) => return Err(rotate_error(&e)),
+			Err(e) => return Err(rotate_error(self.name, &e)),
 		}
 		// If this fails, we keep writing to the old file under its new name.
-		self.file = open_log_file(&self.path)?;
+		self.file = open_log_file(self.name, &self.path)?;
 		Ok(())
 	}
 }
 
-fn rotate_error(e: &io::Error) -> Error {
+fn rotate_error(name: LogName, e: &io::Error) -> Error {
 	Error::new(match e.kind() {
-		io::ErrorKind::PermissionDenied => Code::LogRotatePermissionDenied,
+		io::ErrorKind::PermissionDenied => Code::LogRotatePermissionDenied(name),
 		kind => Code::UnknownIOError {
 			kind,
 			errno: e.raw_os_error(),
@@ -272,11 +309,27 @@ impl Logger {
 	/// Fails if the log file can't be opened: `LogDirNotFound`,
 	/// `LogFilePermissionDenied`, `LogFileIsDirectory`, or `UnknownIOError`.
 	pub fn new(config: LogConfig) -> Result<Self, Error> {
+		Self::with_stderr(config, Box::new(io::stderr()))
+	}
+
+	/// Unit tests only: like `new`, but what would go to stderr is thrown
+	/// away, so tests don't fill the terminal.
+	#[cfg(test)]
+	pub(crate) fn without_stderr(config: LogConfig) -> Result<Self, Error> {
+		Self::with_stderr(config, Box::new(io::sink()))
+	}
+
+	fn with_stderr(config: LogConfig, stderr: Writer) -> Result<Self, Error> {
 		let main = match config.path {
-			Some(path) => Main::File(LogFile::open(path, config.max_size, config.max_age)?),
+			Some(path) => Main::File(LogFile::open(
+				config.name,
+				path,
+				config.max_size,
+				config.max_age,
+			)?),
 			None => Main::Other(Box::new(io::stdout())),
 		};
-		Ok(Self::with_main(config.sync, main, Box::new(io::stderr())))
+		Ok(Self::with_main(config.sync, main, stderr))
 	}
 
 	fn with_main(sync: bool, main: Main, stderr: Writer) -> Self {
@@ -313,7 +366,7 @@ impl Logger {
 	/// for when the caller already has a timestamp. Failures are ignored, as
 	/// with [`log`](Self::log).
 	pub fn log_at(&mut self, time: SystemTime, msg: impl fmt::Display) {
-		self.write(time, msg, false);
+		self.write(Some(time), msg, false);
 	}
 
 	/// Like [`log`](Self::log), but also writes the line to stderr, e.g. for
@@ -326,14 +379,29 @@ impl Logger {
 
 	/// Like [`log_at`](Self::log_at), but also writes the line to stderr.
 	pub fn log_all_at(&mut self, time: SystemTime, msg: impl fmt::Display) {
-		self.write(time, msg, true);
+		self.write(Some(time), msg, true);
 	}
 
-	fn write(&mut self, time: SystemTime, msg: impl fmt::Display, also_stderr: bool) {
+	/// Writes `msg` as a line without the `[timestamp] ` header, e.g. for a
+	/// separator or a warning that should stand out.
+	pub fn log_no_header(&mut self, msg: impl fmt::Display) {
+		self.write(None, msg, false);
+	}
+
+	/// Like [`log_no_header`](Self::log_no_header), but also writes the line
+	/// to stderr.
+	pub fn log_all_no_header(&mut self, msg: impl fmt::Display) {
+		self.write(None, msg, true);
+	}
+
+	fn write(&mut self, time: Option<SystemTime>, msg: impl fmt::Display, also_stderr: bool) {
 		let mut line: LineBuf = LineBuf::new();
 		// Writing into a LineBuf never fails. If `msg`'s Display impl returns
 		// an error, the line is cut short at that point.
-		let _ = writeln!(line, "[{}] {msg}", Timestamp(time));
+		let _ = match time {
+			Some(time) => writeln!(line, "[{}] {msg}", Timestamp(time)),
+			None => writeln!(line, "{msg}"),
+		};
 		let line = line.as_bytes();
 		match &mut self.out {
 			Output::Owned(writers) => writers.write(line, also_stderr),
@@ -408,12 +476,12 @@ impl<const N: usize> fmt::Write for LineBuf<N> {
 	}
 }
 
-fn open_log_file(path: &Path) -> Result<File, Error> {
+fn open_log_file(name: LogName, path: &Path) -> Result<File, Error> {
 	platform::open_append(path).map_err(|e| {
 		Error::new(match e.kind() {
-			io::ErrorKind::NotFound => Code::LogDirNotFound,
-			io::ErrorKind::PermissionDenied => Code::LogFilePermissionDenied,
-			io::ErrorKind::IsADirectory => Code::LogFileIsDirectory,
+			io::ErrorKind::NotFound => Code::LogDirNotFound(name),
+			io::ErrorKind::PermissionDenied => Code::LogFilePermissionDenied(name),
+			io::ErrorKind::IsADirectory => Code::LogFileIsDirectory(name),
 			kind => Code::UnknownIOError {
 				kind,
 				errno: e.raw_os_error(),
@@ -427,6 +495,21 @@ fn open_log_file(path: &Path) -> Result<File, Error> {
 /// A buffered writer would need a flush added here.
 fn write_line(out: &mut dyn Write, line: &[u8]) {
 	let _ = out.write_all(line);
+}
+
+/// Displays as `YYYY-MM-DD HH:MM:SS` in UTC (no milliseconds, unlike log
+/// line headers), without allocating.
+pub struct UtcTime(pub SystemTime);
+
+impl fmt::Display for UtcTime {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let t = DateTime::from(self.0);
+		write!(
+			f,
+			"{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+			t.year, t.month, t.day, t.hour, t.minute, t.second
+		)
+	}
 }
 
 /// Displays as `YYYY-MM-DD HH:MM:SS:mmm` in UTC, without allocating.
@@ -757,15 +840,48 @@ mod tests {
 	fn missing_directory() {
 		let dir = temp_dir("missing_directory");
 		let path = dir.join("no-such-dir").join("node.log");
-		assert_eq!(open_err(file_config(path)), Code::LogDirNotFound);
+		assert_eq!(
+			open_err(file_config(path)),
+			Code::LogDirNotFound(LogName::Main)
+		);
 		let _ = fs::remove_dir_all(dir);
 	}
 
 	#[test]
 	fn path_is_a_directory() {
 		let dir = temp_dir("path_is_a_directory");
-		assert_eq!(open_err(file_config(dir.clone())), Code::LogFileIsDirectory);
+		assert_eq!(
+			open_err(file_config(dir.clone())),
+			Code::LogFileIsDirectory(LogName::Main)
+		);
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn lines_without_a_header() {
+		for sync in [true, false] {
+			let (mut logger, out, err) = to_buffers(sync);
+			logger.log_no_header("-----");
+			logger.log_all_no_header("WARNING: careful");
+			assert_eq!(out.contents(), "-----\nWARNING: careful\n", "sync={sync}");
+			assert_eq!(err.contents(), "WARNING: careful\n", "sync={sync}");
+		}
+	}
+
+	#[test]
+	fn utc_time_has_no_milliseconds() {
+		assert_eq!(UtcTime(at(0, 999)).to_string(), "1970-01-01 00:00:00");
+		let t = at(1_797_710_973, 22);
+		assert_eq!(UtcTime(t).to_string(), timestamp(t)[..19]);
+	}
+
+	#[test]
+	fn log_names() {
+		let names = [LogName::Main, LogName::Request, LogName::Stat];
+		let files: Vec<&str> = names.iter().map(|n| n.file_name()).collect();
+		assert_eq!(files, ["main.log", "request.log", "stat.log"]);
+		let shown: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+		assert_eq!(shown, ["main log", "request log", "stat log"]);
 	}
 
 	#[test]
@@ -778,6 +894,7 @@ mod tests {
 				for i in 0..100 {
 					logger.log(format_args!("request {i} from {}", "127.0.0.1:9000"));
 					logger.log_at(at(0, 0), "fixed time");
+					logger.log_all_no_header("no header");
 					logger.log_all("everywhere");
 				}
 			});
@@ -821,6 +938,7 @@ mod tests {
 
 	fn file_logger(path: &Path, sync: bool, max_size: u64, max_age: Duration) -> Logger {
 		Logger::new(LogConfig {
+			name: LogName::Main,
 			sync,
 			path: Some(path.to_path_buf()),
 			max_size,
@@ -1067,10 +1185,14 @@ mod tests {
 
 	#[test]
 	fn rotation_error_codes() {
-		let code = |kind| rotate_error(&io::Error::from(kind)).code().clone();
+		let code = |kind| {
+			rotate_error(LogName::Main, &io::Error::from(kind))
+				.code()
+				.clone()
+		};
 		assert_eq!(
 			code(io::ErrorKind::PermissionDenied),
-			Code::LogRotatePermissionDenied
+			Code::LogRotatePermissionDenied(LogName::Main)
 		);
 		assert!(matches!(
 			code(io::ErrorKind::Other),
@@ -1084,14 +1206,14 @@ mod tests {
 		let path = dir.join("node.log");
 		let stderr = Buffer::default();
 		// Room for three lines.
-		let mut file = LogFile::open(path.clone(), 3 * LINE_LEN + 4, HOUR).unwrap();
+		let mut file = LogFile::open(LogName::Main, path.clone(), 3 * LINE_LEN + 4, HOUR).unwrap();
 		file.fail_rotations = true;
 		let mut logger = Logger::with_main(false, Main::File(file), Box::new(stderr.clone()));
 		for n in 1..=7 {
 			log_line(&mut logger, n);
 		}
 		assert!(archives(&dir).is_empty());
-		let failure = "log rotation failed: permission denied renaming log file to rotate it";
+		let failure = "log rotation failed: permission denied renaming main log to rotate it";
 		let contents = read(&path);
 		let got: Vec<&str> = contents.lines().collect();
 		// Line 4 triggers a failed rotation. The retry waits for another three

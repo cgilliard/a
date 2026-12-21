@@ -1,17 +1,20 @@
-use crate::config::NodeConfig;
+use crate::config::{NodeConfig, Paths};
 use crate::error::{Code, Error};
-use crate::logger::Logger;
+use crate::logger::{Logger, UtcTime};
 use crate::packet::{self, Header, MAX_PACKET_SIZE, NO_ECHO, Type};
 use crate::peers::{HelloEvent, Peers};
 use crate::platform;
 use crate::rand::Rng;
-use crate::timer;
+use crate::timer::Timer;
+use crate::units::{Count, Size, Span};
+use std::fmt;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// Unit tests only: what the reader has done, so tests can tell when packets
 /// have arrived. Nothing in a normal build would read them, so they don't
@@ -58,11 +61,18 @@ impl TestCounters {
 /// stack, once.
 const RECV_BUFFER_SIZE: usize = 65_536;
 
-/// A UDP peer-to-peer server. `bind` opens the socket; `run` starts the timer
+/// The separator line around the startup configuration.
+const SEPARATOR: &str = "----------------------------------------------------------------------------------------------------";
+
+/// The startup log's setting names are padded to this many columns.
+const SETTING_WIDTH: usize = 25;
+
+/// A UDP peer-to-peer server. `bind` sets it up; `run` starts the timer
 /// thread and reads packets on the calling thread.
 pub struct Server {
 	socket: UdpSocket,
 	local_addr: SocketAddrV4,
+	/// The main log, which is sync: the timer thread writes to it too.
 	logger: Logger,
 	debug: bool,
 	/// Shared with the timer thread. Locked briefly, never across a system
@@ -70,8 +80,10 @@ pub struct Server {
 	peers: Arc<Mutex<Peers>>,
 	/// The reader's own generator, for new peers' IDs.
 	rng: Rng,
-	/// The timer thread's copy of the socket, until `run` starts it.
-	timer_socket: Option<UdpSocket>,
+	/// Everything the timer thread needs, until `run` starts it.
+	timer: Option<Timer>,
+	/// When `bind` started, for the "Started in" time.
+	started: Instant,
 	#[cfg(test)]
 	counters: Arc<TestCounters>,
 	/// Unit tests only: tells the timer thread to exit.
@@ -80,20 +92,38 @@ pub struct Server {
 }
 
 impl Server {
-	/// Creates the server: opens its logger from `config.log`, seeds its
-	/// random number generator, binds a UDP socket to `config.listener`, and
-	/// sets up the peer table with `config.peers` to introduce itself to. The
-	/// address is IPv4, so the socket is IPv4-only and can never receive IPv6
-	/// traffic.
+	/// Sets up the server, in this order: works out where the data and logs
+	/// go and prepares those directories (see `NodeConfig::paths` and
+	/// `prepare`); opens the main log; seeds the random number generator;
+	/// binds a UDP socket to `config.listener`; and sets up the peer table
+	/// with `config.peers` to introduce itself to. Then it logs the startup
+	/// configuration. The address is IPv4, so the socket is IPv4-only and can
+	/// never receive IPv6 traffic.
 	///
-	/// Fails with the logger's errors (`LogDirNotFound`,
-	/// `LogFilePermissionDenied`, `LogFileIsDirectory`), the random number
-	/// generator's (`EntropySourceNotFound`, `EntropySourcePermissionDenied`,
+	/// Fails with the directory errors (`DataDirUnknown`,
+	/// `DataDirNotADirectory`, `DataDirPermissionDenied`, `LogsDirNotFound`,
+	/// `LogsDirNotADirectory`, `LogDirNotFound`, `LogFileIsDirectory`), the
+	/// main log's (`LogFilePermissionDenied`), the random number generator's
+	/// (`EntropySourceNotFound`, `EntropySourcePermissionDenied`,
 	/// `EntropySourceFailed`), or with `ListenerAddressInUse`,
 	/// `ListenerAddressNotAvailable`, `ListenerPermissionDenied`, or
 	/// `UnknownIOError`.
 	pub fn bind(config: &NodeConfig) -> Result<Self, Error> {
-		let logger = Logger::new(config.log.clone())?;
+		let started = Instant::now();
+		let started_at = SystemTime::now();
+		// Unit tests must say where their files go: never the real home
+		// directory.
+		#[cfg(not(test))]
+		let default_data_dir = platform::default_data_dir();
+		#[cfg(test)]
+		let default_data_dir = None;
+		let paths = config.paths(default_data_dir)?;
+		config.prepare(&paths)?;
+		#[cfg(not(test))]
+		let logger = Logger::new(config.main_log_config(&paths))?;
+		// Unit tests don't fill the terminal with what goes to stderr.
+		#[cfg(test)]
+		let logger = Logger::without_stderr(config.main_log_config(&paths))?;
 		let mut rng = Rng::new()?;
 		let socket = UdpSocket::bind(config.listener).map_err(|e| bind_error(&e))?;
 		let local_addr = match socket.local_addr().map_err(|e| unknown_io_error(&e))? {
@@ -101,22 +131,71 @@ impl Server {
 			// An IPv4 socket only has IPv4 addresses.
 			SocketAddr::V6(_) => unreachable!("IPv4 socket has an IPv6 address"),
 		};
-		let timer_socket = socket.try_clone().map_err(|e| unknown_io_error(&e))?;
 		let seeds = config.peers.iter().map(|&addr| (addr, rng.bytes()));
-		let peers = Peers::new(config.max_peers, seeds, Instant::now());
-		Ok(Self {
+		let peers = Arc::new(Mutex::new(Peers::new(
+			config.max_peers,
+			seeds,
+			Instant::now(),
+		)));
+		let timer = Timer {
+			socket: socket.try_clone().map_err(|e| unknown_io_error(&e))?,
+			peers: Arc::clone(&peers),
+			logger: logger.try_clone()?,
+			debug: config.debug,
+		};
+		let mut server = Self {
 			socket,
 			local_addr,
 			logger,
 			debug: config.debug,
-			peers: Arc::new(Mutex::new(peers)),
+			peers,
 			rng,
-			timer_socket: Some(timer_socket),
+			timer: Some(timer),
+			started,
 			#[cfg(test)]
 			counters: Arc::default(),
 			#[cfg(test)]
 			timer_stop: Arc::default(),
-		})
+		};
+		server.log_startup(config, &paths, started_at);
+		Ok(server)
+	}
+
+	/// Logs the configuration, to the main log and stderr: a line saying when
+	/// startup began, then every setting, then any warnings.
+	fn log_startup(&mut self, config: &NodeConfig, paths: &Paths, started_at: SystemTime) {
+		let local_addr = self.local_addr;
+		let log = &mut self.logger;
+		log.log_all(format_args!(
+			"Server starting up at {} UTC.",
+			UtcTime(started_at)
+		));
+		log.log_all_no_header(SEPARATOR);
+		let mut setting = |name: &str, value: &dyn fmt::Display| {
+			let pad = SETTING_WIDTH.saturating_sub(name.len() + 1);
+			log.log_all(format_args!("{name}:{:pad$}{value}", ""));
+		};
+		setting("data_dir", &Quoted(&paths.data_dir));
+		setting("logs_dir", &Quoted(&paths.logs_dir));
+		setting("main_log", &Quoted(&paths.main_log));
+		setting("main_log_max_age", &Span(config.main_log.max_age));
+		setting("main_log_max_size", &Size(config.main_log.max_size));
+		setting("stat_log", &Quoted(&paths.stat_log));
+		setting("stat_log_max_age", &Span(config.stat_log.max_age));
+		setting("stat_log_max_size", &Size(config.stat_log.max_size));
+		setting("request_log", &Quoted(&paths.request_log));
+		setting("request_log_max_age", &Span(config.request_log.max_age));
+		setting("request_log_max_size", &Size(config.request_log.max_size));
+		setting("listener", &local_addr);
+		setting("peers", &List(&config.peers));
+		setting("max_peers", &Count(config.max_peers as u64));
+		setting("debug", &config.debug);
+		if config.debug {
+			log.log_all_no_header(
+				"WARNING: --debug set. It logs every packet, and must not be set in a production environment.",
+			);
+		}
+		log.log_all_no_header(SEPARATOR);
 	}
 
 	/// The address the socket is bound to, with the actual port if
@@ -147,18 +226,16 @@ impl Server {
 	/// check and a header check, a lookup in the peer table under its lock,
 	/// and at most one `sendto` for a reply. No allocation.
 	pub fn run(&mut self) {
-		self.logger
-			.log(format_args!("listening on udp://{}", self.local_addr));
-		if let Some(socket) = self.timer_socket.take() {
+		if let Some(timer) = self.timer.take() {
 			#[cfg(not(test))]
-			timer::spawn(socket, Arc::clone(&self.peers));
+			timer.spawn();
 			#[cfg(test)]
-			timer::spawn(
-				socket,
-				Arc::clone(&self.peers),
-				Arc::clone(&self.timer_stop),
-			);
+			timer.spawn(Arc::clone(&self.timer_stop));
 		}
+		self.logger.log_all(format_args!(
+			"Server is ready! [Started in {}ms]",
+			self.started.elapsed().as_millis()
+		));
 		let mut buf = [0u8; RECV_BUFFER_SIZE];
 		loop {
 			match self.socket.recv_from(&mut buf) {
@@ -197,13 +274,13 @@ impl Server {
 				self.counters.invalid.fetch_add(1, Ordering::Relaxed);
 				if self.debug {
 					self.logger
-						.log(format_args!("dropped invalid packet from {from}: {e}"));
+						.log_all(format_args!("dropped invalid packet from {from}: {e}"));
 				}
 				return;
 			}
 		};
 		if self.debug {
-			self.logger.log(format_args!(
+			self.logger.log_all(format_args!(
 				"received {} ({} bytes) from {from}",
 				header.kind,
 				packet.len()
@@ -267,7 +344,7 @@ impl Server {
 			.on_hello(from, id, echo, fresh_id, now);
 		match outcome.event {
 			HelloEvent::Connected if self.debug => {
-				self.logger.log(format_args!("connected to {from}"));
+				self.logger.log_all(format_args!("connected to {from}"));
 			}
 			HelloEvent::Dropped(reason) => self.dropped(Type::Hello, from, reason),
 			_ => {}
@@ -281,7 +358,7 @@ impl Server {
 		match self.socket.send_to(packet, to) {
 			Ok(_) => {
 				if self.debug {
-					self.logger.log(format_args!("sent {kind} to {to}"));
+					self.logger.log_all(format_args!("sent {kind} to {to}"));
 				}
 			}
 			Err(e) => {
@@ -295,7 +372,7 @@ impl Server {
 	fn dropped(&mut self, kind: Type, from: SocketAddrV4, reason: &str) {
 		if self.debug {
 			self.logger
-				.log(format_args!("dropped {kind} from {from}: {reason}"));
+				.log_all(format_args!("dropped {kind} from {from}: {reason}"));
 		}
 	}
 
@@ -304,7 +381,7 @@ impl Server {
 		self.counters.oversized.fetch_add(1, Ordering::Relaxed);
 		if self.debug {
 			self.logger
-				.log(format_args!("dropped oversized packet from {from}"));
+				.log_all(format_args!("dropped oversized packet from {from}"));
 		}
 	}
 
@@ -326,6 +403,33 @@ impl Server {
 #[cfg(test)]
 fn is_test_stop(packet: &[u8]) -> bool {
 	matches!(Header::parse(packet), Ok(h) if h.kind == Type::TestStop)
+}
+
+/// A path in single quotes, for the startup log.
+struct Quoted<'a>(&'a Path);
+
+impl fmt::Display for Quoted<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "'{}'", self.0.display())
+	}
+}
+
+/// Addresses separated by commas, or `none`.
+struct List<'a>(&'a [SocketAddrV4]);
+
+impl fmt::Display for List<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.0.is_empty() {
+			return f.write_str("none");
+		}
+		for (i, addr) in self.0.iter().enumerate() {
+			if i > 0 {
+				f.write_str(", ")?;
+			}
+			write!(f, "{addr}")?;
+		}
+		Ok(())
+	}
 }
 
 fn bind_error(e: &io::Error) -> Error {
@@ -350,6 +454,7 @@ fn unknown_io_error(e: &io::Error) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::logger::LogName;
 	use crate::test_support::allocations_during;
 	use std::fs;
 	use std::net::Ipv4Addr;
@@ -363,15 +468,28 @@ mod tests {
 		crate::test_support::temp_dir(&format!("server-{name}"))
 	}
 
-	/// A config for 127.0.0.1 (any free port), logging to `dir/node.log`.
+	/// A config for 127.0.0.1 (any free port), with `dir` as the data
+	/// directory, so the logs go there too.
 	fn test_config(dir: &Path, debug: bool) -> NodeConfig {
-		let mut config = NodeConfig {
+		NodeConfig {
 			listener: LOCALHOST_ANY_PORT,
 			debug,
+			data_dir: Some(dir.to_path_buf()),
 			..NodeConfig::default()
-		};
-		config.log.path = Some(dir.join("node.log"));
-		config
+		}
+	}
+
+	/// What the server logged after its startup configuration, without
+	/// timestamps, and leaving out the "Server is ready!" line.
+	fn logged(dir: &Path) -> Vec<String> {
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		let lines: Vec<&str> = log.lines().collect();
+		let end = lines.iter().rposition(|l| *l == SEPARATOR).unwrap();
+		lines[end + 1..]
+			.iter()
+			.map(|l| l[26..].to_string())
+			.filter(|l| !l.starts_with("Server is ready!"))
+			.collect()
 	}
 
 	fn bind(dir: &Path, debug: bool) -> Server {
@@ -385,10 +503,10 @@ mod tests {
 		}
 	}
 
-	fn listening_on(listener: SocketAddrV4) -> NodeConfig {
+	fn listening_on(dir: &Path, listener: SocketAddrV4) -> NodeConfig {
 		NodeConfig {
 			listener,
-			..NodeConfig::default()
+			..test_config(dir, false)
 		}
 	}
 
@@ -627,12 +745,9 @@ mod tests {
 			counters.packets() + counters.oversized() == 8
 		});
 		server.stop();
-		let log = fs::read_to_string(dir.join("node.log")).unwrap();
-		let lines: Vec<&str> = log.lines().map(|l| &l[26..]).collect();
 		assert_eq!(
-			lines,
+			logged(&dir),
 			[
-				format!("listening on udp://{addr}"),
 				format!("dropped invalid packet from {from}: too short for a header"),
 				format!("received PING (22 bytes) from {from}"),
 				format!("dropped PING from {from}: not connected"),
@@ -661,17 +776,13 @@ mod tests {
 		let counters = Arc::clone(&server.counters);
 		wait_until("1 packet", || counters.packets() == 1);
 		server.stop();
-		let log = fs::read_to_string(dir.join("node.log")).unwrap();
-		let lines: Vec<&str> = log.lines().map(|l| &l[26..]).collect();
-		assert_eq!(
-			lines,
-			[format!("listening on udp://{addr}"), "stopped".into()]
-		);
+		assert_eq!(logged(&dir), ["stopped"]);
 		let _ = fs::remove_dir_all(dir);
 	}
 
 	#[test]
 	fn bind_errors_are_specific() {
+		let dir = temp_dir("bind_errors");
 		// Taken by another socket.
 		let taken = client();
 		let taken_addr = match taken.local_addr().unwrap() {
@@ -679,33 +790,106 @@ mod tests {
 			SocketAddr::V6(_) => unreachable!(),
 		};
 		assert_eq!(
-			bind_err(&listening_on(taken_addr)),
+			bind_err(&listening_on(&dir, taken_addr)),
 			Code::ListenerAddressInUse
 		);
 		// 192.0.2.1 is reserved for documentation, so no machine has it.
 		assert_eq!(
-			bind_err(&listening_on(SocketAddrV4::new(
-				Ipv4Addr::new(192, 0, 2, 1),
-				0
-			))),
+			bind_err(&listening_on(
+				&dir,
+				SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0)
+			)),
 			Code::ListenerAddressNotAvailable
 		);
-	}
-
-	#[test]
-	fn logger_errors_come_from_bind() {
-		let dir = temp_dir("logger_errors");
-		let mut config = test_config(&dir, false);
-		config.log.path = Some(dir.join("no-such-dir").join("node.log"));
-		assert_eq!(bind_err(&config), Code::LogDirNotFound);
 		let _ = fs::remove_dir_all(dir);
 	}
 
 	#[test]
-	fn default_config_logs_to_stdout_without_locking() {
-		let log = NodeConfig::default().log;
-		assert_eq!(log.path, None);
-		assert!(!log.sync);
+	fn directory_errors_come_from_bind() {
+		let dir = temp_dir("dir_errors");
+		let mut config = test_config(&dir, false);
+		config.main_log.path = Some(dir.join("no-such-dir").join("main.log"));
+		assert_eq!(bind_err(&config), Code::LogDirNotFound(LogName::Main));
+		let mut config = test_config(&dir, false);
+		config.logs_dir = Some(dir.join("no-such-dir"));
+		assert_eq!(bind_err(&config), Code::LogsDirNotFound);
+		// Unit tests never fall back to the real home directory.
+		let mut config = test_config(&dir, false);
+		config.data_dir = None;
+		assert_eq!(bind_err(&config), Code::DataDirUnknown);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn startup_logs_the_configuration() {
+		let dir = temp_dir("startup_log");
+		let mut config = test_config(&dir, true);
+		config.peers = vec![
+			"203.0.113.5:3737".parse().unwrap(),
+			"198.51.100.7:4000".parse().unwrap(),
+		];
+		config.main_log.max_size = 10 << 20;
+		config.stat_log.max_age = Duration::from_secs(30 * 60);
+		let server = spawn(Server::bind(&config).unwrap());
+		let addr = server.addr;
+		server.stop();
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		// Lines with a header lose it; the separators and warning have none.
+		let lines: Vec<&str> = log
+			.lines()
+			.map(|l| if l.starts_with('[') { &l[26..] } else { l })
+			.collect();
+		let path = |name: &str| format!("'{}'", dir.join(name).display());
+		let setting = |name: &str, value: String| format!("{:<25}{value}", format!("{name}:"));
+		let started = lines[0];
+		assert!(started.starts_with("Server starting up at "), "{started}");
+		assert!(started.ends_with(" UTC."), "{started}");
+		let ready = lines[lines.len() - 2];
+		assert!(
+			ready.starts_with("Server is ready! [Started in "),
+			"{ready}"
+		);
+		assert!(ready.ends_with("ms]"), "{ready}");
+		let middle: Vec<String> = lines[1..lines.len() - 2]
+			.iter()
+			.map(|l| l.to_string())
+			.collect();
+		assert_eq!(
+			middle,
+			[
+				SEPARATOR.to_string(),
+				setting("data_dir", format!("'{}'", dir.display())),
+				setting("logs_dir", format!("'{}'", dir.display())),
+				setting("main_log", path("main.log")),
+				setting("main_log_max_age", "1 hr".into()),
+				setting("main_log_max_size", "10 MiB".into()),
+				setting("stat_log", path("stat.log")),
+				setting("stat_log_max_age", "30 min".into()),
+				setting("stat_log_max_size", "1 MiB".into()),
+				setting("request_log", path("request.log")),
+				setting("request_log_max_age", "1 hr".into()),
+				setting("request_log_max_size", "1 MiB".into()),
+				setting("listener", addr.to_string()),
+				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
+				setting("max_peers", "256".into()),
+				setting("debug", "true".into()),
+				"WARNING: --debug set. It logs every packet, and must not be set in a production environment.".into(),
+				SEPARATOR.to_string(),
+			]
+		);
+		assert_eq!(lines[lines.len() - 1], "stopped");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn no_peers_and_no_warning_without_debug() {
+		let dir = temp_dir("startup_quiet");
+		Server::bind(&test_config(&dir, false)).unwrap();
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(log.contains("] peers:                   none\n"), "{log}");
+		assert!(log.contains("] debug:                   false\n"), "{log}");
+		assert!(!log.contains("WARNING"), "{log}");
+		let _ = fs::remove_dir_all(dir);
 	}
 
 	#[test]
@@ -850,7 +1034,7 @@ mod tests {
 		let counters = server.counters();
 		assert_eq!(counters.packets(), 0);
 		assert_eq!(counters.oversized(), 0);
-		assert_eq!(fs::read_to_string(dir.join("node.log")).unwrap(), "");
+		assert!(logged(&dir).is_empty());
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -859,13 +1043,12 @@ mod tests {
 		let dir = temp_dir("logged_errors");
 		let mut server = bind(&dir, false);
 		server.on_recv_error(&io::Error::other("boom"));
-		let log = fs::read_to_string(dir.join("node.log")).unwrap();
 		assert_eq!(
-			&log[26..],
-			format!(
-				"receive failed: unknown I/O error: {}\n",
+			logged(&dir),
+			[format!(
+				"receive failed: unknown I/O error: {}",
 				io::ErrorKind::Other
-			)
+			)]
 		);
 		let _ = fs::remove_dir_all(dir);
 	}

@@ -103,13 +103,20 @@ pub enum HelloEvent {
 	Dropped(&'static str),
 }
 
-/// A packet the timer thread sends.
+/// Something the timer thread does after a `due` call: a packet to send, or
+/// an event to log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Due {
 	/// An introduction: a HELLO with our challenge and `NO_ECHO`.
 	Hello { to: SocketAddrV4, id: [u8; 16] },
 	/// A `PING` carrying the peer's challenge.
 	Ping { to: SocketAddrV4, id: [u8; 16] },
+	/// A connected peer not heard from in `DEAD_AFTER` was dropped. A seed is
+	/// introduced to again (a `Hello` follows).
+	Dropped { peer: SocketAddrV4, seed: bool },
+	/// An introduction we answered got no final HELLO within
+	/// `HANDSHAKE_TIMEOUT`, so it was forgotten.
+	Expired { peer: SocketAddrV4 },
 }
 
 pub struct Peers {
@@ -163,9 +170,10 @@ impl Peers {
 		}
 	}
 
-	/// The most packets one `due` call can produce: one per entry.
-	pub fn max_entries(&self) -> usize {
-		self.max_entries
+	/// The most items one `due` call can produce: two per entry (a dropped
+	/// seed and its new introduction).
+	pub fn max_due(&self) -> usize {
+		2 * self.max_entries
 	}
 
 	pub fn is_connected(&self, addr: &SocketAddrV4) -> bool {
@@ -306,8 +314,9 @@ impl Peers {
 	/// The timer's work, once a second: adds to `out` the introductions and
 	/// `PING`s that are due, forgets handshakes we answered that weren't
 	/// completed in `HANDSHAKE_TIMEOUT`, and drops connected peers not heard
-	/// from in `DEAD_AFTER` (introducing to seeds again). Adds at most
-	/// `max_entries` packets, so `out` never grows if it has that capacity.
+	/// from in `DEAD_AFTER` (introducing to seeds again), adding those events
+	/// too. Adds at most `max_due` items, so `out` never grows if it has that
+	/// capacity.
 	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>) {
 		let connected = &mut self.connected;
 		let handshaking = &mut self.handshaking;
@@ -334,12 +343,17 @@ impl Peers {
 				let expired = waited >= HANDSHAKE_TIMEOUT;
 				if expired {
 					*handshaking -= 1;
+					out.push(Due::Expired { peer: to });
 				}
 				!expired
 			}
 			State::Connected => {
 				let quiet = now.saturating_duration_since(peer.last_heard);
 				if quiet >= DEAD_AFTER {
+					out.push(Due::Dropped {
+						peer: to,
+						seed: peer.seed,
+					});
 					if !peer.seed {
 						*connected -= 1;
 						return false;
@@ -638,7 +652,10 @@ mod tests {
 		b.on_hello(A, A_ID, NO_ECHO, B_ID, now);
 		assert_eq!(due(&mut b, now + secs(4)), []);
 		assert_eq!(b.state(&A), Some(State::Answered));
-		assert_eq!(due(&mut b, now + HANDSHAKE_TIMEOUT), []);
+		assert_eq!(
+			due(&mut b, now + HANDSHAKE_TIMEOUT),
+			[Due::Expired { peer: A }]
+		);
 		assert_eq!(b.state(&A), None);
 		assert_eq!(b.counts(), (0, 0));
 	}
@@ -739,7 +756,13 @@ mod tests {
 		// 20 minutes without a PONG: B, a seed, is introduced to again.
 		assert_eq!(
 			due(&mut a, now + DEAD_AFTER),
-			[Due::Hello { to: B, id: A_ID }]
+			[
+				Due::Dropped {
+					peer: B,
+					seed: true
+				},
+				Due::Hello { to: B, id: A_ID }
+			]
 		);
 		assert_eq!(a.state(&B), Some(State::Introducing));
 		assert_eq!(a.counts(), (0, 1));
@@ -757,7 +780,13 @@ mod tests {
 			assert_eq!(due(&mut b, now + PING_AFTER * n), [], "minute {}", 2 * n);
 		}
 		assert!(b.is_connected(&A));
-		assert_eq!(due(&mut b, now + DEAD_AFTER), []);
+		assert_eq!(
+			due(&mut b, now + DEAD_AFTER),
+			[Due::Dropped {
+				peer: A,
+				seed: false
+			}]
+		);
 		assert_eq!(b.state(&A), None);
 		assert_eq!(b.counts(), (0, 0));
 	}
@@ -808,7 +837,7 @@ mod tests {
 			.map(|n| (SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, n), 3737), [n; 16]))
 			.collect();
 		let mut peers = table(16, &seeds, now);
-		let mut out = Vec::with_capacity(peers.max_entries());
+		let mut out = Vec::with_capacity(peers.max_due());
 		let stranger = |n: u32| SocketAddrV4::new(Ipv4Addr::from_bits(0x0B00_0000 + n), 3737);
 		let n = allocations_during(|| {
 			// Many rounds of strangers filling the table, half connecting,
@@ -832,6 +861,6 @@ mod tests {
 			}
 		});
 		assert_eq!(n, 0);
-		assert!(out.capacity() <= peers.max_entries());
+		assert!(out.capacity() <= peers.max_due());
 	}
 }

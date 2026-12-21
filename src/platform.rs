@@ -12,10 +12,33 @@
 use crate::error::{Code, Error};
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("tabminer supports Unix and Windows only");
+
+// The default data directory, following Bitcoin Core's conventions.
+
+/// Where the data directory goes under the home directory (Windows:
+/// `%LOCALAPPDATA%`).
+#[cfg(all(unix, not(target_os = "macos")))]
+const DATA_DIR_IN_BASE: &str = ".tabminer";
+#[cfg(target_os = "macos")]
+const DATA_DIR_IN_BASE: &str = "Library/Application Support/Tabminer";
+#[cfg(windows)]
+const DATA_DIR_IN_BASE: &str = "Tabminer";
+
+/// The default data directory: `~/.tabminer` on Linux and other Unix
+/// systems, `~/Library/Application Support/Tabminer` on macOS, and
+/// `%LOCALAPPDATA%\Tabminer` on Windows. `None` if there's no home directory
+/// (on Windows, no `%LOCALAPPDATA%`), or it isn't an absolute path.
+pub fn default_data_dir() -> Option<PathBuf> {
+	#[cfg(not(windows))]
+	let base = std::env::home_dir();
+	#[cfg(windows)]
+	let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+	Some(base.filter(|p| p.is_absolute())?.join(DATA_DIR_IN_BASE))
+}
 
 // Entropy, for seeding `rand::Rng`.
 
@@ -268,6 +291,14 @@ mod tests {
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
 	use std::io::Write;
+
+	#[test]
+	fn default_data_dir_is_absolute_and_named_for_tabminer() {
+		let dir = default_data_dir().expect("home directory");
+		assert!(dir.is_absolute(), "{}", dir.display());
+		let name = dir.file_name().unwrap().to_str().unwrap();
+		assert_eq!(name.trim_start_matches('.').to_lowercase(), "tabminer");
+	}
 
 	#[test]
 	fn fill_entropy_gives_fresh_bytes() {
