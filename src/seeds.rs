@@ -47,33 +47,38 @@ impl fmt::Display for SeedProblem {
 }
 
 /// Looks up each of `names` with `lookup`: every IPv4 address, once, up to
-/// `MAX_SEED_ADDRESSES` in all. Returns the addresses, and each name that
-/// gave none, with why.
+/// `MAX_SEED_ADDRESSES` in all, taking one from each name in turn, so a name
+/// with many can't leave out the others. Returns the addresses, and each
+/// name that gave none, with why.
 pub fn resolve<'a>(
 	names: &[&'a str],
 	mut lookup: impl FnMut(&str) -> io::Result<Vec<SocketAddr>>,
 ) -> (Vec<SocketAddrV4>, Vec<(&'a str, SeedProblem)>) {
-	let mut addrs = Vec::new();
+	let mut found: Vec<Vec<SocketAddrV4>> = Vec::new();
 	let mut problems = Vec::new();
 	for &name in names {
-		let found = match lookup(name) {
-			Ok(found) => found,
-			Err(e) => {
-				problems.push((name, SeedProblem::LookupFailed(e)));
-				continue;
-			}
-		};
-		let mut any = false;
-		for addr in found {
-			if let SocketAddr::V4(addr) = addr {
-				any = true;
-				if !addrs.contains(&addr) && addrs.len() < MAX_SEED_ADDRESSES {
-					addrs.push(addr);
+		match lookup(name) {
+			Ok(all) => {
+				let v4 = all.into_iter().filter_map(|addr| match addr {
+					SocketAddr::V4(addr) => Some(addr),
+					SocketAddr::V6(_) => None,
+				});
+				let v4: Vec<_> = v4.collect();
+				if v4.is_empty() {
+					problems.push((name, SeedProblem::NoIpv4));
 				}
+				found.push(v4);
 			}
+			Err(e) => problems.push((name, SeedProblem::LookupFailed(e))),
 		}
-		if !any {
-			problems.push((name, SeedProblem::NoIpv4));
+	}
+	let mut addrs = Vec::new();
+	let most = found.iter().map(Vec::len).max().unwrap_or(0);
+	for i in 0..most {
+		for &addr in found.iter().filter_map(|of_name| of_name.get(i)) {
+			if !addrs.contains(&addr) && addrs.len() < MAX_SEED_ADDRESSES {
+				addrs.push(addr);
+			}
 		}
 	}
 	(addrs, problems)
@@ -172,7 +177,6 @@ mod tests {
 
 	/// See `peers::tests::audit`.
 	#[test]
-	#[ignore = "audit P2P-15: open"]
 	fn audit_one_name_with_many_addresses_leaves_room_for_the_others() {
 		let (found, _) = resolve(&["many:3737", "one:3737"], fake);
 		assert!(found.contains(&addrs(&[1])[0]), "{found:?}");

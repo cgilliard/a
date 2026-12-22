@@ -37,7 +37,7 @@
 //! and its node advertises it itself.
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
-use crate::ip::{is_local, slash_16};
+use crate::ip::{is_local, is_unusable, slash_16};
 use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
@@ -404,9 +404,10 @@ pub fn addresses_for(
 }
 
 /// Whether peer `to` is sent `addr`, which came from `source`: not if it's
-/// `to`'s own, or `to` sent it.
+/// `to`'s own, or `to` sent it, or it's an address on our network and `to`
+/// isn't (it would be useless there, and tell strangers about our network).
 fn gets(to: SocketAddrV4, (addr, source): (SocketAddrV4, SocketAddrV4)) -> bool {
-	addr != to && source != to
+	addr != to && source != to && (!is_local(*addr.ip()) || is_local(*to.ip()))
 }
 
 /// Our address, as our peers see it (or as `--external` says).
@@ -1053,6 +1054,12 @@ impl Peers {
 		let stats = &self.stats;
 		let inbound_counts = &mut self.inbound_counts;
 		let book = &mut self.book;
+		// Hearing from someone, at least: then an address that doesn't answer
+		// is to blame for it, not our own network. (A live peer is heard from
+		// every PING_AFTER.)
+		let online = self.map.values().any(|p| {
+			p.state == State::Connected && too_soon(Some(p.last_heard), now, 2 * PING_AFTER)
+		});
 		let advertised = self.our_address.filter(|o| o.advertised).map(|o| o.addr);
 		self.map.retain(|&to, peer| match peer.state {
 			State::Introducing => {
@@ -1069,7 +1076,11 @@ impl Peers {
 						stats.seed_dial_ended();
 					} else {
 						stats.dial_ended();
-						book.failed(&to, now);
+						if online {
+							book.failed(&to, now);
+						} else {
+							book.failed_offline(&to, now);
+						}
 					}
 					out.push(Due::GaveUp { peer: to });
 					return false;
@@ -1398,8 +1409,15 @@ impl Peers {
 		peer.peers_answered += 1;
 		peer.last_heard = now;
 		took_us(peer, *from, now, &self.stats, &mut self.book);
-		let n = self.shared.len();
-		out[..n].copy_from_slice(&self.shared);
+		// Addresses on our network aren't for strangers (see `gets`).
+		let to_local = is_local(*from.ip());
+		let mut n = 0;
+		for &addr in &self.shared {
+			if to_local || !is_local(*addr.ip()) {
+				out[n] = addr;
+				n += 1;
+			}
+		}
 		Ok(n)
 	}
 
@@ -1730,17 +1748,13 @@ fn retry_interval(attempts: u32) -> Duration {
 	doubling.min(MAX_RETRY_INTERVAL)
 }
 
-/// Whether an address in a `PEERS` could be a peer's: it has an address and
-/// a port, it isn't multicast or broadcast, and if it's local (see
+/// Whether an address in a `PEERS` could be a peer's: it has a port, and an
+/// address a machine can have (see `is_unusable`), and if it's local (see
 /// `is_local`), so is the peer that sent it. A peer on the internet listing
 /// `127.0.0.1` or `192.168.1.5` means a machine on our network, not its.
 fn usable(addr: SocketAddrV4, local_sender: bool) -> bool {
 	let ip = *addr.ip();
-	addr.port() != 0
-		&& !ip.is_unspecified()
-		&& !ip.is_multicast()
-		&& !ip.is_broadcast()
-		&& (local_sender || !is_local(ip))
+	addr.port() != 0 && !is_unusable(ip) && (local_sender || !is_local(ip))
 }
 
 /// Whether `last` was less than `gap` before `now`.
@@ -4708,7 +4722,9 @@ mod tests {
 			// Its slot is free again once that connection is gone.
 			let later = now + DEAD_AFTER;
 			due_all(&mut a, later, NONCE);
-			assert!(a.dial(&every, OUR_ID, later).is_some());
+			// (It never took us, so its IP is left alone for 10 minutes.)
+			assert_eq!(a.dial(&every, OUR_ID, later), None);
+			assert!(a.dial(&every, OUR_ID, later + secs(600)).is_some());
 		}
 
 		#[test]
@@ -4748,6 +4764,29 @@ mod tests {
 				a.on_reset(&honest(1), challenge(1), now),
 				Err("no PING waiting for it")
 			);
+		}
+
+		#[test]
+		fn an_outage_of_ours_is_not_held_against_anyone() {
+			let start = Instant::now();
+			// Dials honest(1), which never answers, over and over for a day,
+			// with or without another peer to hear from meanwhile.
+			let left_after_a_day = |online: bool| {
+				let mut a = node(&[], start);
+				connect_stranger(&mut a, evil(1), start);
+				a.address_book_mut().learned(honest(1), start);
+				for s in (60..24 * 3600).step_by(10) {
+					let now = start + secs(s);
+					if online && let Some(peer) = a.map.get_mut(&evil(1)) {
+						peer.last_heard = now;
+					}
+					a.dial(&[0], OUR_ID, now);
+					due_all(&mut a, now, NONCE);
+				}
+				a.address_book().get(&honest(1)).is_some()
+			};
+			assert!(!left_after_a_day(true));
+			assert!(left_after_a_day(false));
 		}
 
 		#[test]
@@ -4997,7 +5036,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-7: open"]
 		fn addresses_no_peer_can_have_are_refused() {
 			// "This network", carrier NAT, benchmarking, reserved.
 			for ip in ["0.1.2.3", "100.64.0.1", "198.18.0.1", "240.0.0.1"] {
@@ -5091,7 +5129,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-12: open"]
 		fn local_addresses_are_not_told_to_the_internet() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5114,7 +5151,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-14: open"]
 		fn a_dead_address_is_not_news_again_once_forgotten() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
@@ -5486,7 +5522,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-12b: open"]
 		fn local_addresses_are_not_announced_to_the_internet() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5518,7 +5553,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-14b: open"]
 		fn made_up_ports_do_not_aim_the_dialer_at_one_machine() {
 			let start = Instant::now();
 			let mut a = node(&[], start);

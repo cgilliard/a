@@ -2084,7 +2084,7 @@ mod tests {
 		// so the test checks the accounting: every request is either logged
 		// or counted as dropped.
 		for i in 0..10 {
-			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000 + i);
+			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30_000 + i);
 			let now = Instant::now();
 			let id = [i as u8 + 1; 16];
 			let cookie = server.cookies.make(from, id, now);
@@ -2118,7 +2118,7 @@ mod tests {
 		/// challenge to it.
 		fn connected(dir: &Path, id: [u8; 16], now: Instant) -> (Server, SocketAddrV4, [u8; 16]) {
 			let mut server = bind(dir, false);
-			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000);
+			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30_000);
 			let cookie = server.cookies.make(from, id, now);
 			server.on_packet(&packet::hello(id, cookie), from, now);
 			(server, from, cookie)

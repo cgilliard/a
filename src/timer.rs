@@ -537,6 +537,9 @@ mod tests {
 		enough_peers: 8,
 	};
 
+	/// Addresses for nobody to answer at are on fixed ports below 32768, where
+	/// no system gives out ports, so a test's packets never reach another's
+	/// socket.
 	fn socket() -> (UdpSocket, SocketAddrV4) {
 		let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
 		socket
@@ -730,7 +733,7 @@ mod tests {
 		let dir = temp_dir("timer_no_alloc");
 		let fixed_peers: Vec<_> = (1..=4u8)
 			.map(|n| {
-				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_000 + u16::from(n));
+				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_000 + u16::from(n));
 				(addr, [n; 16])
 			})
 			.collect();
@@ -768,7 +771,7 @@ mod tests {
 		let (mut timer, peers) = timer(&dir, &[], false, now);
 		// Addresses nobody answers at, and some to share.
 		for n in 0..40 {
-			let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42_000 + n);
+			let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 22_000 + n);
 			let mut peers = peers.lock().unwrap();
 			if n % 2 == 0 {
 				peers.address_book_mut().learned(addr, now);
@@ -789,7 +792,7 @@ mod tests {
 		// It did dial them all, and give up on each at least once.
 		let peers = peers.lock().unwrap();
 		for n in 0..40 {
-			let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42_000 + n);
+			let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 22_000 + n);
 			let attempts = peers.address_book().get(&addr).map_or(0, |e| e.attempts);
 			assert!(attempts >= 1, "{addr}");
 		}
@@ -824,7 +827,7 @@ mod tests {
 	fn saves_the_address_book_each_interval_if_it_changed() {
 		let dir = temp_dir("timer_saves_book");
 		let now = Instant::now();
-		let fixed_peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_101);
+		let fixed_peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_101);
 		let (mut timer, peers) = timer(&dir, &[(fixed_peer, [1; 16])], false, now);
 		let path = dir.join("peers.dat");
 		let tmp = address_book::tmp_path(&path);
@@ -857,7 +860,7 @@ mod tests {
 			.lock()
 			.unwrap()
 			.address_book_mut()
-			.connected(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_102), now);
+			.connected(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_102), now);
 		timer.tick(&mut due, now + 3 * interval);
 		assert!(!path.exists());
 		let failed = format!(
@@ -993,7 +996,7 @@ mod tests {
 			enough_peers: 8,
 			..LIMITS
 		};
-		let seeds = [local(44_001), local(44_002)];
+		let seeds = [local(24_001), local(24_002)];
 		let (mut timer, peers) = timer_with(&dir, &[], &seeds, &[], limits, false, now);
 		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
 		let dialing = |timer: &Timer| timer.stats.connections().dialing;
@@ -1005,7 +1008,7 @@ mod tests {
 		{
 			let mut peers = peers.lock().unwrap();
 			for n in 0..20 {
-				peers.address_book_mut().learned(local(45_000 + n), now);
+				peers.address_book_mut().learned(local(25_000 + n), now);
 			}
 		}
 		timer.stats.learned(20);
@@ -1018,9 +1021,9 @@ mod tests {
 		assert_eq!(dialing(&timer), 2 + 10);
 		// Fixed peers still being introduced to count among the 8.
 		let fixed_peers: Vec<_> = (1..=3u8)
-			.map(|n| (local(46_000 + u16::from(n)), [n; 16]))
+			.map(|n| (local(26_000 + u16::from(n)), [n; 16]))
 			.collect();
-		let book: Vec<_> = (0..20).map(|n| local(47_000 + n)).collect();
+		let book: Vec<_> = (0..20).map(|n| local(27_000 + n)).collect();
 		let (mut timer, peers) = timer_with(&dir, &fixed_peers, &[], &book, limits, false, now);
 		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
 		timer.tick(&mut due, now);
@@ -1060,7 +1063,7 @@ mod tests {
 		let started = (0..20).map(|_| {
 			let (mut timer, peers) = timer_with(&dir, &[], &[], &[], limits, false, now);
 			for n in 0..200 {
-				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 48_000 + n);
+				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 28_000 + n);
 				let mut peers = peers.lock().unwrap();
 				peers.address_book_mut().learned(addr, now);
 				if n % 10 != 0 {
@@ -1096,7 +1099,7 @@ mod tests {
 		let fixed_peers: Vec<_> = (1..=4u8)
 			.map(|n| {
 				(
-					SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41_000 + u16::from(n)),
+					SocketAddrV4::new(Ipv4Addr::LOCALHOST, 21_000 + u16::from(n)),
 					[n; 16],
 				)
 			})
@@ -1312,8 +1315,8 @@ mod tests {
 	fn with_addresses_in_the_book_seeds_wait_a_minute_short_of_peers() {
 		let dir = temp_dir("timer_seeds_wait");
 		let now = Instant::now();
-		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_001);
-		let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_002);
+		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 23_001);
+		let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 23_002);
 		let (mut timer, _peers) = timer_with(&dir, &[], &[seed], &[known], LIMITS, false, now);
 		let mut due = Vec::with_capacity(16);
 		timer.tick(&mut due, now);
@@ -1367,8 +1370,8 @@ mod tests {
 	fn the_seed_job_takes_no_lock_until_there_is_something_to_do() {
 		let dir = temp_dir("timer_seeds_lock");
 		let now = Instant::now();
-		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_011);
-		let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43_012);
+		let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 23_011);
+		let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 23_012);
 		// No seeds.
 		let (mut none, peers) = timer(&dir, &[], false, now);
 		poison(&peers);

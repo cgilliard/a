@@ -84,6 +84,17 @@ pub const REDIAL_AFTER_FAILURE: Duration = Duration::from_secs(10 * 60);
 /// ...up to this.
 pub const MAX_REDIAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// An address forgotten because it never answered isn't learned again for
+/// this long: otherwise it would be news each time, passed on and dialed all
+/// over again.
+pub const DEAD_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many of those are remembered, and how many IP addresses where nobody
+/// answered (see `pick`). More than the dialer can find in the time that
+/// counts, unless it finds nothing else; then they start over.
+const MAX_DEAD: usize = 16_384;
+const MAX_SILENT: usize = 4096;
+
 /// A vouch (see `vouched`) makes an address tried only while its IP address
 /// has fewer tried ones than this, and its /16 network fewer than
 /// `MAX_VOUCHED_PER_16`. Otherwise one machine could vouch for port after
@@ -181,6 +192,11 @@ pub struct AddressBook {
 	base_unix: u64,
 	/// Something changed since the last `encode`.
 	changed: bool,
+	/// Addresses that never answered, and when they were forgotten
+	/// (`DEAD_FOR`).
+	dead: HashMap<SocketAddrV4, u64>,
+	/// IP addresses where an untried address didn't answer, and when.
+	silent: HashMap<Ipv4Addr, u64>,
 	/// How many tried addresses there are at each IP, and in each /16.
 	tried_per_ip: HashMap<Ipv4Addr, u32>,
 	tried_per_16: Vec<u32>,
@@ -206,6 +222,8 @@ impl AddressBook {
 			base: now,
 			base_unix: unix,
 			changed: false,
+			dead: HashMap::with_capacity(2 * MAX_DEAD),
+			silent: HashMap::with_capacity(2 * MAX_SILENT),
 			tried_per_ip: HashMap::with_capacity(2 * capacity),
 			tried_per_16: vec![0; 1 << 16],
 			became_tried: 0,
@@ -390,6 +408,7 @@ impl AddressBook {
 	/// Returns whether it's new to the book.
 	fn succeeded(&mut self, addr: SocketAddrV4, anchor: bool, now: Instant) -> bool {
 		let t = self.unix(now);
+		self.dead.remove(&addr);
 		let (newly_tried, new) = match self.get_mut(&addr) {
 			Some(entry) => {
 				let newly_tried = !entry.tried;
@@ -428,12 +447,18 @@ impl AddressBook {
 
 	/// A peer told us about `addr` (in a `PEERS`): added as untried, seen
 	/// now, unless it's already in the book. If the book is full, it only
-	/// replaces a terrible or untried address. Returns whether it was added.
+	/// replaces a terrible or untried address. Not if it's lately been given
+	/// up as dead (`DEAD_FOR`). Returns whether it was added.
 	pub fn learned(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
 		if self.index.contains_key(&addr) {
 			return false;
 		}
 		let t = self.unix(now);
+		if let Some(&since) = self.dead.get(&addr)
+			&& t < since + DEAD_FOR.as_secs()
+		{
+			return false;
+		}
 		let entry = Entry {
 			last_seen: t,
 			..Entry::default()
@@ -481,6 +506,9 @@ impl AddressBook {
 			return;
 		};
 		let entry = &mut self.slots[i as usize].1;
+		if !entry.tried {
+			remember(&mut self.silent, MAX_SILENT, *addr.ip(), t);
+		}
 		entry.attempts = entry.attempts.saturating_add(1);
 		entry.last_attempt = t;
 		entry.anchor = false;
@@ -489,7 +517,29 @@ impl AddressBook {
 		let terrible = entry.is_terrible(t + MIN_REDIAL.as_secs());
 		self.changed = true;
 		if terrible {
+			if entry.last_success == 0 {
+				remember(&mut self.dead, MAX_DEAD, *addr, t);
+			}
 			self.remove_at(i as usize);
+		}
+	}
+
+	/// Like `failed`, but we're hearing from nobody, so it may well be our
+	/// own network that's down. The address waits longer for its next try,
+	/// but isn't forgotten for it, and stays an anchor: an outage mustn't
+	/// cost us the addresses we'll need once it's over.
+	pub fn failed_offline(&mut self, addr: &SocketAddrV4, now: Instant) {
+		let t = self.unix(now);
+		if let Some(entry) = self.get_mut(addr) {
+			if entry.attempts < MAX_UNTRIED_FAILURES - 1 {
+				entry.attempts += 1;
+			}
+			entry.last_attempt = t;
+			let tried = entry.tried;
+			self.changed = true;
+			if !tried {
+				remember(&mut self.silent, MAX_SILENT, *addr.ip(), t);
+			}
 		}
 	}
 
@@ -500,11 +550,17 @@ impl AddressBook {
 
 	/// The dialer's pick: of the tried addresses at the random positions
 	/// `picks`, the first that isn't `skip`ped and is due for another try;
-	/// failing that, likewise of the untried ones. So it's a random one.
+	/// failing that, likewise of the untried ones. So it's a random one. (If
+	/// there are no more than `picks`, it looks at all of them.)
 	/// Not the most recently seen, or the one that failed least: an attacker
 	/// can always make its own addresses the freshest. (Failures count
 	/// through `redial_due`'s waits, and `is_terrible`.) Terrible ones it
 	/// comes across are forgotten on the way.
+	///
+	/// After an untried address didn't answer, the others at its IP wait
+	/// `REDIAL_AFTER_FAILURE` too: otherwise, listing every port of one
+	/// machine would aim the dialers of the whole network at it. (Local ones
+	/// aside.)
 	pub fn pick(
 		&mut self,
 		picks: &[u32],
@@ -513,7 +569,7 @@ impl AddressBook {
 	) -> Option<SocketAddrV4> {
 		let t = self.unix(now);
 		for tried in [true, false] {
-			for &r in picks {
+			for (k, &r) in picks.iter().enumerate() {
 				let from = if tried {
 					0..self.tried
 				} else {
@@ -522,16 +578,35 @@ impl AddressBook {
 				if from.is_empty() {
 					break;
 				}
-				let i = from.start + r as usize % from.len();
+				// No more than there are picks: look at every one, from a
+				// random start, since random ones would miss some.
+				let at = if from.len() <= picks.len() {
+					picks[0] as usize % from.len() + k
+				} else {
+					r as usize
+				};
+				let i = from.start + at % from.len();
 				let (addr, entry) = self.slots[i];
 				if entry.is_terrible(t) {
 					self.remove_at(i);
-				} else if !skip(&addr) && entry.redial_due(t) {
+				} else if !skip(&addr)
+					&& entry.redial_due(t)
+					&& (tried || !self.is_silent(*addr.ip(), t))
+				{
 					return Some(addr);
 				}
 			}
 		}
 		None
+	}
+
+	/// Whether an untried address at `ip` lately didn't answer.
+	fn is_silent(&self, ip: Ipv4Addr, now: u64) -> bool {
+		!is_local(ip)
+			&& self
+				.silent
+				.get(&ip)
+				.is_some_and(|&t| now < t + REDIAL_AFTER_FAILURE.as_secs())
 	}
 
 	/// Fills `out` (emptied first) with up to `max` tried addresses that
@@ -628,6 +703,10 @@ impl AddressBook {
 		if header[CHECKSUM_AT..] != checksum(file) {
 			return Err(BadChecksum);
 		}
+		// A time still to come means the clock was wrong, then or now. Left
+		// alone, it would keep the address from being dialed, or forgotten,
+		// until then.
+		let now = self.base_unix;
 		// The length check above means there's nothing left over.
 		let (records, _) = file[HEADER_SIZE..].as_chunks::<RECORD_SIZE>();
 		for (i, record) in records.iter().enumerate() {
@@ -638,9 +717,9 @@ impl AddressBook {
 				tried: flags & TRIED != 0,
 				anchor: flags & ANCHOR != 0,
 				attempts: record[7],
-				last_seen: u64_at(record, 8),
-				last_success: u64_at(record, 16),
-				last_attempt: u64_at(record, 24),
+				last_seen: u64_at(record, 8).min(now),
+				last_success: u64_at(record, 16).min(now),
+				last_attempt: u64_at(record, 24).min(now),
 			};
 			let valid = flags & !(TRIED | ANCHOR) == 0
 				&& record[32..] == [0; 8]
@@ -654,6 +733,15 @@ impl AddressBook {
 		}
 		Ok(count as usize)
 	}
+}
+
+/// Puts `key` in `map`, with `now`. If that would be more than `max`, the map
+/// starts over: so it never allocates, and costs next to nothing.
+fn remember<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u64>, max: usize, key: K, now: u64) {
+	if map.len() >= max {
+		map.clear();
+	}
+	map.insert(key, now);
 }
 
 /// `ip`'s /16 network, as a number.
@@ -848,6 +936,9 @@ mod tests {
 
 	fn decoded(file: &[u8], capacity: usize) -> Result<AddressBook, PeersFileProblem> {
 		let mut book = AddressBook::new(capacity, Instant::now());
+		// Read a while after it was written, as tests write a few seconds
+		// into the future.
+		book.base_unix += 60;
 		book.decode(file)?;
 		Ok(book)
 	}
@@ -1029,6 +1120,92 @@ mod tests {
 		// And loaded from the file.
 		assert!(book.len() > 10);
 		check(&decoded(&encoded(&mut book), 48).unwrap());
+	}
+
+	#[test]
+	fn the_dead_are_ignored_for_a_day_unless_they_turn_up() {
+		let start = Instant::now();
+		let mut book = AddressBook::new(8, start);
+		let day = DEAD_FOR;
+		let die = |book: &mut AddressBook, n, now| {
+			assert!(book.learned(addr(n, 1), now));
+			for _ in 0..MAX_UNTRIED_FAILURES {
+				book.failed(&addr(n, 1), now);
+			}
+			assert!(book.get(&addr(n, 1)).is_none());
+		};
+		die(&mut book, 1, start);
+		assert!(!book.learned(addr(1, 1), start + day - secs(1)));
+		assert!(book.learned(addr(1, 1), start + day));
+		// A node back at such an address, telling us so, is believed.
+		die(&mut book, 2, start);
+		assert!(book.vouched(addr(2, 1), start));
+		book.forget(&addr(2, 1));
+		assert!(book.learned(addr(2, 1), start));
+		// One we did connect to once, and forgot long after, isn't "dead".
+		tried(&mut book, addr(3, 1), start);
+		for _ in 0..MAX_FAILURES {
+			book.failed(&addr(3, 1), start + FAILURE_WINDOW);
+		}
+		assert!(book.get(&addr(3, 1)).is_none());
+		assert!(book.learned(addr(3, 1), start + FAILURE_WINDOW));
+	}
+
+	#[test]
+	fn failures_while_offline_forget_nothing() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(8, now);
+		book.learned(addr(1, 1), now);
+		book.connected(addr(2, 1), now);
+		for _ in 0..50 {
+			book.failed_offline(&addr(1, 1), now);
+			book.failed_offline(&addr(2, 1), now);
+		}
+		// Both wait longer for the next try, and that's all.
+		assert_eq!(book.get(&addr(1, 1)).unwrap().attempts, 2);
+		assert!(book.get(&addr(2, 1)).unwrap().anchor);
+		assert_eq!(book.pick(&[0, 1], now + secs(600), |_| false), None);
+		assert!(book.pick(&[0, 1], now + secs(1200), |_| false).is_some());
+	}
+
+	#[test]
+	fn dead_ports_do_not_hold_back_a_good_node_at_the_same_ip() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(8, now);
+		book.learned(addr(1, 1), now);
+		book.failed(&addr(1, 1), now);
+		// Another untried one there waits; one we know is good doesn't.
+		book.learned(addr(1, 2), now);
+		assert_eq!(book.pick(&[0, 1], now, |_| false), None);
+		tried(&mut book, addr(1, 3), now);
+		assert_eq!(book.pick(&[0, 1], now, |_| false), Some(addr(1, 3)));
+	}
+
+	#[test]
+	fn nothing_is_missed_in_a_small_book() {
+		let now = Instant::now();
+		// One of 16 will do, wherever it is and whatever the picks.
+		for good in 0..16 {
+			let mut book = AddressBook::new(64, now);
+			for n in 0..16 {
+				book.learned(addr(n + 1, 1), now);
+			}
+			for r in [0, 7, u32::MAX] {
+				let picked = book.pick(&[r; 16], now, |a| *a != addr(good + 1, 1));
+				assert_eq!(picked, Some(addr(good + 1, 1)));
+			}
+		}
+	}
+
+	#[test]
+	fn remembering_starts_over_when_full() {
+		let mut map = HashMap::with_capacity(8);
+		let room = map.capacity();
+		for n in 0..100u32 {
+			remember(&mut map, 4, n, 7);
+			assert!(map.contains_key(&n) && map.len() <= 4);
+		}
+		assert_eq!(map.capacity(), room);
 	}
 
 	#[test]
@@ -1242,6 +1419,7 @@ mod tests {
 		assert_eq!(file.len(), HEADER_SIZE + 3 * RECORD_SIZE);
 		assert_eq!(&file[..8], b"TABPEERS");
 		let mut loaded = AddressBook::new(8, now);
+		loaded.base_unix += 60; // As in `decoded`.
 		assert_eq!(loaded.decode(&file), Ok(3));
 		for a in [addr(1, 3737), addr(2, 4000), addr(3, 3737)] {
 			assert_eq!(loaded.get(&a), book.get(&a), "{a}");
@@ -1505,7 +1683,6 @@ mod tests {
 
 	/// See `peers::tests::audit`.
 	#[test]
-	#[ignore = "audit P2P-13: open"]
 	fn audit_a_file_from_a_wrong_clock_does_not_freeze_the_book() {
 		let now = Instant::now();
 		let peer = addr(1, 3737);
@@ -1537,7 +1714,6 @@ mod tests {
 	}
 
 	#[test]
-	#[ignore = "audit P2P-13b: open"]
 	fn audit_a_clock_set_back_does_not_freeze_the_book() {
 		let now = Instant::now();
 		let peer = addr(1, 3737);

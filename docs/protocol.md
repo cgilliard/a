@@ -283,7 +283,10 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     the address. Neither applies to **local addresses** (loopback, private
     and link-local ranges: 127.x, 10.x, 172.16–31.x, 192.168.x, 169.254.x),
     which can only complete a handshake from this machine or its own
-    network, so local test networks of many nodes just work.
+    network, so local test networks of many nodes just work. **So don't run
+    a public node behind something that hides peers' addresses** (Docker's
+    userland proxy, or any NAT that rewrites the source): every peer then
+    looks local, and there are no per-address limits.
   - **Later**, with block and transaction relay:
     - when inbound is full, evict an existing peer to make room: see
       [Inbound eviction](#inbound-eviction-planned).
@@ -577,6 +580,16 @@ itself again), and outbound peers are chosen from the book, as well as the
   week old. Never while a dial to it is under way. The rules are applied as
   the dialer comes across addresses, when a dial fails, and when making
   room.
+- **The dead stay dead:** an address forgotten without ever answering isn't
+  learned again for a day (`DEAD_FOR`), or it would be news each time, and
+  be passed on and dialed all over again. Its node turning up and vouching
+  for it ends that.
+- **An outage of ours** isn't held against anyone: a dial that fails while
+  we've heard from no peer for 50 seconds only makes the address wait longer.
+  It isn't forgotten, and stays an anchor.
+- **A wrong clock:** a time in the file that's still to come is read as now.
+  Otherwise a file saved while the clock was ahead would keep every address
+  from being dialed until then.
 - **Two sorts, kept apart:** tried addresses come first in the array, then
   the untried ones, so either can be picked from at random. However many
   untried addresses peers send, the dialer and `PEERS` still find the tried
@@ -656,7 +669,8 @@ from the address book.
   seconds later.
 - **Which:** anchors first, each once. Then, from 16 random positions
   among the tried addresses (random numbers drawn before locking), the first
-  that will do, or else likewise among the untried. So it's a random choice among equals, and
+  that will do, or else likewise among the untried (all of them, if there are
+  no more than 16). So it's a random choice among equals, and
   not the most recently seen, or the one that failed least: an attacker can
   always make its own addresses the freshest. (Failures count through the
   waits below, and forgetting.)
@@ -667,6 +681,10 @@ from the address book.
   Fixed peers and seeds are exempt, though they count as taking their /16;
   so are local addresses. So a node needs peers in 8 different /16 networks
   to let the seeds go.
+- **One machine at a time:** after an untried address didn't answer, the
+  other untried ones at its IP wait 10 minutes too (local ones aside).
+  Otherwise, listing every port of a machine would aim the whole network's
+  dialers at it.
 - **Skipped:** addresses
   already in the table (connected, being dialed, a fixed peer), our own,
   seeds (never in the book anyway), and ones
@@ -699,7 +717,7 @@ find its addresses dead.
   them; `--seed none` turns seeds off. A host is a name or an IPv4 address.
 - **Looked up once, at startup,** in `bind`, before the node is ready: a
   lookup blocks (for seconds, if DNS is down) and allocates, which is fine
-  then and not later. Every IPv4 address of every name is used, up to 16 in
+  then and not later. Every IPv4 address of every name is used (one from each name in turn, so one with many can't crowd out the others), up to 16 in
   all. A name that fails, or has no IPv4 address, gets a warning in the
   startup log, and the node carries on without it. (So a node running for
   months keeps the addresses it started with.) Unit tests never look names
@@ -781,7 +799,7 @@ find its addresses dead.
   [Our address](#our-address)). Any connected peer, not
   just inbound ones as in Bitcoin: two nodes that list each other as fixed peers
   are both outbound, and would otherwise never answer each other.
-- **What we share:** up to 228 addresses, picked at random by the timer
+- **What we share:** (local addresses only with local peers, here and in `ANNOUNCE`) up to 228 addresses, picked at random by the timer
   from the **tried** addresses that aren't terrible: an address nobody has
   connected to, or its node vouched for, spreads no further than the peer
   that made it up. (Bitcoin shares untried addresses too.) The list is
@@ -793,7 +811,7 @@ find its addresses dead.
 - **Taking in a `PEERS`:** only from an outbound peer we asked, repeating
   our `GET_PEERS`'s ID, once. Its addresses go in the book **untried**,
   except ones that can't be a peer's (no address or port, multicast,
-  broadcast), our own, and local ones (loopback, private, link-local) from
+  broadcast, `0.x`, or another reserved range: `ip::is_unusable`), our own, and local ones (loopback, private, link-local, or `100.64.x` to `100.127.x`, which carriers and overlays like Tailscale use) from
   a peer that isn't local itself. Known addresses are left as they are.
 - **Payload:** the address the `GET_PEERS` came from (6 bytes: 4-byte IPv4,
   2-byte port), then a 2-byte count, then 6 bytes per address, all
@@ -904,7 +922,7 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
 - **Passing it on:** an address from someone's `ANNOUNCE` that's new to our
   book goes in untried and is announced in turn, never back to where it
   came from. One already known, or that the book has no room for, isn't
-  passed on, so each node passes an address on at most once and the
+  passed on, so each node passes an address on at most once a day and the
   spreading stops by itself: about two packets per node per new address.
 - **Sending:** the reader queues addresses (each with where it came from)
   in a queue of 64 in the peer table; when it's full, more are dropped (but a
@@ -1374,7 +1392,7 @@ types implemented (fragments are dropped until implemented).
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` per 12 seconds, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection or restart, and restarts counted once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses an hour (`PEERS`), or by reconnecting, and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses are kept apart from tried ones, so they neither push them out nor hide them, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, and only 2 per IP and 32 per /16, however often it reconnects. Fixed peers and anchors keep their slots. Buckets are still to come. |
 | Lying about our address (in `PEERS`) | Limited: it takes 2 of the outbound peers we chose, in different /16 networks, and more of them than agree on the true one. A wrong address would be advertised (if it has our port), and not dialed while it lasts. Nothing is erased, and `--external` rules it out. |
-| Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
+| Spreading made-up addresses through gossip | Bounded: each node passes an address on at most once a day, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
 | Cutting us off from the network (eclipse) | Hard: fixed peers have reserved slots, anchors are reconnected first after a restart, the dialer prefers addresses we've connected to (or that were vouched for), and connects to one per /16, so taking every slot needs machines in as many networks as there are slots, and most of what's in our book. |
 
 **The remaining gap: inbound slot exhaustion.** A bot that completes the
