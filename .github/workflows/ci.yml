@@ -60,7 +60,8 @@ jobs:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64
       # Where the riscv64 glibc and dynamic loader are. Not with -L, which the
-      # programs that tests start wouldn't get.
+      # programs that tests start wouldn't get. (Those are run with QEMU by the
+      # kernel, which qemu-user-binfmt sets up.)
       QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,7 +73,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user \
+            qemu-user-binfmt
           qemu-riscv64 --version
       - run: cargo test --locked --target riscv64gc-unknown-linux-gnu
 
