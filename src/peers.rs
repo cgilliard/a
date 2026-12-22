@@ -5965,6 +5965,7 @@ mod tests {
 
 		#[test]
 		#[ignore = "fuzz: slow, has its own CI job"]
+		#[cfg(not(coverage))]
 		fn fuzz_the_table() {
 			fuzz("peer table", |seed| round(seed, 1500));
 		}

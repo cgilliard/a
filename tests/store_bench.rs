@@ -46,13 +46,52 @@ struct Log {
 	writes: Vec<(u64, usize)>,
 }
 
+/// What the time of some blocks went on.
+#[derive(Clone, Copy, Default)]
+struct Spending {
+	/// In the disk's calls, on this thread.
+	read: Duration,
+	write: Duration,
+	sync: Duration,
+	/// This thread was running on a processor, in the disk's calls too. Zero
+	/// where the OS doesn't say.
+	running: Duration,
+}
+
 thread_local! {
+	static SPENDING: RefCell<Spending> = RefCell::default();
 	/// Kept only while there's one here.
 	static LOG: RefCell<Option<Log>> = const { RefCell::new(None) };
 }
 
 fn log(add: impl FnOnce(&mut Log)) {
 	LOG.with_borrow_mut(|log| log.as_mut().map(add));
+}
+
+/// Runs `f` and adds how long it took to one of `SPENDING`.
+fn timed<T>(which: fn(&mut Spending) -> &mut Duration, f: impl FnOnce() -> T) -> T {
+	let start = Instant::now();
+	let result = f();
+	SPENDING.with_borrow_mut(|s| *which(s) += start.elapsed());
+	result
+}
+
+/// How long `f` took. Adds how long this thread was running on a processor
+/// meanwhile to `SPENDING`, where the OS says so in a file.
+fn measured(f: impl FnOnce()) -> Duration {
+	let running = || -> Option<Duration> {
+		let stat = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+		let nanos = stat.split(' ').next()?.parse().ok()?;
+		Some(Duration::from_nanos(nanos))
+	};
+	let before = running();
+	let start = Instant::now();
+	f();
+	let time = start.elapsed();
+	if let (Some(before), Some(after)) = (before, running()) {
+		SPENDING.with_borrow_mut(|s| s.running += after - before);
+	}
+	time
 }
 
 /// The file, with what's read and written logged. (What's read ahead isn't,
@@ -62,16 +101,16 @@ struct Logged(File);
 impl Disk for Logged {
 	fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
 		log(|log| log.reads.push((offset, buf.len())));
-		self.0.read_at(buf, offset)
+		timed(|s| &mut s.read, || self.0.read_at(buf, offset))
 	}
 
 	fn write_at(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
 		log(|log| log.writes.push((offset, data.len())));
-		self.0.write_at(data, offset)
+		timed(|s| &mut s.write, || self.0.write_at(data, offset))
 	}
 
 	fn sync(&mut self) -> io::Result<()> {
-		Disk::sync(&mut self.0)
+		timed(|s| &mut s.sync, || Disk::sync(&mut self.0))
 	}
 
 	fn size(&self) -> io::Result<u64> {
@@ -252,9 +291,7 @@ impl Chain {
 			outputs: &self.new[..adds],
 			hash: [0; 32],
 		});
-		let start = Instant::now();
-		state.apply(block).unwrap();
-		let time = start.elapsed();
+		let time = measured(|| state.apply(block).unwrap());
 		self.outputs += adds as u64;
 		self.unspent = self.unspent + adds as u64 - spends as u64;
 		time
@@ -309,12 +346,26 @@ fn megabytes(bytes: u64) -> String {
 	format!("{:.0} MB", bytes as f64 / 1e6)
 }
 
-/// Applies `count` blocks and reports the times.
+/// Applies `count` blocks and reports the times, and what they went on, on
+/// average.
 fn blocks(what: &str, count: usize, mut apply: impl FnMut() -> Duration) {
+	SPENDING.take();
 	let mut times: Vec<Duration> = (0..count).map(|_| apply()).collect();
 	times.sort();
 	let (median, longest) = (times[count / 2], times[count - 1]);
 	report(what, format!("median {median:.3?}, longest {longest:.3?}"));
+	let spending = SPENDING.take();
+	let each = |time: Duration| format!("{:.3?}", time / count as u32);
+	report(
+		&format!("  of {}", each(times.iter().sum())),
+		format!(
+			"reads {}, writes {}, syncs {}; running {}",
+			each(spending.read),
+			each(spending.write),
+			each(spending.sync),
+			each(spending.running)
+		),
+	);
 }
 
 /// A number from the environment.
@@ -369,9 +420,7 @@ fn store_at_scale() {
 		chain.apply(&mut state, size);
 		assert_ne!(state.hash(), before.0);
 		blocks(&format!("undoing it, {what}"), 1, || {
-			let start = Instant::now();
-			state.undo().unwrap();
-			start.elapsed()
+			measured(|| state.undo().unwrap())
 		});
 		assert!((state.hash(), state.next_position()) == before);
 		chain.undone(size);

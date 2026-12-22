@@ -651,6 +651,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_undoing_blocks() {
 		for seed in 0..150 {
 			round(seed);
@@ -659,6 +660,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
 	fn fuzz_blocks() {
 		fuzz("blocks", round);
 	}
@@ -672,6 +674,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_power_cuts_of_blocks() {
 		for seed in 0..12 {
 			cut_power_at_every_moment(seed, 15);
@@ -803,6 +806,110 @@ mod tests {
 		assert_eq!(state.hash(), hash_of(&after.model));
 		state.undo().unwrap();
 		assert_eq!(state.hash(), hash_of(&Model::new()));
+	}
+
+	fn problem<T>(result: Result<T, Error>) -> StoreFileProblem {
+		match result.map(|_| ()).unwrap_err().code() {
+			Code::StoreFile { problem, .. } => *problem,
+			other => panic!("{other}"),
+		}
+	}
+
+	/// Files that only a bug could write, or something else.
+	#[test]
+	fn a_wrong_state_is_not_opened() {
+		let mut state = load(SimDisk::new(), 3);
+		let mut now = Expected::default();
+		let mut rng = FuzzRng::new(1);
+		for _ in 0..3 {
+			let (block, after) = now.block(&mut rng);
+			state.apply(block.verified()).unwrap();
+			now = after;
+		}
+		// The list has three records, and there's only room for two.
+		let list = state.now.list.unwrap();
+		let disk = state.file.into_disk();
+		let open = |disk: &SimDisk, window| State::load(open_disk(disk.clone()).unwrap(), window);
+		assert!(open(&disk, 3).is_ok());
+		assert_eq!(
+			problem(open(&disk, 2)),
+			StoreFileProblem::BadPage(list.offset())
+		);
+		// A root record that isn't one of a state.
+		let mut file = open_disk(disk).unwrap();
+		file.begin().unwrap().commit(b"something else").unwrap();
+		let disk = file.into_disk();
+		assert_eq!(problem(open(&disk, 3)), StoreFileProblem::WrongKind);
+	}
+
+	#[test]
+	fn wrong_undo_pages_are_refused() {
+		let mut state = load(SimDisk::new(), 3);
+		let mut txn = state.file.begin().unwrap();
+		let mut buf = Vec::new();
+		for (len, good) in [
+			(UNDO_HEAD - 1, false),
+			(UNDO_HEAD, true),
+			(UNDO_HEAD + 1, false),
+			(UNDO_HEAD + SPENT, true),
+			(UNDO_PAGE, true),
+			(UNDO_PAGE + SPENT, false),
+		] {
+			let page = txn.write(&vec![0; len]).unwrap();
+			let result = read_undo(&txn, page, &mut buf);
+			assert_eq!(result.is_ok(), good, "{len}");
+			if !good {
+				let expected = StoreFileProblem::BadPage(page.offset());
+				assert_eq!(problem(result), expected);
+			}
+		}
+		// One that says there were more outputs before the block than after.
+		let mut record = vec![0; UNDO_HEAD];
+		record[0] = 1;
+		let page = txn.write(&record).unwrap();
+		txn.commit(&Now::default().to_bytes()).unwrap();
+		state.records.push(page);
+		let expected = StoreFileProblem::BadPage(page.offset());
+		assert_eq!(problem(state.undo()), expected);
+	}
+
+	/// What benchmarks use: a state made at once is the same as from blocks,
+	/// and blocks can go without a hash.
+	#[test]
+	fn a_state_can_be_filled_at_once() {
+		let dir = temp_dir("state_filled");
+		let path = dir.join("state_tree.dat");
+		create(&path).unwrap();
+		let outputs = [output(1), output(2), output(3)];
+		let model: Model = (0..500).map(|i| (i * 7, outputs[i as usize % 3])).collect();
+		let mut state = open(&path).unwrap();
+		state.fill(500, |i| i * 7, &outputs).unwrap();
+		assert_eq!((state.next_position(), state.blocks()), (499 * 7 + 1, 0));
+		assert_eq!(state.hash(), hash_of(&model));
+		assert_eq!(state.check(true).unwrap(), 500);
+		drop(state);
+
+		for readers in [0, 2] {
+			let file = File::options().read(true).write(true).open(&path);
+			let mut state = open_on(file.unwrap(), &path, readers).unwrap();
+			assert_eq!(state.get(14).unwrap(), Some(outputs[2]));
+			let block = Verified::without_a_hash(StateChange {
+				spent: &[14],
+				outputs: &outputs[..1],
+				hash: [0; 32],
+			});
+			state.apply(block).unwrap();
+			assert_eq!(state.get(14).unwrap(), None);
+			let mut after = model.clone();
+			after.remove(&14);
+			after.insert(499 * 7 + 1, outputs[0]);
+			assert_eq!(state.hash(), hash_of(&after));
+			state.undo().unwrap();
+			assert_eq!(state.hash(), hash_of(&model));
+			let (used, length) = state.space();
+			assert!(0 < used && used <= length);
+		}
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

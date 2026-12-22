@@ -12,7 +12,8 @@
 #   rustup component add llvm-tools
 #
 # Usage: scripts/coverage.sh [--print-lines] [arguments for the test binaries]
-#   scripts/coverage.sh                  every test
+#   scripts/coverage.sh                  every test `cargo test` runs; the
+#     slow ones aren't in this build, or they'd count as code that never ran
 #   scripts/coverage.sh config::         only tests whose names contain config::
 #   scripts/coverage.sh --print-lines    also print the code that didn't run:
 #     lines that never ran (red in the HTML report), then lines that ran but

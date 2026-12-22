@@ -581,6 +581,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_nist_keys() {
 		for f in cases("key") {
 			let key = SecretKey::<Shake>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
@@ -590,6 +591,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_nist_signing() {
 		std::thread::scope(|threads| {
 			for f in cases("sign") {
@@ -668,6 +670,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_blake3_signing() {
 		let f = cases("blake3").next().unwrap();
 		let key = SecretKey::<Blake3>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
@@ -683,6 +686,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_generated_keys_sign() {
 		let mut rng = Rng::new().unwrap();
 		let key: SecretKey = SecretKey::generate(&mut rng);
@@ -696,6 +700,65 @@ mod tests {
 			assert!(public.verify(b"message", b"context", &signature));
 		});
 		assert_eq!(allocations, 0);
+	}
+
+	/// Not a hash function, but quick: a signature takes 2 million hashes.
+	/// Good enough to see that each part of one is where it should be.
+	struct Quick;
+
+	impl Hash for Quick {
+		fn hash(parts: &[&[u8]], out: &mut [u8]) {
+			// The steps along WOTS+ chains, nearly all there are. (They come
+			// with an address of type 0.)
+			if let [_, address, node] = parts
+				&& address.len() == 32
+				&& address[19] == Type::WotsHash as u8
+			{
+				out.copy_from_slice(node);
+				out[0] = out[0].wrapping_add(address[31] + 1);
+				return;
+			}
+			let mut state = 7u64;
+			for part in parts {
+				let (words, rest) = part.as_chunks();
+				for word in words {
+					state = (state ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+					state ^= state >> 29;
+				}
+				for byte in rest {
+					state = (state ^ u64::from(*byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+				}
+			}
+			for out in out.chunks_mut(8) {
+				state = (state ^ state >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+				out.copy_from_slice(&state.to_le_bytes()[..out.len()]);
+			}
+		}
+	}
+
+	/// All of signing, but for the hash function. (With the real ones it's
+	/// tested by the slow tests.)
+	#[test]
+	fn signing_with_a_quick_hash() {
+		let mut rng = Rng::new().unwrap();
+		let key = SecretKey::<Quick>::generate(&mut rng);
+		let public = key.public_key();
+		let signature = key.sign(b"message", b"context", None).unwrap();
+		assert!(public.verify(b"message", b"context", &signature));
+		assert!(!public.verify(b"another", b"context", &signature));
+		assert!(!public.verify(b"message", b"another", &signature));
+		// Each part matters.
+		let layers = (0..LAYERS).map(|i| N + FORS_SIZE + i * XMSS_SIZE);
+		for at in layers
+			.flat_map(|at| [at, at + WOTS_SIZE])
+			.chain([0, N, 2 * N])
+		{
+			let mut bad = signature;
+			bad[at + 1] ^= 1;
+			assert!(!public.verify(b"message", b"context", &bad), "byte {at}");
+		}
+		let again = SecretKey::<Quick>::from_bytes(&key.to_bytes());
+		assert_eq!(again.to_bytes(), key.to_bytes());
 	}
 
 	#[test]

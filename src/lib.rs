@@ -1,3 +1,6 @@
+// What only the slow tests use, which aren't in the coverage build.
+#![cfg_attr(coverage, allow(dead_code, unused_imports))]
+
 pub mod address_book;
 pub mod blake3;
 pub mod config;

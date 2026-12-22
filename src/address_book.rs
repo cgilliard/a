@@ -1879,6 +1879,7 @@ mod tests {
 	/// then as good as any. Never a panic.
 	#[test]
 	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
 	fn fuzz_peers_files() {
 		fuzz("peers files", |seed| {
 			let mut r = FuzzRng::new(seed);

@@ -2320,6 +2320,7 @@ mod tests {
 	/// them. Never a panic. (Only from 127.x addresses: it really answers.)
 	#[test]
 	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
 	fn fuzz_packets() {
 		let dir = temp_dir("fuzz_packets");
 		let mut server = bind(&dir, false);

@@ -1178,6 +1178,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_power_cuts() {
 		cut_power_at_every_moment(0..12, 6);
 	}
@@ -1208,6 +1209,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_failed_writes_and_syncs() {
 		fail_at_every_moment(0..12, 8);
 	}
@@ -1343,6 +1345,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_damaged_root_records() {
 		damage_root_records(0..UNIT);
 	}
@@ -1566,6 +1569,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_list_of_the_map_grows() {
 		grow_the_list(4);
 	}
@@ -1707,6 +1711,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_space_is_used_again() {
 		change_many_times(5000);
 	}
@@ -1809,6 +1814,7 @@ pub(crate) mod tests {
 	/// opened is a state that was committed, or it's refused.
 	#[test]
 	#[ignore = "slow; CI runs it in a job of its own"]
+	#[cfg(not(coverage))]
 	fn fuzz_page_file() {
 		fuzz("page file", |seed| {
 			let mut rng = FuzzRng::new(seed);

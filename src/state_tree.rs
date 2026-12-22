@@ -878,6 +878,7 @@ impl<D: Disk> Update<'_, '_, D> {
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
+	use crate::error::StoreFileProblem;
 	use crate::page_file::{create, open};
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::collections::BTreeMap;
@@ -1081,8 +1082,10 @@ pub(crate) mod tests {
 	fn a_tree_shrinks_to_a_leaf_and_to_nothing() {
 		let mut store = Store::new("state_shrink");
 		store.change(&[], &run(0..5000));
-		let spent: Vec<u64> = (0..5000).filter(|p| p % 100 != 7).collect();
+		// The most a leaf can have.
+		let spent: Vec<u64> = (0..5000).filter(|p| p % 79 != 0).collect();
 		store.change(&spent, &[]);
+		assert_eq!(store.model.len(), LEAF);
 		assert!(!store.root.0.unwrap().is_node);
 		store.check_hash();
 		let left: Vec<u64> = store.model.keys().copied().collect();
@@ -1156,6 +1159,80 @@ pub(crate) mod tests {
 		txn.commit(b"").unwrap();
 		assert_eq!(store.file.node(&node).unwrap().as_slice(), [below]);
 		assert!(fails(&store, node));
+	}
+
+	/// Pages with a right checksum that aren't a node or a leaf.
+	#[test]
+	fn wrong_pages_are_refused() {
+		let mut store = Store::new("state_wrong_pages");
+		let mut txn = store.file.begin().unwrap();
+		let page = txn.write(&[1]).unwrap();
+		let top = |is_node, page| Entry {
+			base: 0,
+			height: if is_node { HEIGHT } else { SLOT_HEIGHT },
+			is_node,
+			hash: NOTHING,
+			page,
+		};
+		let entry = |slot: u8, below: u8, is_node: bool| {
+			let mut entry = [0; ENTRY];
+			entry[0] = slot | below << 4 | u8::from(is_node) << 7;
+			entry[1 + HASH..].copy_from_slice(&page.to_bytes());
+			entry
+		};
+		let output = |offset: u8| {
+			let mut record = vec![0; record_size(SLOT_HEIGHT)];
+			record[0] = offset;
+			record
+		};
+		let good = [
+			(true, [entry(0, 0, true), entry(3, 0, false)].concat()),
+			(false, [output(0), output(5)].concat()),
+		];
+		let wrong = [
+			// Nothing, a part of an entry, and too many.
+			(true, vec![0]),
+			(true, [&entry(0, 0, true)[..], &[0]].concat()),
+			(true, vec![0; NODE_PAGE + 1]),
+			// Out of order, twice, and one inside another.
+			(true, [entry(3, 0, true), entry(0, 0, true)].concat()),
+			(true, [entry(3, 0, true), entry(3, 0, true)].concat()),
+			(true, [entry(0, 2, false), entry(1, 0, false)].concat()),
+			// Not at the start of a part, and a node of a height nodes don't have.
+			(true, entry(1, 1, false).to_vec()),
+			(true, entry(0, 1, true).to_vec()),
+			(false, vec![0]),
+			(false, vec![0; (LEAF + 1) * record_size(SLOT_HEIGHT)]),
+			(false, [output(5), output(0)].concat()),
+			(false, [output(5), output(5)].concat()),
+			(false, output(1 << SLOT_HEIGHT)),
+		];
+		let mut written = Vec::new();
+		for (is_good, pages) in [(true, &good[..]), (false, &wrong[..])] {
+			for (is_node, contents) in pages {
+				let top = top(*is_node, txn.write(contents).unwrap());
+				written.push((is_good, top));
+			}
+		}
+		fn is_good(pages: &impl TreePages, top: &Entry) -> bool {
+			let result = match top.is_node {
+				true => pages.node(top).map(|_| ()),
+				false => pages.leaf(top).map(|_| ()),
+			};
+			let refused = result.as_ref().is_err_and(|e| {
+				let problem = StoreFileProblem::BadPage(top.page.offset());
+				matches!(e.code(), Code::StoreFile { problem: p, .. } if *p == problem)
+			});
+			assert!(result.is_ok() || refused, "{result:?}");
+			result.is_ok()
+		}
+		for (i, (expected, top)) in written.iter().enumerate() {
+			assert_eq!(is_good(&txn, top), *expected, "{i}");
+		}
+		txn.commit(b"").unwrap();
+		for (i, (expected, top)) in written.iter().enumerate() {
+			assert_eq!(is_good(&store.file, top), *expected, "{i}");
+		}
 	}
 
 	#[test]
@@ -1256,6 +1333,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_tree_agrees_with_a_simple_one() {
 		for seed in 0..40 {
 			round(seed, 12, "slow_state_agrees");
@@ -1264,6 +1342,7 @@ pub(crate) mod tests {
 
 	#[test]
 	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
 	fn fuzz_the_state_tree() {
 		fuzz("state tree", |seed| round(seed, 12, "fuzz_state_tree"));
 	}

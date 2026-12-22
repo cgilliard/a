@@ -2049,6 +2049,7 @@ mod tests {
 	/// error. Never a panic.
 	#[test]
 	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
 	fn fuzz_options() {
 		const SCRAPS: [&str; 36] = [
 			"0",

@@ -641,6 +641,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
 	fn slow_store_map_agrees_with_a_simple_one() {
 		compare_with_a_simple_one(400);
 	}

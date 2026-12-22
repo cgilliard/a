@@ -16,6 +16,9 @@ panic = "abort"
 # every unsafe block must say why it's sound.
 [lints.rust]
 unsafe_code = "deny"
+# Set by cargo-llvm-cov: tests that `cargo test` skips aren't in its build, or
+# they'd count as code that never ran.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
