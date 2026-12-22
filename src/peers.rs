@@ -4340,4 +4340,745 @@ mod tests {
 			assert_eq!(a.own, [named]);
 		}
 	}
+
+	/// Holes the peer-to-peer security audit found, one test each, saying
+	/// what should happen. An ignored one still fails: its hole is open. Run
+	/// them with `cargo test audit -- --ignored`; a fix removes the
+	/// `ignore`.
+	mod audit {
+		use super::*;
+
+		/// Real defaults, since the attacks are about what they allow.
+		const DEFAULTS: Limits = Limits {
+			max_peers: 256,
+			max_outbound: 16,
+			max_inbound_per_ip: 2,
+			max_inbound_per_16: 8,
+			enough_peers: 8,
+		};
+		const OUR_ID: [u8; 16] = [2; 16];
+
+		/// The attacker's one IP address, on any port it likes.
+		fn evil(port: u16) -> SocketAddrV4 {
+			public(203, 0, 113, 66, port)
+		}
+
+		/// Honest nodes, each in a /16 of its own.
+		fn honest(n: u8) -> SocketAddrV4 {
+			public(8, n, 1, 1, 3737)
+		}
+
+		fn node(fixed_peers: &[(SocketAddrV4, [u8; 16])], now: Instant) -> Peers {
+			let stats = Arc::default();
+			Peers::new(DEFAULTS, fixed_peers.iter().copied(), now, &stats)
+		}
+
+		/// A challenge different for each `n`, and bigger than `OUR_ID`, so
+		/// we do the pinging.
+		fn challenge(n: u16) -> [u8; 16] {
+			let mut id = [0xEE; 16];
+			id[1..3].copy_from_slice(&n.to_be_bytes());
+			id
+		}
+
+		/// `peer` says it restarted, with a new challenge.
+		fn restart(a: &mut Peers, peer: SocketAddrV4, id: [u8; 16], now: Instant) {
+			let ours = a.our_id(&peer).unwrap();
+			a.on_hello(peer, id, NO_ECHO, NO_COOKIE, now);
+			a.on_hello(peer, id, ours, NO_COOKIE, now);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-1: open"]
+		fn one_ip_cannot_take_the_outbound_slots() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			// 16 ports of one IP (as from a malicious seed's PEERS), all of
+			// which answer.
+			for port in 1..=16 {
+				a.address_book_mut().learned(evil(port), now);
+			}
+			let every: Vec<u32> = (0..16).collect();
+			let mut dialed = 0;
+			while let Some(addr) = a.dial(&every, OUR_ID, now) {
+				a.on_hello(addr, challenge(1), OUR_ID, NO_COOKIE, now);
+				dialed += 1;
+			}
+			assert_eq!(dialed, 1, "outbound connections to one IP");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-2: open"]
+		fn one_ip_on_two_ports_is_not_two_peers_agreeing() {
+			let now = Instant::now();
+			// (Fixed peers, so this doesn't depend on whom the dialer picks.)
+			let evils = [evil(1), evil(2)];
+			let mut a = node(&evils.map(|e| (e, OUR_ID)), now);
+			a.set_listener(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737));
+			a.address_book_mut().connected(honest(1), now);
+			for e in evils {
+				a.on_hello(e, challenge(1), OUR_ID, NO_COOKIE, now);
+			}
+			due_all(&mut a, now, NONCE);
+			// Both say they see us at an honest node's address.
+			for e in evils {
+				a.on_peers(&e, challenge(1), honest(1), std::iter::empty(), now)
+					.unwrap();
+			}
+			assert_eq!(a.our_address(), None);
+			assert!(
+				a.address_book().get(&honest(1)).is_some(),
+				"the honest node was forgotten"
+			);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-3: open"]
+		fn one_ip_cannot_vouch_for_port_after_port() {
+			let mut now = Instant::now();
+			let mut a = node(&[], now);
+			// Connect, vouch, answer our PING with a RESET (which frees the
+			// inbound slot), and again from the next port.
+			for port in 1..=20 {
+				let addr = evil(port);
+				a.on_hello(addr, challenge(1), OUR_ID, Cookie::Echoed(true), now);
+				let _ = a.on_announce(&addr, OUR_ID, [addr].into_iter(), now);
+				now += PING_AFTER;
+				due_all(&mut a, now, NONCE);
+				let _ = a.on_reset(&addr, challenge(1), now);
+			}
+			let tried = (1..=20)
+				.filter(|&port| {
+					let entry = a.address_book().get(&evil(port));
+					entry.is_some_and(|e| e.tried)
+				})
+				.count();
+			let most = DEFAULTS.max_inbound_per_ip;
+			assert!(tried <= most, "{tried} tried addresses at one IP");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-4: open"]
+		fn restarting_does_not_get_peers_after_peers_taken() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			a.address_book_mut().learned(evil(1), start);
+			a.dial(&[0], OUR_ID, start).unwrap();
+			a.on_hello(evil(1), challenge(0), OUR_ID, NO_COOKIE, start);
+			// A dialed peer restarts every second for a minute, answering
+			// each new GET_PEERS with a full PEERS of new addresses.
+			for n in 0..60u16 {
+				let now = start + secs(n.into());
+				due_all(&mut a, now, NONCE);
+				let [_, high] = n.to_be_bytes();
+				let list = (0..MAX_PEERS as u8).map(|i| public(9, high, i, 1, 3737));
+				let _ = a.on_peers(&evil(1), challenge(n), ELSEWHERE, list, now);
+				restart(&mut a, evil(1), challenge(n + 1), now);
+			}
+			// A few real restarts in a minute may ask again; 60 may not.
+			let learned = a.address_book().len() - 1;
+			assert!(learned <= 3 * MAX_PEERS, "{learned} addresses in a minute");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-6: open"]
+		fn a_reflected_introduction_does_not_lose_a_fixed_peer_for_good() {
+			let now = Instant::now();
+			let mut a = node(&[(honest(1), OUR_ID)], now);
+			due_all(&mut a, now, NONCE);
+			// Someone on the path sends our introduction back, once.
+			a.on_hello(honest(1), OUR_ID, NO_ECHO, NO_COOKIE, now);
+			let tried_again = (1..=3600)
+				.flat_map(|s| due_all(&mut a, now + secs(s), NONCE))
+				.any(|d| matches!(d, Due::Hello { to, .. } if to == honest(1)));
+			assert!(tried_again, "not introduced to again within an hour");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-6: open"]
+		fn a_reflected_introduction_does_not_lose_a_seed_for_good() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			a.set_seeds(&[honest(1)]);
+			assert_eq!(a.dial_seeds(&[OUR_ID], now), 1);
+			a.on_hello(honest(1), OUR_ID, NO_ECHO, NO_COOKIE, now);
+			assert_eq!(a.dial_seeds(&[OUR_ID], now + secs(3600)), 1);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-7: open"]
+		fn addresses_no_peer_can_have_are_refused() {
+			// "This network", carrier NAT, benchmarking, reserved.
+			for ip in ["0.1.2.3", "100.64.0.1", "198.18.0.1", "240.0.0.1"] {
+				let addr = SocketAddrV4::new(ip.parse().unwrap(), 3737);
+				assert!(!usable(addr, false), "{ip}, from a peer on the internet");
+			}
+		}
+
+		/// Repeatable pseudo-random numbers (splitmix64), for `picks`.
+		fn picks(seed: &mut u64) -> [u32; 16] {
+			std::array::from_fn(|_| {
+				*seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+				let z = (*seed ^ (*seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+				(z >> 32) as u32
+			})
+		}
+
+		#[test]
+		#[ignore = "audit P2P-8: open"]
+		fn the_latest_vouches_do_not_win_most_dials() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			// 900 honest nodes, then 100 attackers (each with an IP address
+			// of its own), an hour later: a tenth of the book.
+			for n in 0..900u16 {
+				let [high, low] = n.to_be_bytes();
+				let addr = public(8, high, low, 1, 3737);
+				a.address_book_mut().vouched(addr, start);
+			}
+			let now = start + secs(3600);
+			for n in 0..100 {
+				let addr = public(9, n, 1, 1, 3737);
+				a.address_book_mut().vouched(addr, now);
+			}
+			let mut seed = 1;
+			let attackers = (0..2000)
+				.filter_map(|_| {
+					let picks = picks(&mut seed);
+					a.address_book_mut().pick(&picks, now, |_| false)
+				})
+				.filter(|addr| addr.ip().octets()[0] == 9)
+				.count();
+			// Three times their share leaves room for how it's picked.
+			let percent = attackers / 20;
+			assert!(percent <= 30, "{percent}% of dials to 10% of the book");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-9: open"]
+		fn a_flood_of_untried_addresses_does_not_hide_the_tried_ones() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let book = a.address_book_mut();
+			for n in 0..1000u16 {
+				let [high, low] = n.to_be_bytes();
+				book.vouched(public(8, high, low, 1, 3737), now);
+			}
+			for n in 0..MAX_ADDRESSES as u32 {
+				let ip = Ipv4Addr::from_bits(0x0900_0000 + n);
+				book.learned(SocketAddrV4::new(ip, 3737), now);
+			}
+			let mut seed = 1;
+			let tried = (0..2000)
+				.filter_map(|_| book.pick(&picks(&mut seed), now, |_| false))
+				.filter(|addr| addr.ip().octets()[0] == 8)
+				.count();
+			let shared_from: Vec<u32> = (0..2 * MAX_PEERS / 16 + 1)
+				.flat_map(|_| picks(&mut seed))
+				.collect();
+			a.refresh_shared(&shared_from, now);
+			let (percent, shared) = (tried / 20, a.shared().len());
+			assert!(
+				percent >= 40 && shared >= MAX_PEERS / 2,
+				"{percent}% of dials to tried addresses, {shared} shared"
+			);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-11: open"]
+		fn neighbours_holding_connections_do_not_lock_a_node_out() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			// Four attackers in the victim's /16, two connections each.
+			for n in 0..8 {
+				let addr = public(203, 0, 113, 1 + n / 2, 1000 + u16::from(n));
+				assert_eq!(
+					connect_stranger(&mut a, addr, now).event,
+					HelloEvent::Connected
+				);
+			}
+			let victim = public(203, 0, 7, 7, 3737);
+			assert_eq!(
+				connect_stranger(&mut a, victim, now + secs(600)).event,
+				HelloEvent::Connected
+			);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-12: open"]
+		fn local_addresses_are_not_told_to_the_internet() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let stranger = public(203, 0, 113, 1, 3737);
+			connect_stranger(&mut a, stranger, now);
+			// A LAN peer advertises itself.
+			connect_stranger(&mut a, B, now);
+			a.on_announce(&B, B_ID, [B].into_iter(), now).unwrap();
+			a.refresh_shared(&[], now);
+			let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_PEERS];
+			let n = a.on_get_peers(&stranger, B_ID, &mut out, now).unwrap();
+			assert!(!out[..n].contains(&B), "in a PEERS");
+			let (mut batch, mut to) = (Vec::new(), Vec::new());
+			a.take_announcements([0, 0], &mut batch, &mut to);
+			let mut sent = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); MAX_ANNOUNCED];
+			for (peer, _) in to {
+				let n = addresses_for(peer, &batch, &mut sent);
+				assert!(peer != stranger || !sent[..n].contains(&B), "announced");
+			}
+		}
+
+		#[test]
+		#[ignore = "audit P2P-14: open"]
+		fn a_dead_address_is_not_news_again_once_forgotten() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			connect_stranger(&mut a, evil(1), start);
+			let dead = public(9, 9, 9, 9, 53);
+			let mut now = start;
+			let announce = |a: &mut Peers, now| {
+				let got = a.on_announce(&evil(1), B_ID, [dead].into_iter(), now);
+				got.unwrap().new
+			};
+			assert_eq!(announce(&mut a, now), 1);
+			// Nobody answers there: dialed 3 times, and forgotten.
+			for _ in 0..3 {
+				a.address_book_mut().attempted(&dead, now);
+				a.address_book_mut().failed(&dead, now);
+				now += secs(3600);
+			}
+			assert!(a.address_book().get(&dead).is_none());
+			// Passed on and dialed all over again?
+			assert_eq!(announce(&mut a, now), 0);
+		}
+
+		// Variants: other ways to the same holes, so a fix that only stops
+		// the test above it doesn't pass for a whole one.
+
+		/// A node connected out to `peers`, having asked each for addresses.
+		/// (Fixed peers, so nothing depends on whom the dialer picks.)
+		fn connected_to(peers: &[SocketAddrV4], now: Instant) -> Peers {
+			let fixed: Vec<_> = peers.iter().map(|&p| (p, OUR_ID)).collect();
+			let mut a = node(&fixed, now);
+			a.set_listener(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737));
+			for &peer in peers {
+				a.on_hello(peer, challenge(0), OUR_ID, NO_COOKIE, now);
+			}
+			due_all(&mut a, now, NONCE);
+			a
+		}
+
+		/// Each of `peers`, last heard with challenge `id`, says it sees us
+		/// at `seen`. Returns how often that changed our address.
+		fn report(
+			a: &mut Peers,
+			peers: &[SocketAddrV4],
+			id: u16,
+			seen: SocketAddrV4,
+			now: Instant,
+		) -> usize {
+			let mut changes = 0;
+			for peer in peers {
+				let taken = a.on_peers(peer, challenge(id), seen, std::iter::empty(), now);
+				changes += usize::from(taken.is_ok_and(|t| t.our_address.is_some()));
+			}
+			changes
+		}
+
+		/// Two attackers that look unrelated: different /16s.
+		const COLLUDERS: [SocketAddrV4; 2] = [
+			SocketAddrV4::new(Ipv4Addr::new(11, 1, 1, 1), 3737),
+			SocketAddrV4::new(Ipv4Addr::new(12, 1, 1, 1), 3737),
+		];
+
+		#[test]
+		#[ignore = "audit P2P-1b: open"]
+		fn one_network_cannot_take_the_outbound_slots() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			// Not one IP address, but 16 in one /16.
+			for n in 1..=16 {
+				a.address_book_mut()
+					.learned(public(203, 0, n, 1, 3737), now);
+			}
+			let every: Vec<u32> = (0..16).collect();
+			let mut dialed = 0;
+			while a.dial(&every, OUR_ID, now).is_some() {
+				dialed += 1;
+			}
+			assert!(dialed <= 2, "{dialed} outbound connections to one /16");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-1c: open"]
+		fn one_ip_cannot_take_the_outbound_slots_as_anchors() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			// Anchors, from the peers file, skip the dialer's choosing.
+			for port in 1..=16 {
+				a.address_book_mut().connected(evil(port), now);
+			}
+			a.queue_anchors();
+			let mut dialed = 0;
+			while a.dial(&[], OUR_ID, now).is_some() {
+				dialed += 1;
+			}
+			assert_eq!(dialed, 1, "anchors dialed at one IP");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-2b: open"]
+		fn colluding_peers_cannot_erase_an_honest_address() {
+			let now = Instant::now();
+			let mut a = connected_to(&COLLUDERS, now);
+			a.address_book_mut().connected(honest(1), now);
+			report(&mut a, &COLLUDERS, 0, honest(1), now);
+			assert!(a.address_book().get(&honest(1)).is_some());
+		}
+
+		#[test]
+		#[ignore = "audit P2P-2c: open"]
+		fn colluding_peers_cannot_erase_an_address_despite_external() {
+			let now = Instant::now();
+			let mut a = connected_to(&COLLUDERS, now);
+			a.set_external(public(198, 51, 100, 1, 3737));
+			a.address_book_mut().connected(honest(1), now);
+			report(&mut a, &COLLUDERS, 0, honest(1), now);
+			assert!(a.address_book().get(&honest(1)).is_some());
+		}
+
+		#[test]
+		#[ignore = "audit P2P-2d: open"]
+		fn colluding_peers_cannot_disable_a_seed() {
+			let now = Instant::now();
+			let mut a = connected_to(&COLLUDERS, now);
+			a.set_seeds(&[honest(1)]);
+			report(&mut a, &COLLUDERS, 0, honest(1), now);
+			assert_eq!(a.dial_seeds(&[OUR_ID], now), 1);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-2e: open"]
+		fn colluding_peers_cannot_keep_changing_our_address() {
+			let start = Instant::now();
+			let mut a = connected_to(&COLLUDERS, start);
+			let mut changes = 0;
+			for n in 0..60u16 {
+				let now = start + secs(n.into());
+				due_all(&mut a, now, NONCE);
+				changes += report(&mut a, &COLLUDERS, n, honest(n as u8), now);
+				for peer in COLLUDERS {
+					restart(&mut a, peer, challenge(n + 1), now);
+				}
+			}
+			// Each is a line in the main log, and an ANNOUNCE to every peer.
+			assert!(changes <= 3, "our address changed {changes} times");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-2f: open"]
+		fn a_departed_peers_report_no_longer_counts() {
+			let now = Instant::now();
+			let mut a = connected_to(&COLLUDERS, now);
+			report(&mut a, &COLLUDERS[..1], 0, honest(1), now);
+			let later = now + PING_AFTER;
+			due_all(&mut a, later, NONCE);
+			a.on_reset(&COLLUDERS[0], challenge(0), later).unwrap();
+			report(&mut a, &COLLUDERS[1..], 0, honest(1), later);
+			assert_eq!(a.our_address(), None);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-3b: open"]
+		fn one_network_cannot_vouch_without_end() {
+			let mut now = Instant::now();
+			let mut a = node(&[], now);
+			// 100 IP addresses of one /16, a few at a time.
+			for n in 1..=100 {
+				let addr = public(203, 0, n, 1, 3737);
+				a.on_hello(addr, challenge(1), OUR_ID, Cookie::Echoed(true), now);
+				let _ = a.on_announce(&addr, OUR_ID, [addr].into_iter(), now);
+				now += PING_AFTER;
+				due_all(&mut a, now, NONCE);
+				let _ = a.on_reset(&addr, challenge(1), now);
+			}
+			let tried = a.address_book().became_tried();
+			assert!(tried <= 32, "{tried} tried addresses in one /16");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-4b: open"]
+		fn reconnecting_does_not_refill_the_announcing_allowance() {
+			let start = Instant::now();
+			let mut now = start;
+			let mut a = node(&[], now);
+			let mut taken = 0;
+			for n in 0..24 {
+				let addr = evil(1 + u16::from(n));
+				a.on_hello(addr, challenge(1), OUR_ID, Cookie::Echoed(true), now);
+				let list = (0..10).map(|i| public(9, n, i, 1, 3737));
+				if let Ok(got) = a.on_announce(&addr, OUR_ID, list, now) {
+					taken += got.taken;
+				}
+				now += PING_AFTER;
+				due_all(&mut a, now, NONCE);
+				let _ = a.on_reset(&addr, challenge(1), now);
+			}
+			// One connection staying on is allowed 10, then 1 in 10 seconds.
+			let allowed = 10 + (now - start).as_secs() as usize / 10;
+			assert!(taken <= allowed, "{taken} taken, {allowed} allowed");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-6c: open"]
+		fn a_reflected_answer_does_not_lose_a_fixed_peer_for_good() {
+			let now = Instant::now();
+			let mut a = node(&[(honest(1), OUR_ID)], now);
+			due_all(&mut a, now, NONCE);
+			// Shaped like an answer this time: our challenge as its echo too.
+			a.on_hello(honest(1), OUR_ID, OUR_ID, NO_COOKIE, now);
+			let tried_again = (1..=3600)
+				.flat_map(|s| due_all(&mut a, now + secs(s), NONCE))
+				.any(|d| matches!(d, Due::Hello { to, .. } if to == honest(1)));
+			assert!(tried_again, "not introduced to again within an hour");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-6d: open"]
+		fn a_reflected_introduction_does_not_ban_a_dialed_address() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			a.address_book_mut().connected(honest(1), now);
+			let now = now + secs(3600);
+			assert_eq!(a.dial(&[0], OUR_ID, now), Some(honest(1)));
+			a.on_hello(honest(1), OUR_ID, NO_ECHO, NO_COOKIE, now);
+			let day = now + secs(24 * 3600);
+			a.address_book_mut().learned(honest(1), day);
+			assert_eq!(a.dial(&[0], OUR_ID, day), Some(honest(1)));
+		}
+
+		#[test]
+		#[ignore = "audit P2P-6e: open"]
+		fn peers_claiming_to_be_us_leave_room_for_our_real_address() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			// Dialed, each sends our introduction back.
+			for n in 1..=MAX_OWN_ADDRESSES as u8 {
+				a.address_book_mut().learned(honest(n), now);
+				let addr = a.dial(&[0], OUR_ID, now).unwrap();
+				a.on_hello(addr, OUR_ID, NO_ECHO, NO_COOKIE, now);
+			}
+			let ours = public(198, 51, 100, 1, 3737);
+			a.add_own_address(ours);
+			a.address_book_mut().learned(ours, now);
+			assert_ne!(a.dial(&[0], OUR_ID, now), Some(ours), "dialed ourselves");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-7b: open"]
+		fn our_address_cannot_be_one_no_peer_can_have() {
+			let now = Instant::now();
+			for ip in ["224.0.0.1", "255.255.255.255", "127.0.0.1", "10.0.0.1"] {
+				let mut a = connected_to(&COLLUDERS, now);
+				let seen = SocketAddrV4::new(ip.parse().unwrap(), 3737);
+				report(&mut a, &COLLUDERS, 0, seen, now);
+				assert_eq!(a.our_address(), None, "from peers on the internet");
+			}
+		}
+
+		/// The share of dials, in percent, that go to addresses in 9.0.0.0/8.
+		fn attackers_share(a: &mut Peers, now: Instant) -> usize {
+			let mut seed = 1;
+			let dials = (0..2000)
+				.filter_map(|_| {
+					let picks = picks(&mut seed);
+					a.address_book_mut().pick(&picks, now, |_| false)
+				})
+				.filter(|addr| addr.ip().octets()[0] == 9);
+			dials.count() / 20
+		}
+
+		#[test]
+		#[ignore = "audit P2P-8b: open"]
+		fn the_latest_untried_addresses_do_not_win_most_dials() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			let now = start + secs(3600);
+			for n in 0..1000u16 {
+				let [high, low] = n.to_be_bytes();
+				let (net, at) = if n < 900 { (8, start) } else { (9, now) };
+				let addr = public(net, high, low, 1, 3737);
+				a.address_book_mut().learned(addr, at);
+			}
+			let percent = attackers_share(&mut a, now);
+			assert!(percent <= 30, "{percent}% of dials to 10% of the book");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-8c: open"]
+		fn an_outage_does_not_hand_the_dialer_to_new_addresses() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			// Every honest node was unreachable once; the attackers came
+			// after.
+			for n in 0..1000u16 {
+				let [high, low] = n.to_be_bytes();
+				let net = if n < 900 { 8 } else { 9 };
+				let addr = public(net, high, low, 1, 3737);
+				a.address_book_mut().vouched(addr, start);
+				if n < 900 {
+					a.address_book_mut().failed(&addr, start);
+				}
+			}
+			let percent = attackers_share(&mut a, start + secs(3600));
+			assert!(percent <= 30, "{percent}% of dials to 10% of the book");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-9b: open"]
+		fn a_flooded_announcement_queue_does_not_drop_an_honest_node() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			// 7 attackers fill the queue of 64 with made-up addresses.
+			for n in 0..7 {
+				let addr = public(9, n, 1, 1, 3737);
+				connect_stranger(&mut a, addr, now);
+				let list = (0..10).map(|i| public(9, 100 + n, i, 1, 3737));
+				a.on_announce(&addr, B_ID, list, now).unwrap();
+			}
+			// An honest node advertises itself.
+			connect_stranger(&mut a, honest(1), now);
+			a.on_announce(&honest(1), B_ID, [honest(1)].into_iter(), now)
+				.unwrap();
+			assert!(a.announce.contains(&(honest(1), honest(1))));
+		}
+
+		#[test]
+		#[ignore = "audit P2P-10b: open"]
+		fn an_address_that_never_took_us_as_a_peer_is_not_shared() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			a.address_book_mut().learned(honest(1), now);
+			a.dial(&[0], OUR_ID, now).unwrap();
+			// It answers our introduction, as a full node does, and no more.
+			a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, now);
+			a.refresh_shared(&[], now);
+			assert_eq!(a.shared(), []);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-11b: open"]
+		fn someone_behind_the_same_nat_does_not_lock_a_node_out() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			for port in 1..=2 {
+				connect_stranger(&mut a, evil(port), now);
+			}
+			// The victim shares the attacker's public IP address.
+			let got = connect_stranger(&mut a, evil(3737), now + secs(600));
+			assert_eq!(got.event, HelloEvent::Connected);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-11c: open"]
+		fn full_inbound_slots_do_not_lock_everyone_out() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			for n in 0..DEFAULTS.max_inbound() as u8 {
+				connect_stranger(&mut a, public(9, n, 1, 1, 3737), now);
+			}
+			let got = connect_stranger(&mut a, honest(1), now + secs(600));
+			assert_eq!(got.event, HelloEvent::Connected);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-11d: open"]
+		fn a_peer_that_never_answers_a_ping_does_not_keep_its_slot() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			a.on_hello(evil(1), challenge(1), OUR_ID, Cookie::Echoed(true), start);
+			// 3 hours of PINGs, not one PONG; just an empty ANNOUNCE every 19
+			// minutes.
+			for minute in 1..=180 {
+				let now = start + secs(60 * minute);
+				due_all(&mut a, now, NONCE);
+				if minute % 19 == 0 {
+					let _ = a.on_announce(&evil(1), OUR_ID, std::iter::empty(), now);
+				}
+			}
+			assert!(!a.is_connected(&evil(1)), "still connected");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-12b: open"]
+		fn local_addresses_are_not_announced_to_the_internet() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let stranger = public(203, 0, 113, 1, 3737);
+			connect_stranger(&mut a, stranger, now);
+			connect_stranger(&mut a, B, now);
+			// A LAN peer passes on another LAN address.
+			a.on_announce(&B, B_ID, [C].into_iter(), now).unwrap();
+			let (mut batch, mut to) = (Vec::new(), Vec::new());
+			a.take_announcements([0, 0], &mut batch, &mut to);
+			let mut sent = [C; MAX_ANNOUNCED];
+			let told = to
+				.iter()
+				.any(|&(peer, _)| peer == stranger && addresses_for(peer, &batch, &mut sent) > 0);
+			assert!(!told);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-12c: open"]
+		fn our_lan_address_is_not_advertised_to_the_internet() {
+			let now = Instant::now();
+			let mut a = connected_to(&[B, C, honest(1)], now);
+			// Two LAN peers see us at our LAN address, on our own port.
+			let lan = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 3737);
+			report(&mut a, &[B, C], 0, lan, now);
+			let told = due_all(&mut a, now, NONCE)
+				.iter()
+				.any(|d| matches!(d, Due::Advertise { to, .. } if *to == honest(1)));
+			assert!(!told);
+		}
+
+		#[test]
+		#[ignore = "audit P2P-14b: open"]
+		fn made_up_ports_do_not_aim_the_dialer_at_one_machine() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			// A victim that isn't a node, listed on 1,000 ports.
+			for port in 1..=1000 {
+				a.address_book_mut().learned(evil(port), start);
+			}
+			let (mut seed, mut sent) = (1, 0);
+			for s in 0..600 {
+				let now = start + secs(s);
+				while a.dial(&picks(&mut seed), OUR_ID, now).is_some() {}
+				let hellos = due_all(&mut a, now, NONCE);
+				sent += hellos
+					.iter()
+					.filter(|d| matches!(d, Due::Hello { .. }))
+					.count();
+			}
+			assert!(sent <= 100, "{sent} packets to one machine in 10 minutes");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-4c: open"]
+		fn restarting_does_not_bring_get_peers_without_end() {
+			let start = Instant::now();
+			let mut a = connected_to(&COLLUDERS[..1], start);
+			let mut asked = 0;
+			for n in 1..=60u16 {
+				let now = start + secs(n.into());
+				restart(&mut a, COLLUDERS[0], challenge(n), now);
+				asked += due_all(&mut a, now, NONCE)
+					.iter()
+					.filter(|d| matches!(d, Due::GetPeers { .. }))
+					.count();
+			}
+			// Two small HELLOs bring a 1,400-byte GET_PEERS each time.
+			assert!(asked <= 10, "{asked} GET_PEERS in a minute");
+		}
+	}
 }

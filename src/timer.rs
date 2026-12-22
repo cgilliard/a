@@ -1384,4 +1384,47 @@ mod tests {
 		assert!(logged(&dir).is_empty());
 		let _ = fs::remove_dir_all(dir);
 	}
+
+	/// See `peers::tests::audit`.
+	#[test]
+	#[ignore = "audit P2P-10: open"]
+	fn audit_peers_that_only_answer_introductions_do_not_replace_the_seeds() {
+		let dir = temp_dir("audit_phantoms");
+		let now = Instant::now();
+		let (_seed_socket, seed) = socket();
+		let sockets: Vec<_> = (0..8).map(|_| socket()).collect();
+		let book: Vec<_> = sockets.iter().map(|s| s.1).collect();
+		let limits = Limits {
+			max_peers: 64,
+			max_outbound: 16,
+			..LIMITS
+		};
+		let (mut timer, peers) = timer_with(&dir, &[], &[seed], &[], limits, false, now);
+		let answer = |addr| {
+			let mut peers = peers.lock().unwrap();
+			let id = peers.our_id(&addr).unwrap();
+			peers.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now)
+		};
+		let mut due = Vec::with_capacity(64);
+		// An empty book: the seed is dialed, and answers.
+		timer.tick(&mut due, now);
+		answer(seed);
+		for &addr in &book {
+			peers.lock().unwrap().address_book_mut().learned(addr, now);
+		}
+		timer.stats.learned(book.len());
+		// The 8 it listed answer our introductions, as a full node does, but
+		// not the GET_PEERS that follow: they never took us as a peer.
+		let mut at = now + Duration::from_secs(1);
+		timer.tick(&mut due, at);
+		for &addr in &book {
+			answer(addr);
+		}
+		for _ in 0..10 {
+			at += Duration::from_secs(1);
+			timer.tick(&mut due, at);
+		}
+		assert_eq!(timer.stats.seeds_connected(), 1, "the seed was let go");
+		let _ = fs::remove_dir_all(dir);
+	}
 }

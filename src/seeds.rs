@@ -169,4 +169,12 @@ mod tests {
 			["tabernacle1.root.sx:3737", "tabernacle2.root.sx:3737"]
 		);
 	}
+
+	/// See `peers::tests::audit`.
+	#[test]
+	#[ignore = "audit P2P-15: open"]
+	fn audit_one_name_with_many_addresses_leaves_room_for_the_others() {
+		let (found, _) = resolve(&["many:3737", "one:3737"], fake);
+		assert!(found.contains(&addrs(&[1])[0]), "{found:?}");
+	}
 }

@@ -1339,4 +1339,55 @@ mod tests {
 		assert_eq!(n, 0);
 		let _ = fs::remove_dir_all(dir);
 	}
+
+	/// See `peers::tests::audit`.
+	#[test]
+	#[ignore = "audit P2P-13: open"]
+	fn audit_a_file_from_a_wrong_clock_does_not_freeze_the_book() {
+		let now = Instant::now();
+		let peer = addr(1, 3737);
+		// Saved while the clock was a year ahead.
+		let mut book = AddressBook::new(8, now);
+		let ahead = now + Duration::from_secs(365 * 24 * 60 * 60);
+		tried(&mut book, peer, ahead);
+		book.attempted(&peer, ahead);
+		// Loaded once it's right again: can the peer be dialed within 2 days?
+		let mut book = decoded(&encoded(&mut book), 8).unwrap();
+		let later = Instant::now() + 2 * MAX_REDIAL;
+		assert_eq!(book.pick(&[0], later, |_| false), Some(peer));
+	}
+
+	#[test]
+	#[ignore = "audit P2P-3c: open"]
+	fn audit_one_ip_vouching_does_not_push_out_the_honest() {
+		let now = Instant::now();
+		// Full of nodes we know, then 100 ports of one IP address vouch.
+		let honest = |n: u8| SocketAddrV4::new(Ipv4Addr::new(8, n, 1, 1), 3737);
+		let mut book = AddressBook::new(16, now);
+		for n in 0..16 {
+			book.vouched(honest(n), now);
+		}
+		for port in 1..=100 {
+			book.vouched(addr(66, port), now + Duration::from_secs(3600));
+		}
+		let left = (0..16).filter(|&n| book.get(&honest(n)).is_some()).count();
+		assert!(left >= 8, "{left} of 16 left");
+	}
+
+	#[test]
+	#[ignore = "audit P2P-13b: open"]
+	fn audit_a_clock_set_back_does_not_freeze_the_book() {
+		let now = Instant::now();
+		let peer = addr(1, 3737);
+		let mut book = AddressBook::new(8, now);
+		tried(&mut book, peer, now);
+		book.attempted(&peer, now);
+		let file = encoded(&mut book);
+		// This run's clock is a year behind the last one's.
+		let mut book = AddressBook::new(8, now);
+		book.base_unix -= 365 * 24 * 60 * 60;
+		book.decode(&file).unwrap();
+		let later = now + 2 * MAX_REDIAL;
+		assert_eq!(book.pick(&[0], later, |_| false), Some(peer));
+	}
 }

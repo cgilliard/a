@@ -2096,6 +2096,76 @@ mod tests {
 		let _ = fs::remove_dir_all(dir);
 	}
 
+	/// See `peers::tests::audit`.
+	mod audit {
+		use super::*;
+
+		/// Far more than an honest peer sends at one moment.
+		const MOST_LOGGED: u64 = 20;
+
+		/// A server with a stranger connected, its address, and the server's
+		/// challenge to it.
+		fn connected(dir: &Path, id: [u8; 16], now: Instant) -> (Server, SocketAddrV4, [u8; 16]) {
+			let mut server = bind(dir, false);
+			let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000);
+			let cookie = server.cookies.make(from, id, now);
+			server.on_packet(&packet::hello(id, cookie), from, now);
+			(server, from, cookie)
+		}
+
+		#[test]
+		#[ignore = "audit P2P-5: open"]
+		fn a_peer_cannot_flood_the_request_log_with_announces() {
+			let dir = temp_dir("audit_announces");
+			let now = Instant::now();
+			let (mut server, from, our_id) = connected(&dir, [1; 16], now);
+			// Empty ones, so they use none of its allowance.
+			let mut packet = [0u8; MAX_PACKET_SIZE];
+			let len = packet::announce(our_id, &[], &mut packet);
+			for _ in 0..1000 {
+				server.on_packet(&packet[..len], from, now);
+			}
+			let logged = server.stats.totals().requests;
+			let _ = fs::remove_dir_all(dir);
+			assert!(logged <= MOST_LOGGED, "{logged} requests logged");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-5c: open"]
+		fn a_peer_cannot_flood_the_request_log_over_its_allowance() {
+			let dir = temp_dir("audit_allowance");
+			let now = Instant::now();
+			let (mut server, from, our_id) = connected(&dir, [1; 16], now);
+			// Not empty: 10 addresses each, all but the first beyond it.
+			let addrs = [SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 3737); 10];
+			let mut packet = [0u8; MAX_PACKET_SIZE];
+			let len = packet::announce(our_id, &addrs, &mut packet);
+			for _ in 0..1000 {
+				server.on_packet(&packet[..len], from, now);
+			}
+			let logged = server.stats.totals().requests;
+			let _ = fs::remove_dir_all(dir);
+			assert!(logged <= MOST_LOGGED, "{logged} requests logged");
+		}
+
+		#[test]
+		#[ignore = "audit P2P-5: open"]
+		fn a_peer_cannot_flood_the_request_log_by_restarting() {
+			let dir = temp_dir("audit_restarts");
+			let now = Instant::now();
+			let (mut server, from, our_id) = connected(&dir, [1; 16], now);
+			// Each restart lets it ask for addresses again.
+			for n in 2..=200 {
+				server.on_packet(&packet::hello([n; 16], NO_ECHO), from, now);
+				server.on_packet(&packet::hello([n; 16], our_id), from, now);
+				server.on_packet(&packet::get_peers(our_id), from, now);
+			}
+			let logged = server.stats.totals().requests;
+			let _ = fs::remove_dir_all(dir);
+			assert!(logged <= MOST_LOGGED, "{logged} requests logged");
+		}
+	}
+
 	#[test]
 	fn a_running_server_writes_the_stat_log() {
 		let dir = temp_dir("stat_log");
