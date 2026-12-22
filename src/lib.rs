@@ -14,6 +14,8 @@ pub mod request;
 pub mod request_log;
 pub mod seeds;
 pub mod server;
+pub mod shake;
+pub mod sphincs;
 pub mod stats;
 pub mod timer;
 pub mod touch;

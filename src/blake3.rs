@@ -50,6 +50,25 @@ pub fn derive_key(context: &str, key_material: &[u8]) -> [u8; OUT_LEN] {
 		.finalize()
 }
 
+/// Fills `out` with the hash of `parts`, one after the other. The same as
+/// `Hasher`, but quicker for up to 1,024 bytes (one chunk), which need none of
+/// its stack of subtrees.
+pub fn hash_parts(parts: &[&[u8]], out: &mut [u8]) {
+	if parts.iter().map(|part| part.len()).sum::<usize>() <= CHUNK_LEN {
+		let mut chunk = ChunkState::new(IV, 0, 0);
+		for part in parts {
+			chunk.update(part);
+		}
+		chunk.output().root_output_bytes(out);
+		return;
+	}
+	let mut hasher = Hasher::new();
+	for part in parts {
+		hasher.update(part);
+	}
+	hasher.finalize_xof(out);
+}
+
 /// Incremental hasher: feed input with `update`, then read any amount of
 /// output with `finalize` or `finalize_xof`.
 ///
@@ -615,6 +634,18 @@ mod tests {
 		let mut out = vec![0; len];
 		hasher.finalize_xof(&mut out);
 		out
+	}
+
+	#[test]
+	fn hashing_parts_is_the_same_as_hashing_them_joined() {
+		for len in [0, 1, 63, 64, 65, 1023, 1024, 1025, 5000] {
+			let input = input(len);
+			let (a, b) = input.split_at(len / 3);
+			let (mut got, mut expected) = ([0; 100], [0; 100]);
+			hash_parts(&[a, &[], b], &mut got);
+			Hasher::new().update(&input).finalize_xof(&mut expected);
+			assert_eq!(got, expected, "{len} bytes");
+		}
 	}
 
 	#[test]

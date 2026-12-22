@@ -1472,6 +1472,30 @@ which is also how address books get poisoned. Addresses learned from peers
 get Bitcoin-style bucketing by source network instead, and the outbound
 peers we choose ourselves are at most one per /16 (fixed peers are exempt).
 
+## Signatures
+
+**Decided: SPHINCS+ with BLAKE3** (`src/sphincs.rs`), as standardized in
+FIPS 205 (SLH-DSA) with the "128s" parameters. Nothing uses it yet.
+
+- **Sizes:** public key 32 bytes, secret key 64, signature 7,856. So a
+  signature takes 6 packets.
+- **Security:** 128 bits, against quantum computers too, resting on nothing
+  but the hash function.
+- **BLAKE3 in place of SHAKE256** makes it about 3 times faster, but it's not
+  one of the standard's hashes: other SLH-DSA software can't check our
+  signatures. BLAKE3's output takes SHAKE256's place, with the same input;
+  nothing else differs.
+- **Testing:** the hash is a type parameter, and with SHAKE256 it's checked
+  against NIST's vectors for SLH-DSA-SHAKE-128s, which covers everything but
+  the hash. The BLAKE3 version was checked against a separate implementation.
+- **Speed** (dev machine, one core, portable code): 250 ms to sign, 0.27 ms
+  to verify, so about 3,700 a second; 33 ms to make a key. Signing is meant
+  to be rare; each node verifies.
+- **Context:** each signature is bound to a short string saying what it's
+  for, so one made for one purpose can't be used for another.
+- **Not yet:** secret keys aren't wiped from memory after use, and how they're
+  stored is up to the wallet, later.
+
 ## Shutdown
 
 **Decided: crash-only.** The node has no shutdown path and no signal
@@ -1545,6 +1569,7 @@ and correctness comes from always being able to recover from that.
 | `TEST_STOP` (unit tests only) | done |
 | Fuzz tests of the peer table, packets, peers files, and options (`cargo test --lib fuzz -- --ignored`), in a CI job of their own with a new seed each run; a short one of the peer table in every test run | done |
 | A panic on any thread is logged and stops the node | done |
+| SPHINCS+ signatures (FIPS 205, 128s) with BLAKE3, tested with SHAKE256 against NIST's vectors; signing tests in a CI job of their own | done, not used yet |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |
