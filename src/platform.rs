@@ -189,6 +189,80 @@ pub fn create(path: &Path) -> io::Result<File> {
 	File::create(path).map_err(|e| open_error(e, path))
 }
 
+/// Opens the file at `path`, which must exist, for reading and writing.
+pub fn open_read_write(path: &Path) -> io::Result<File> {
+	std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(path)
+		.map_err(|e| open_error(e, path))
+}
+
+/// Fills `buf` from what's at `offset` in `file`, wherever its cursor is.
+/// Fails with `ErrorKind::UnexpectedEof` if the file ends first.
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+	}
+	#[cfg(windows)]
+	{
+		let (mut buf, mut offset) = (buf, offset);
+		while !buf.is_empty() {
+			match std::os::windows::fs::FileExt::seek_read(file, buf, offset) {
+				Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+				Ok(n) => {
+					buf = &mut buf[n..];
+					offset += n as u64;
+				}
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+				Err(e) => return Err(e),
+			}
+		}
+		Ok(())
+	}
+}
+
+/// Writes all of `data` at `offset` in `file`, wherever its cursor is. Past
+/// the end, the file grows.
+pub fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		std::os::unix::fs::FileExt::write_all_at(file, data, offset)
+	}
+	#[cfg(windows)]
+	{
+		let (mut data, mut offset) = (data, offset);
+		while !data.is_empty() {
+			match std::os::windows::fs::FileExt::seek_write(file, data, offset) {
+				Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+				Ok(n) => {
+					data = &data[n..];
+					offset += n as u64;
+				}
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+				Err(e) => return Err(e),
+			}
+		}
+		Ok(())
+	}
+}
+
+/// Makes the names in directory `dir` durable, so a file just created or
+/// renamed there is still there after a power cut. Windows has no such call
+/// for directories, so there it does nothing.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		File::open(dir)?.sync_all()
+	}
+	#[cfg(windows)]
+	{
+		let _ = dir;
+		Ok(())
+	}
+}
+
 /// Unix reports opening a directory for writing as `IsADirectory`; Windows
 /// reports it as access denied, so look at what's there.
 fn open_error(e: io::Error, path: &Path) -> io::Error {
@@ -505,6 +579,34 @@ mod tests {
 			io::ErrorKind::PermissionDenied
 		);
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn files_are_read_and_written_anywhere() {
+		let dir = temp_dir("platform_read_write_at");
+		let path = dir.join("f");
+		assert_eq!(
+			open_read_write(&path).unwrap_err().kind(),
+			io::ErrorKind::NotFound
+		);
+		assert_eq!(
+			open_read_write(&dir).unwrap_err().kind(),
+			io::ErrorKind::IsADirectory
+		);
+		std::fs::write(&path, b"0123456789").unwrap();
+		let file = open_read_write(&path).unwrap();
+		write_all_at(&file, b"abc", 4).unwrap();
+		let mut buf = [0; 5];
+		read_exact_at(&file, &mut buf, 3).unwrap();
+		assert_eq!(&buf, b"3abc7");
+		// Past the end: zeros up to there.
+		write_all_at(&file, b"xy", 12).unwrap();
+		assert_eq!(std::fs::read(&path).unwrap(), b"0123abc789\0\0xy");
+		for offset in [10, 14, 1000] {
+			let e = read_exact_at(&file, &mut buf, offset).unwrap_err();
+			assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "at {offset}");
+		}
+		sync_dir(&dir).unwrap();
 	}
 
 	#[test]

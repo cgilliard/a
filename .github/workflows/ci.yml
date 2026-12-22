@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      bench_outputs:
+        description: "Unspent outputs in the storage benchmark"
+        default: "180000000"
 
 permissions:
   contents: read
@@ -99,6 +103,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release --locked --lib sphincs::tests::slow -- --ignored
+
+  # How long the chain's storage takes at the size of Bitcoin's: opening it,
+  # and full blocks. The results are on the run's summary page, and kept as an
+  # artifact to compare runs. Only a wrong result fails it, not a slow one:
+  # runners differ too much. Takes about 70 bytes of disk for each output.
+  storage-bench:
+    name: storage benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # To try another size, run this workflow by hand.
+      TABMINER_BENCH_OUTPUTS: ${{ inputs.bench_outputs || '180000000' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: df -h .
+      # `bash` here also fails the step if a command before a pipe does.
+      - shell: bash
+        run: |
+          cargo test --release --locked --test store_bench -- \
+            --ignored --nocapture | tee bench.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep '^BENCH ' bench.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: storage-bench
+          path: bench.txt
 
   lint:
     name: lint (fmt + clippy)

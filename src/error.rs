@@ -67,6 +67,53 @@ impl fmt::Display for PeersFileProblem {
 	}
 }
 
+/// What's wrong with a file of the node's state; see `Code::StoreFile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreFileProblem {
+	/// It isn't a file of this kind.
+	WrongKind,
+	/// A format version this build can't read.
+	UnsupportedVersion(u32),
+	/// Neither of its root records is valid.
+	NoRoot,
+	/// The page at this offset isn't the one that was written, or can't be a
+	/// page at all.
+	BadPage(u64),
+	/// Its free-space map doesn't match the pages in use.
+	WrongMap,
+	NotFound,
+	AlreadyExists,
+	IsDirectory,
+	PermissionDenied,
+	/// Writing it: the disk is full.
+	DiskFull,
+	/// An earlier write failed, so nothing more is written until the file is
+	/// opened again.
+	EarlierFailure,
+}
+
+impl fmt::Display for StoreFileProblem {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::WrongKind => f.write_str("not a tabminer file of this kind"),
+			Self::UnsupportedVersion(v) => {
+				write!(f, "format version {v}, which this tabminer can't read")
+			}
+			Self::NoRoot => f.write_str("no valid root record: the file is damaged"),
+			Self::BadPage(offset) => {
+				write!(f, "bad page at byte {offset}: the file is damaged")
+			}
+			Self::WrongMap => f.write_str("its free-space map is wrong"),
+			Self::NotFound => f.write_str("not found"),
+			Self::AlreadyExists => f.write_str("it already exists"),
+			Self::IsDirectory => f.write_str("it's a directory"),
+			Self::PermissionDenied => f.write_str("permission denied"),
+			Self::DiskFull => f.write_str("the disk is full"),
+			Self::EarlierFailure => f.write_str("an earlier write failed"),
+		}
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Code {
 	UnknownArgument(String),
@@ -137,6 +184,12 @@ pub enum Code {
 	PeersFile {
 		path: Box<Path>,
 		problem: PeersFileProblem,
+	},
+	/// A file of the node's state at `path` (see `page_file`) can't be read or
+	/// written, or is damaged.
+	StoreFile {
+		path: Box<Path>,
+		problem: StoreFileProblem,
 	},
 	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
 	/// created.
@@ -271,6 +324,9 @@ impl fmt::Display for Code {
 					)?;
 				}
 				Ok(())
+			}
+			Code::StoreFile { path, problem } => {
+				write!(f, "state file '{}': {problem}", path.display())
 			}
 			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
 			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
@@ -539,6 +595,83 @@ mod tests {
 				},
 				"peers file 'peers.dat': the disk is full",
 			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::WrongKind,
+				},
+				"state file 'a.dat': not a tabminer file of this kind",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::UnsupportedVersion(9),
+				},
+				"state file 'a.dat': format version 9, which this tabminer can't read",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::NoRoot,
+				},
+				"state file 'a.dat': no valid root record: the file is damaged",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::BadPage(8192),
+				},
+				"state file 'a.dat': bad page at byte 8192: the file is damaged",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::WrongMap,
+				},
+				"state file 'a.dat': its free-space map is wrong",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::NotFound,
+				},
+				"state file 'a.dat': not found",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::AlreadyExists,
+				},
+				"state file 'a.dat': it already exists",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::IsDirectory,
+				},
+				"state file 'a.dat': it's a directory",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::PermissionDenied,
+				},
+				"state file 'a.dat': permission denied",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::DiskFull,
+				},
+				"state file 'a.dat': the disk is full",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::EarlierFailure,
+				},
+				"state file 'a.dat': an earlier write failed",
+			),
 			(Code::LogsDirNotFound, "--logs-dir directory does not exist"),
 			(
 				Code::LogsDirNotADirectory,
@@ -630,6 +763,7 @@ mod tests {
 				| Code::DataDirInUse
 				| Code::StateDirNotADirectory
 				| Code::PeersFile { .. }
+				| Code::StoreFile { .. }
 				| Code::LogsDirNotFound
 				| Code::LogsDirNotADirectory
 				| Code::LoggerNotSync

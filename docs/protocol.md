@@ -1472,6 +1472,82 @@ which is also how address books get poisoned. Addresses learned from peers
 get Bitcoin-style bucketing by source network instead, and the outbound
 peers we choose ourselves are at most one per /16 (fixed peers are exempt).
 
+## Chain storage
+
+**Design decided; the page file is implemented, the rest is next.** Three
+files in `<data dir>/state/`:
+
+- **`headers.dat`**: the header of every block from genesis up to the
+  horizon (1,008 blocks, a week, below the tip), which no reorg changes.
+  Header N is at a fixed place, and the file is only ever appended to. If a
+  chain that forks below the horizon wins, the state has to be synced again
+  anyway, and the file is replaced whole, like `peers.dat`.
+- **`blocks.dat`**: recent headers from every branch, and their blocks, by
+  height and then hash. Any number of branches fit. Blocks are fetched only
+  for a branch with more work than ours. As a height passes the horizon, its
+  header moves to `headers.dat`, and every block and other header at that
+  height goes. A block is at most 2 MB, its proof (about 400 KB) included.
+- **`state_tree.dat`**: the unspent outputs, 60 bytes each (public key hash
+  32, value 8, memo 20), in a sparse binary hash tree by position, and the
+  undo log. A new output takes the next position, and positions are never
+  used again. An output's height isn't stored: no rule needs it. That a
+  block doesn't spend its own outputs follows from the proof showing that
+  what it spends was in the state before it. A spent output is deleted from
+  the tree at once and kept whole in the undo log, with what else it takes
+  to serve the state as of any block in the window.
+
+The order for a block: write it and its header, and sync; then the new tree
+and its undo record, and sync; then the state's root record, and sync. That
+last one is the commit. After a power cut before it, the block is there but
+not applied, and is applied again.
+
+### Page file
+
+`src/page_file.rs`; `blocks.dat` and `state_tree.dat` are each built on one.
+It holds pages of 1 byte to 8 MiB that are never changed once written, and
+two root records that take turns; the newer valid one is the state. A change
+writes new pages and what changed of the free-space map, syncs, writes the
+root record over the older one, and syncs. So a change is on disk whole or
+not at all, whenever the power goes.
+
+- **Checksums** (BLAKE3) are kept with the reference to a page, not in it, so
+  everything is checked from the root record down. That finds damage, and
+  also a write the disk lost, where an older page is still in its place.
+- **A failed sync stops all writing** until the file is opened again: the OS
+  may have dropped the data and report success the next time.
+- **A damaged root record** means going back to the one before, as after a
+  power cut. With both damaged, or a bad page, the node stops.
+- **Free space** is saved with every commit, so a restart is quick however
+  the node stopped, and needs no clean shutdown. The map has a bit for each
+  512 bytes, in pages of 4 KiB that each cover a region of 16 MiB. A region
+  starts with two places for its page (the first region's come after the root
+  records), and a commit writes each page that changed to the place the state
+  on disk doesn't use. Opening reads the root records and the map: 3.3 MB for
+  a file of 13 GB. Tests compare the map with a walk from the root.
+- **Memory**: a 1 MiB write buffer, and two bits for each 512 bytes of the
+  file (6.6 MB for 13 GB), taken and used once at opening, with room for the
+  file to grow by 1 GiB. A transaction allocates only when the file grows
+  past that, once for each GiB. A file can reach 16 TiB, where the list
+  of the map's pages is as long as a page can be.
+- **Reading ahead** (`src/read_ahead.rs`): a block changes tens of thousands
+  of pages all over the file, and reading them one after another is mostly
+  waiting. So threads read them first, many at once, as soon as the pages
+  above say where they are. They only bring them into the OS's memory: the
+  pages are read again when needed, and checked then, so nothing depends on
+  the threads.
+- **What it relies on**: that a sync does what it says, and that a power cut
+  during a write harms nothing outside the bytes being written.
+
+Root record (512 bytes at 0 or 4096, little-endian): magic (0..8), format
+version 1 (8..12), payload length (12..16), sequence number (16..24),
+checksum, the first 16 bytes of BLAKE3 of the rest of the record (24..40),
+reference to the list of the map's pages, zeros before the first commit
+(40..56), payload (56..512). The list has 8 bytes for each region: the first
+8 of BLAKE3 of its page of the map, with the lowest bit of the first byte
+replaced by which place is current. Reference to a page (16 bytes): where it
+starts, in units of 512 bytes (5), its length in bytes (3), the first 8 bytes
+of BLAKE3 of its contents.
+
 ## Signatures
 
 **Decided: SPHINCS+ with BLAKE3** (`src/sphincs.rs`), as standardized in
@@ -1570,6 +1646,10 @@ and correctness comes from always being able to recover from that.
 | Fuzz tests of the peer table, packets, peers files, and options (`cargo test --lib fuzz -- --ignored`), in a CI job of their own with a new seed each run; a short one of the peer table in every test run | done |
 | A panic on any thread is logged and stops the node | done |
 | SPHINCS+ signatures (FIPS 205, 128s) with BLAKE3, tested with SHAKE256 against NIST's vectors; signing tests in a CI job of their own | done, not used yet |
+| Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; a stand-in for the state tree until there is one | done |
+| Reading pages ahead (`read_ahead`) | done, used by the benchmark only |
+| Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
+| State tree, undo log, block store, headers file | next |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |
