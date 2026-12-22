@@ -104,6 +104,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release --locked --lib sphincs::tests::slow -- --ignored
 
+  # The storage tests at full size: `cargo test` does a little of each. In
+  # debug, so arithmetic that overflows panics.
+  storage-tests:
+    name: storage tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --lib slow_store -- --ignored
+
   # How long the chain's storage takes at the size of Bitcoin's: opening it,
   # and full blocks. The results are on the run's summary page, and kept as an
   # artifact to compare runs. Only a wrong result fails it, not a slow one:

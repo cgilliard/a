@@ -644,7 +644,15 @@ mod tests {
 
 	#[test]
 	fn undoing_a_block_gives_the_state_before_it() {
-		for seed in 0..8 {
+		for seed in 0..3 {
+			round(seed);
+		}
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_undoing_blocks() {
+		for seed in 0..150 {
 			round(seed);
 		}
 	}
@@ -659,12 +667,25 @@ mod tests {
 	/// state is the one before or the one after, and goes on from there.
 	#[test]
 	fn a_power_cut_leaves_a_whole_state() {
-		let mut rng = FuzzRng::new(3);
+		cut_power_at_every_moment(3, 5);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_power_cuts_of_blocks() {
+		for seed in 0..12 {
+			cut_power_at_every_moment(seed, 15);
+		}
+	}
+
+	/// With at least `outputs` more unspent after each block than before.
+	fn cut_power_at_every_moment(seed: u64, outputs: usize) {
+		let mut rng = FuzzRng::new(seed);
 		let mut state = load(SimDisk::new(), 3);
 		let mut history = vec![Expected::default()];
 		while history.len() <= 5 {
 			let (block, after) = history.last().unwrap().block(&mut rng);
-			if after.model.len() < 15 * history.len() {
+			if after.model.len() < outputs * history.len() {
 				continue;
 			}
 			state.apply(block.verified()).unwrap();

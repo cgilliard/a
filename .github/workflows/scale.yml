@@ -1,0 +1,73 @@
+name: Scale
+
+# The storage benchmark on every platform, every night, to see what's slow or wrong on one
+# of them only. (CI runs it on Linux for every push, at the size of Bitcoin's
+# state.) Only a wrong result fails it, not a slow one: runners differ too
+# much. There's no riscv64 runner, and times under QEMU would say nothing.
+on:
+  schedule:
+    # Not on the hour, when GitHub is busiest and may skip runs. UTC.
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      bench_outputs:
+        description: "Unspent outputs, at about 75 bytes of disk each"
+        default: "100000000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# Actions are pinned to exact commits, see ci.yml.
+jobs:
+  storage-bench:
+    name: storage benchmark (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      # Let every platform finish so one failure doesn't hide others.
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: linux-arm64
+            os: ubuntu-26.04-arm # no -latest label for Linux arm64
+          - name: macos-arm64
+            os: macos-latest
+          - name: windows-x64
+            os: windows-latest
+          - name: windows-arm64
+            os: windows-11-arm # no -latest label for Windows arm64
+    env:
+      # 7.5 GB of disk: runners are only sure to have 14 GB.
+      TABMINER_BENCH_OUTPUTS: ${{ inputs.bench_outputs || '100000000' }}
+    defaults:
+      run:
+        # On Windows too. Also fails a step if a command before a pipe does.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: df -h .
+      - run: |
+          cargo test --release --locked --test store_bench -- \
+            --ignored --nocapture | tee bench.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### ${{ matrix.name }}'
+            echo '```'
+            grep '^BENCH ' bench.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: storage-bench-${{ matrix.name }}
+          path: bench.txt

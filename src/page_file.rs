@@ -865,6 +865,7 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::collections::BTreeMap;
+	use std::ops::Range;
 
 	const MAGIC: &[u8; 8] = b"TABTESTS";
 
@@ -1172,15 +1173,26 @@ pub(crate) mod tests {
 
 	#[test]
 	fn a_power_cut_at_any_moment_leaves_a_whole_state() {
-		for seed in 0..3 {
+		cut_power_at_every_moment(1..2, 3);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_power_cuts() {
+		cut_power_at_every_moment(0..12, 6);
+	}
+
+	/// For each of `seeds`, with a script of `len` transactions.
+	fn cut_power_at_every_moment(seeds: Range<u64>, len: usize) {
+		for seed in seeds {
 			let mut rng = FuzzRng::new(seed);
 			// From an empty file, and from one with a history.
 			let (mut store, _) = Store::open(SimDisk::new()).unwrap();
-			for (changes, commit) in script(&mut rng, seed as usize * 6) {
+			for (changes, commit) in script(&mut rng, seed as usize % 3 * 6) {
 				store.change(&changes, commit).unwrap();
 			}
 			let start = store.file.disk;
-			let script = script(&mut rng, 6);
+			let script = script(&mut rng, len);
 			let mut at = 0;
 			while cut_power_at(at, &start, &script, &mut rng) {
 				at += 1;
@@ -1191,9 +1203,20 @@ pub(crate) mod tests {
 
 	#[test]
 	fn failed_writes_and_syncs_do_no_harm() {
-		for seed in 0..3 {
+		fail_at_every_moment(0..1, 5);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_failed_writes_and_syncs() {
+		fail_at_every_moment(0..12, 8);
+	}
+
+	/// For each of `seeds`, with a script of `len` transactions.
+	fn fail_at_every_moment(seeds: Range<u64>, len: usize) {
+		for seed in seeds {
 			let mut rng = FuzzRng::new(seed);
-			let script = script(&mut rng, 8);
+			let script = script(&mut rng, len);
 			for at in 0.. {
 				let mut disk = SimDisk::new();
 				disk.fault = Some(Fault::Fails(at));
@@ -1312,8 +1335,19 @@ pub(crate) mod tests {
 		Store::open(disk).map(|(_, model)| model)
 	}
 
+	/// (A byte of every field, and some of the rest.)
 	#[test]
 	fn a_damaged_root_record_falls_back_to_the_one_before() {
+		damage_root_records((0..UNIT).step_by(7));
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_damaged_root_records() {
+		damage_root_records(0..UNIT);
+	}
+
+	fn damage_root_records(bytes: impl Iterator<Item = usize>) {
 		let (image, model, before) = image(&mut FuzzRng::new(1));
 		assert!(open_image(&image).unwrap() == model);
 		let sequence = |slot: u64| {
@@ -1325,7 +1359,7 @@ pub(crate) mod tests {
 		} else {
 			(SLOTS[1], SLOTS[0])
 		};
-		for byte in 0..UNIT {
+		for byte in bytes {
 			let mut damaged = image.clone();
 			damaged[newer as usize + byte] ^= 0x10;
 			// The pages of the state before weren't used again yet.
@@ -1527,6 +1561,17 @@ pub(crate) mod tests {
 	/// shrinking.
 	#[test]
 	fn no_space_is_lost_as_the_list_of_the_map_grows() {
+		grow_the_list(1);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_list_of_the_map_grows() {
+		grow_the_list(4);
+	}
+
+	/// Until it has taken a unit more `times` times.
+	fn grow_the_list(times: usize) {
 		let mut file = PageFile::open(SimDisk::new(), Path::new("test"), MAGIC).unwrap();
 		let mut pages = Vec::new();
 		let check = |file: &PageFile<SimDisk>, pages: &[PageRef]| {
@@ -1539,13 +1584,13 @@ pub(crate) mod tests {
 		};
 		// Each takes more than half of a region.
 		let per_unit = UNIT / MAP_ENTRY;
-		for _ in 0..2 * per_unit + 5 {
+		for _ in 0..times * per_unit + 5 {
 			let mut txn = file.begin().unwrap();
 			pages.push(txn.write(&[1; MAX_PAGE]).unwrap());
 			txn.commit(b"").unwrap();
 			check(&file, &pages);
 		}
-		assert!(file.space.regions() as usize > 2 * per_unit);
+		assert!(file.space.regions() as usize > times * per_unit);
 		while let Some(page) = pages.pop() {
 			let mut txn = file.begin().unwrap();
 			txn.free(page).unwrap();
@@ -1657,10 +1702,20 @@ pub(crate) mod tests {
 
 	#[test]
 	fn space_is_used_again() {
+		change_many_times(200);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_space_is_used_again() {
+		change_many_times(5000);
+	}
+
+	fn change_many_times(times: usize) {
 		let mut rng = FuzzRng::new(5);
 		let (mut store, _) = Store::open(SimDisk::new()).unwrap();
 		let mut largest = 0;
-		for round in 0..600 {
+		for round in 0..times {
 			store.change(&some_changes(&mut rng), true).unwrap();
 			if round == 100 {
 				largest = store.file.disk.now.len();

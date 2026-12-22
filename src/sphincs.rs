@@ -611,15 +611,19 @@ mod tests {
 
 	#[test]
 	fn nist_verifying() {
-		for f in cases("verify") {
-			let key = PublicKey::<Shake>::from_bytes(&array(f[2]));
-			let (context, message, signature) = (hex(f[3]), hex(f[4]), hex(f[5]));
-			let good = match f[1] {
-				"external" => key.verify(&message, &context, &signature),
-				_ => key.verify_parts([&message, &[], &[]], &signature),
-			};
-			assert_eq!(good.to_string(), f[6], "{} {}", f[1], f[7]);
-		}
+		std::thread::scope(|threads| {
+			for f in cases("verify") {
+				threads.spawn(move || {
+					let key = PublicKey::<Shake>::from_bytes(&array(f[2]));
+					let (context, message, signature) = (hex(f[3]), hex(f[4]), hex(f[5]));
+					let good = match f[1] {
+						"external" => key.verify(&message, &context, &signature),
+						_ => key.verify_parts([&message, &[], &[]], &signature),
+					};
+					assert_eq!(good.to_string(), f[6], "{} {}", f[1], f[7]);
+				});
+			}
+		});
 	}
 
 	/// Signing in a debug build is too slow to do here, so this only checks

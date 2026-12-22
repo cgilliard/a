@@ -634,16 +634,26 @@ mod tests {
 		assert_eq!(map.used(), HEADER + regions * 102);
 	}
 
-	/// Compared with a plain list of units, whatever is done, and with itself
-	/// saved and loaded.
 	#[test]
 	fn the_map_agrees_with_a_simple_one() {
+		compare_with_a_simple_one(6);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_map_agrees_with_a_simple_one() {
+		compare_with_a_simple_one(400);
+	}
+
+	/// Compared with a plain list of units, whatever is done, and with itself
+	/// saved and loaded.
+	fn compare_with_a_simple_one(seeds: u64) {
 		/// Whether the state on disk uses it, and the one after.
 		type Unit = (bool, bool);
 		const FREE: Unit = (false, false);
 		const USED: Unit = (true, true);
 		let kept = |unit: usize| (unit as u64) < first_of(unit as u64 / REGION);
-		for seed in 0..40 {
+		for seed in 0..seeds {
 			let mut rng = FuzzRng::new(seed);
 			let mut map = SpaceMap::new(0);
 			let mut units: Vec<Unit> = (0..8000)

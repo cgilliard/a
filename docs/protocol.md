@@ -1591,6 +1591,8 @@ leaves the state before or after it.
   The last 1,008 blocks can be undone. Each has a record of the outputs it
   spent, the next position before it, and the hash of the state before it. The
   block after the 1,008th drops the oldest.
+- Both read the tree's pages ahead: the nodes a level at a time, then all the
+  leaves at once, each lot in the order it's in the file.
 - Records are written and read a page of 4,096 outputs at a time, so memory
   doesn't depend on what a block spends.
 
@@ -1695,7 +1697,8 @@ and correctness comes from always being able to recover from that.
 | Fuzz tests of the peer table, packets, peers files, and options (`cargo test --lib fuzz -- --ignored`), in a CI job of their own with a new seed each run; a short one of the peer table in every test run | done |
 | A panic on any thread is logged and stops the node | done |
 | SPHINCS+ signatures (FIPS 205, 128s) with BLAKE3, tested with SHAKE256 against NIST's vectors; signing tests in a CI job of their own | done, not used yet |
-| Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; a stand-in for the state tree until there is one | done |
+| Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; the real state, with its hashes and undo records; every night on all platforms at 100 million | done |
+| Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
 | Reading pages ahead (`read_ahead`) | done, used by the benchmark only |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
 | State tree (`state_tree`): the state's hash, and changing it; tested against the definition, and with a fuzz test in the fuzz job | done, not used yet |

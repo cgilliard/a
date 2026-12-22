@@ -1209,11 +1209,11 @@ pub(crate) mod tests {
 
 	/// Any changes: single outputs, runs of new ones at the end, many spent
 	/// close together, outputs far apart.
-	fn round(seed: u64, name: &str) {
+	fn round(seed: u64, changes: usize, name: &str) {
 		let mut rng = FuzzRng::new(seed);
 		let mut store = Store::new(name);
 		let mut next = if rng.one_in(3) { rng.next() >> 24 } else { 0 };
-		for _ in 0..12 {
+		for _ in 0..changes {
 			let there: Vec<u64> = store.model.keys().copied().collect();
 			let mut removes: Vec<u64> = Vec::new();
 			let odds = [1, 2, 10, 100][rng.below(4)];
@@ -1249,15 +1249,23 @@ pub(crate) mod tests {
 
 	#[test]
 	fn the_tree_agrees_with_a_simple_one() {
-		for seed in 0..5 {
-			round(seed, "state_agrees");
+		for seed in 0..3 {
+			round(seed, 4, "state_agrees");
+		}
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	fn slow_store_tree_agrees_with_a_simple_one() {
+		for seed in 0..40 {
+			round(seed, 12, "slow_state_agrees");
 		}
 	}
 
 	#[test]
 	#[ignore = "fuzz: slow, has its own CI job"]
 	fn fuzz_the_state_tree() {
-		fuzz("state tree", |seed| round(seed, "fuzz_state_tree"));
+		fuzz("state tree", |seed| round(seed, 12, "fuzz_state_tree"));
 	}
 
 	/// What's read ahead is what's replaced, each page once.
