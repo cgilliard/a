@@ -280,8 +280,9 @@ impl Timer {
 		if self.seed_count == 0 {
 			return;
 		}
-		let c = self.stats.connections();
-		let others = c.outbound.saturating_sub(self.stats.seeds_connected());
+		// Only ones that took us as a peer: a node with no room for us
+		// answers our introduction too.
+		let others = self.stats.accepted();
 		let active = self.stats.seeds_active();
 		if others >= self.limits.enough_peers {
 			self.short_since = None;
@@ -423,6 +424,13 @@ impl Timer {
 					if self.debug {
 						self.logger.log_all(format_args!(
 							"gave up dialing {peer}: no answer to {DIAL_TRIES} introductions"
+						));
+					}
+				}
+				Due::NotTaken { peer } => {
+					if self.debug {
+						self.logger.log_all(format_args!(
+							"gave up on {peer}: it didn't take us as a peer"
 						));
 					}
 				}
@@ -633,6 +641,7 @@ mod tests {
 			Cookie::Echoed(false),
 			now,
 		);
+		peers.lock().unwrap().settle(&fixed_peer_addr, now);
 		let mut due = Vec::with_capacity(16);
 		let mut nonces = Vec::new();
 		let mut buf = [0u8; MAX_PACKET_SIZE];
@@ -823,6 +832,7 @@ mod tests {
 		let connect = |addr: SocketAddrV4, id| {
 			let mut peers = peers.lock().unwrap();
 			peers.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+			peers.settle(&addr, now);
 		};
 		let saved = || {
 			let mut book = AddressBook::new(8, now);
@@ -1146,10 +1156,9 @@ mod tests {
 		// Both fixed peers answer: nothing to announce (connecting
 		// announces nothing).
 		for (addr, id) in fixed_peers {
-			peers
-				.lock()
-				.unwrap()
-				.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+			let mut peers = peers.lock().unwrap();
+			peers.on_hello(addr, [0xEE; 16], id, Cookie::Echoed(false), now);
+			peers.settle(&addr, now);
 		}
 		let mut due = Vec::with_capacity(16);
 		timer.tick(&mut due, now);
@@ -1343,7 +1352,11 @@ mod tests {
 			.lock()
 			.unwrap()
 			.on_hello(fixed, [0xDD; 16], [1; 16], Cookie::Echoed(false), now);
+		// Once it has taken us as a peer, that is.
 		timer.tick(&mut due, now + Duration::from_secs(2));
+		assert_eq!(timer.stats.seeds_active(), 1);
+		peers.lock().unwrap().settle(&fixed, now);
+		timer.tick(&mut due, now + Duration::from_secs(3));
 		assert_eq!(timer.stats.seeds_active(), 0);
 		assert!(peers.lock().unwrap().state(&seed).is_none());
 		assert!(logged(&dir).contains(&"let go of 1 seeds: 1 other outbound peers".to_string()));
@@ -1419,7 +1432,6 @@ mod tests {
 
 	/// See `peers::tests::audit`.
 	#[test]
-	#[ignore = "audit P2P-10: open"]
 	fn audit_peers_that_only_answer_introductions_do_not_replace_the_seeds() {
 		let dir = temp_dir("audit_phantoms");
 		let now = Instant::now();

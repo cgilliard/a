@@ -163,9 +163,12 @@ impl Entry {
 }
 
 pub struct AddressBook {
-	/// Every address, in no particular order, so the dialer can pick one at
-	/// random by its position. Removing one moves the last into its place.
+	/// Every address, the tried ones first (`tried` of them), otherwise in
+	/// no particular order, so one of either sort can be picked at random by
+	/// its position. Kept apart so that however many untried addresses
+	/// peers send us, they never hide the tried ones.
 	slots: Vec<(SocketAddrV4, Entry)>,
+	tried: usize,
 	/// Where each address is in `slots`.
 	index: HashMap<SocketAddrV4, u32>,
 	capacity: usize,
@@ -196,6 +199,7 @@ impl AddressBook {
 			.map_or(0, |d| d.as_secs());
 		Self {
 			slots: Vec::with_capacity(capacity),
+			tried: 0,
 			index: HashMap::with_capacity(2 * capacity),
 			capacity,
 			evict_at: 0,
@@ -254,15 +258,28 @@ impl AddressBook {
 	}
 
 	fn push(&mut self, addr: SocketAddrV4, entry: Entry) {
-		self.index.insert(addr, self.slots.len() as u32);
+		let i = self.slots.len();
+		self.index.insert(addr, i as u32);
 		self.slots.push((addr, entry));
 		if entry.tried {
-			self.count_tried(*addr.ip());
+			self.count_tried(i);
 		}
 	}
 
-	/// One more tried address at `ip`.
-	fn count_tried(&mut self, ip: Ipv4Addr) {
+	/// Swaps two slots.
+	fn swap(&mut self, i: usize, j: usize) {
+		self.slots.swap(i, j);
+		for k in [i, j] {
+			self.index.insert(self.slots[k].0, k as u32);
+		}
+	}
+
+	/// The address at `slots[i]`, so far among the untried, is tried: it
+	/// joins the others, and the counts.
+	fn count_tried(&mut self, i: usize) {
+		let ip = *self.slots[i].0.ip();
+		self.swap(i, self.tried);
+		self.tried += 1;
 		*self.tried_per_ip.entry(ip).or_insert(0) += 1;
 		self.tried_per_16[net_16(ip)] += 1;
 	}
@@ -279,8 +296,14 @@ impl AddressBook {
 		}
 	}
 
-	/// Removes the address at `slots[i]`, moving the last one into its place.
-	fn remove_at(&mut self, i: usize) {
+	/// Removes the address at `slots[i]`. The last of its sort takes its
+	/// place, so the tried ones stay together.
+	fn remove_at(&mut self, mut i: usize) {
+		if i < self.tried {
+			self.tried -= 1;
+			self.swap(i, self.tried);
+			i = self.tried;
+		}
 		let (addr, entry) = self.slots.swap_remove(i);
 		self.index.remove(&addr);
 		if entry.tried {
@@ -299,37 +322,35 @@ impl AddressBook {
 		}
 	}
 
-	/// The book is full: removes one of the next `EVICT_WINDOW` addresses
-	/// (from a cursor that moves on each time, so evictions spread over the
-	/// whole book), to make room for a new one. The first terrible one goes;
-	/// failing that, the least recently seen untried one; failing that, if
-	/// the new one is `tried` (we've connected to it), the least recently
-	/// seen tried one. An untried address never pushes out a tried one, and
-	/// anchors are never pushed out. Returns whether room was made.
+	/// The book is full: removes an address to make room for a new one,
+	/// looking at the next `EVICT_WINDOW` of either sort (from a cursor that
+	/// moves on each time, so evictions spread over the whole book). A
+	/// terrible one goes first, tried or not; failing that, the least
+	/// recently seen untried one; and if there are no untried ones, and the
+	/// new one is `tried`, the least recently seen tried one. An untried
+	/// address never pushes out a tried one, and anchors are never pushed
+	/// out. Returns whether room was made.
 	fn make_room(&mut self, tried: bool, now: u64) -> bool {
-		let len = self.slots.len();
-		if len == 0 {
-			return false;
-		}
-		let start = self.evict_at % len;
-		self.evict_at = start + EVICT_WINDOW;
-		let mut victim: Option<(usize, (bool, u64))> = None;
-		for i in (start..start + EVICT_WINDOW.min(len)).map(|i| i % len) {
-			let entry = &self.slots[i].1;
-			if entry.anchor || (entry.tried && !tried) {
-				continue;
-			}
-			if entry.is_terrible(now) {
-				victim = Some((i, (false, 0)));
-				break;
-			}
-			// Untried before tried, then the least recently seen.
-			let key = (entry.tried, entry.last_seen);
-			if victim.is_none_or(|(_, best)| key < best) {
-				victim = Some((i, key));
-			}
-		}
-		let Some((i, _)) = victim else {
+		let from = self.evict_at;
+		self.evict_at = from.wrapping_add(EVICT_WINDOW);
+		let window = |sort: std::ops::Range<usize>| {
+			let len = sort.len();
+			(0..EVICT_WINDOW.min(len)).map(move |i| sort.start + from.wrapping_add(i) % len)
+		};
+		let all = self.slots.len();
+		let candidates = || {
+			window(0..self.tried)
+				.chain(window(self.tried..all))
+				.filter(|&i| !self.slots[i].1.anchor)
+		};
+		let mut terrible = candidates().filter(|&i| self.slots[i].1.is_terrible(now));
+		let victim = terrible.next().or_else(|| {
+			let no_untried = self.tried == all;
+			candidates()
+				.filter(|&i| i >= self.tried || (tried && no_untried))
+				.min_by_key(|&i| self.slots[i].1.last_seen)
+		});
+		let Some(i) = victim else {
 			return false;
 		};
 		self.remove_at(i);
@@ -398,8 +419,8 @@ impl AddressBook {
 		};
 		if newly_tried {
 			self.became_tried += 1;
-			if !new {
-				self.count_tried(*addr.ip());
+			if !new && let Some(&i) = self.index.get(&addr) {
+				self.count_tried(i as usize);
 			}
 		}
 		new
@@ -477,9 +498,9 @@ impl AddressBook {
 		self.slots.iter().filter(|s| s.1.anchor).map(|s| s.0)
 	}
 
-	/// The dialer's pick: of the addresses at the random positions `picks`
-	/// that aren't `skip`ped and are due for another try, the first tried
-	/// one, or failing that, the first. So among equals it's a random one.
+	/// The dialer's pick: of the tried addresses at the random positions
+	/// `picks`, the first that isn't `skip`ped and is due for another try;
+	/// failing that, likewise of the untried ones. So it's a random one.
 	/// Not the most recently seen, or the one that failed least: an attacker
 	/// can always make its own addresses the freshest. (Failures count
 	/// through `redial_due`'s waits, and `is_terrible`.) Terrible ones it
@@ -491,46 +512,47 @@ impl AddressBook {
 		skip: impl Fn(&SocketAddrV4) -> bool,
 	) -> Option<SocketAddrV4> {
 		let t = self.unix(now);
-		let mut untried = None;
-		for &r in picks {
-			if self.slots.is_empty() {
-				break;
+		for tried in [true, false] {
+			for &r in picks {
+				let from = if tried {
+					0..self.tried
+				} else {
+					self.tried..self.slots.len()
+				};
+				if from.is_empty() {
+					break;
+				}
+				let i = from.start + r as usize % from.len();
+				let (addr, entry) = self.slots[i];
+				if entry.is_terrible(t) {
+					self.remove_at(i);
+				} else if !skip(&addr) && entry.redial_due(t) {
+					return Some(addr);
+				}
 			}
-			let i = r as usize % self.slots.len();
-			let (addr, entry) = self.slots[i];
-			if entry.is_terrible(t) {
-				self.remove_at(i);
-				continue;
-			}
-			if skip(&addr) || !entry.redial_due(t) {
-				continue;
-			}
-			if entry.tried {
-				return Some(addr);
-			}
-			untried = untried.or(Some(addr));
 		}
-		untried
+		None
 	}
 
 	/// Fills `out` (emptied first) with up to `max` tried addresses that
 	/// aren't terrible, for sharing in `PEERS`: all of them if there are no
-	/// more than `max` in the book, else those at the random positions
-	/// `picks`, each once. Only tried ones, so an address nobody has
+	/// more than `max` tried ones, else those at the random positions
+	/// `picks` among them, each once. Only tried ones, so an address nobody has
 	/// connected to doesn't spread further than the peer that made it up.
 	pub fn sample(&self, picks: &[u32], now: Instant, max: usize, out: &mut Vec<SocketAddrV4>) {
 		out.clear();
 		let t = self.unix(now);
-		let shareable = |entry: &Entry| entry.tried && !entry.is_terrible(t);
-		if self.slots.len() <= max {
-			out.extend(self.slots.iter().filter(|s| shareable(&s.1)).map(|s| s.0));
+		let tried = &self.slots[..self.tried];
+		let shareable = |entry: &Entry| !entry.is_terrible(t);
+		if tried.len() <= max {
+			out.extend(tried.iter().filter(|s| shareable(&s.1)).map(|s| s.0));
 			return;
 		}
 		for &r in picks {
 			if out.len() >= max {
 				break;
 			}
-			let (addr, entry) = &self.slots[r as usize % self.slots.len()];
+			let (addr, entry) = &tried[r as usize % tried.len()];
 			if shareable(entry) && !out.contains(addr) {
 				out.push(*addr);
 			}
@@ -980,6 +1002,11 @@ mod tests {
 				per_16[net_16(*addr.ip())] += 1;
 			}
 			assert_eq!(book.tried_per_ip, per_ip);
+			for (i, (addr, entry)) in book.slots.iter().enumerate() {
+				assert_eq!(entry.tried, i < book.tried);
+				assert_eq!(book.index[addr] as usize, i);
+			}
+			assert_eq!(book.index.len(), book.slots.len());
 			assert!(book.tried_per_16 == per_16);
 		};
 		for step in 0..5000 {
@@ -1200,7 +1227,7 @@ mod tests {
 		// More: those at the picked positions, each once, up to the most.
 		book.sample(&[0, 0, 3, 1, 2], now, 2, &mut out);
 		assert_eq!(out, [addr(1, 1), addr(2, 1)]);
-		book.sample(&[3, 2], now, 2, &mut out);
+		book.sample(&[2, 2], now, 2, &mut out);
 		assert_eq!(out, [addr(3, 1)]);
 		// Terrible ones aren't shared either.
 		book.sample(&[], now + FORGET_AFTER, 8, &mut out);

@@ -448,6 +448,14 @@ impl Server {
 			.on_hello(from, id, echo, cookie, start);
 		match outcome.event {
 			HelloEvent::Dropped(reason) => return Err(reason),
+			// It thinks it's connected: tell it otherwise, repeating the
+			// challenge we gave it. Its address is proven, and a RESET is
+			// smaller than a HELLO.
+			HelloEvent::Refused(reason) => {
+				let reset = Header::single(Type::Reset, echo).to_bytes();
+				self.reply(request, &reset, Type::Reset);
+				return Err(reason);
+			}
 			HelloEvent::Connected if self.debug => {
 				self.logger.log_all(format_args!("connected to {from}"));
 			}
@@ -1852,7 +1860,10 @@ mod tests {
 			panic!("expected an introduction: {due:?}");
 		};
 		server.on_packet(&packet::hello(HIGH_ID, server_id), peer_addr, now);
-		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
+		let mut peers = server.peers.lock().unwrap();
+		assert!(peers.is_connected(&peer_addr));
+		peers.settle(&peer_addr, now);
+		drop(peers);
 		server
 	}
 
@@ -2144,6 +2155,27 @@ mod tests {
 			let logged = server.stats.totals().requests;
 			let _ = fs::remove_dir_all(dir);
 			assert!(logged <= MOST_LOGGED, "{logged} requests logged");
+		}
+
+		#[test]
+		fn a_node_with_no_room_answers_with_a_reset() {
+			let dir = temp_dir("audit_full");
+			let now = Instant::now();
+			let config = NodeConfig {
+				max_peers: 1,
+				max_outbound_peers: Some(1),
+				..test_config(&dir, false)
+			};
+			let mut server = Server::bind(&config).unwrap();
+			let peer = client();
+			let from = address_of(&peer);
+			let cookie = server.cookies.make(from, [1; 16], now);
+			server.on_packet(&packet::hello([1; 16], cookie), from, now);
+			let header = next_reply(&peer).0;
+			assert_eq!((header.kind, header.id), (Type::Reset, cookie));
+			assert!(!server.peers.lock().unwrap().is_connected(&from));
+			assert_eq!(server.stats.totals().requests, 0);
+			let _ = fs::remove_dir_all(dir);
 		}
 
 		#[test]

@@ -118,6 +118,11 @@ pub const GET_PEERS_TRIES: u8 = 3;
 /// How long we wait for a `PEERS` before asking again.
 pub const GET_PEERS_RETRY: Duration = Duration::from_secs(5);
 
+/// An outbound peer that has answered isn't asked again this soon, however
+/// often it restarts: it could otherwise fill our address book, 228
+/// addresses at a time.
+pub const REASK_GAP: Duration = Duration::from_secs(60 * 60);
+
 /// The dialer gives up on an address that hasn't answered this many
 /// introductions (sent 1, 2 and 4 seconds apart, so after about 7 seconds),
 /// records the failure, and picks another.
@@ -157,6 +162,11 @@ pub const ANNOUNCE_RATE: Duration = Duration::from_secs(10);
 /// same average rate.
 pub const ANNOUNCE_BURST: u32 = MAX_ANNOUNCED as u32;
 
+/// A new connection starts with room for this many, not the whole burst: its
+/// own address, and one to spare. Otherwise reconnecting would refill the
+/// allowance.
+pub const ANNOUNCE_START: u32 = 2;
+
 /// The connection limits (see `NodeConfig`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -192,7 +202,9 @@ pub enum State {
 	/// A fixed peer or a dialed address we sent an introduction to, waiting for an
 	/// answer echoing our challenge.
 	Introducing,
-	/// Each side has echoed the other's challenge, so both addresses are real.
+	/// Each side has echoed the other's challenge, so both addresses are
+	/// real. On the side that dialed, that's all it means until the peer
+	/// shows it took us (see `Peer::accepted`).
 	Connected,
 }
 
@@ -233,7 +245,9 @@ enum Exchange {
 		at: Instant,
 		tries: u8,
 	},
-	Answered,
+	Answered {
+		at: Instant,
+	},
 }
 
 struct Peer {
@@ -254,7 +268,7 @@ struct Peer {
 	/// last `PING` we sent: on schedule if we're the pinger, a probe if we're
 	/// the ponger (starting at the handshake).
 	last_sent: Option<Instant>,
-	/// Introductions sent in this state, for the backoff.
+	/// Introductions sent since the peer last took us, for the backoff.
 	attempts: u32,
 	/// Connected: our last `PING` (the pinger's on schedule, or the ponger's
 	/// probe), while it waits for an answer. Only then is a `PONG` repeating
@@ -278,6 +292,13 @@ struct Peer {
 	/// slow link, answers to resent introductions can carry different
 	/// cookies), which mustn't replace the challenge we connected with.
 	intro_answered: Option<Instant>,
+	/// Connected: the peer showed it took us as a peer, with something only
+	/// a connection gets: a `PEERS`, `PING`, `PONG`, ... Answering our
+	/// introduction doesn't show it: a node with no room answers too (it
+	/// can't tell yet whether we're real), and so can anyone. Until then, an
+	/// outbound peer isn't tried in the address book, or one of the peers
+	/// that make seeds unnecessary; and it's soon given up on.
+	accepted: bool,
 	/// Connected, outbound: our `GET_PEERS`, answered once per connection.
 	exchange: Exchange,
 	/// Connected: how many of the peer's `GET_PEERS` we've answered, up to
@@ -329,12 +350,21 @@ impl Peer {
 			last_ping_in: None,
 			last_hello_in: None,
 			intro_answered: None,
+			accepted: false,
 			exchange: Exchange::NotAsked,
 			peers_answered: 0,
 			advertise_at: None,
 			advertised: 0,
-			announce_at: now,
+			announce_at: now + ANNOUNCE_RATE * (ANNOUNCE_BURST - ANNOUNCE_START),
 		}
+	}
+
+	/// An outbound peer that answered our introduction, but none of our
+	/// `GET_PEERS` or anything else since: it's no peer of ours.
+	fn never_took_us(&self, now: Instant) -> bool {
+		matches!(self.exchange, Exchange::Asked { at, tries }
+			if tries >= GET_PEERS_TRIES && !too_soon(Some(at), now, GET_PEERS_RETRY))
+			&& !self.accepted
 	}
 
 	/// Whether we're the side that pings. Both sides know both challenges, so
@@ -426,6 +456,9 @@ pub enum HelloEvent {
 	/// `log` is false for one within `RESTART_GAP` of the last one logged, so
 	/// a connected peer can't make us log lines as fast as it can restart.
 	Restarted { log: bool },
+	/// A stranger completed the handshake, but there's no room for it, for
+	/// this reason. It thinks it's connected, so it's told with a `RESET`.
+	Refused(&'static str),
 	/// Ignored, for this reason.
 	Dropped(&'static str),
 }
@@ -522,6 +555,10 @@ pub enum Due {
 	/// The dialer gave up on an address: no answer to `DIAL_TRIES`
 	/// introductions.
 	GaveUp { peer: SocketAddrV4 },
+	/// Gave up on an outbound peer that answered our introduction, and then
+	/// nothing: it didn't take us as a peer. (A fixed peer is introduced to
+	/// again.)
+	NotTaken { peer: SocketAddrV4 },
 }
 
 pub struct Peers {
@@ -782,6 +819,7 @@ impl Peers {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
+				took_us(peer, from, now, &self.stats, &mut self.book);
 				if matches!(peer.kind, Kind::Fixed | Kind::Dialed) {
 					self.book.connected(from, now);
 				}
@@ -789,7 +827,10 @@ impl Peers {
 				if log {
 					peer.last_hello_in = Some(now);
 					peer.peers_answered = 0;
-					peer.exchange = Exchange::NotAsked;
+					match peer.exchange {
+						Exchange::Answered { at } if too_soon(Some(at), now, REASK_GAP) => {}
+						_ => peer.exchange = Exchange::NotAsked,
+					}
 					peer.start_advertising(now);
 				}
 				outcome(None, HelloEvent::Restarted { log })
@@ -830,16 +871,16 @@ impl Peers {
 		now: Instant,
 	) -> HelloOutcome {
 		if self.stats.connections().inbound >= self.limits.max_inbound() {
-			return dropped("too many inbound peers");
+			return refused("too many inbound peers");
 		}
 		let ip = *from.ip();
 		if !is_local(ip) {
 			let (same_ip, same_16) = self.inbound_counts.get(ip);
 			if same_ip >= self.limits.max_inbound_per_ip {
-				return dropped("too many from this IP");
+				return refused("too many from this IP");
 			}
 			if same_16 >= self.limits.max_inbound_per_16 {
-				return dropped("too many from this network");
+				return refused("too many from this network");
 			}
 		}
 		let mut peer = Peer::new(State::Connected, Kind::Inbound, our_id, their_id, now);
@@ -890,6 +931,7 @@ impl Peers {
 		peer.last_ping_in = Some(now);
 		// The pinger is there and knows us, so a probe of ours is moot.
 		peer.waiting_ping = None;
+		took_us(peer, *from, now, &self.stats, &mut self.book);
 		Ok(PingReply::Pong)
 	}
 
@@ -905,7 +947,7 @@ impl Peers {
 		nonce: [u8; NONCE_SIZE],
 		now: Instant,
 	) -> Result<Duration, &'static str> {
-		let peer = self.connected_peer(from)?;
+		let peer = connected(&mut self.map, from)?;
 		if id != peer.their_id {
 			return Err("not an answer to our PING");
 		}
@@ -925,13 +967,16 @@ impl Peers {
 			last: micros,
 			min: peer.round_trip.map_or(micros, |r| r.min.min(micros)),
 		});
+		took_us(peer, *from, now, &self.stats, &mut self.book);
 		Ok(rtt)
 	}
 
 	/// Handles a `RESET`: a connected peer doesn't know us (it restarted,
-	/// say), so the connection is gone at its end. It must answer a `PING` of
-	/// ours that's still waiting, and repeat its ID: the peer's challenge,
-	/// which nobody off the path knows, so a forged `RESET` changes nothing.
+	/// say, or had no room for us), so the connection is gone at its end, or
+	/// never was. It must answer a `PING` of ours that's still waiting, or
+	/// our final HELLO (if the peer hasn't shown yet that it took us), and
+	/// repeat its ID: the peer's challenge, which nobody off the path knows,
+	/// so a forged `RESET` changes nothing.
 	///
 	/// The connection is dropped at once, as if it had gone silent for
 	/// `DEAD_AFTER`. A fixed peer is introduced to again, at the timer's next
@@ -952,7 +997,8 @@ impl Peers {
 		if id != peer.their_id {
 			return Err("not an answer to our PING");
 		}
-		if peer.waiting_ping.is_none() {
+		let undecided = peer.kind.outbound() && !peer.accepted;
+		if peer.waiting_ping.is_none() && !undecided {
 			return Err("no PING waiting for it");
 		}
 		match peer.kind {
@@ -970,9 +1016,9 @@ impl Peers {
 				return Ok(true);
 			}
 			Kind::Dialed => {
+				ended(peer, from, now, &self.stats, &mut self.book);
 				self.map.remove(from);
 				self.stats.dialed_disconnected();
-				self.book.disconnected(from);
 			}
 			Kind::Seed => {
 				self.map.remove(from);
@@ -990,13 +1036,6 @@ impl Peers {
 	/// only if we're its pinger, and once a `PONG` has come back.
 	pub fn round_trip(&self, addr: &SocketAddrV4) -> Option<RoundTrip> {
 		Some(self.map.get(addr)?.round_trip?.get())
-	}
-
-	fn connected_peer(&mut self, addr: &SocketAddrV4) -> Result<&mut Peer, &'static str> {
-		match self.map.get_mut(addr) {
-			Some(peer) if peer.state == State::Connected => Ok(peer),
-			_ => Err("not connected"),
-		}
 	}
 
 	/// The timer's work, once a second: adds to `out` the introductions,
@@ -1057,7 +1096,7 @@ impl Peers {
 						}
 						Kind::Dialed => {
 							stats.dialed_disconnected();
-							book.disconnected(&to);
+							ended(peer, &to, now, stats, book);
 							return false;
 						}
 						Kind::Seed => {
@@ -1073,6 +1112,20 @@ impl Peers {
 					});
 					peer.last_sent = Some(now);
 					peer.attempts = 1;
+				} else if peer.never_took_us(now) {
+					out.push(Due::NotTaken { peer: to });
+					match peer.kind {
+						Kind::Fixed => {
+							move_to(peer, to, State::Introducing, now, stats, book);
+							return true;
+						}
+						Kind::Seed => stats.seed_disconnected(),
+						_ => {
+							stats.dialed_disconnected();
+							ended(peer, &to, now, stats, book);
+						}
+					}
+					return false;
 				} else {
 					// The pinger's PING on schedule, or the ponger's probe
 					// once the pinger's is overdue.
@@ -1335,7 +1388,7 @@ impl Peers {
 		out: &mut [SocketAddrV4; MAX_PEERS],
 		now: Instant,
 	) -> Result<usize, &'static str> {
-		let peer = self.connected_peer(from)?;
+		let peer = connected(&mut self.map, from)?;
 		if id != peer.our_id {
 			return Err("not our challenge");
 		}
@@ -1344,6 +1397,7 @@ impl Peers {
 		}
 		peer.peers_answered += 1;
 		peer.last_heard = now;
+		took_us(peer, *from, now, &self.stats, &mut self.book);
 		let n = self.shared.len();
 		out[..n].copy_from_slice(&self.shared);
 		Ok(n)
@@ -1362,15 +1416,16 @@ impl Peers {
 		addrs: impl Iterator<Item = SocketAddrV4>,
 		now: Instant,
 	) -> Result<PeersTaken, &'static str> {
-		let peer = self.connected_peer(from)?;
+		let peer = connected(&mut self.map, from)?;
 		if id != peer.their_id {
 			return Err("not an answer to our GET_PEERS");
 		}
 		if !matches!(peer.exchange, Exchange::Asked { .. }) {
 			return Err("no GET_PEERS waiting for it");
 		}
-		peer.exchange = Exchange::Answered;
+		peer.exchange = Exchange::Answered { at: now };
 		peer.last_heard = now;
+		took_us(peer, *from, now, &self.stats, &mut self.book);
 		let local_sender = is_local(*from.ip());
 		let mut added = 0;
 		for addr in addrs {
@@ -1544,6 +1599,7 @@ impl Peers {
 		if announced.taken == 0 {
 			return Err("nothing within its allowance");
 		}
+		took_us(peer, *from, now, &self.stats, &mut self.book);
 		self.stats.learned(announced.new);
 		Ok(announced)
 	}
@@ -1638,6 +1694,17 @@ impl Peers {
 		true
 	}
 
+	/// Makes a new connection one that's been there a little while, for
+	/// tests: the peer showed it took us (it answered our GET_PEERS, say),
+	/// and has its full announcing allowance.
+	#[cfg(test)]
+	pub fn settle(&mut self, addr: &SocketAddrV4, now: Instant) {
+		if let Some(peer) = self.map.get_mut(addr) {
+			took_us(peer, *addr, now, &self.stats, &mut self.book);
+			peer.announce_at = now;
+		}
+	}
+
 	/// Our challenge to `addr`, for tests that play the peer.
 	#[cfg(test)]
 	pub fn our_id(&self, addr: &SocketAddrV4) -> Option<[u8; 16]> {
@@ -1694,21 +1761,14 @@ fn move_to(
 ) {
 	match state {
 		State::Connected => match peer.kind {
-			// Seeds stay out of the book.
 			Kind::Seed => stats.seed_connected(),
-			Kind::Dialed => {
-				stats.dial_connected();
-				book.connected(addr, now);
-			}
-			_ => {
-				stats.fixed_connected();
-				book.connected(addr, now);
-			}
+			Kind::Dialed => stats.dial_connected(),
+			_ => stats.fixed_connected(),
 		},
 		// Only fixed peers go back to introducing.
 		State::Introducing => {
 			stats.fixed_disconnected();
-			book.disconnected(&addr);
+			ended(peer, &addr, now, stats, book);
 		}
 	}
 	// While introducing, `their_id` is the last introduction we answered:
@@ -1719,20 +1779,77 @@ fn move_to(
 		State::Connected => peer.their_id,
 		State::Introducing => NO_ECHO,
 	};
-	*peer = Peer {
-		attempts: 0,
-		..Peer::new(state, peer.kind, peer.our_id, their_id, now)
+	let new = Peer::new(state, peer.kind, peer.our_id, their_id, now);
+	*peer = if peer.accepted {
+		new
+	} else {
+		// Until a peer takes us, its answers don't restart the backoff, so
+		// one with no room isn't asked every second.
+		Peer {
+			attempts: peer.attempts,
+			last_sent: Some(now),
+			..new
+		}
 	};
 }
 
+/// `peer`, at `addr`, showed it took us as a peer (see `Peer::accepted`). The
+/// first time, an outbound one counts as one of the peers we have, and is
+/// tried in the address book. (Seeds stay out of both.)
+fn took_us(
+	peer: &mut Peer,
+	addr: SocketAddrV4,
+	now: Instant,
+	stats: &Counters,
+	book: &mut AddressBook,
+) {
+	if !peer.accepted {
+		peer.accepted = true;
+		if matches!(peer.kind, Kind::Fixed | Kind::Dialed) {
+			stats.peer_accepted();
+			book.connected(addr, now);
+		}
+	}
+}
+
+/// The connection to `peer`, a fixed peer or a dialed address, ended. If it
+/// never took us as a peer, that was a failed attempt.
+fn ended(peer: &Peer, addr: &SocketAddrV4, now: Instant, stats: &Counters, book: &mut AddressBook) {
+	if peer.accepted {
+		stats.accepted_ended();
+		book.disconnected(addr);
+	} else {
+		book.failed(addr, now);
+	}
+}
+
+fn connected<'a>(
+	map: &'a mut HashMap<SocketAddrV4, Peer>,
+	addr: &SocketAddrV4,
+) -> Result<&'a mut Peer, &'static str> {
+	match map.get_mut(addr) {
+		Some(peer) if peer.state == State::Connected => Ok(peer),
+		_ => Err("not connected"),
+	}
+}
+
 /// Queues `addr` to be announced to other peers, never to `source` (the
-/// peer it came from, or the address itself). Dropped if the queue is full.
+/// peer it came from, or the address itself). If the queue is full, it's
+/// dropped; except that a node announcing itself takes the place of the
+/// latest address that came secondhand, so nobody can keep nodes from being
+/// heard of by filling the queue with made-up addresses.
 fn queue_announcement(
 	queue: &mut Vec<(SocketAddrV4, SocketAddrV4)>,
 	stats: &Counters,
 	addr: SocketAddrV4,
 	source: SocketAddrV4,
 ) {
+	if queue.len() == ANNOUNCE_QUEUE
+		&& addr == source
+		&& let Some(i) = queue.iter().rposition(|(a, s)| a != s)
+	{
+		queue.remove(i);
+	}
 	if queue.len() < ANNOUNCE_QUEUE {
 		queue.push((addr, source));
 		stats.set_queued_announcements(queue.len());
@@ -1747,6 +1864,10 @@ fn drop_inbound(stats: &Counters, counts: &mut InboundCounts, ip: Ipv4Addr) {
 
 fn outcome(reply: Option<([u8; 16], [u8; 16])>, event: HelloEvent) -> HelloOutcome {
 	HelloOutcome { reply, event }
+}
+
+fn refused(reason: &'static str) -> HelloOutcome {
+	outcome(None, HelloEvent::Refused(reason))
 }
 
 fn dropped(reason: &'static str) -> HelloOutcome {
@@ -1849,6 +1970,8 @@ mod tests {
 			outcome(None, HelloEvent::Connected)
 		);
 		assert!(b.is_connected(&A));
+		a.settle(&B, now);
+		b.settle(&A, now);
 	}
 
 	#[test]
@@ -2084,7 +2207,9 @@ mod tests {
 	/// Connects a stranger at `addr` to `b`, as if its final HELLO echoed a
 	/// good cookie.
 	fn connect_stranger(b: &mut Peers, addr: SocketAddrV4, now: Instant) -> HelloOutcome {
-		b.on_hello(addr, A_ID, B_ID, Cookie::Echoed(true), now)
+		let outcome = b.on_hello(addr, A_ID, B_ID, Cookie::Echoed(true), now);
+		b.settle(&addr, now);
+		outcome
 	}
 
 	#[test]
@@ -2105,7 +2230,7 @@ mod tests {
 		let fifth = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 5), 3737);
 		assert_eq!(
 			connect_stranger(&mut a, fifth, now),
-			dropped("too many inbound peers")
+			refused("too many inbound peers")
 		);
 		// Inbound being full doesn't stop our fixed peers: 4 outbound slots.
 		for (addr, id) in &fixed_peers[..4] {
@@ -2146,7 +2271,7 @@ mod tests {
 		)));
 		assert_eq!(
 			connect_stranger(&mut b, public(198, 51, 100, 1, 3), now),
-			dropped("too many from this IP")
+			refused("too many from this IP")
 		);
 		// Another IP is fine.
 		assert!(connected(connect_stranger(
@@ -2185,7 +2310,7 @@ mod tests {
 		}
 		assert_eq!(
 			connect_stranger(&mut b, public(198, 51, 5, 1, 3737), now),
-			dropped("too many from this network")
+			refused("too many from this network")
 		);
 		// Another /16 is fine.
 		assert!(connected(connect_stranger(
@@ -2205,7 +2330,7 @@ mod tests {
 		assert!(connected(connect_stranger(&mut b, ip(2), now)));
 		assert_eq!(
 			connect_stranger(&mut b, ip(3), now),
-			dropped("too many from this IP")
+			refused("too many from this IP")
 		);
 		// Both go silent and are dropped; the IP's count goes back to zero.
 		due(&mut b, now + DEAD_AFTER);
@@ -2772,7 +2897,9 @@ mod tests {
 			outcome(None, HelloEvent::Connected)
 		);
 		assert!(a.is_connected(&B) && b.is_connected(&A));
-		// Connected out again: an anchor again.
+		// Connected out again, and B took it: an anchor again.
+		assert!(!a.address_book().get(&B).unwrap().anchor);
+		a.settle(&B, t);
 		assert!(a.address_book().get(&B).unwrap().anchor);
 	}
 
@@ -3906,6 +4033,8 @@ mod tests {
 			Ping([u8; 16], [u8; NONCE_SIZE]),
 			Pong([u8; 16], [u8; NONCE_SIZE]),
 			Reset([u8; 16]),
+			GetPeers([u8; 16]),
+			Peers([u8; 16]),
 		}
 
 		/// A packet the network loses: the first of its kind after the
@@ -3986,6 +4115,16 @@ mod tests {
 						let _ = self.peers.on_reset(&from, id, now);
 						None
 					}
+					Msg::GetPeers(id) => {
+						let mut out = [from; MAX_PEERS];
+						let got = self.peers.on_get_peers(&from, id, &mut out, now);
+						got.ok().map(|_| Msg::Peers(id))
+					}
+					Msg::Peers(id) => {
+						let none = std::iter::empty();
+						let _ = self.peers.on_peers(&from, id, ELSEWHERE, none, now);
+						None
+					}
 				}
 			}
 		}
@@ -4016,10 +4155,11 @@ mod tests {
 						let msg = match item {
 							Due::Hello { to, id } => (to, Msg::Hello(id, NO_ECHO)),
 							Due::Ping { to, id, nonce } => (to, Msg::Ping(id, nonce)),
+							Due::GetPeers { to, id } => (to, Msg::GetPeers(id)),
 							// Not part of restarting.
 							Due::Dropped { .. }
-							| Due::GetPeers { .. }
 							| Due::Advertise { .. }
+							| Due::NotTaken { .. }
 							| Due::GaveUp { .. } => {
 								continue;
 							}
@@ -4572,6 +4712,171 @@ mod tests {
 		}
 
 		#[test]
+		fn a_node_with_no_room_says_so_and_it_is_a_failed_attempt() {
+			let now = Instant::now();
+			let us = public(198, 51, 100, 1, 3737);
+			let mut a = node(&[], now);
+			let limits = Limits {
+				max_peers: 16,
+				..DEFAULTS
+			};
+			let mut full = Peers::new(limits, [].into_iter(), now, &Arc::default());
+			a.address_book_mut().learned(honest(1), now);
+			a.dial(&[0], OUR_ID, now).unwrap();
+			// It can't tell whether we're real until our final HELLO.
+			let cookie = Cookie::Answer(challenge(1));
+			let answer = full.on_hello(us, OUR_ID, NO_ECHO, cookie, now);
+			let (id, echo) = answer.reply.unwrap();
+			let last = a.on_hello(honest(1), id, echo, NO_COOKIE, now);
+			assert_eq!(last.event, HelloEvent::Connected);
+			let (id, echo) = last.reply.unwrap();
+			let refused = full.on_hello(us, id, echo, Cookie::Echoed(true), now);
+			assert_eq!(refused, super::refused("too many inbound peers"));
+			// The RESET repeats the challenge it gave us; no other counts.
+			assert!(a.on_reset(&honest(1), challenge(2), now).is_err());
+			assert_eq!(a.on_reset(&honest(1), echo, now), Ok(false));
+			assert_eq!(a.state(&honest(1)), None);
+			let entry = a.address_book().get(&honest(1)).unwrap();
+			assert!(!entry.tried && !entry.anchor);
+			assert_eq!((entry.attempts, a.stats.accepted()), (1, 0));
+			// Once a peer has taken us, a RESET must answer a PING.
+			let mut a = node(&[(honest(1), OUR_ID)], now);
+			a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, now);
+			a.settle(&honest(1), now);
+			assert_eq!(a.stats.accepted(), 1);
+			assert_eq!(
+				a.on_reset(&honest(1), challenge(1), now),
+				Err("no PING waiting for it")
+			);
+		}
+
+		#[test]
+		fn a_fixed_peer_with_no_room_is_asked_ever_less_often() {
+			let now = Instant::now();
+			let mut a = node(&[(honest(1), OUR_ID)], now);
+			let mut asked = Vec::new();
+			for s in 0..300 {
+				let t = now + secs(s);
+				let due = due_all(&mut a, t, NONCE);
+				if due.iter().any(|d| matches!(d, Due::Hello { .. })) {
+					asked.push(s);
+					// It answers, and then refuses us.
+					a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, t);
+					assert_eq!(a.on_reset(&honest(1), challenge(1), t), Ok(true));
+				}
+			}
+			assert_eq!(asked, [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]);
+			// Once it takes us, and later drops us, it starts over.
+			a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, now + secs(300));
+			a.settle(&honest(1), now + secs(300));
+			let gone = now + secs(300) + DEAD_AFTER;
+			due_all(&mut a, gone, NONCE);
+			let next = due_all(&mut a, gone + secs(1), NONCE);
+			assert!(matches!(next[..], [Due::Hello { .. }]));
+		}
+
+		#[test]
+		fn a_peer_that_says_nothing_after_its_answer_is_given_up_on() {
+			let now = Instant::now();
+			let mut a = node(&[(honest(1), OUR_ID)], now);
+			a.set_seeds(&[honest(2)]);
+			a.dial_seeds(&[OUR_ID], now);
+			a.address_book_mut().learned(honest(3), now);
+			a.dial(&[0], OUR_ID, now).unwrap();
+			for n in 1..=3 {
+				a.on_hello(honest(n), challenge(1), OUR_ID, NO_COOKIE, now);
+			}
+			// Asked for addresses 3 times, 5 seconds apart, and 5 more.
+			let gone = |due: Vec<Due>| {
+				let gone = |d: &Due| matches!(d, Due::NotTaken { .. });
+				due.iter().filter(|d| gone(d)).count()
+			};
+			for s in 0..15 {
+				assert_eq!(gone(due_all(&mut a, now + secs(s), NONCE)), 0, "{s}");
+			}
+			assert_eq!(gone(due_all(&mut a, now + secs(15), NONCE)), 3);
+			let c = a.stats.connections();
+			assert_eq!((c.outbound, c.introducing, c.dialing), (0, 1, 0));
+			assert_eq!((a.stats.accepted(), a.stats.seeds_active()), (0, 0));
+			assert_eq!(a.address_book().get(&honest(3)).unwrap().attempts, 1);
+			// The fixed peer is introduced to again.
+			let next = due_all(&mut a, now + secs(16), NONCE);
+			assert!(matches!(next[..], [Due::Hello { to, .. }] if to == honest(1)));
+		}
+
+		#[test]
+		fn whatever_shows_a_peer_took_us_counts() {
+			let now = Instant::now();
+			let connect = || {
+				let mut a = node(&[(honest(1), OUR_ID)], now);
+				a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, now);
+				due_all(&mut a, now, NONCE);
+				assert_eq!(a.stats.accepted(), 0);
+				a
+			};
+			let mut out = [honest(1); MAX_PEERS];
+			let p = &honest(1);
+			let mut a = connect();
+			let none = std::iter::empty();
+			a.on_peers(p, challenge(1), ELSEWHERE, none, now).unwrap();
+			assert_eq!(a.stats.accepted(), 1);
+			let mut a = connect();
+			a.on_get_peers(p, OUR_ID, &mut out, now).unwrap();
+			assert_eq!(a.stats.accepted(), 1);
+			let mut a = connect();
+			a.on_announce(p, OUR_ID, [honest(1)].into_iter(), now)
+				.unwrap();
+			assert_eq!(a.stats.accepted(), 1);
+			let mut a = connect();
+			// (Its challenge is the bigger, so we ping.)
+			due_all(&mut a, now + PING_AFTER - secs(24), NONCE);
+			a.map.get_mut(p).unwrap().exchange = Exchange::NotAsked;
+			due_all(&mut a, now + PING_AFTER, NONCE);
+			a.on_pong(p, challenge(1), NONCE, now + PING_AFTER).unwrap();
+			assert_eq!(a.stats.accepted(), 1);
+			// Its PING, its challenge being the smaller.
+			let mut a = node(&[(honest(1), OUR_ID)], now);
+			a.on_hello(honest(1), [1; 16], OUR_ID, NO_COOKIE, now);
+			assert_eq!(a.on_ping(p, OUR_ID, now), Ok(PingReply::Pong));
+			assert_eq!(a.stats.accepted(), 1);
+			assert!(a.address_book().get(p).unwrap().tried);
+			// And it no longer does once it's gone.
+			due_all(&mut a, now + DEAD_AFTER, NONCE);
+			assert_eq!(a.stats.accepted(), 0);
+		}
+
+		#[test]
+		fn a_restarting_peer_that_answered_is_not_asked_again_for_an_hour() {
+			let now = Instant::now();
+			let mut a = connected_to(&COLLUDERS[..1], now);
+			report(&mut a, &COLLUDERS[..1], 0, ELSEWHERE, now);
+			let asked = |a: &mut Peers, n, t| {
+				a.map.get_mut(&COLLUDERS[0]).unwrap().last_heard = t;
+				restart(a, COLLUDERS[0], challenge(n), t);
+				let due = due_all(a, t, NONCE);
+				due.iter().any(|d| matches!(d, Due::GetPeers { .. }))
+			};
+			assert!(!asked(&mut a, 1, now + secs(120)));
+			assert!(!asked(&mut a, 2, now + REASK_GAP - secs(1)));
+			assert!(asked(&mut a, 3, now + REASK_GAP + RESTART_GAP));
+		}
+
+		#[test]
+		fn a_new_connection_earns_its_announcing_allowance() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			a.on_hello(evil(1), challenge(1), OUR_ID, Cookie::Echoed(true), now);
+			let mut taken = |net, t| {
+				let list = (0..10).map(|n| public(net, n, 1, 1, 3737));
+				a.on_announce(&evil(1), OUR_ID, list, t)
+					.map_or(0, |got| got.taken)
+			};
+			assert_eq!(taken(30, now), 2);
+			assert_eq!(taken(31, now), 0);
+			assert_eq!(taken(32, now + secs(100)), 10);
+		}
+
+		#[test]
 		fn inbound_neighbours_do_not_stop_us_dialing_a_node() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -4738,7 +5043,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-9: open"]
 		fn a_flood_of_untried_addresses_does_not_hide_the_tried_ones() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -4980,7 +5284,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-4b: open"]
 		fn reconnecting_does_not_refill_the_announcing_allowance() {
 			let start = Instant::now();
 			let mut now = start;
@@ -5107,7 +5410,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-9b: open"]
 		fn a_flooded_announcement_queue_does_not_drop_an_honest_node() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5116,8 +5418,11 @@ mod tests {
 				let addr = public(9, n, 1, 1, 3737);
 				connect_stranger(&mut a, addr, now);
 				let list = (0..10).map(|i| public(9, 100 + n, i, 1, 3737));
-				a.on_announce(&addr, B_ID, list, now).unwrap();
+				let later = now + secs(100);
+				let got = a.on_announce(&addr, B_ID, list, later).unwrap();
+				assert_eq!(got.taken, 10);
 			}
+			assert_eq!(a.announce.len(), ANNOUNCE_QUEUE);
 			// An honest node advertises itself.
 			connect_stranger(&mut a, honest(1), now);
 			a.on_announce(&honest(1), B_ID, [honest(1)].into_iter(), now)
@@ -5126,7 +5431,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-10b: open"]
 		fn an_address_that_never_took_us_as_a_peer_is_not_shared() {
 			let now = Instant::now();
 			let mut a = node(&[], now);

@@ -97,6 +97,10 @@ pub struct Counters {
 	/// timer reads these counts, without the lock, to see whether there's
 	/// room to dial.
 	dialing: AtomicUsize,
+	/// Peer table: of the `outbound` ones besides seeds, those that showed
+	/// they took us as a peer (see `Peers`' `took_us`). Not in the stat log:
+	/// the timer reads it, without the lock, to tell when there are enough.
+	accepted: AtomicUsize,
 	/// Peer table: seed entries, connected or being dialed, and of those the
 	/// connected ones (also counted in `outbound`). Not in the stat log: the
 	/// timer reads them, without the lock, to decide when to use the seeds
@@ -192,6 +196,20 @@ impl Counters {
 	pub fn fixed_disconnected(&self) {
 		down(&self.outbound);
 		up(&self.introducing);
+	}
+
+	/// Peer table: an outbound connection (not to a seed) took us as a peer.
+	pub fn peer_accepted(&self) {
+		up(&self.accepted);
+	}
+
+	/// Peer table: one of those ended.
+	pub fn accepted_ended(&self) {
+		down(&self.accepted);
+	}
+
+	pub fn accepted(&self) -> usize {
+		self.accepted.load(Relaxed)
 	}
 
 	/// Peer table: we started introducing ourselves to a seed.
