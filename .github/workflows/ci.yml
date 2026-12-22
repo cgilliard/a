@@ -69,6 +69,8 @@ jobs:
   fuzz:
     name: fuzz
     runs-on: ubuntu-latest
+    # In case a fuzzer finds an endless loop: GitHub's own limit is 6 hours.
+    timeout-minutes: 10
     env:
       TABMINER_FUZZ_SECS: 60
     steps:
