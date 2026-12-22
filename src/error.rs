@@ -191,6 +191,16 @@ pub enum Code {
 		path: Box<Path>,
 		problem: StoreFileProblem,
 	},
+	/// There's no output at this position to spend.
+	OutputMissing(u64),
+	/// There's an output at this position already.
+	OutputExists(u64),
+	/// The outputs a block spends aren't by position, or one is there twice.
+	SpentOutOfOrder,
+	/// The state after a block doesn't have the hash its header says.
+	StateHashWrong,
+	/// The last block applied can't be undone: it's past the horizon.
+	NothingToUndo,
 	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
 	/// created.
 	LogsDirNotFound,
@@ -328,6 +338,11 @@ impl fmt::Display for Code {
 			Code::StoreFile { path, problem } => {
 				write!(f, "state file '{}': {problem}", path.display())
 			}
+			Code::OutputMissing(position) => write!(f, "no unspent output at {position}"),
+			Code::OutputExists(position) => write!(f, "already an output at {position}"),
+			Code::SpentOutOfOrder => f.write_str("spent outputs are out of order"),
+			Code::StateHashWrong => f.write_str("the state after the block has the wrong hash"),
+			Code::NothingToUndo => f.write_str("no block that can be undone"),
 			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
 			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
 			Code::LoggerNotSync => f.write_str(
@@ -595,6 +610,14 @@ mod tests {
 				},
 				"peers file 'peers.dat': the disk is full",
 			),
+			(Code::OutputMissing(7), "no unspent output at 7"),
+			(Code::OutputExists(7), "already an output at 7"),
+			(Code::SpentOutOfOrder, "spent outputs are out of order"),
+			(
+				Code::StateHashWrong,
+				"the state after the block has the wrong hash",
+			),
+			(Code::NothingToUndo, "no block that can be undone"),
 			(
 				Code::StoreFile {
 					path: Path::new("a.dat").into(),
@@ -763,6 +786,11 @@ mod tests {
 				| Code::DataDirInUse
 				| Code::StateDirNotADirectory
 				| Code::PeersFile { .. }
+				| Code::OutputMissing(_)
+				| Code::OutputExists(_)
+				| Code::SpentOutOfOrder
+				| Code::StateHashWrong
+				| Code::NothingToUndo
 				| Code::StoreFile { .. }
 				| Code::LogsDirNotFound
 				| Code::LogsDirNotADirectory

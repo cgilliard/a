@@ -50,6 +50,19 @@ pub fn derive_key(context: &str, key_material: &[u8]) -> [u8; OUT_LEN] {
 		.finalize()
 }
 
+/// `keyed_hash` of `parts`, one after the other: at most 1,024 bytes (one
+/// chunk).
+pub fn keyed_hash_parts(key: &[u8; KEY_LEN], parts: &[&[u8]]) -> [u8; OUT_LEN] {
+	assert!(parts.iter().map(|part| part.len()).sum::<usize>() <= CHUNK_LEN);
+	let mut chunk = ChunkState::new(words(key), 0, KEYED_HASH);
+	for part in parts {
+		chunk.update(part);
+	}
+	let mut out = [0; OUT_LEN];
+	chunk.output().root_output_bytes(&mut out);
+	out
+}
+
 /// Fills `out` with the hash of `parts`, one after the other. The same as
 /// `Hasher`, but quicker for up to 1,024 bytes (one chunk), which need none of
 /// its stack of subtrees.

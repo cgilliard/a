@@ -1,0 +1,727 @@
+//! The state of the chain on disk: applying blocks to it, and undoing them.
+//!
+//! The file (`state_tree.dat`, see `page_file`) has the unspent outputs (see
+//! `state_tree`), and for each of the last blocks a record of what undoing it
+//! takes. Applying or undoing a block is one transaction, so after a power cut
+//! the state is as before it or after it.
+//!
+//! # The undo records
+//!
+//! A block spends outputs and adds new ones, at the next positions. To undo
+//! it, the outputs it spent have to be known, and the next position before
+//! it. Then the hash of the state shows whether all is as it was.
+//!
+//! ```text
+//! undo page:
+//!    0..8   the next position before the block
+//!    8..40  the hash of the state before the block
+//!   40..56  reference to the page before this one, or zeros
+//!   56..    outputs it spent: position (6) | output (60)
+//! list page: a reference to the last undo page of each block, oldest first
+//! root record's payload:
+//!    0..49  the state tree's root (see `Root`)
+//!   49..57  the next position
+//!   57..65  how many blocks have been applied
+//!   65..81  reference to the list page, or zeros
+//! ```
+//!
+//! A record is written while the block is applied, a page at a time, so a
+//! block that spends hundreds of thousands of outputs takes no more memory
+//! than another. It's read back the same way.
+//!
+//! # Memory
+//!
+//! All of it is taken when the file is opened (see `touch`), for the largest
+//! block there can be: about 6 MB, besides the page file's.
+
+use crate::domain::Hash;
+use crate::error::{Code, Error, StoreFileProblem};
+use crate::page_file::{self, Disk, PageFile, PageRef, Transaction};
+use crate::state_tree::{Change, Edit, OUTPUT, Output, Pages, Root, StateTree};
+use crate::touch;
+use std::fs::File;
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"TABSTATE";
+
+/// How many blocks can be undone: the horizon, a week.
+pub const WINDOW: usize = 1008;
+/// A block is at most this many bytes.
+const MAX_BLOCK: usize = 2_000_000;
+/// The most outputs a block can spend or add: a spend takes 6 bytes.
+pub const MAX_CHANGES: usize = MAX_BLOCK / 6;
+
+/// Before the outputs in an undo page.
+const UNDO_HEAD: usize = 56;
+const POSITION: usize = 6;
+const SPENT: usize = POSITION + OUTPUT;
+/// The most outputs in an undo page. (Few in the unit tests, so that small
+/// blocks have several pages.)
+const UNDO_OUTPUTS: usize = if cfg!(test) { 5 } else { 4096 };
+const UNDO_PAGE: usize = UNDO_HEAD + UNDO_OUTPUTS * SPENT;
+
+/// What a block does to the state.
+#[derive(Clone, Copy, Debug)]
+pub struct StateChange<'a> {
+	/// The positions of the outputs it spends, in order.
+	pub spent: &'a [u64],
+	/// The outputs it adds.
+	pub outputs: &'a [Output],
+	/// The hash of the state after it, from its header.
+	pub hash: Hash,
+}
+
+/// What a valid block does: its proof was checked, and so was that this is
+/// what its header says. Only that shows that whoever spends an output may.
+#[derive(Clone, Copy, Debug)]
+pub struct Verified<'a>(StateChange<'a>);
+
+impl<'a> Verified<'a> {
+	/// For tests, benchmarks, and until there are proofs. Never for a block
+	/// that came from someone else.
+	pub fn without_checking(change: StateChange<'a>) -> Self {
+		Self(change)
+	}
+}
+
+/// The state after some block, as the root record has it.
+#[derive(Clone, Copy, Default)]
+struct Now {
+	tree: Root,
+	next: u64,
+	blocks: u64,
+	list: Option<PageRef>,
+}
+
+impl Now {
+	const SIZE: usize = Root::SIZE + 8 + 8 + PageRef::SIZE;
+
+	fn to_bytes(self) -> [u8; Self::SIZE] {
+		let mut bytes = [0; Self::SIZE];
+		let (tree, rest) = bytes.split_at_mut(Root::SIZE);
+		tree.copy_from_slice(&self.tree.to_bytes());
+		rest[..8].copy_from_slice(&self.next.to_le_bytes());
+		rest[8..16].copy_from_slice(&self.blocks.to_le_bytes());
+		rest[16..].copy_from_slice(&to_bytes(self.list));
+		bytes
+	}
+
+	fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+		let (tree, rest) = bytes.split_at(Root::SIZE);
+		Self {
+			tree: Root::from_bytes(tree.try_into().unwrap()),
+			next: u64::from_le_bytes(rest[..8].try_into().unwrap()),
+			blocks: u64::from_le_bytes(rest[8..16].try_into().unwrap()),
+			list: to_page(&rest[16..]),
+		}
+	}
+}
+
+/// A reference, or zeros.
+fn to_bytes(page: Option<PageRef>) -> [u8; PageRef::SIZE] {
+	page.map_or([0; PageRef::SIZE], |page| page.to_bytes())
+}
+
+fn to_page(bytes: &[u8]) -> Option<PageRef> {
+	let page = PageRef::from_bytes(bytes.try_into().unwrap());
+	(page.len() > 0).then_some(page)
+}
+
+/// An undo page.
+struct UndoPage<'a> {
+	next: u64,
+	hash: Hash,
+	before: Option<PageRef>,
+	/// `SPENT` bytes each.
+	spent: &'a [u8],
+}
+
+impl<'a> UndoPage<'a> {
+	/// `None` if it can't be one.
+	fn read(bytes: &'a [u8]) -> Option<Self> {
+		let (head, spent) = bytes.split_at_checked(UNDO_HEAD)?;
+		if !spent.len().is_multiple_of(SPENT) {
+			return None;
+		}
+		Some(Self {
+			next: u64::from_le_bytes(head[..8].try_into().unwrap()),
+			hash: head[8..40].try_into().unwrap(),
+			before: to_page(&head[40..]),
+			spent,
+		})
+	}
+}
+
+/// Creates a state with no outputs at `path`, where there's no file yet.
+pub fn create(path: &Path) -> Result<(), Error> {
+	page_file::create(path, MAGIC)
+}
+
+/// Opens the state at `path`, as of the last block applied.
+pub fn open(path: &Path) -> Result<State<File>, Error> {
+	State::load(page_file::open(path, MAGIC)?, WINDOW)
+}
+
+pub struct State<D: Disk> {
+	file: PageFile<D>,
+	tree: StateTree,
+	/// How many blocks can be undone, at most.
+	window: usize,
+	now: Now,
+	/// The last undo page of each block that can be undone, oldest first.
+	records: Vec<PageRef>,
+
+	// Room for what applying or undoing a block takes.
+	edits: Vec<Edit>,
+	outputs: Vec<Output>,
+	/// The undo page being filled.
+	undo: Vec<u8>,
+	/// A page read, or the list of records.
+	page: Vec<u8>,
+}
+
+/// An empty list with room for `len`, in memory that's really there.
+fn room<T: Clone>(len: usize, filler: T) -> Vec<T> {
+	let mut list = Vec::with_capacity(len);
+	touch::vec(&mut list, filler);
+	list
+}
+
+impl<D: Disk> State<D> {
+	fn load(file: PageFile<D>, window: usize) -> Result<Self, Error> {
+		assert!(window > 0);
+		let now = match file.root() {
+			// Just created.
+			[] => Now::default(),
+			root => {
+				let root = root.try_into();
+				Now::from_bytes(root.map_err(|_| file.problem(StoreFileProblem::WrongKind))?)
+			}
+		};
+		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
+		let edit = Edit {
+			position: 0,
+			change: Change::Remove,
+		};
+		let mut state = Self {
+			file,
+			tree: StateTree::new(),
+			window,
+			now,
+			records: room(window, nothing),
+			edits: room(MAX_CHANGES, edit),
+			outputs: room(UNDO_OUTPUTS, [1; OUTPUT]),
+			undo: room(UNDO_PAGE, 1),
+			page: room(UNDO_PAGE.max(window * PageRef::SIZE), 1),
+		};
+		if let Some(list) = now.list {
+			let size = window * PageRef::SIZE;
+			if list.len() > size || !list.len().is_multiple_of(PageRef::SIZE) {
+				return Err(state.file.bad_page(list));
+			}
+			state.page.resize(list.len(), 0);
+			let (records, _) = state.file.read(list, &mut state.page)?.as_chunks();
+			state
+				.records
+				.extend(records.iter().map(PageRef::from_bytes));
+		}
+		Ok(state)
+	}
+
+	/// The hash of the state.
+	pub fn hash(&self) -> Hash {
+		self.tree.hash(&self.now.tree)
+	}
+
+	/// The position the next new output takes: how many there have ever been.
+	pub fn next_position(&self) -> u64 {
+		self.now.next
+	}
+
+	/// How many blocks have been applied, less those undone.
+	pub fn blocks(&self) -> u64 {
+		self.now.blocks
+	}
+
+	/// How many of the last blocks can be undone.
+	pub fn undoable(&self) -> usize {
+		self.records.len()
+	}
+
+	/// The output at `position`, if there's one that isn't spent.
+	pub fn get(&self, position: u64) -> Result<Option<Output>, Error> {
+		self.tree.get(&self.file, &self.now.tree, position)
+	}
+
+	/// Applies a block. If that fails, the state is as it was (but see
+	/// `Transaction::commit`).
+	///
+	/// Fails with `Code::StateHashWrong` if the state after it doesn't have
+	/// the hash the block says. A block has at most `MAX_CHANGES` spends and
+	/// outputs together, or it's longer than a block can be.
+	pub fn apply(&mut self, block: Verified) -> Result<(), Error> {
+		let StateChange {
+			spent,
+			outputs,
+			hash,
+		} = block.0;
+		assert!(spent.len() + outputs.len() <= MAX_CHANGES);
+		if !spent.is_sorted_by(|a, b| a < b) {
+			return Err(Error::new(Code::SpentOutOfOrder));
+		}
+		let before = self.now;
+		// A block can't spend its own outputs: they come after.
+		if let Some(last) = spent.last()
+			&& *last >= before.next
+		{
+			return Err(Error::new(Code::OutputMissing(*last)));
+		}
+		self.edits.clear();
+		self.edits.extend(spent.iter().map(|position| Edit {
+			position: *position,
+			change: Change::Remove,
+		}));
+		self.edits.extend((0..outputs.len() as u32).map(|i| Edit {
+			position: before.next + u64::from(i),
+			change: Change::Add(i),
+		}));
+
+		let undo = &mut self.undo;
+		undo.clear();
+		undo.extend_from_slice(&before.next.to_le_bytes());
+		undo.extend_from_slice(&self.tree.hash(&before.tree));
+		undo.extend_from_slice(&to_bytes(None));
+		let mut txn = self.file.begin()?;
+		let mut keep = |txn: &mut Transaction<D>, position: u64, output: &Output| {
+			if undo.len() == UNDO_PAGE {
+				let page = txn.write(undo)?;
+				undo.truncate(UNDO_HEAD);
+				undo[40..].copy_from_slice(&page.to_bytes());
+			}
+			undo.extend_from_slice(&position.to_le_bytes()[..POSITION]);
+			undo.extend_from_slice(output);
+			Ok(())
+		};
+		let tree = self
+			.tree
+			.update(&mut txn, &before.tree, &self.edits, outputs, &mut keep)?;
+		if self.tree.hash(&tree) != hash {
+			return Err(Error::new(Code::StateHashWrong));
+		}
+		let record = txn.write(&self.undo)?;
+
+		// The oldest record goes if there's no room.
+		let oldest = usize::from(self.records.len() == self.window);
+		if oldest > 0 {
+			let mut next = Some(self.records[0]);
+			while let Some(page) = next {
+				next = read_undo(&txn, page, &mut self.page)?.before;
+				txn.free(page)?;
+			}
+		}
+		self.page.clear();
+		for page in self.records[oldest..].iter().chain([&record]) {
+			self.page.extend_from_slice(&page.to_bytes());
+		}
+		if let Some(list) = before.list {
+			txn.free(list)?;
+		}
+		let now = Now {
+			tree,
+			next: before.next + outputs.len() as u64,
+			blocks: before.blocks + 1,
+			list: Some(txn.write(&self.page)?),
+		};
+		txn.commit(&now.to_bytes())?;
+		self.now = now;
+		self.records.drain(..oldest);
+		self.records.push(record);
+		Ok(())
+	}
+
+	/// Undoes the last block. If that fails, the state is as it was (but see
+	/// `Transaction::commit`). Fails with `Code::NothingToUndo` if it's too
+	/// long ago.
+	pub fn undo(&mut self) -> Result<(), Error> {
+		let Some(record) = self.records.last().copied() else {
+			return Err(Error::new(Code::NothingToUndo));
+		};
+		let now = self.now;
+		let mut txn = self.file.begin()?;
+		let UndoPage { next, hash, .. } = read_undo(&txn, record, &mut self.page)?;
+		let added = now.next.checked_sub(next);
+		if added.is_none_or(|added| added > MAX_CHANGES as u64) {
+			return Err(txn.bad_page(record));
+		}
+
+		// What it added goes. None of that can have been spent: the blocks
+		// that could have are undone.
+		self.edits.clear();
+		self.edits.extend((next..now.next).map(|position| Edit {
+			position,
+			change: Change::Remove,
+		}));
+		let mut ignore = |_: &mut Transaction<D>, _, _: &Output| Ok(());
+		let mut tree = self
+			.tree
+			.update(&mut txn, &now.tree, &self.edits, &[], &mut ignore)?;
+
+		// What it spent comes back, a page at a time.
+		let mut page = Some(record);
+		while let Some(this) = page {
+			let undo = read_undo(&txn, this, &mut self.page)?;
+			page = undo.before;
+			self.edits.clear();
+			self.outputs.clear();
+			for (spent, i) in undo.spent.chunks(SPENT).zip(0..) {
+				let (position, output) = spent.split_at(POSITION);
+				let mut wide = [0; 8];
+				wide[..POSITION].copy_from_slice(position);
+				self.edits.push(Edit {
+					position: u64::from_le_bytes(wide),
+					change: Change::Add(i),
+				});
+				self.outputs.push(output.try_into().unwrap());
+			}
+			tree = self
+				.tree
+				.update(&mut txn, &tree, &self.edits, &self.outputs, &mut ignore)?;
+			txn.free(this)?;
+		}
+		if self.tree.hash(&tree) != hash {
+			return Err(txn.bad_page(record));
+		}
+
+		if let Some(list) = now.list {
+			txn.free(list)?;
+		}
+		let left = &self.records[..self.records.len() - 1];
+		self.page.clear();
+		for page in left {
+			self.page.extend_from_slice(&page.to_bytes());
+		}
+		let list = match left {
+			[] => None,
+			_ => Some(txn.write(&self.page)?),
+		};
+		let now = Now {
+			tree,
+			next,
+			blocks: now.blocks - 1,
+			list,
+		};
+		txn.commit(&now.to_bytes())?;
+		self.now = now;
+		self.records.pop();
+		Ok(())
+	}
+
+	/// Checks that the file's free space and pages are as they should be, which
+	/// only a bug could change. Returns how many unspent outputs there are.
+	/// Works out every hash again if `all`; then it reads the whole file.
+	pub fn check(&mut self, all: bool) -> Result<u64, Error> {
+		let mut check = self.file.check()?;
+		let count = self
+			.tree
+			.check(&self.file, &self.now.tree, &mut check, all)?;
+		if let Some(list) = self.now.list {
+			check.mark(list)?;
+		}
+		for record in &self.records {
+			let mut next = Some(*record);
+			while let Some(page) = next {
+				check.mark(page)?;
+				next = read_undo(&self.file, page, &mut self.page)?.before;
+			}
+		}
+		check.finish()?;
+		Ok(count)
+	}
+}
+
+/// Reads an undo page, with `buf` for its contents.
+fn read_undo<'b>(
+	pages: &impl Pages,
+	page: PageRef,
+	buf: &'b mut Vec<u8>,
+) -> Result<UndoPage<'b>, Error> {
+	if page.len() > UNDO_PAGE {
+		return Err(pages.bad_page(page));
+	}
+	buf.resize(page.len(), 0);
+	UndoPage::read(pages.read(page, buf)?).ok_or_else(|| pages.bad_page(page))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::page_file::tests::{Fault, SimDisk, open_disk};
+	use crate::state_tree::tests::{Model, hash_of, output};
+	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
+	use std::fs;
+
+	/// The state after some block, as it should be.
+	#[derive(Clone, Default, PartialEq)]
+	struct Expected {
+		model: Model,
+		next: u64,
+	}
+
+	#[derive(Clone)]
+	struct Block {
+		spent: Vec<u64>,
+		outputs: Vec<Output>,
+		hash: Hash,
+	}
+
+	impl Block {
+		fn verified(&self) -> Verified<'_> {
+			Verified::without_checking(StateChange {
+				spent: &self.spent,
+				outputs: &self.outputs,
+				hash: self.hash,
+			})
+		}
+	}
+
+	impl Expected {
+		/// Any block that can come next, and the state after it.
+		fn block(&self, rng: &mut FuzzRng) -> (Block, Self) {
+			let mut after = self.clone();
+			let odds = [1, 2, 5, 50][rng.below(4)];
+			let mut spent: Vec<u64> = self.model.keys().copied().collect();
+			spent.retain(|_| rng.one_in(odds));
+			for position in &spent {
+				after.model.remove(position);
+			}
+			let most = [1, 3, 40][rng.below(3)];
+			let n = rng.below(most);
+			let outputs: Vec<Output> = (0..n).map(|_| output(rng.next())).collect();
+			after
+				.model
+				.extend((self.next..).zip(outputs.iter().copied()));
+			after.next += n as u64;
+			let hash = hash_of(&after.model);
+			let block = Block {
+				spent,
+				outputs,
+				hash,
+			};
+			(block, after)
+		}
+	}
+
+	fn load(disk: SimDisk, window: usize) -> State<SimDisk> {
+		State::load(open_disk(disk).unwrap(), window).unwrap()
+	}
+
+	fn assert_is(state: &mut State<SimDisk>, expected: &Expected, blocks: u64) {
+		assert_eq!(state.hash(), hash_of(&expected.model));
+		assert_eq!(state.next_position(), expected.next);
+		assert_eq!(state.blocks(), blocks);
+		assert_eq!(state.check(true).unwrap(), expected.model.len() as u64);
+	}
+
+	/// Blocks applied and undone in any order, with the state as it should be
+	/// after each, also once it's opened again.
+	fn round(seed: u64) {
+		const WINDOW: usize = 6;
+		let mut rng = FuzzRng::new(seed);
+		let mut state = load(SimDisk::new(), WINDOW);
+		let mut history = vec![Expected::default()];
+		let mut undoable = 0;
+		for _ in 0..30 {
+			if rng.one_in(3) {
+				let result = state.undo();
+				if undoable == 0 {
+					assert_eq!(*result.unwrap_err().code(), Code::NothingToUndo);
+				} else {
+					result.unwrap();
+					undoable -= 1;
+					history.pop();
+				}
+			} else {
+				let (block, after) = history.last().unwrap().block(&mut rng);
+				state.apply(block.verified()).unwrap();
+				undoable = (undoable + 1).min(WINDOW);
+				history.push(after);
+			}
+			assert_eq!(state.undoable(), undoable);
+			if rng.one_in(4) {
+				state = load(state.file.into_disk(), WINDOW);
+				assert_eq!(state.undoable(), undoable);
+			}
+			let blocks = history.len() as u64 - 1;
+			assert_is(&mut state, history.last().unwrap(), blocks);
+		}
+	}
+
+	#[test]
+	fn undoing_a_block_gives_the_state_before_it() {
+		for seed in 0..8 {
+			round(seed);
+		}
+	}
+
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	fn fuzz_blocks() {
+		fuzz("blocks", round);
+	}
+
+	/// The power is cut at every write and sync of applying and undoing: the
+	/// state is the one before or the one after, and goes on from there.
+	#[test]
+	fn a_power_cut_leaves_a_whole_state() {
+		let mut rng = FuzzRng::new(3);
+		let mut state = load(SimDisk::new(), 3);
+		let mut history = vec![Expected::default()];
+		while history.len() <= 5 {
+			let (block, after) = history.last().unwrap().block(&mut rng);
+			if after.model.len() < 15 * history.len() {
+				continue;
+			}
+			state.apply(block.verified()).unwrap();
+			history.push(after);
+		}
+		let disk = state.file.into_disk();
+		let now = history[5].clone();
+		let (block, after) = loop {
+			let (block, after) = now.block(&mut rng);
+			// A record of several pages.
+			if block.spent.len() > 2 * UNDO_OUTPUTS && !block.outputs.is_empty() {
+				break (block, after);
+			}
+		};
+		for (undo, after, blocks) in [(false, &after, 6), (true, &history[4], 4)] {
+			let mut outcomes = [0, 0];
+			for at in 0.. {
+				let mut state = load(disk.clone().with(Fault::PowerCut(at)), 3);
+				let result = if undo {
+					state.undo()
+				} else {
+					state.apply(block.verified())
+				};
+				if result.is_ok() {
+					assert_is(&mut state, after, blocks);
+					break;
+				}
+				let cut = state.file.into_disk();
+				for (odds, torn) in [(0, false), (2, true), (4, false)] {
+					let mut state = load(cut.after_power_cut(&mut rng, odds, torn), 3);
+					let done = state.blocks() == blocks;
+					outcomes[usize::from(done)] += 1;
+					let (expected, n) = if done { (after, blocks) } else { (&now, 5) };
+					assert_is(&mut state, expected, n);
+					// And on from there.
+					state.undo().unwrap();
+					assert_is(&mut state, &history[n as usize - 1], n - 1);
+				}
+			}
+			assert!(outcomes[0] > 10 && outcomes[1] > 0, "{outcomes:?}");
+		}
+	}
+
+	#[test]
+	fn a_block_that_cannot_be_applied_changes_nothing() {
+		let mut rng = FuzzRng::new(1);
+		let mut state = load(SimDisk::new(), 3);
+		let outputs = vec![output(1); 20];
+		let model: Model = (0..).zip(outputs.iter().copied()).collect();
+		let first = Block {
+			spent: vec![],
+			outputs,
+			hash: hash_of(&model),
+		};
+		state.apply(first.verified()).unwrap();
+		let now = Expected { model, next: 20 };
+		let (good, _) = now.block(&mut rng);
+		let with = |spent: &[u64]| Block {
+			spent: spent.to_vec(),
+			outputs: vec![output(2)],
+			..good.clone()
+		};
+		let wrong = Block {
+			hash: [7; 32],
+			..good.clone()
+		};
+		for (block, code) in [
+			(wrong, Code::StateHashWrong),
+			(with(&[3, 2]), Code::SpentOutOfOrder),
+			(with(&[3, 3]), Code::SpentOutOfOrder),
+			(with(&[3, 20]), Code::OutputMissing(20)),
+		] {
+			let e = state.apply(block.verified()).unwrap_err();
+			assert_eq!(*e.code(), code);
+			assert_is(&mut state, &now, 1);
+		}
+		// Spent already.
+		let mut after = now.clone();
+		after.model.remove(&3);
+		let spend = Block {
+			spent: vec![3],
+			outputs: vec![],
+			hash: hash_of(&after.model),
+		};
+		state.apply(spend.verified()).unwrap();
+		let e = state.apply(spend.verified()).unwrap_err();
+		assert_eq!(*e.code(), Code::OutputMissing(3));
+		assert_is(&mut state, &after, 2);
+	}
+
+	/// Only a bug could write one, but then the state must not be made wrong.
+	#[test]
+	fn a_wrong_undo_record_is_not_used() {
+		let mut rng = FuzzRng::new(1);
+		let mut state = load(SimDisk::new(), 3);
+		let (block, after) = Expected::default().block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		let mut record = state.next_position().to_le_bytes().to_vec();
+		record.extend_from_slice(&[9; 32]);
+		record.resize(UNDO_HEAD, 0);
+		let root = state.now.to_bytes();
+		let mut txn = state.file.begin().unwrap();
+		let page = txn.write(&record).unwrap();
+		txn.commit(&root).unwrap();
+		let right = std::mem::replace(&mut state.records[0], page);
+		let e = state.undo().unwrap_err();
+		assert!(matches!(
+			e.code(),
+			Code::StoreFile {
+				problem: StoreFileProblem::BadPage(_),
+				..
+			}
+		));
+		state.records[0] = right;
+		assert_eq!(state.hash(), hash_of(&after.model));
+		state.undo().unwrap();
+		assert_eq!(state.hash(), hash_of(&Model::new()));
+	}
+
+	#[test]
+	fn blocks_do_not_allocate() {
+		let dir = temp_dir("state_blocks");
+		let path = dir.join("state_tree.dat");
+		create(&path).unwrap();
+		let mut state = open(&path).unwrap();
+		let mut rng = FuzzRng::new(9);
+		let mut now = Expected::default();
+		let mut blocks = Vec::new();
+		for _ in 0..12 {
+			let (block, after) = now.block(&mut rng);
+			blocks.push(block);
+			now = after;
+		}
+		let allocations = allocations_during(|| {
+			for block in &blocks {
+				state.apply(block.verified()).unwrap();
+			}
+			for _ in 0..blocks.len() {
+				state.undo().unwrap();
+			}
+		});
+		assert_eq!(allocations, 0);
+		assert_eq!(state.hash(), hash_of(&Model::new()));
+		fs::remove_dir_all(&dir).unwrap();
+	}
+}

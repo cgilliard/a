@@ -27,6 +27,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// How many pages can wait to be read. More than the threads read at once,
 /// so they don't run out while the next are looked up.
@@ -86,6 +87,12 @@ impl ReadAhead {
 			#[cfg(test)]
 			done: AtomicUsize::new(0),
 		};
+		// Some systems (macOS) allocate a lock, and what's waited on, when
+		// it's first used. So that's now.
+		for waited_on in [&shared.filled, &shared.taken] {
+			let queue = shared.queue.lock().unwrap();
+			drop(waited_on.wait_timeout(queue, Duration::ZERO));
+		}
 		Self {
 			shared: Arc::new(shared),
 			threads: Vec::new(),
@@ -172,7 +179,7 @@ mod tests {
 	use crate::error::{Code, StoreFileProblem};
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
-	use std::time::{Duration, Instant};
+	use std::time::Instant;
 
 	fn page(start: u64, len: u32) -> PageRef {
 		let mut bytes = [0; 16];

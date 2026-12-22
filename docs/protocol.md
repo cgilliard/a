@@ -1474,7 +1474,8 @@ peers we choose ourselves are at most one per /16 (fixed peers are exempt).
 
 ## Chain storage
 
-**Design decided; the page file is implemented, the rest is next.** Three
+**Design decided; the page file and the state are implemented, the rest is
+later.** Three
 files in `<data dir>/state/`:
 
 - **`headers.dat`**: the header of every block from genesis up to the
@@ -1552,6 +1553,49 @@ replaced: bit 0 by which place is current, bit 1 by the area (0 for ordinary
 pages, 1 for those that say where others are). Reference to a page (16 bytes): where it
 starts, in units of 512 bytes (5), its length in bytes (3), the first 8 bytes
 of BLAKE3 of its contents.
+
+### State tree
+
+`src/state_tree.rs`, on the page file `state_tree.dat`.
+
+**The hash of the state** is part of the protocol: headers commit to it, and a
+block's proof shows how it changed. It's the root of a binary tree with 2^41
+places, one for each position. All hashes are BLAKE3, keyed with a number for
+each use (`src/domain.rs`: 4 bytes little-endian, then zeros):
+
+- a place with an output: the hash of its 60 bytes, with key 1;
+- a place without: 32 zero bytes;
+- a node: the hash of the two below it, left then right, with key 2.
+
+**On disk** (each node's own business), the outputs are in pages:
+
+- A **leaf** has the outputs of the largest part of the tree with 1 to 64 of
+  them, each with its place in that part. So pages stay well filled where most
+  outputs are spent, and the layout depends only on which outputs there are.
+- A **node** has a part with more, in up to 16 slots, with the hash and page of
+  each leaf or node in them. Nodes are in the page file's second area.
+
+A block's changes are made in one go over the tree, by position; each page is
+written once, and nothing is allocated.
+
+### Applying and undoing blocks
+
+`src/state.rs`. Each is one transaction on `state_tree.dat`, so a power cut
+leaves the state before or after it.
+
+- **Applying** takes the positions a block spends (in order), its outputs, and
+  the hash its header says the state has after it. If that's not the hash,
+  nothing changes. It takes only blocks marked as verified, which the proof
+  check will do; until there is one, nothing from the network gets here.
+- **Undoing** gives back the state before the last block, and checks its hash.
+  The last 1,008 blocks can be undone. Each has a record of the outputs it
+  spent, the next position before it, and the hash of the state before it. The
+  block after the 1,008th drops the oldest.
+- Records are written and read a page of 4,096 outputs at a time, so memory
+  doesn't depend on what a block spends.
+
+Serving the state as of an earlier block, for sync, will also need the hashes
+that a block changed; they aren't in the records yet.
 
 ## Signatures
 
@@ -1654,7 +1698,9 @@ and correctness comes from always being able to recover from that.
 | Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; a stand-in for the state tree until there is one | done |
 | Reading pages ahead (`read_ahead`) | done, used by the benchmark only |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
-| State tree, undo log, block store, headers file | next |
+| State tree (`state_tree`): the state's hash, and changing it; tested against the definition, and with a fuzz test in the fuzz job | done, not used yet |
+| Applying and undoing blocks (`state`), tested with a power cut at every write and sync, and with a fuzz test in the fuzz job | done, not used yet |
+| Block store, headers file, sync | after the proof system |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |

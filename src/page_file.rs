@@ -581,7 +581,18 @@ impl<D: Disk> PageFile<D> {
 		Ok(contents)
 	}
 
-	fn bad_page(&self, page: PageRef) -> Error {
+	/// The error for something wrong with the file.
+	pub(crate) fn problem(&self, found: StoreFileProblem) -> Error {
+		problem(&self.path, found)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn into_disk(self) -> D {
+		self.disk
+	}
+
+	/// The error for a page that isn't as it should be.
+	pub(crate) fn bad_page(&self, page: PageRef) -> Error {
 		problem(&self.path, StoreFileProblem::BadPage(page.offset()))
 	}
 
@@ -697,6 +708,10 @@ impl<D: Disk> Transaction<'_, D> {
 	/// The payload of the root record this transaction started from.
 	pub fn root(&self) -> &[u8] {
 		self.file.root()
+	}
+
+	pub(crate) fn bad_page(&self, page: PageRef) -> Error {
+		self.file.bad_page(page)
 	}
 
 	/// See `PageFile::read`. Pages this transaction wrote can be read too.
@@ -841,7 +856,7 @@ impl<D: Disk> Drop for Transaction<'_, D> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::collections::BTreeMap;
@@ -851,17 +866,21 @@ mod tests {
 	/// What a simulated disk does wrong, and when: at which write or sync,
 	/// counting from now.
 	#[derive(Clone, Copy, PartialEq, Debug)]
-	enum Fault {
+	pub(crate) enum Fault {
 		/// The power goes: this and everything after fails.
 		PowerCut(usize),
 		/// This one fails, and the ones after work.
 		Fails(usize),
 	}
 
+	pub(crate) fn open_disk(disk: SimDisk) -> Result<PageFile<SimDisk>, Error> {
+		PageFile::open(disk, Path::new("test"), MAGIC)
+	}
+
 	/// A disk that keeps what isn't synced apart, so a test can cut the power
 	/// and choose how much of it got there.
 	#[derive(Clone, Default)]
-	struct SimDisk {
+	pub(crate) struct SimDisk {
 		/// What reads see.
 		now: Vec<u8>,
 		/// What's certain to be there after a power cut.
@@ -876,11 +895,18 @@ mod tests {
 	}
 
 	impl SimDisk {
-		fn new() -> Self {
+		pub(crate) fn new() -> Self {
 			let mut disk = Self::default();
 			init(&mut disk, MAGIC).unwrap();
 			disk.operations = 0;
 			disk
+		}
+
+		/// The same disk, with nothing done yet, that will do this wrong.
+		pub(crate) fn with(mut self, fault: Fault) -> Self {
+			self.fault = Some(fault);
+			self.operations = 0;
+			self
 		}
 
 		fn operation(&mut self) -> io::Result<()> {
@@ -896,7 +922,7 @@ mod tests {
 		/// The disk after the power comes back: each sector that wasn't synced
 		/// is as before, as written, or (if `torn`) part one and part the
 		/// other. Each is written with a chance of `odds` in 4.
-		fn after_power_cut(&self, rng: &mut FuzzRng, odds: usize, torn: bool) -> Self {
+		pub(crate) fn after_power_cut(&self, rng: &mut FuzzRng, odds: usize, torn: bool) -> Self {
 			let mut left = self.synced.clone();
 			for (offset, data) in &self.waiting {
 				let mut at = 0;
