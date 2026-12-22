@@ -45,6 +45,7 @@ use crate::blake3;
 use crate::error::{Code, Error, PeersFileProblem};
 use crate::ip::{is_local, slash_16};
 use crate::platform;
+use crate::touch;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -246,6 +247,25 @@ impl AddressBook {
 	fn get_mut(&mut self, addr: &SocketAddrV4) -> Option<&mut Entry> {
 		let &i = self.index.get(addr)?;
 		Some(&mut self.slots[i as usize].1)
+	}
+
+	/// At startup, before anything's in the book: uses all its memory once
+	/// (see `touch`). Not part of `new`, since it takes tens of milliseconds
+	/// for a full-size book, and tests make many.
+	pub fn touch(&mut self) {
+		debug_assert!(self.slots.is_empty());
+		let nobody = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+		let ip = Ipv4Addr::from_bits;
+		let addr = |i| SocketAddrV4::new(ip(i), 0);
+		touch::vec(&mut self.slots, (nobody, Entry::default()));
+		touch::map(&mut self.index, self.capacity, |i| (addr(i), 0));
+		touch::map(&mut self.tried_per_ip, self.capacity, |i| (ip(i), 0));
+		touch::map(&mut self.dead, MAX_DEAD, |i| (addr(i), 0));
+		touch::map(&mut self.silent, MAX_SILENT, |i| (ip(i), 0));
+		// Made as zeros, so not written yet.
+		self.tried_per_16.fill(1);
+		std::hint::black_box(&mut self.tried_per_16);
+		self.tried_per_16.fill(0);
 	}
 
 	/// Whether something changed since the last `encode`.
@@ -841,6 +861,11 @@ impl BookFile {
 		}
 	}
 
+	/// At startup: uses all the buffer's memory once (see `touch`).
+	pub fn touch(&mut self) {
+		touch::vec(&mut self.buf, 1);
+	}
+
 	pub fn path(&self) -> &Path {
 		&self.path
 	}
@@ -1195,6 +1220,23 @@ mod tests {
 				assert_eq!(picked, Some(addr(good + 1, 1)));
 			}
 		}
+	}
+
+	#[test]
+	fn touching_changes_nothing_and_does_not_allocate() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(64, now);
+		assert_eq!(allocations_during(|| book.touch()), 0);
+		assert!(book.is_empty() && !book.changed());
+		assert!(book.dead.is_empty() && book.silent.is_empty());
+		assert!(book.index.is_empty() && book.tried_per_ip.is_empty());
+		assert!(book.tried_per_16.iter().all(|&n| n == 0));
+		let mut file = BookFile::new("x".into(), 100, SEEN_STEP, now);
+		assert_eq!(allocations_during(|| file.touch()), 0);
+		assert!(file.buf.is_empty());
+		// And it works as ever.
+		book.vouched(addr(1, 1), now);
+		assert_eq!(book.pick(&[0], now, |_| false), Some(addr(1, 1)));
 	}
 
 	#[test]

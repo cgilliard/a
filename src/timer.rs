@@ -42,6 +42,7 @@ use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers, addresses_for};
 use crate::rand::Rng;
 use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
+use crate::touch;
 use crate::units::{Addresses, Span};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -207,6 +208,8 @@ impl Timer {
 		// The only allocation: room for everything one tick can produce.
 		let mut due = Vec::with_capacity(peers.lock().unwrap().max_due());
 		drop(peers);
+		let nobody = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+		touch::vec(&mut due, Due::GaveUp { peer: nobody });
 		while self.tick(&mut due, Instant::now()) {
 			thread::sleep(self.interval);
 		}

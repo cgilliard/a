@@ -156,6 +156,10 @@ impl Server {
 		let fixed_peers = config.peers.iter().map(|&addr| (addr, rng.bytes()));
 		let stats = Arc::new(Counters::default());
 		let mut table = Peers::new(config.peer_limits(), fixed_peers, Instant::now(), &stats);
+		// Not in unit tests: many start a server, and in a debug build this
+		// takes a while. `address_book` has a test of it.
+		#[cfg(not(test))]
+		table.address_book_mut().touch();
 		let addresses_loaded = address_book::load(table.address_book_mut(), &paths.peers_file)?;
 		// Our port, for judging the address peers report; and our own
 		// address, if the listener names one, is never dialed.
@@ -174,12 +178,15 @@ impl Server {
 		let lookup = seeds::lookup_addresses_only;
 		let (seed_addrs, seed_problems) = seeds::resolve(&seed_names, lookup);
 		table.set_seeds(&seed_addrs);
-		let book_file = BookFile::new(
+		#[cfg_attr(test, allow(unused_mut))] // As above.
+		let mut book_file = BookFile::new(
 			paths.peers_file.clone(),
 			table.address_book().max_file_size(),
 			config.peers_write_interval,
 			Instant::now(),
 		);
+		#[cfg(not(test))]
+		book_file.touch();
 		let peers = Arc::new(Mutex::new(table));
 		let cookies = Cookies::new(rng.bytes(), Instant::now());
 		let timer = Timer::new(

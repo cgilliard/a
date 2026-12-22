@@ -41,6 +41,7 @@ use crate::ip::{is_local, is_unusable, slash_16};
 use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
+use crate::touch;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -631,10 +632,14 @@ impl InboundCounts {
 	/// Room for `max_inbound` addresses in each map, reserved now, twice
 	/// over, so adding and removing never allocates (see `Peers::new`).
 	fn new(max_inbound: usize) -> Self {
-		Self {
+		let mut new = Self {
 			per_ip: HashMap::with_capacity(2 * max_inbound),
 			per_16: HashMap::with_capacity(2 * max_inbound),
-		}
+		};
+		let ip = Ipv4Addr::from_bits;
+		touch::map(&mut new.per_ip, max_inbound, |i| (ip(i), 0));
+		touch::map(&mut new.per_16, max_inbound, |i| (slash_16(ip(i << 16)), 0));
+		new
 	}
 
 	/// Inbound connections from `ip`, and from its /16.
@@ -690,6 +695,12 @@ impl Peers {
 		let max_entries =
 			limits.max_inbound() + fixed_peers.len() + limits.max_outbound + MAX_SEED_ADDRESSES;
 		let mut map = HashMap::with_capacity(2 * max_entries);
+		let room = map.capacity();
+		touch::map(&mut map, room, |i| {
+			let addr = SocketAddrV4::new(Ipv4Addr::from_bits(i), 0);
+			let peer = Peer::new(State::Introducing, Kind::Fixed, NO_ECHO, NO_ECHO, now);
+			(addr, peer)
+		});
 		for (addr, our_id) in fixed_peers {
 			map.insert(
 				addr,

@@ -567,8 +567,11 @@ itself again), and outbound peers are chosen from the book, as well as the
 - **In memory:** at most 65,536 addresses (`MAX_ADDRESSES`), fixed so a file
   from one run always fits the next: an array, so the dialer can pick at
   random by position, and an index by address. Room is allocated at startup
-  (about 6 MiB of address space, touched only as it fills), so it never
-  allocates afterwards. The peer table owns it and updates it under the
+  and written once all over (`src/touch.rs`), so it never allocates
+  afterwards, and the memory the node really uses doesn't grow as the book
+  fills: about 16 MB in all from the start, by default. (The OS otherwise
+  finds real memory for a page only when it's first written, so a machine
+  without enough would show it days later, not at startup.) The peer table owns it and updates it under the
   same lock, on rare events only: a connection we made completing (or its
   peer restarting) or ending (its anchor flag), a dial starting or failing,
   a `PEERS` answer, an `ANNOUNCE`, and our own address becoming known. A connected
@@ -1387,7 +1390,7 @@ types implemented (fragments are dropped until implemented).
 | **Filling the inbound slots** | **Possible**; see below. |
 | Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). |
 | Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 15 lines a minute per connection, about 4 KB/s or 350 MB a day with every slot taken by bots; reconnecting over and over can roughly double that, for now), and main-log errors are throttled. |
-| Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
+| Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. The memory is used at startup too, not just reserved, so it stays flat (measured: the same with an empty or a full address book, and through a flood). |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` per 12 seconds, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection or restart, and restarts counted once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses an hour (`PEERS`), or by reconnecting, and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses are kept apart from tried ones, so they neither push them out nor hide them, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, and only 2 per IP and 32 per /16, however often it reconnects. Fixed peers and anchors keep their slots. Buckets are still to come. |

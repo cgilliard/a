@@ -15,6 +15,7 @@ pub mod seeds;
 pub mod server;
 pub mod stats;
 pub mod timer;
+pub mod touch;
 pub mod units;
 
 #[cfg(test)]
