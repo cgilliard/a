@@ -805,19 +805,18 @@ pub(crate) mod tests {
 		assert_eq!(allocations, 0);
 	}
 
-	/// [`Blake3`]'s sizes, with a hash that isn't one, but is quick: a
-	/// signature takes 2 million hashes. Good enough to see that each part
-	/// of one is where it should be.
-	///
-	/// It also checks that [`Address::label`] would leave out only bytes
-	/// that are nothing, and keeps the kinds of hash it was asked for.
+	/// A hash that isn't one, but is quick, and trees so small that making
+	/// a key and signing take next to nothing. Good enough to see that each
+	/// part of a signature is where it should be. Its signatures are as long
+	/// as [`Blake3`]'s: 5 layers of trees 1 high, and 6 FORS trees of
+	/// height 6, are as many values.
 	pub(crate) struct Quick;
 
 	impl Params for Quick {
-		const XMSS_HEIGHT: usize = Blake3::XMSS_HEIGHT;
-		const LAYERS: usize = Blake3::LAYERS;
-		const FORS_HEIGHT: usize = Blake3::FORS_HEIGHT;
-		const FORS_TREES: usize = Blake3::FORS_TREES;
+		const XMSS_HEIGHT: usize = 1;
+		const LAYERS: usize = 5;
+		const FORS_HEIGHT: usize = 6;
+		const FORS_TREES: usize = 6;
 		const DIGIT_BITS: usize = Blake3::DIGIT_BITS;
 		type Signature = [u8; SIGNATURE_SIZE];
 		const EMPTY: Self::Signature = [0; SIGNATURE_SIZE];
@@ -827,23 +826,24 @@ pub(crate) mod tests {
 		}
 
 		fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
-			let a = &address.0;
-			let nothing = a[..3] == [0; 3] && a[4..12] == [0; 8];
-			assert!(
-				nothing && a[16..19] == [0; 3] && a[20..22] == [0; 2],
-				"{address:?}"
-			);
-			KINDS.set(KINDS.get() | 1 << a[19]);
-			let mut out = [0; N];
-			// The steps along WOTS+ chains, nearly all there are.
-			if address.0[19] == Type::WotsHash as u8 {
-				out.copy_from_slice(input);
-				out[0] = out[0].wrapping_add(address.0[31] + 1);
-			} else {
-				quick(&[seed, &address.0, input], &mut out);
-			}
-			out
+			quick_at(seed, address, input)
 		}
+	}
+
+	const _: () = assert!(Quick::SIGNATURE_SIZE == SIGNATURE_SIZE);
+
+	/// 16 bytes at a time: every input at an address is a number of nodes.
+	fn quick_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
+		let a = &address.0;
+		let word = |bytes: &[u8]| u128::from_le_bytes(bytes.try_into().unwrap());
+		let mut x = word(seed) ^ word(&a[..16]).rotate_left(17) ^ word(&a[16..]).rotate_left(71);
+		let (nodes, _) = input.as_chunks::<N>();
+		for node in nodes {
+			x = (x ^ u128::from_le_bytes(*node))
+				.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+			x ^= x >> 64;
+		}
+		x.to_le_bytes()
 	}
 
 	fn quick(parts: &[&[u8]], out: &mut [u8]) {
@@ -864,7 +864,8 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// [`Quick`], but keeping each address hashed at, with its label.
+	/// [`Quick`]'s hash with [`Blake3`]'s sizes, keeping each address hashed
+	/// at, with its label.
 	#[cfg(not(coverage))]
 	struct Recording;
 
@@ -873,10 +874,6 @@ pub(crate) mod tests {
 		static SEEN: std::cell::RefCell<Vec<([u8; 16], Address)>> = const {
 			std::cell::RefCell::new(Vec::new())
 		};
-	}
-
-	thread_local! {
-		static KINDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 	}
 
 	#[cfg(not(coverage))]
@@ -895,13 +892,14 @@ pub(crate) mod tests {
 
 		fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
 			SEEN.with_borrow_mut(|seen| seen.push((address.label(), *address)));
-			Quick::hash_at(seed, address, input)
+			quick_at(seed, address, input)
 		}
 	}
 
 	/// Of all the places a key and a few signatures hash at, no two have
-	/// the same label. (`signing_with_a_quick_hash` checks the same more
-	/// quickly, another way.)
+	/// the same label. Making a key and signing goes through every kind of
+	/// hash, and the largest values of nearly every field. (That each field
+	/// fits its label is also checked as it's built, from the sizes.)
 	#[test]
 	#[ignore = "slow: has its own CI job"]
 	#[cfg(not(coverage))]
@@ -917,6 +915,14 @@ pub(crate) mod tests {
 		let kinds: std::collections::BTreeSet<_> = seen.iter().map(|(label, _)| label[5]).collect();
 		assert_eq!(kinds.len(), 7);
 		assert!(seen.len() > 1_000_000);
+		// What a label leaves out is always nothing.
+		for (_, Address(a)) in &seen {
+			let nothing = a[..3] == [0; 3] && a[4..12] == [0; 8];
+			assert!(
+				nothing && a[16..19] == [0; 3] && a[20..22] == [0; 2],
+				"{a:?}"
+			);
+		}
 		for pair in seen.windows(2) {
 			assert_ne!(pair[0].0, pair[1].0, "{:?} and {:?}", pair[0].1, pair[1].1);
 		}
@@ -996,11 +1002,6 @@ pub(crate) mod tests {
 		let public = key.public_key();
 		let signature = key.sign(b"message", b"context", None).unwrap();
 		assert!(public.verify(b"message", b"context", &signature));
-		// A label is its address without bytes that are always nothing, as
-		// `Quick` checked. So two places, which FIPS 205 gives two
-		// addresses, have two labels. Making a key and signing went through
-		// every kind of hash, and the largest values of nearly every field.
-		assert_eq!(KINDS.get(), 0b111_1111);
 		assert!(!public.verify(b"another", b"context", &signature));
 		assert!(!public.verify(b"message", b"another", &signature));
 		// Each part matters.
