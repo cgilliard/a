@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use tabminer::error::Error;
 use tabminer::page_file::{self, Check, PageFile, PageRef, Transaction};
 use tabminer::read_ahead::ReadAhead;
+use tabminer::space_map::Area;
 
 const MAGIC: &[u8; 8] = b"TABBENCH";
 
@@ -69,9 +70,16 @@ fn log(add: impl FnOnce(&mut Log)) {
 	LOG.with_borrow_mut(|log| log.as_mut().map(add));
 }
 
-/// Writes a page.
-fn write(txn: &mut Transaction<'_, fs::File>, contents: &[u8]) -> Result<PageRef, Error> {
-	let page = txn.write(contents)?;
+/// Writes a leaf, or a node at a higher level.
+fn write(
+	txn: &mut Transaction<'_, fs::File>,
+	level: usize,
+	contents: &[u8],
+) -> Result<PageRef, Error> {
+	let page = match level {
+		0 => txn.write(contents)?,
+		_ => txn.write_index(contents)?,
+	};
 	log(|log| log.written.push(page));
 	Ok(page)
 }
@@ -236,12 +244,11 @@ impl Warmer {
 			log(|log| log.reads.push(self.fetch.clone()));
 			self.ahead.fetch(&self.fetch);
 			// About as many new pages are written, of the same sizes.
-			let len = if level == 1 {
-				LEAF * RECORD * 3 / 4
-			} else {
-				node.len()
+			let (area, len) = match level {
+				1 => (Area::Main, LEAF * RECORD * 3 / 4),
+				_ => (Area::Index, node.len()),
 			};
-			txn.read_space_ahead(&self.ahead, self.fetch.len(), len);
+			txn.read_space_ahead(&self.ahead, area, self.fetch.len(), len);
 			std::mem::swap(&mut self.level, &mut self.next);
 		}
 		Ok(())
@@ -268,7 +275,7 @@ impl Tree {
 				if *children < CHILDREN {
 					break;
 				}
-				page = txn.write(node)?;
+				page = txn.write_index(node)?;
 				(*node, *children) = ([0; CHILDREN * CHILD], 0);
 			}
 			if leaves % 300_000 == 0 {
@@ -289,7 +296,7 @@ impl Tree {
 			level += 1;
 			// (A node with nothing in it is left out.)
 			if *children > 0 {
-				below = Some(txn.write(node)?);
+				below = Some(txn.write_index(node)?);
 			}
 			if CHILDREN.pow(level as u32) > leaves + 20_000 {
 				break;
@@ -362,7 +369,7 @@ fn update(
 			len = page.len().saturating_sub(edits.len() * RECORD).max(RECORD);
 			txn.free(page)?;
 		}
-		return write(txn, &leaf[..len]);
+		return write(txn, 0, &leaf[..len]);
 	}
 	let mut warmer = warmer;
 	if edits.len() <= BATCH
@@ -392,7 +399,7 @@ fn update(
 		set_child(&mut node, i, new);
 		edits = rest;
 	}
-	write(txn, &node)
+	write(txn, level, &node)
 }
 
 /// Marks everything at and below `page`; returns how many outputs there are.

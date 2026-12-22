@@ -74,7 +74,7 @@
 //!
 //! # Memory
 //!
-//! It's taken and used once at opening (see `touch`): a write buffer, two
+//! It's taken and used once at opening (see `touch`): two write buffers, two
 //! bits for each unit of the file and of 1 GiB more, and the list of the map's
 //! pages. A transaction allocates only when the file has grown past that, for
 //! the next GiB. Errors allocate too.
@@ -83,7 +83,7 @@ use crate::blake3;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::platform;
 use crate::read_ahead::ReadAhead;
-use crate::space_map::{self, MAP_PAGE, REGION, SpaceMap};
+use crate::space_map::{self, AREAS, Area, MAP_PAGE, REGION, SpaceMap};
 use crate::touch;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -386,21 +386,40 @@ pub struct PageFile<D> {
 	map_list: Vec<u8>,
 	/// The list the transaction being committed makes.
 	new_map_list: Vec<u8>,
-	/// Pages of this transaction not written yet: neighbors in the file.
-	buffer: Vec<u8>,
-	/// The unit the buffer starts at.
-	buffer_start: u64,
+	/// Pages of this transaction not written yet, for each area.
+	buffers: [Buffer; AREAS],
 	/// A sync or a root record's write failed, so what's on disk isn't known.
 	failed: bool,
+}
+
+/// Pages waiting to be written: neighbors in the file.
+struct Buffer {
+	bytes: Vec<u8>,
+	/// The unit it starts at.
+	start: u64,
+}
+
+impl Buffer {
+	fn new() -> Self {
+		let mut bytes = Vec::with_capacity(WRITE_BUFFER);
+		touch::vec(&mut bytes, 1);
+		Self { bytes, start: 0 }
+	}
+
+	/// The contents of `page`, if it's here.
+	fn get(&self, page: PageRef) -> Option<&[u8]> {
+		let units = page.start.checked_sub(self.start)?;
+		self.bytes.get(units as usize * UNIT..)?.get(..page.len())
+	}
 }
 
 /// The size of an entry in the list of the map's pages.
 const MAP_ENTRY: usize = 8;
 
 /// The entry for a page of the map in one of its region's two places.
-fn map_entry(page: &[u8; MAP_PAGE], place: u8) -> [u8; MAP_ENTRY] {
+fn map_entry(page: &[u8; MAP_PAGE], place: u8, area: Area) -> [u8; MAP_ENTRY] {
 	let mut entry = page_checksum(page);
-	entry[0] = entry[0] & !1 | place;
+	entry[0] = entry[0] & !3 | place | (area as u8) << 1;
 	entry
 }
 
@@ -437,8 +456,6 @@ impl<D: Disk> PageFile<D> {
 				},
 			));
 		};
-		let mut buffer = Vec::with_capacity(WRITE_BUFFER);
-		touch::vec(&mut buffer, 1);
 		let space = SpaceMap::new(size.div_ceil(UNIT as u64));
 		// Room for all the regions the map has room for. (A clone wouldn't
 		// have it.)
@@ -456,8 +473,7 @@ impl<D: Disk> PageFile<D> {
 			space,
 			map_list,
 			new_map_list,
-			buffer,
-			buffer_start: 0,
+			buffers: std::array::from_fn(|_| Buffer::new()),
 			failed: false,
 		};
 		file.load_map()?;
@@ -479,6 +495,11 @@ impl<D: Disk> PageFile<D> {
 		self.read(list, &mut entries)?;
 		for (region, entry) in (0..regions).zip(entries.chunks(MAP_ENTRY)) {
 			let place = entry[0] & 1;
+			let area = if entry[0] & 2 == 0 {
+				Area::Main
+			} else {
+				Area::Index
+			};
 			let offset = space_map::places(region)[usize::from(place)] * UNIT as u64;
 			let bad = || problem(&self.path, StoreFileProblem::BadPage(offset));
 			let mut page = [0; MAP_PAGE];
@@ -487,7 +508,7 @@ impl<D: Disk> PageFile<D> {
 				Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(bad()),
 				Err(e) => return Err(io_error(&self.path, &e)),
 			}
-			if entry != map_entry(&page, place) || !self.space.load(region, &page) {
+			if entry != map_entry(&page, place, area) || !self.space.load(region, &page, area) {
 				return Err(bad());
 			}
 		}
@@ -583,7 +604,7 @@ impl<D: Disk> PageFile<D> {
 			return Err(self.bad_page(old));
 		}
 		let most = (self.space.regions() as usize + 1) * MAP_ENTRY;
-		let start = self.space.take(units(most));
+		let start = self.space.take(Area::Index, units(most));
 		// If it wasn't, the list may be a unit shorter: that's given back.
 		let len = self.space.regions() as usize * MAP_ENTRY;
 		let extra = units(most) - units(len);
@@ -604,7 +625,7 @@ impl<D: Disk> PageFile<D> {
 					self.disk
 						.write_at(&page, offset)
 						.map_err(|e| io_error(&self.path, &e))?;
-					map_entry(&page, place)
+					map_entry(&page, place, self.space.area(region))
 				}
 			};
 			self.new_map_list.extend_from_slice(&entry);
@@ -620,14 +641,15 @@ impl<D: Disk> PageFile<D> {
 		Ok(list)
 	}
 
-	/// Writes the pages waiting in the buffer.
-	fn flush(&mut self) -> Result<(), Error> {
-		if self.buffer.is_empty() {
+	/// Writes the pages of `area` waiting in its buffer.
+	fn flush(&mut self, area: Area) -> Result<(), Error> {
+		let buffer = &mut self.buffers[area as usize];
+		if buffer.bytes.is_empty() {
 			return Ok(());
 		}
-		let offset = self.buffer_start * UNIT as u64;
-		let result = self.disk.write_at(&self.buffer, offset);
-		self.buffer.clear();
+		let offset = buffer.start * UNIT as u64;
+		let result = self.disk.write_at(&buffer.bytes, offset);
+		buffer.bytes.clear();
 		result.map_err(|e| io_error(&self.path, &e))
 	}
 }
@@ -680,11 +702,7 @@ impl<D: Disk> Transaction<'_, D> {
 	/// See `PageFile::read`. Pages this transaction wrote can be read too.
 	pub fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
 		let file = &*self.file;
-		let waiting = page
-			.start
-			.checked_sub(file.buffer_start)
-			.and_then(|units| file.buffer.get(units as usize * UNIT..)?.get(..page.len()));
-		match waiting {
+		match file.buffers.iter().find_map(|b| b.get(page)) {
 			Some(contents) => {
 				buf[..page.len()].copy_from_slice(contents);
 				file.verified(page, &buf[..page.len()])
@@ -694,16 +712,16 @@ impl<D: Disk> Transaction<'_, D> {
 	}
 
 	/// Has the disk read where the next `count` pages of about `len` bytes
-	/// will go (`len` is less than 63 units).
+	/// will go in `area` (`len` is less than 63 units).
 	///
 	/// The OS keeps files in memory in blocks of 4 KiB. To write only part of
 	/// one it doesn't have, it first reads it, and the write waits for that.
-	pub fn read_space_ahead(&mut self, ahead: &ReadAhead, count: usize, len: usize) {
+	pub fn read_space_ahead(&mut self, ahead: &ReadAhead, area: Area, count: usize, len: usize) {
 		let n = units(len);
 		let per_block = (OS_BLOCK / UNIT) as u64;
 		let mut left = count as u64;
 		while left > 0
-			&& let Some((start, free)) = self.file.space.next_run(n)
+			&& let Some((start, free)) = self.file.space.next_run(area, n)
 		{
 			let end = start + free.min(left * n);
 			left = left.saturating_sub(free / n);
@@ -721,25 +739,36 @@ impl<D: Disk> Transaction<'_, D> {
 
 	/// Writes a new page, of 1 to `MAX_PAGE` bytes.
 	pub fn write(&mut self, contents: &[u8]) -> Result<PageRef, Error> {
+		self.write_in(Area::Main, contents)
+	}
+
+	/// The same for a small page that says where others are. They're kept
+	/// together, so a hard disk can read many without going over the file.
+	pub fn write_index(&mut self, contents: &[u8]) -> Result<PageRef, Error> {
+		self.write_in(Area::Index, contents)
+	}
+
+	fn write_in(&mut self, area: Area, contents: &[u8]) -> Result<PageRef, Error> {
 		assert!(!contents.is_empty() && contents.len() <= MAX_PAGE);
-		let result = self.write_page(contents);
+		let result = self.write_page(area, contents);
 		self.failed |= result.is_err();
 		result
 	}
 
-	fn write_page(&mut self, contents: &[u8]) -> Result<PageRef, Error> {
+	fn write_page(&mut self, area: Area, contents: &[u8]) -> Result<PageRef, Error> {
 		let file = &mut *self.file;
 		let units = units(contents.len());
-		let start = file.space.take(units);
+		let start = file.space.take(area, units);
 		let page = PageRef {
 			start,
 			len: contents.len() as u32,
 			checksum: page_checksum(contents),
 		};
 		let size = units as usize * UNIT;
-		let next = file.buffer_start + (file.buffer.len() / UNIT) as u64;
-		if start != next || file.buffer.len() + size > WRITE_BUFFER {
-			file.flush()?;
+		let buffer = &file.buffers[area as usize];
+		let next = buffer.start + (buffer.bytes.len() / UNIT) as u64;
+		if start != next || buffer.bytes.len() + size > WRITE_BUFFER {
+			file.flush(area)?;
 		}
 		if size > WRITE_BUFFER {
 			file.disk
@@ -747,12 +776,13 @@ impl<D: Disk> Transaction<'_, D> {
 				.map_err(|e| io_error(&file.path, &e))?;
 			return Ok(page);
 		}
-		if file.buffer.is_empty() {
-			file.buffer_start = start;
+		let buffer = &mut file.buffers[area as usize];
+		if buffer.bytes.is_empty() {
+			buffer.start = start;
 		}
-		let end = file.buffer.len() + size;
-		file.buffer.extend_from_slice(contents);
-		file.buffer.resize(end, 0);
+		let end = buffer.bytes.len() + size;
+		buffer.bytes.extend_from_slice(contents);
+		buffer.bytes.resize(end, 0);
 		Ok(page)
 	}
 
@@ -783,7 +813,8 @@ impl<D: Disk> Transaction<'_, D> {
 
 	fn commit_pages(&mut self, root: &[u8]) -> Result<(), Error> {
 		let file = &mut *self.file;
-		file.flush()?;
+		file.flush(Area::Main)?;
+		file.flush(Area::Index)?;
 		let map = file.write_map()?;
 		file.sync()?;
 		let root = Root::new(file.root.sequence + 1, Some(map), root);
@@ -802,7 +833,9 @@ impl<D: Disk> Transaction<'_, D> {
 impl<D: Disk> Drop for Transaction<'_, D> {
 	fn drop(&mut self) {
 		// After a commit there's nothing left to give back.
-		self.file.buffer.clear();
+		for buffer in &mut self.file.buffers {
+			buffer.bytes.clear();
+		}
 		self.file.space.abort();
 	}
 }
@@ -997,7 +1030,7 @@ mod tests {
 					list.extend_from_slice(&number.to_le_bytes());
 					list.extend_from_slice(&page.to_bytes());
 				}
-				let list = txn.write(&list)?;
+				let list = txn.write_index(&list)?;
 				if commit {
 					txn.commit(&list.to_bytes())?;
 				}
@@ -1179,9 +1212,9 @@ mod tests {
 	/// sync, what's on disk isn't known either.
 	#[test]
 	fn nothing_is_written_once_the_state_on_disk_is_unknown() {
-		// The page, a page of the map, the list of those, their sync, the root
-		// record, its sync.
-		for (at, usable) in [true, true, true, false, false, false]
+		// The page, the map's pages for it and for the list of them, that list,
+		// their sync, the root record, its sync.
+		for (at, usable) in [true, true, true, true, false, false, false]
 			.into_iter()
 			.enumerate()
 		{
@@ -1345,7 +1378,7 @@ mod tests {
 			},
 			PageRef { len: 0, ..page },
 			PageRef {
-				len: MAX_PAGE as u32,
+				len: (1 << 24) - 1,
 				..page
 			},
 		];
@@ -1377,7 +1410,7 @@ mod tests {
 		txn.free(page).unwrap();
 		assert!(txn.free(page).is_err());
 		assert!(txn.commit(&[]).is_err());
-		let mut buf = vec![0; MAX_PAGE];
+		let mut buf = vec![0; 1 << 24];
 		for page in bad {
 			assert!(store.file.read(page, &mut buf).is_err());
 		}
@@ -1425,9 +1458,9 @@ mod tests {
 		}
 		txn.commit(b"").unwrap();
 		// The header, 50 pages of 1 KiB (all in one region) a buffer at a
-		// time, the map, its list, and the root record.
+		// time, the map (two pages), its list, and the root record.
 		let full = (50 * 1024usize).div_ceil(WRITE_BUFFER);
-		assert_eq!(file.disk.writes.len(), 1 + full + 3);
+		assert_eq!(file.disk.writes.len(), 1 + full + 4);
 	}
 
 	/// A commit writes only the pages of the map it changed, each over the
@@ -1488,6 +1521,24 @@ mod tests {
 			txn.commit(b"").unwrap();
 			check(&file, &pages);
 		}
+	}
+
+	/// Pages that say where others are go where the last ones did, also once
+	/// the file is opened again.
+	#[test]
+	fn areas_are_kept_in_the_file() {
+		let mut file = PageFile::open(SimDisk::new(), Path::new("test"), MAGIC).unwrap();
+		let region = |page: PageRef| page.start / REGION;
+		let mut areas = Vec::new();
+		for _ in 0..3 {
+			let mut txn = file.begin().unwrap();
+			let main = txn.write(b"page").unwrap();
+			let index = txn.write_index(b"index").unwrap();
+			txn.commit(b"").unwrap();
+			areas.push((region(main), region(index)));
+			file = PageFile::open(file.disk, Path::new("test"), MAGIC).unwrap();
+		}
+		assert_eq!(areas, [(0, 1); 3]);
 	}
 
 	/// Whatever is wrong with the map or the list of its pages, the file

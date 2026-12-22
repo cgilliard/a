@@ -1524,7 +1524,11 @@ not at all, whenever the power goes.
   records), and a commit writes each page that changed to the place the state
   on disk doesn't use. Opening reads the root records and the map: 3.3 MB for
   a file of 13 GB. Tests compare the map with a walk from the root.
-- **Memory**: a 1 MiB write buffer, and two bits for each 512 bytes of the
+- **Two areas**: small pages that say where others are have regions of their
+  own. There are few of them, and a block needs many, so scattered over the
+  file they'd cost a hard disk another pass over all of it. A region is of the
+  area that first uses it, until it's empty again.
+- **Memory**: two write buffers of 1 MiB, one for each area, and two bits for each 512 bytes of the
   file (6.6 MB for 13 GB), taken and used once at opening, with room for the
   file to grow by 1 GiB. A transaction allocates only when the file grows
   past that, once for each GiB. A file can reach 16 TiB, where the list
@@ -1543,8 +1547,9 @@ version 1 (8..12), payload length (12..16), sequence number (16..24),
 checksum, the first 16 bytes of BLAKE3 of the rest of the record (24..40),
 reference to the list of the map's pages, zeros before the first commit
 (40..56), payload (56..512). The list has 8 bytes for each region: the first
-8 of BLAKE3 of its page of the map, with the lowest bit of the first byte
-replaced by which place is current. Reference to a page (16 bytes): where it
+8 of BLAKE3 of its page of the map, with the lowest two bits of the first byte
+replaced: bit 0 by which place is current, bit 1 by the area (0 for ordinary
+pages, 1 for those that say where others are). Reference to a page (16 bytes): where it
 starts, in units of 512 bytes (5), its length in bytes (3), the first 8 bytes
 of BLAKE3 of its contents.
 
