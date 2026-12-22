@@ -58,8 +58,10 @@ jobs:
     timeout-minutes: 20
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-      # -L points QEMU at the riscv64 glibc and dynamic loader.
-      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64 -L /usr/riscv64-linux-gnu
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64
+      # Where the riscv64 glibc and dynamic loader are. Not with -L, which the
+      # programs that tests start wouldn't get.
+      QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10

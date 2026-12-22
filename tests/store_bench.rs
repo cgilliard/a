@@ -317,8 +317,12 @@ impl Drop for TestFile {
 }
 
 /// Has the OS drop its copy of the file from memory, so it's read from disk.
-/// Only GNU's `dd` can ask for that: false where there's none.
+/// Only GNU's `dd` can ask for that, and only Linux does it: elsewhere `dd` may
+/// say it did all the same. False if it wasn't done.
 fn drop_from_cache(path: &Path) -> bool {
+	if linux_status().is_none() {
+		return false;
+	}
 	let mut of = std::ffi::OsString::from("of=");
 	of.push(path);
 	Command::new("dd")
@@ -330,12 +334,32 @@ fn drop_from_cache(path: &Path) -> bool {
 		.is_ok_and(|status| status.success())
 }
 
-/// The most memory this process has used, in KB, where the OS says so in a
-/// file.
-fn memory() -> Option<usize> {
-	let status = fs::read_to_string("/proc/self/status").ok()?;
-	let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
-	line.split_whitespace().next()?.parse().ok()
+/// What Linux says about this process, in a file. `None` elsewhere.
+fn linux_status() -> Option<String> {
+	fs::read_to_string("/proc/self/status").ok()
+}
+
+/// The most memory this process has used, in bytes, or what it uses now where
+/// the OS only says that (macOS); and which of the two it is.
+fn memory() -> Option<(usize, &'static str)> {
+	let most = "most memory used";
+	if let Some(status) = linux_status() {
+		let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+		let kb: usize = line.split_whitespace().next()?.parse().ok()?;
+		return Some((kb * 1024, most));
+	}
+	let number = |program: &str, args: &[&str]| -> Option<usize> {
+		let output = Command::new(program).args(args).output().ok()?;
+		String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+	};
+	let id = std::process::id().to_string();
+	// Windows, then macOS, in KB.
+	let ask = format!("(Get-Process -Id {id}).PeakWorkingSet64");
+	if let Some(bytes) = number("powershell", &["-NoProfile", "-Command", &ask]) {
+		return Some((bytes, most));
+	}
+	let kb = number("ps", &["-o", "rss=", "-p", &id])?;
+	Some((kb * 1024, "memory used at the end"))
 }
 
 fn report(what: &str, value: impl std::fmt::Display) {
@@ -456,13 +480,13 @@ fn store_at_scale() {
 	let start = Instant::now();
 	assert_eq!(state.check(false).unwrap(), chain.unspent);
 	report("walk of the whole tree", format!("{:.1?}", start.elapsed()));
-	if let Some(kb) = memory() {
+	if let Some((bytes, what)) = memory() {
 		let own = chain.gone.len() * 8 + chain.new.len() * OUTPUT + chain.spent.capacity() * 16;
 		report(
-			"most memory used",
+			what,
 			format!(
 				"{}, and {} of the benchmark's own",
-				megabytes((kb * 1024 - own) as u64),
+				megabytes(bytes.saturating_sub(own) as u64),
 				megabytes(own as u64)
 			),
 		);
