@@ -3,6 +3,7 @@ pub mod blake3;
 pub mod config;
 pub mod cookie;
 pub mod error;
+pub mod ip;
 pub mod logger;
 pub mod packet;
 pub mod peers;

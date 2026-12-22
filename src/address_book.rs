@@ -43,6 +43,7 @@
 
 use crate::blake3;
 use crate::error::{Code, Error, PeersFileProblem};
+use crate::ip::{is_local, slash_16};
 use crate::platform;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -82,6 +83,13 @@ pub const REDIAL_AFTER_FAILURE: Duration = Duration::from_secs(10 * 60);
 
 /// ...up to this.
 pub const MAX_REDIAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A vouch (see `vouched`) makes an address tried only while its IP address
+/// has fewer tried ones than this, and its /16 network fewer than
+/// `MAX_VOUCHED_PER_16`. Otherwise one machine could vouch for port after
+/// port, reconnecting, until most of the tried addresses were its own.
+pub const MAX_VOUCHED_PER_IP: u32 = 2;
+pub const MAX_VOUCHED_PER_16: u32 = 32;
 
 /// When the book is full, a new address replaces the worst of this many,
 /// looked at in turn from a cursor that moves on each time (see
@@ -152,12 +160,6 @@ impl Entry {
 		};
 		now.saturating_sub(self.last_attempt) >= wait.as_secs()
 	}
-
-	/// How good a choice for the dialer, for comparing candidates: tried
-	/// ones first, then fewer failures, then the more recently seen.
-	fn rank(&self) -> (bool, u8, u64) {
-		(self.tried, u8::MAX - self.attempts, self.last_seen)
-	}
 }
 
 pub struct AddressBook {
@@ -176,6 +178,9 @@ pub struct AddressBook {
 	base_unix: u64,
 	/// Something changed since the last `encode`.
 	changed: bool,
+	/// How many tried addresses there are at each IP, and in each /16.
+	tried_per_ip: HashMap<Ipv4Addr, u32>,
+	tried_per_16: Vec<u32>,
 	/// How many times an address became tried, ever: when it grows, there
 	/// may be something new to share (see `Peers::refresh_shared`).
 	became_tried: u64,
@@ -197,6 +202,8 @@ impl AddressBook {
 			base: now,
 			base_unix: unix,
 			changed: false,
+			tried_per_ip: HashMap::with_capacity(2 * capacity),
+			tried_per_16: vec![0; 1 << 16],
 			became_tried: 0,
 		}
 	}
@@ -241,16 +248,44 @@ impl AddressBook {
 		if self.slots.len() >= self.capacity && !self.make_room(entry.tried, now) {
 			return false;
 		}
-		self.index.insert(addr, self.slots.len() as u32);
-		self.slots.push((addr, entry));
+		self.push(addr, entry);
 		self.changed = true;
 		true
 	}
 
+	fn push(&mut self, addr: SocketAddrV4, entry: Entry) {
+		self.index.insert(addr, self.slots.len() as u32);
+		self.slots.push((addr, entry));
+		if entry.tried {
+			self.count_tried(*addr.ip());
+		}
+	}
+
+	/// One more tried address at `ip`.
+	fn count_tried(&mut self, ip: Ipv4Addr) {
+		*self.tried_per_ip.entry(ip).or_insert(0) += 1;
+		self.tried_per_16[net_16(ip)] += 1;
+	}
+
+	/// One fewer. A count reaching zero is removed, so there are no more of
+	/// them than addresses.
+	fn uncount_tried(&mut self, ip: Ipv4Addr) {
+		if let Some(n) = self.tried_per_ip.get_mut(&ip) {
+			*n -= 1;
+			if *n == 0 {
+				self.tried_per_ip.remove(&ip);
+			}
+			self.tried_per_16[net_16(ip)] -= 1;
+		}
+	}
+
 	/// Removes the address at `slots[i]`, moving the last one into its place.
 	fn remove_at(&mut self, i: usize) {
-		let (addr, _) = self.slots.swap_remove(i);
+		let (addr, entry) = self.slots.swap_remove(i);
 		self.index.remove(&addr);
+		if entry.tried {
+			self.uncount_tried(*addr.ip());
+		}
 		if let Some(&(moved, _)) = self.slots.get(i) {
 			self.index.insert(moved, i as u32);
 		}
@@ -314,7 +349,18 @@ impl AddressBook {
 	/// we connected to, and seen and successful now, with no failures; but
 	/// not an anchor (we didn't connect out to it). Returns whether it's new
 	/// to the book, like `learned`.
+	///
+	/// If its IP address or /16 network has its share of tried addresses
+	/// (`MAX_VOUCHED_PER_IP`, `MAX_VOUCHED_PER_16`; local ones aside), it's
+	/// only `learned`: a connection to it can still make it tried.
 	pub fn vouched(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
+		let ip = *addr.ip();
+		let at_ip = self.tried_per_ip.get(&ip).copied().unwrap_or(0);
+		let full = !is_local(ip)
+			&& (at_ip >= MAX_VOUCHED_PER_IP || self.tried_per_16[net_16(ip)] >= MAX_VOUCHED_PER_16);
+		if full && !self.get(&addr).is_some_and(|entry| entry.tried) {
+			return self.learned(addr, now);
+		}
 		self.succeeded(addr, false, now)
 	}
 
@@ -352,6 +398,9 @@ impl AddressBook {
 		};
 		if newly_tried {
 			self.became_tried += 1;
+			if !new {
+				self.count_tried(*addr.ip());
+			}
 		}
 		new
 	}
@@ -428,9 +477,13 @@ impl AddressBook {
 		self.slots.iter().filter(|s| s.1.anchor).map(|s| s.0)
 	}
 
-	/// The dialer's pick: of the addresses at the random positions `picks`,
-	/// the best (see `Entry::rank`) that isn't `skip`ped and is due for
-	/// another try. Terrible ones it comes across are forgotten on the way.
+	/// The dialer's pick: of the addresses at the random positions `picks`
+	/// that aren't `skip`ped and are due for another try, the first tried
+	/// one, or failing that, the first. So among equals it's a random one.
+	/// Not the most recently seen, or the one that failed least: an attacker
+	/// can always make its own addresses the freshest. (Failures count
+	/// through `redial_due`'s waits, and `is_terrible`.) Terrible ones it
+	/// comes across are forgotten on the way.
 	pub fn pick(
 		&mut self,
 		picks: &[u32],
@@ -438,7 +491,7 @@ impl AddressBook {
 		skip: impl Fn(&SocketAddrV4) -> bool,
 	) -> Option<SocketAddrV4> {
 		let t = self.unix(now);
-		let mut best: Option<(SocketAddrV4, (bool, u8, u64))> = None;
+		let mut untried = None;
 		for &r in picks {
 			if self.slots.is_empty() {
 				break;
@@ -452,11 +505,12 @@ impl AddressBook {
 			if skip(&addr) || !entry.redial_due(t) {
 				continue;
 			}
-			if best.is_none_or(|(_, rank)| entry.rank() > rank) {
-				best = Some((addr, entry.rank()));
+			if entry.tried {
+				return Some(addr);
 			}
+			untried = untried.or(Some(addr));
 		}
-		best.map(|(addr, _)| addr)
+		untried
 	}
 
 	/// Fills `out` (emptied first) with up to `max` tried addresses that
@@ -574,11 +628,15 @@ impl AddressBook {
 			if !valid || self.index.contains_key(&addr) {
 				return Err(BadRecord(i as u32));
 			}
-			self.index.insert(addr, self.slots.len() as u32);
-			self.slots.push((addr, entry));
+			self.push(addr, entry);
 		}
 		Ok(count as usize)
 	}
+}
+
+/// `ip`'s /16 network, as a number.
+fn net_16(ip: Ipv4Addr) -> usize {
+	usize::from(u16::from_be_bytes(slash_16(ip)))
 }
 
 /// Fills in the checksum of a file `AddressBook::encode` made.
@@ -866,6 +924,84 @@ mod tests {
 		book.connected(addr(1, 3737), later);
 		assert!(book.get(&addr(1, 3737)).unwrap().anchor);
 		assert_eq!(book.became_tried(), 3);
+	}
+
+	#[test]
+	fn vouches_past_a_networks_share_are_only_learned() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(64, now);
+		let is_tried = |book: &AddressBook, a| book.get(&a).unwrap().tried;
+		// Two ports of one IP; the third is new, but untried.
+		for port in 1..=3 {
+			assert!(book.vouched(addr(1, port), now));
+			assert_eq!(is_tried(&book, addr(1, port)), port <= 2);
+		}
+		assert_eq!(book.became_tried(), 2);
+		// Vouching again for one that's tried still counts as hearing of it.
+		let later = now + Duration::from_secs(90);
+		assert!(!book.vouched(addr(1, 1), later));
+		assert_eq!(
+			book.get(&addr(1, 1)).unwrap().last_success,
+			book.unix(later)
+		);
+		// Connecting to the third makes it tried whatever the share.
+		book.connected(addr(1, 3), now);
+		assert!(is_tried(&book, addr(1, 3)));
+		// One forgotten isn't enough room (it's still 2); two are.
+		for (port, tried) in [(1, false), (2, true)] {
+			book.forget(&addr(1, port));
+			book.forget(&addr(1, 4));
+			book.vouched(addr(1, 4), now);
+			assert_eq!(is_tried(&book, addr(1, 4)), tried);
+		}
+		// The rest of the /16's 32, one IP each; then no more.
+		for n in 2..=40 {
+			book.vouched(addr(n, 1), now);
+			assert_eq!(is_tried(&book, addr(n, 1)), n <= 31, "{n}");
+		}
+	}
+
+	#[test]
+	fn tried_counts_match_the_book_whatever_happens() {
+		let start = Instant::now();
+		let mut book = AddressBook::new(48, start);
+		let mut x = 1u64;
+		let mut next = |n: u64| {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			x % n
+		};
+		let check = |book: &AddressBook| {
+			let mut per_ip = HashMap::new();
+			let mut per_16 = vec![0; 1 << 16];
+			for (addr, _) in book.slots.iter().filter(|s| s.1.tried) {
+				*per_ip.entry(*addr.ip()).or_insert(0) += 1;
+				per_16[net_16(*addr.ip())] += 1;
+			}
+			assert_eq!(book.tried_per_ip, per_ip);
+			assert!(book.tried_per_16 == per_16);
+		};
+		for step in 0..5000 {
+			let now = start + Duration::from_secs(step * 600);
+			let ip = Ipv4Addr::new(8, next(6) as u8, 1, next(6) as u8);
+			let a = SocketAddrV4::new(ip, 1 + next(4) as u16);
+			match next(8) {
+				0 | 1 => drop(book.vouched(a, now)),
+				2 => drop(book.learned(a, now)),
+				3 => book.connected(a, now),
+				4 => book.disconnected(&a),
+				5 => book.forget(&a),
+				6 => book.failed(&a, now),
+				_ => drop(book.pick(&[next(99) as u32], now, |_| false)),
+			}
+			if step % 50 == 0 {
+				check(&book);
+			}
+		}
+		// And loaded from the file.
+		assert!(book.len() > 10);
+		check(&decoded(&encoded(&mut book), 48).unwrap());
 	}
 
 	#[test]
@@ -1358,7 +1494,6 @@ mod tests {
 	}
 
 	#[test]
-	#[ignore = "audit P2P-3c: open"]
 	fn audit_one_ip_vouching_does_not_push_out_the_honest() {
 		let now = Instant::now();
 		// Full of nodes we know, then 100 ports of one IP address vouch.

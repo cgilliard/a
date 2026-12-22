@@ -60,7 +60,7 @@ pub const SEED_DELAY: Duration = Duration::from_secs(60);
 pub const DIAL_IDLE: Duration = Duration::from_secs(10);
 
 /// How many random positions in the address book the dialer looks at, to
-/// pick the best of them.
+/// pick a good one of them.
 const DIAL_PICKS: usize = 16;
 
 /// The most dials started in one tick. Short of `--enough-peers`, the
@@ -360,12 +360,13 @@ impl Timer {
 		let mut started = 0;
 		{
 			let mut peers = peers.lock().unwrap();
-			while started < n
-				&& let Some(addr) =
-					peers.dial(&self.dial_picks[started], self.dial_ids[started], now)
-			{
-				dialed[started] = addr;
-				started += 1;
+			// Each with picks of its own: one that finds nothing doesn't mean
+			// the next won't.
+			for (picks, &id) in self.dial_picks.iter().zip(&self.dial_ids).take(n) {
+				if let Some(addr) = peers.dial(picks, id, now) {
+					dialed[started] = addr;
+					started += 1;
+				}
 			}
 		}
 		// All found: there may be more, so look again next tick. Otherwise
@@ -1030,6 +1031,37 @@ mod tests {
 		}
 		timer.tick(&mut due, now + secs(8));
 		assert_eq!(dialing(&timer), 4);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_dial_that_finds_nothing_does_not_end_the_burst() {
+		let dir = temp_dir("timer_dial_misses");
+		let now = Instant::now();
+		let limits = Limits {
+			max_peers: 64,
+			max_outbound: 16,
+			enough_peers: 8,
+			..LIMITS
+		};
+		// A tenth of the book can be dialed; the rest was just tried. So a
+		// dial's 16 picks find something about 4 times in 5, and a burst
+		// starts about 6.5 of its 8; if the first miss ended it, 3.5.
+		let started = (0..20).map(|_| {
+			let (mut timer, peers) = timer_with(&dir, &[], &[], &[], limits, false, now);
+			for n in 0..200 {
+				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 48_000 + n);
+				let mut peers = peers.lock().unwrap();
+				peers.address_book_mut().learned(addr, now);
+				if n % 10 != 0 {
+					peers.address_book_mut().attempted(&addr, now);
+				}
+			}
+			timer.dial(&peers, now);
+			timer.stats.connections().dialing
+		});
+		let started: usize = started.sum();
+		assert!(started >= 100, "{started} in 20 bursts");
 		let _ = fs::remove_dir_all(dir);
 	}
 

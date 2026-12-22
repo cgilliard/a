@@ -37,6 +37,7 @@
 //! and its node advertises it itself.
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
+use crate::ip::{is_local, slash_16};
 use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
@@ -540,6 +541,9 @@ pub struct Peers {
 	/// Every address we know, connected or not: saved to the peers file and
 	/// loaded from it at startup.
 	book: AddressBook,
+	/// The /16 networks of our outbound connections, filled for each `dial`
+	/// (kept only so it doesn't allocate).
+	outbound_nets: Vec<[u8; 2]>,
 	/// The peers file's anchors, dialed first, once each (`queue_anchors`).
 	anchors: Vec<SocketAddrV4>,
 	/// Our own addresses, as configured: the listener's, if it's a specific
@@ -662,6 +666,7 @@ impl Peers {
 			max_entries,
 			inbound_counts: InboundCounts::new(limits.max_inbound()),
 			book: AddressBook::new(MAX_ADDRESSES, now),
+			outbound_nets: Vec::with_capacity(max_entries),
 			anchors: Vec::with_capacity(limits.max_outbound),
 			own: Vec::with_capacity(MAX_OWN_ADDRESSES),
 			self_dialed: Vec::with_capacity(MAX_SEED_ADDRESSES),
@@ -1272,14 +1277,25 @@ impl Peers {
 
 	/// The dialer's, from the timer: if there's room, starts introducing us
 	/// to an address from the book, with challenge `our_id`, and returns it.
-	/// Anchors come first, each once; then the best of the addresses at the
+	/// Anchors come first, each once; then a good one of the addresses at the
 	/// random positions `picks` (drawn before locking), skipping ones already
 	/// in the table and our own (see `AddressBook::pick`). The timer sends
 	/// the introduction with the rest of what's due.
+	///
+	/// Never one in the /16 network of another outbound connection, made or
+	/// under way: otherwise one machine (it's as many addresses as it has
+	/// ports), or a few with one provider, could take every slot, and we'd
+	/// see only what they show us. (Local addresses aside, and fixed peers
+	/// and seeds are whatever the operator says.)
 	pub fn dial(&mut self, picks: &[u32], our_id: [u8; 16], now: Instant) -> Option<SocketAddrV4> {
 		if !self.room_to_dial() {
 			return None;
 		}
+		self.outbound_nets.clear();
+		let outbound = self.map.iter().filter(|(_, p)| p.kind.outbound());
+		self.outbound_nets
+			.extend(outbound.map(|(addr, _)| slash_16(*addr.ip())));
+		let nets = &self.outbound_nets;
 		let (map, own, seeds) = (&self.map, &self.own, &self.seeds);
 		let ours = self.our_address.map(|o| o.addr);
 		let skip = |addr: &SocketAddrV4| {
@@ -1287,6 +1303,7 @@ impl Peers {
 				|| own.contains(addr)
 				|| ours == Some(*addr)
 				|| seeds.contains(addr)
+				|| (!is_local(*addr.ip()) && nets.contains(&slash_16(*addr.ip())))
 		};
 		let mut anchor = None;
 		while let Some(addr) = self.anchors.pop() {
@@ -1646,14 +1663,6 @@ fn retry_interval(attempts: u32) -> Duration {
 	doubling.min(MAX_RETRY_INTERVAL)
 }
 
-/// An address only reachable from this machine (loopback) or its own network
-/// (private and link-local ranges). Such a peer can't come from the
-/// internet, so the per-address limits don't apply, and local test
-/// networks of many nodes just work.
-fn is_local(ip: Ipv4Addr) -> bool {
-	ip.is_loopback() || ip.is_private() || ip.is_link_local()
-}
-
 /// Whether an address in a `PEERS` could be a peer's: it has an address and
 /// a port, it isn't multicast or broadcast, and if it's local (see
 /// `is_local`), so is the peer that sent it. A peer on the internet listing
@@ -1665,12 +1674,6 @@ fn usable(addr: SocketAddrV4, local_sender: bool) -> bool {
 		&& !ip.is_multicast()
 		&& !ip.is_broadcast()
 		&& (local_sender || !is_local(ip))
-}
-
-/// The /16 network `ip` is in: its first two bytes.
-fn slash_16(ip: Ipv4Addr) -> [u8; 2] {
-	let [a, b, _, _] = ip.octets();
-	[a, b]
 }
 
 /// Whether `last` was less than `gap` before `now`.
@@ -3193,8 +3196,9 @@ mod tests {
 		/// Our challenge to an address we dial.
 		const DIAL_ID: [u8; 16] = [9; 16];
 
+		/// Each in a /16 of its own.
 		fn addr(n: u8) -> SocketAddrV4 {
-			public(203, 0, 113, n, 3737)
+			public(20, n, 113, 1, 3737)
 		}
 
 		#[test]
@@ -4519,6 +4523,12 @@ mod tests {
 			public(8, n, 1, 1, 3737)
 		}
 
+		/// Many honest nodes, each in a /16 of its own.
+		fn spread(n: u16) -> SocketAddrV4 {
+			let [high, low] = n.to_be_bytes();
+			public(20 + high, low, 1, 1, 3737)
+		}
+
 		fn node(fixed_peers: &[(SocketAddrV4, [u8; 16])], now: Instant) -> Peers {
 			let stats = Arc::default();
 			Peers::new(DEFAULTS, fixed_peers.iter().copied(), now, &stats)
@@ -4540,7 +4550,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-1: open"]
 		fn one_ip_cannot_take_the_outbound_slots() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -4556,6 +4565,34 @@ mod tests {
 				dialed += 1;
 			}
 			assert_eq!(dialed, 1, "outbound connections to one IP");
+			// Its slot is free again once that connection is gone.
+			let later = now + DEAD_AFTER;
+			due_all(&mut a, later, NONCE);
+			assert!(a.dial(&every, OUR_ID, later).is_some());
+		}
+
+		#[test]
+		fn inbound_neighbours_do_not_stop_us_dialing_a_node() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let [x, y, ..] = honest(1).ip().octets();
+			connect_stranger(&mut a, public(x, y, 9, 9, 3737), now);
+			a.address_book_mut().learned(honest(1), now);
+			assert_eq!(a.dial(&[0], OUR_ID, now), Some(honest(1)));
+		}
+
+		#[test]
+		fn local_networks_are_not_limited() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			for port in 1..=16 {
+				let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+				assert!(a.address_book_mut().vouched(addr, now));
+				assert!(a.address_book().get(&addr).unwrap().tried);
+			}
+			let every: Vec<u32> = (0..16).collect();
+			let dialed = std::iter::from_fn(|| a.dial(&every, OUR_ID, now)).count();
+			assert_eq!(dialed, 16);
 		}
 
 		#[test]
@@ -4583,7 +4620,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-3: open"]
 		fn one_ip_cannot_vouch_for_port_after_port() {
 			let mut now = Instant::now();
 			let mut a = node(&[], now);
@@ -4675,16 +4711,13 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-8: open"]
 		fn the_latest_vouches_do_not_win_most_dials() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
 			// 900 honest nodes, then 100 attackers (each with an IP address
 			// of its own), an hour later: a tenth of the book.
 			for n in 0..900u16 {
-				let [high, low] = n.to_be_bytes();
-				let addr = public(8, high, low, 1, 3737);
-				a.address_book_mut().vouched(addr, start);
+				a.address_book_mut().vouched(spread(n), start);
 			}
 			let now = start + secs(3600);
 			for n in 0..100 {
@@ -4711,8 +4744,7 @@ mod tests {
 			let mut a = node(&[], now);
 			let book = a.address_book_mut();
 			for n in 0..1000u16 {
-				let [high, low] = n.to_be_bytes();
-				book.vouched(public(8, high, low, 1, 3737), now);
+				book.vouched(spread(n), now);
 			}
 			for n in 0..MAX_ADDRESSES as u32 {
 				let ip = Ipv4Addr::from_bits(0x0900_0000 + n);
@@ -4721,7 +4753,7 @@ mod tests {
 			let mut seed = 1;
 			let tried = (0..2000)
 				.filter_map(|_| book.pick(&picks(&mut seed), now, |_| false))
-				.filter(|addr| addr.ip().octets()[0] == 8)
+				.filter(|addr| addr.ip().octets()[0] >= 20)
 				.count();
 			let shared_from: Vec<u32> = (0..2 * MAX_PEERS / 16 + 1)
 				.flat_map(|_| picks(&mut seed))
@@ -4841,7 +4873,6 @@ mod tests {
 		];
 
 		#[test]
-		#[ignore = "audit P2P-1b: open"]
 		fn one_network_cannot_take_the_outbound_slots() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -4859,7 +4890,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-1c: open"]
 		fn one_ip_cannot_take_the_outbound_slots_as_anchors() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -4933,7 +4963,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-3b: open"]
 		fn one_network_cannot_vouch_without_end() {
 			let mut now = Instant::now();
 			let mut a = node(&[], now);
@@ -5040,15 +5069,18 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-8b: open"]
 		fn the_latest_untried_addresses_do_not_win_most_dials() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
 			let now = start + secs(3600);
 			for n in 0..1000u16 {
 				let [high, low] = n.to_be_bytes();
-				let (net, at) = if n < 900 { (8, start) } else { (9, now) };
-				let addr = public(net, high, low, 1, 3737);
+				let (net, at) = if n < 900 {
+					(20 + high, start)
+				} else {
+					(9, now)
+				};
+				let addr = public(net, low, 1, 1, 3737);
 				a.address_book_mut().learned(addr, at);
 			}
 			let percent = attackers_share(&mut a, now);
@@ -5056,7 +5088,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-8c: open"]
 		fn an_outage_does_not_hand_the_dialer_to_new_addresses() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
@@ -5064,8 +5095,8 @@ mod tests {
 			// after.
 			for n in 0..1000u16 {
 				let [high, low] = n.to_be_bytes();
-				let net = if n < 900 { 8 } else { 9 };
-				let addr = public(net, high, low, 1, 3737);
+				let net = if n < 900 { 20 + high } else { 9 };
+				let addr = public(net, low, 1, 1, 3737);
 				a.address_book_mut().vouched(addr, start);
 				if n < 900 {
 					a.address_book_mut().failed(&addr, start);
