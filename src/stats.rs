@@ -194,11 +194,6 @@ impl Counters {
 		up(&self.introducing);
 	}
 
-	/// Peer table: a fixed peer turned out to be our own address, and was removed.
-	pub fn fixed_removed(&self) {
-		down(&self.introducing);
-	}
-
 	/// Peer table: we started introducing ourselves to a seed.
 	pub fn seed_dial_started(&self) {
 		up(&self.dialing);
@@ -816,7 +811,6 @@ mod tests {
 			}
 		);
 		c.dialed_disconnected();
-		c.fixed_removed();
 		// Seeds: counted as dials while being dialed, as outbound when
 		// connected, and on their own as well.
 		c.seed_dial_started();
@@ -831,7 +825,7 @@ mod tests {
 		assert_eq!((c.seeds_active(), c.seeds_connected()), (0, 0));
 		assert_eq!(
 			(c.connections().outbound, c.connections().introducing),
-			(1, 1)
+			(1, 2)
 		);
 	}
 

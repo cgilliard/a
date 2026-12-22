@@ -659,10 +659,13 @@ from the address book.
   for silence or a `RESET`, its entry goes and the dialer picks again; a
   fixed peer would be introduced to again.
 - **Dialing ourselves** (our public address can come back to us in a
-  `PEERS`): our introduction arrives back carrying our own challenge, which
-  nobody else has. The entry goes, the address is forgotten, and it's never
-  dialed or added again. The listener's address, if it names one, is
-  treated as ours from the start.
+  `PEERS`): our introduction arrives back carrying our own challenge. But
+  the peer there, and anyone on the path, sees that challenge too and can
+  send it back, so nothing lasting comes of it: for a dialed address it's a
+  failed attempt; a fixed peer is introduced to again, once a minute; and a
+  seed is left alone for 10 minutes (`SELF_DIAL_GAP`; a seed node's own name
+  is in its list). The listener's address, if it names one, is ours for
+  sure, and never dialed.
 
 ### Seeds
 
@@ -788,8 +791,16 @@ others can reach it.
 - **Learning it:** every `PEERS` says where its `GET_PEERS` came from. Each
   outbound connection asks, so every outbound peer reports, seeds
   included. We keep the latest report from each of up to 16 peers. Once
-  **2 peers agree** on an address, it's ours; one peer can't decide it. If
-  2 later agree on another, that's ours instead.
+  **2 peers agree** on an address, it's ours; one peer can't decide it.
+  They must be still connected, and in different /16 networks (local peers
+  aside), since one machine can be as many peers as it has ports. Another
+  address replaces it only once more peers agree on it than on this one. A
+  LAN address never replaces a public one, and is advertised only to local
+  peers.
+- **Only an opinion:** the agreed address is what peers say, and peers can
+  lie together. So it does nothing lasting: while it's ours, we don't dial
+  it or learn it from others, and that's all. It erases nothing from the
+  address book, and doesn't stop a seed being used.
 - **Reachable or not:** if the reported port is the one we listen on, no NAT
   rewrote it, so we **advertise** it. If not, we don't (and say so in the
   main log); the node still works, connecting out, but others learn of it
@@ -813,14 +824,13 @@ others can reach it.
   (see below). The schedule is a time per peer, checked in the timer's
   existing pass over the peers (like the one `GET_PEERS` per connection),
   so it costs no extra lock or scan.
-- **Ours either way:** every address agreed on is remembered as one of our
-  own, advertised or not: never dialed, and left out of `PEERS` and
-  `ANNOUNCE`s we take in. So a node no longer dials its own NAT address
-  when a peer hands it back.
+- **Ours either way:** the agreed address is ours, advertised or not: not
+  dialed, and left out of `PEERS` and `ANNOUNCE`s we take in. So a node no
+  longer dials its own NAT address when a peer hands it back.
 - **`--external <ip:port>`:** an operator who knows the node's public address
   (a port forward, a fixed IP) gives it, like Bitcoin's `-externalip`. It's
-  our address from the start, advertised whatever peers report; addresses
-  they agree on are still remembered as ours.
+  our address from the start, advertised whatever peers report; their
+  reports are ignored.
 - **Vouching:** a peer that receives our advertisement over our connection
   to it, from the address advertised, marks it **tried**, so it's shared in
   its `PEERS` answers too, not just gossiped once. (Without this, a node
@@ -1328,7 +1338,7 @@ types implemented (fragments are dropped until implemented).
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` per 12 seconds, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection or restart, and restarts counted once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, so one per address it really holds, within the inbound limits (2 per IP, 8 per /16). Fixed peers and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
-| Lying about our address (in `PEERS`) | Limited: it takes 2 of the outbound peers we chose agreeing. A wrong address would be advertised (if it has our port) and remembered as ours, so never dialed; the cost is a useless advertisement and one address we'd skip. `--external` overrides it. |
+| Lying about our address (in `PEERS`) | Limited: it takes 2 of the outbound peers we chose, in different /16 networks, and more of them than agree on the true one. A wrong address would be advertised (if it has our port), and not dialed while it lasts. Nothing is erased, and `--external` rules it out. |
 | Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
 | Cutting us off from the network (eclipse) | Hard: fixed peers have reserved slots, anchors are reconnected first after a restart, and the dialer prefers addresses we've connected to. Per-/16 outbound diversity is still to come. |
 
@@ -1414,7 +1424,7 @@ and correctness comes from always being able to recover from that.
 | `NodeConfig::log`: the server creates its own logger | done |
 | Data directory: `.lock` held while running (a second node on it fails with `DataDirInUse`); `state/` created at startup | done |
 | Address book: every connection we make adds or refreshes an address, an anchor while connected (inbound peers' addresses stay out); saved to `state/peers.dat` by the timer every `--peers-write-interval` (default 1 min) if changed, via temp file, fsync and rename, with a checksum; loaded at startup, halting on an invalid file | done |
-| Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves | done |
+| Dialer: fills free outbound slots from the address book, one a tick (anchors first, then the best of 16 random picks); gives up after 3 unanswered introductions; backs off after failures; notices dialing ourselves, with nothing lasting coming of it | done |
 | Address book: forgetting (30 days unseen, 3 failures never connected, 10 failures with no success in a week); replacing entries when full (untried never pushes out tried; anchors never pushed out) | done |
 | `GET_PEERS` / `PEERS`: asked per outbound connection, again every 5 seconds while unanswered (3 times at most), padded to 1,400 bytes; answered up to 3 times per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
 | Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to outbound peers once connected, to all daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
