@@ -858,10 +858,10 @@ mod tests {
 		counters.packet();
 		counters.request(Duration::from_micros(150));
 		counters.send_error();
-		let interval = Duration::from_millis(20);
+		let interval = Duration::from_millis(5);
 		let thread = StatLog::new(logger(&dir), &counters, interval).spawn();
 		while lines(&dir).len() < 2 * 3 + SUMMARY_EVERY as usize {
-			thread::sleep(Duration::from_millis(5));
+			thread::sleep(Duration::from_millis(1));
 		}
 		// The counters' owners go away; the thread exits at its next
 		// interval.
@@ -888,12 +888,12 @@ mod tests {
 		);
 		let quiet = values(Totals::default(), peers);
 		// A summary at once, six intervals with nothing new, then a summary
-		// with the same totals. (120 ms of uptime shows as 0:00:00.)
+		// with the same totals. (30 ms of uptime shows as 0:00:00.)
 		assert_eq!(lines[0], header);
 		assert_eq!(lines[1][LABEL_WIDTH..], summary);
 		assert_eq!(lines[2], Separator.to_string());
 		for line in &lines[3..9] {
-			assert!(line.starts_with("20ms ending "), "{line}");
+			assert!(line.starts_with("5ms ending "), "{line}");
 			assert_eq!(line[LABEL_WIDTH..], quiet);
 		}
 		assert_eq!(lines[9], header);

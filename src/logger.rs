@@ -1259,10 +1259,12 @@ mod tests {
 	fn age_restarts_after_each_rotation() {
 		let dir = temp_dir("age_restarts");
 		let path = dir.join("node.log");
-		let max_age = Duration::from_millis(500);
-		let mut logger = file_logger(&path, false, u64::MAX, max_age);
-		log_line(&mut logger, 1);
-		thread::sleep(max_age + Duration::from_millis(100));
+		let max_age = Duration::from_secs(10);
+		// Made as if 10 seconds ago, rather than waiting.
+		let mut file = LogFile::open(LogName::Main, path.clone(), u64::MAX, max_age).unwrap();
+		file.started = Instant::now().checked_sub(max_age).unwrap();
+		let mut logger = Logger::with_main(false, Main::File(file), Box::new(Buffer::default()));
+		log_line(&mut logger, 1); // an empty file isn't rotated
 		log_line(&mut logger, 2); // too old: rotates, restarting the clock
 		log_line(&mut logger, 3); // right after the rotation: no rotation
 		let archived = archives(&dir);

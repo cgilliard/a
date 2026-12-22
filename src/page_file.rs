@@ -1042,10 +1042,17 @@ pub(crate) mod tests {
 	}
 
 	fn put(file: &mut Vec<u8>, offset: usize, data: &[u8]) {
-		if !data.is_empty() {
-			file.resize(file.len().max(offset + data.len()), 0);
-			file[offset..offset + data.len()].copy_from_slice(data);
+		if data.is_empty() {
+			return;
 		}
+		// What's past the end is appended, not filled with zeros first: a
+		// test build fills byte by byte.
+		let within = data.len().min(file.len().saturating_sub(offset));
+		if offset > file.len() {
+			file.resize(offset, 0);
+		}
+		file[offset..offset + within].copy_from_slice(&data[..within]);
+		file.extend_from_slice(&data[within..]);
 	}
 
 	impl Disk for SimDisk {

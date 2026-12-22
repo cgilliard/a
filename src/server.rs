@@ -2132,7 +2132,7 @@ mod tests {
 		let mut server = Server::bind(&config).unwrap();
 		// Ten strangers complete handshakes, each a request, faster than the
 		// request-log thread empties a queue of one. How many it takes
-		// depends on when it wakes (every 100 ms, then taking all it can),
+		// depends on when it wakes (every `POLL_INTERVAL`, then taking all it can),
 		// so the test checks the accounting: every request is either logged
 		// or counted as dropped.
 		for i in 0..10 {

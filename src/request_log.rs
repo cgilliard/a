@@ -27,8 +27,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How often the request-log thread wakes to write what's queued.
-pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the request-log thread wakes to write what's queued. Unit tests
+/// wait for it, so for them it's shorter.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 100 });
 
 /// A request log line: a packet the reader acted on. The reader copies what
 /// the log needs from its `request::Request` into one of these.
@@ -196,12 +197,12 @@ mod tests {
 
 	#[test]
 	fn rounds_start_every_poll_interval() {
-		let ms = Duration::from_millis;
-		assert_eq!(sleep_after(ms(0)), ms(100));
-		assert_eq!(sleep_after(ms(30)), ms(70));
+		let interval = POLL_INTERVAL;
+		assert_eq!(sleep_after(Duration::ZERO), interval);
+		assert_eq!(sleep_after(interval * 3 / 10), interval * 7 / 10);
 		// A round that ran over doesn't sleep at all.
-		assert_eq!(sleep_after(ms(100)), ms(0));
-		assert_eq!(sleep_after(ms(250)), ms(0));
+		assert_eq!(sleep_after(interval), Duration::ZERO);
+		assert_eq!(sleep_after(interval * 5 / 2), Duration::ZERO);
 	}
 
 	#[test]
@@ -222,7 +223,7 @@ mod tests {
 				assert!(pushed.elapsed() < Duration::from_secs(5), "never written");
 				thread::sleep(Duration::from_millis(1));
 			}
-			// Generous, for slow CI machines; normally within 100 ms.
+			// Generous, for slow CI machines; normally within `POLL_INTERVAL`.
 			assert!(
 				pushed.elapsed() < Duration::from_secs(1),
 				"{:?}",

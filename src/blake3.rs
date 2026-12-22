@@ -323,6 +323,11 @@ fn parent_output(left: [u32; 8], right: [u32; 8], key_words: [u32; 8], flags: u3
 }
 
 /// The compression function: 7 rounds over a 16-word state.
+///
+/// Written out, the state in variables and the message words taken through
+/// `SCHEDULE`, as BLAKE3's reference code does: that's as quick when
+/// optimized, and several times quicker in the unoptimized builds the tests
+/// use.
 fn compress(
 	chaining_value: &[u32; 8],
 	block_words: &[u32; 16],
@@ -331,68 +336,85 @@ fn compress(
 	flags: u32,
 ) -> [u32; 16] {
 	let cv = chaining_value;
-	let mut state = [
-		cv[0],
-		cv[1],
-		cv[2],
-		cv[3],
-		cv[4],
-		cv[5],
-		cv[6],
-		cv[7],
-		IV[0],
-		IV[1],
-		IV[2],
-		IV[3],
-		counter as u32,
-		(counter >> 32) as u32,
-		block_len,
-		flags,
-	];
-	let mut block = *block_words;
-	round(&mut state, &block);
-	for _ in 0..6 {
-		permute(&mut block);
-		round(&mut state, &block);
+	let m = block_words;
+	let [
+		mut v0,
+		mut v1,
+		mut v2,
+		mut v3,
+		mut v4,
+		mut v5,
+		mut v6,
+		mut v7,
+	] = *cv;
+	let [mut v8, mut v9, mut v10, mut v11] = [IV[0], IV[1], IV[2], IV[3]];
+	let (mut v12, mut v13) = (counter as u32, (counter >> 32) as u32);
+	let (mut v14, mut v15) = (block_len, flags);
+	// The mixing function.
+	macro_rules! g {
+		($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+			$a = $a.wrapping_add($b).wrapping_add($x);
+			$d = ($d ^ $a).rotate_right(16);
+			$c = $c.wrapping_add($d);
+			$b = ($b ^ $c).rotate_right(12);
+			$a = $a.wrapping_add($b).wrapping_add($y);
+			$d = ($d ^ $a).rotate_right(8);
+			$c = $c.wrapping_add($d);
+			$b = ($b ^ $c).rotate_right(7);
+		};
 	}
-	for i in 0..8 {
-		state[i] ^= state[i + 8];
-		state[i + 8] ^= cv[i];
+	for s in &SCHEDULE {
+		// Columns.
+		g!(v0, v4, v8, v12, m[s[0]], m[s[1]]);
+		g!(v1, v5, v9, v13, m[s[2]], m[s[3]]);
+		g!(v2, v6, v10, v14, m[s[4]], m[s[5]]);
+		g!(v3, v7, v11, v15, m[s[6]], m[s[7]]);
+		// Diagonals.
+		g!(v0, v5, v10, v15, m[s[8]], m[s[9]]);
+		g!(v1, v6, v11, v12, m[s[10]], m[s[11]]);
+		g!(v2, v7, v8, v13, m[s[12]], m[s[13]]);
+		g!(v3, v4, v9, v14, m[s[14]], m[s[15]]);
 	}
-	state
+	[
+		v0 ^ v8,
+		v1 ^ v9,
+		v2 ^ v10,
+		v3 ^ v11,
+		v4 ^ v12,
+		v5 ^ v13,
+		v6 ^ v14,
+		v7 ^ v15,
+		v8 ^ cv[0],
+		v9 ^ cv[1],
+		v10 ^ cv[2],
+		v11 ^ cv[3],
+		v12 ^ cv[4],
+		v13 ^ cv[5],
+		v14 ^ cv[6],
+		v15 ^ cv[7],
+	]
 }
 
-fn round(state: &mut [u32; 16], m: &[u32; 16]) {
-	// Columns.
-	g(state, 0, 4, 8, 12, m[0], m[1]);
-	g(state, 1, 5, 9, 13, m[2], m[3]);
-	g(state, 2, 6, 10, 14, m[4], m[5]);
-	g(state, 3, 7, 11, 15, m[6], m[7]);
-	// Diagonals.
-	g(state, 0, 5, 10, 15, m[8], m[9]);
-	g(state, 1, 6, 11, 12, m[10], m[11]);
-	g(state, 2, 7, 8, 13, m[12], m[13]);
-	g(state, 3, 4, 9, 14, m[14], m[15]);
-}
-
-/// The mixing function.
-fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-	state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
-	state[d] = (state[d] ^ state[a]).rotate_right(16);
-	state[c] = state[c].wrapping_add(state[d]);
-	state[b] = (state[b] ^ state[c]).rotate_right(12);
-	state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
-	state[d] = (state[d] ^ state[a]).rotate_right(8);
-	state[c] = state[c].wrapping_add(state[d]);
-	state[b] = (state[b] ^ state[c]).rotate_right(7);
-}
-
-fn permute(m: &mut [u32; 16]) {
-	let original = *m;
-	for (i, &from) in MSG_PERMUTATION.iter().enumerate() {
-		m[i] = original[from];
+/// Which message word each round takes where: the words in order, then
+/// each round's permuted again by `MSG_PERMUTATION`.
+const SCHEDULE: [[usize; 16]; 7] = {
+	let mut schedule = [[0; 16]; 7];
+	let mut i = 0;
+	while i < 16 {
+		schedule[0][i] = i;
+		i += 1;
 	}
-}
+	let mut r = 1;
+	while r < 7 {
+		let mut i = 0;
+		while i < 16 {
+			schedule[r][i] = schedule[r - 1][MSG_PERMUTATION[i]];
+			i += 1;
+		}
+		r += 1;
+	}
+	schedule
+};
 
 fn first_8_words(words: [u32; 16]) -> [u32; 8] {
 	let mut out = [0; 8];

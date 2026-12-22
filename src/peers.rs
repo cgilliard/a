@@ -4180,23 +4180,24 @@ mod tests {
 			/// X and Y; `None` while down.
 			nodes: [Option<Node>; 2],
 			lose: Lose,
+			/// How many nonces were drawn, and those not used yet.
 			nonces: u64,
+			spare: Vec<[u8; NONCE_SIZE]>,
 		}
 
 		impl Network {
 			/// One second: each node's timer tick, then every packet and reply.
 			fn tick(&mut self, now: Instant, secs: u64) {
 				let mut queue = VecDeque::new();
-				let counter = &mut self.nonces;
 				for node in self.nodes.iter_mut().flatten() {
-					let mut nonces: Vec<[u8; NONCE_SIZE]> = (0..node.peers.max_pings())
-						.map(|_| {
-							*counter += 1;
-							counter.to_le_bytes()
-						})
-						.collect();
+					// As many as a call can take: topped up, as each is used
+					// once.
+					while self.spare.len() < node.peers.max_pings() {
+						self.nonces += 1;
+						self.spare.push(self.nonces.to_le_bytes());
+					}
 					let mut due = Vec::new();
-					node.peers.due(now, &mut due, &mut nonces);
+					node.peers.due(now, &mut due, &mut self.spare);
 					for item in due {
 						let msg = match item {
 							Due::Hello { to, id } => (to, Msg::Hello(id, NO_ECHO)),
@@ -4273,6 +4274,7 @@ mod tests {
 				],
 				lose: Lose::Nothing,
 				nonces: 0,
+				spare: Vec::new(),
 			};
 			let i = usize::from(who == Y);
 			let (first, last) = (restarts[0].0, restarts[restarts.len() - 1].0);

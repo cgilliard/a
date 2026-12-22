@@ -557,6 +557,27 @@ mod tests {
 
 	/// A timer with `fixed_peers`, logging to `dir/main.log`, and the peer
 	/// table it works on, standing in for the server that owns it.
+	/// The packets `timer` has sent to `socket` that it hasn't read yet.
+	/// Rather than waiting to see that nothing more comes, the timer's
+	/// socket sends a marker after them: packets between two sockets come
+	/// in the order they were sent.
+	fn sent(timer: &Timer, socket: &UdpSocket) -> Vec<Vec<u8>> {
+		const MARKER: &[u8] = b"no more";
+		timer
+			.socket
+			.send_to(MARKER, socket.local_addr().unwrap())
+			.unwrap();
+		let mut packets = Vec::new();
+		let mut buf = [0u8; MAX_PACKET_SIZE];
+		loop {
+			let (len, _) = socket.recv_from(&mut buf).unwrap();
+			if &buf[..len] == MARKER {
+				return packets;
+			}
+			packets.push(buf[..len].to_vec());
+		}
+	}
+
 	fn timer(
 		dir: &Path,
 		fixed_peers: &[(SocketAddrV4, [u8; 16])],
@@ -672,7 +693,7 @@ mod tests {
 				assert_eq!((header.kind, header.id), (Type::GetPeers, [6; 16]));
 			}
 		}
-		assert!(fixed_peer.recv_from(&mut buf).is_err());
+		assert!(sent(&timer, &fixed_peer).is_empty());
 		assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2] && nonces[2] != nonces[3]);
 		let _ = fs::remove_dir_all(dir);
 	}
@@ -1138,18 +1159,13 @@ mod tests {
 
 	/// The addresses in the next `ANNOUNCE` `socket` gets, skipping other
 	/// packets, or `None` if none comes soon.
-	fn next_announce(socket: &UdpSocket) -> Option<Vec<SocketAddrV4>> {
-		socket
-			.set_read_timeout(Some(Duration::from_millis(200)))
-			.unwrap();
-		let mut buf = [0u8; MAX_PACKET_SIZE];
-		while let Ok((len, _)) = socket.recv_from(&mut buf) {
-			let header = Header::parse(&buf[..len]).unwrap();
-			if header.kind == Type::Announce {
-				return Some(packet::announced_addresses(&buf[..len]).unwrap().collect());
-			}
-		}
-		None
+	/// The first `ANNOUNCE` among what `timer` has sent to `socket`.
+	fn next_announce(timer: &Timer, socket: &UdpSocket) -> Option<Vec<SocketAddrV4>> {
+		sent(timer, socket).into_iter().find_map(|packet| {
+			let header = Header::parse(&packet).unwrap();
+			(header.kind == Type::Announce)
+				.then(|| packet::announced_addresses(&packet).unwrap().collect())
+		})
 	}
 
 	#[test]
@@ -1182,8 +1198,8 @@ mod tests {
 			.on_announce(&p1_addr, our_id, three.into_iter(), t)
 			.unwrap();
 		timer.tick(&mut due, t);
-		assert_eq!(next_announce(&p2), Some(three.to_vec()));
-		assert_eq!(next_announce(&p1), None);
+		assert_eq!(next_announce(&timer, &p2), Some(three.to_vec()));
+		assert_eq!(next_announce(&timer, &p1), None);
 		// ...the next waits for 30 seconds after it.
 		let two = [local(5004), local(5005)];
 		peers
@@ -1192,12 +1208,12 @@ mod tests {
 			.on_announce(&p1_addr, our_id, two.into_iter(), t)
 			.unwrap();
 		timer.tick(&mut due, t + Duration::from_secs(1));
-		assert_eq!(next_announce(&p2), None);
+		assert_eq!(next_announce(&timer, &p2), None);
 		let n = allocations_during(|| {
 			timer.tick(&mut due, t + ANNOUNCE_EVERY);
 		});
 		assert_eq!(n, 0);
-		assert_eq!(next_announce(&p2), Some(two.to_vec()));
+		assert_eq!(next_announce(&timer, &p2), Some(two.to_vec()));
 		// Ten waiting: at once.
 		let ten: Vec<_> = (6001..=6010).map(local).collect();
 		let later = now + ANNOUNCE_EVERY + Duration::from_secs(100);
@@ -1207,7 +1223,7 @@ mod tests {
 			.on_announce(&p1_addr, our_id, ten.iter().copied(), later)
 			.unwrap();
 		timer.tick(&mut due, later + Duration::from_secs(1));
-		assert_eq!(next_announce(&p2), Some(ten));
+		assert_eq!(next_announce(&timer, &p2), Some(ten));
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -1427,12 +1443,8 @@ mod tests {
 		drop(peers);
 		let mut due = Vec::with_capacity(16);
 		assert!(!timer.tick(&mut due, now));
-		// Nothing sent (waiting a little, as a packet over loopback can take
-		// a moment to arrive on some systems), nothing logged.
-		fixed_peer
-			.set_read_timeout(Some(Duration::from_millis(100)))
-			.unwrap();
-		assert!(fixed_peer.recv_from(&mut [0u8; 100]).is_err());
+		// Nothing sent, nothing logged.
+		assert!(sent(&timer, &fixed_peer).is_empty());
 		assert!(logged(&dir).is_empty());
 		let _ = fs::remove_dir_all(dir);
 	}

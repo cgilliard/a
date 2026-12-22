@@ -14,11 +14,25 @@ use std::hint::black_box;
 
 /// Writes `value` to all of `vec`'s room; leaves it empty.
 pub fn vec<T: Clone>(vec: &mut Vec<T>, value: T) {
-	vec.clear();
-	vec.resize(vec.capacity(), value);
+	fill(vec, value);
 	// So the compiler can't leave out writes nothing reads.
 	black_box(vec.as_mut_slice());
 	vec.clear();
+}
+
+/// Fills all of `vec`'s room with `value`. By doubling: a few large copies,
+/// which are quick even in the unoptimized builds the tests use, where
+/// `resize` goes one by one.
+fn fill<T: Clone>(vec: &mut Vec<T>, value: T) {
+	vec.clear();
+	let room = vec.capacity();
+	if room > 0 {
+		vec.push(value);
+		while vec.len() < room {
+			let more = vec.len().min(room - vec.len());
+			vec.extend_from_within(..more);
+		}
+	}
 }
 
 /// Puts `entries` different entries in `map`, no more than it has room for,
@@ -54,5 +68,19 @@ mod tests {
 		assert_eq!(n, 0);
 		assert!(v.is_empty() && m.is_empty());
 		assert_eq!((v.capacity(), m.capacity()), room);
+	}
+
+	#[test]
+	fn all_the_room_is_filled() {
+		for room in [0, 1, 2, 3, 7, 8, 1000, 1023, 1025] {
+			let mut v: Vec<u16> = Vec::with_capacity(room);
+			// Something there before, which is replaced.
+			v.push(9);
+			let room = v.capacity();
+			let n = allocations_during(|| fill(&mut v, 7));
+			assert_eq!(n, 0);
+			assert_eq!(v.capacity(), room);
+			assert!(v.len() == room && v.iter().all(|&x| x == 7), "{room}");
+		}
 	}
 }
