@@ -97,8 +97,6 @@ pub struct SpaceMap {
 	searched: [[u64; LENGTHS]; AREAS],
 	/// The same for one longer length: the length, and the unit.
 	searched_long: [(u64, u64); AREAS],
-	/// For each area and length, how far `next_run` got in this transaction.
-	looked: [[u64; LENGTHS]; AREAS],
 }
 
 impl SpaceMap {
@@ -113,7 +111,6 @@ impl SpaceMap {
 			end: FIRST,
 			searched: [[FIRST; LENGTHS]; AREAS],
 			searched_long: [(LENGTHS as u64, FIRST); AREAS],
-			looked: [[FIRST; LENGTHS]; AREAS],
 		};
 		map.grow(units);
 		map
@@ -229,22 +226,11 @@ impl SpaceMap {
 		start
 	}
 
-	/// Where `take(area, n)` will find room, for `n` shorter than `LENGTHS`: each
-	/// call returns the next run of at least `n` free units, as its start and
-	/// length. `None` once only the end is left. It takes nothing.
-	pub fn next_run(&mut self, area: Area, n: u64) -> Option<(u64, u64)> {
-		let looked = self.looked[area as usize][n as usize];
-		let mut at = looked.max(self.searched[area as usize][n as usize]);
-		let mut found = None;
-		while at < self.end && found.is_none() {
-			let start = self.next_free(area, at);
-			at = self.next_used(start, self.end);
-			if at < self.end && at - start >= n {
-				found = Some((start, at - start));
-			}
-		}
-		self.looked[area as usize][n as usize] = at;
-		found
+	/// Whether the state on disk uses `unit`.
+	pub fn is_on_disk(&self, unit: u64) -> bool {
+		self.on_disk
+			.get((unit / 64) as usize)
+			.is_some_and(|word| word >> (unit % 64) & 1 == 1)
 	}
 
 	/// Frees `n` units from `start`: if the state on disk uses them, once
@@ -292,7 +278,6 @@ impl SpaceMap {
 		self.changed = (usize::MAX, 0);
 		self.searched = [[FIRST; LENGTHS]; AREAS];
 		self.searched_long = [(LENGTHS as u64, FIRST); AREAS];
-		self.looked = [[FIRST; LENGTHS]; AREAS];
 		// Free units at the end aren't counted, so the file doesn't grow past
 		// them, nor are the places for pages of the map with nothing after.
 		while self.end > FIRST {
@@ -576,34 +561,8 @@ mod tests {
 		// Aborted: nobody's again.
 		assert_eq!(map.take(Index, 50), 130);
 		map.abort();
-		assert_eq!(map.next_run(Index, 9), Some((130, 126)));
 		assert_eq!(map.take(Main, 50), 130);
 		assert_eq!(map.take(Index, 50), 386);
-	}
-
-	/// The runs it says are next are where units are taken, in that order.
-	#[test]
-	fn the_next_runs_are_the_ones_taken() {
-		let mut map = SpaceMap::new(0);
-		let starts: Vec<u64> = (0..60).map(|_| map.take(Main, 5)).collect();
-		map.commit();
-		for i in [3, 10, 11, 30] {
-			assert!(map.free(starts[i], 5));
-		}
-		assert_eq!(map.next_run(Main, 5), None, "still in use on disk");
-		map.commit();
-		let double = (starts[10], 10);
-		assert_eq!(map.next_run(Main, 5), Some((starts[3], 5)));
-		assert_eq!(map.next_run(Main, 6), Some(double));
-		assert_eq!(map.next_run(Main, 5), Some(double));
-		// What was taken meanwhile is passed over.
-		for i in [3, 10, 11, 30] {
-			assert_eq!(map.take(Main, 5), starts[i]);
-		}
-		assert_eq!(map.next_run(Main, 5), None);
-		assert_eq!(map.next_run(Main, 6), None);
-		map.abort();
-		assert_eq!(map.next_run(Main, 5), Some((starts[3], 5)));
 	}
 
 	/// Two bits a unit, for the file and `GROWTH` more. After that, more

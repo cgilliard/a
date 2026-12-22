@@ -1529,8 +1529,8 @@ not at all, whenever the power goes.
   own. There are few of them, and a block needs many, so scattered over the
   file they'd cost a hard disk another pass over all of it. A region is of the
   area that first uses it, until it's empty again.
-- **Memory**: two write buffers of 1 MiB, one for each area, and two bits for each 512 bytes of the
-  file (6.6 MB for 13 GB), taken and used once at opening, with room for the
+- **Memory**: four write buffers of 1 MiB, two for each area, and two bits for
+  each 512 bytes of the file (6.6 MB for 13 GB), taken and used once at opening, with room for the
   file to grow by 1 GiB. A transaction allocates only when the file grows
   past that, once for each GiB. A file can reach 16 TiB, where the list
   of the map's pages is as long as a page can be.
@@ -1539,7 +1539,10 @@ not at all, whenever the power goes.
   waiting. So threads read them first, many at once, as soon as the pages
   above say where they are. They only bring them into the OS's memory: the
   pages are read again when needed, and checked then, so nothing depends on
-  the threads.
+  the threads. Writing waits for reads too: the OS keeps files in blocks (4
+  KiB, or 16 on a Mac), and reads one it doesn't have before writing part of
+  it. So writes wait in a buffer while the threads read those blocks, and go
+  out when the next buffer is full.
 - **What it relies on**: that a sync does what it says, and that a power cut
   during a write harms nothing outside the bytes being written.
 

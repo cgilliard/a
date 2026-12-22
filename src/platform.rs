@@ -189,6 +189,14 @@ pub fn create(path: &Path) -> io::Result<File> {
 	File::create(path).map_err(|e| open_error(e, path))
 }
 
+/// The blocks in which the OS keeps files in memory: Macs with Apple's own
+/// processors have pages of 16 KiB.
+pub const FILE_BLOCK: usize = if cfg!(target_os = "macos") {
+	16384
+} else {
+	4096
+};
+
 /// Opens the file at `path`, which must exist, for reading and writing.
 pub fn open_read_write(path: &Path) -> io::Result<File> {
 	std::fs::OpenOptions::new()

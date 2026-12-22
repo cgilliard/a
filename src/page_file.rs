@@ -74,14 +74,14 @@
 //!
 //! # Memory
 //!
-//! It's taken and used once at opening (see `touch`): two write buffers, two
+//! It's taken and used once at opening (see `touch`): four write buffers, two
 //! bits for each unit of the file and of 1 GiB more, and the list of the map's
 //! pages. A transaction allocates only when the file has grown past that, for
 //! the next GiB. Errors allocate too.
 
 use crate::blake3;
 use crate::error::{Code, Error, StoreFileProblem};
-use crate::platform;
+use crate::platform::{self, FILE_BLOCK};
 use crate::read_ahead::ReadAhead;
 use crate::space_map::{self, AREAS, Area, MAP_PAGE, REGION, SpaceMap};
 use crate::touch;
@@ -106,12 +106,9 @@ const ROOT_HEAD: usize = 56;
 pub const MAX_ROOT: usize = UNIT - ROOT_HEAD;
 /// The longest page: 8 MiB, half a region.
 pub const MAX_PAGE: usize = REGION as usize / 2 * UNIT;
-/// Pages wait here to be written, so that neighbors go in one write. Smaller
-/// in the unit tests, which open thousands of files.
+/// How many bytes of pages wait to be written before the ones before them are
+/// (see `Buffers`). Less in the unit tests, which open thousands of files.
 const WRITE_BUFFER: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
-
-/// How much of a file OSes keep in memory or not, at the least.
-const OS_BLOCK: usize = 4096;
 
 /// What a page file is stored on: a file, or in tests a simulated disk whose
 /// power can be cut.
@@ -392,29 +389,85 @@ pub struct PageFile<D> {
 	/// The list the transaction being committed makes.
 	new_map_list: Vec<u8>,
 	/// Pages of this transaction not written yet, for each area.
-	buffers: [Buffer; AREAS],
+	buffers: [Buffers; AREAS],
+	/// Reads pages before they're needed, if it's set up.
+	ahead: Option<ReadAhead>,
+	/// Blocks to read ahead.
+	blocks: Vec<PageRef>,
 	/// A sync or a root record's write failed, so what's on disk isn't known.
 	failed: bool,
 }
 
-/// Pages waiting to be written: neighbors in the file.
+/// Pages waiting to be written.
 struct Buffer {
 	bytes: Vec<u8>,
-	/// The unit it starts at.
-	start: u64,
+	/// Where in the file they go: neighbors there are one piece. Each is the
+	/// first unit, and where in `bytes` it starts.
+	pieces: Vec<(u64, usize)>,
 }
 
 impl Buffer {
 	fn new() -> Self {
 		let mut bytes = Vec::with_capacity(WRITE_BUFFER);
 		touch::vec(&mut bytes, 1);
-		Self { bytes, start: 0 }
+		let mut pieces = Vec::with_capacity(WRITE_BUFFER / UNIT);
+		touch::vec(&mut pieces, (1, 1));
+		Self { bytes, pieces }
 	}
 
-	/// The contents of `page`, if it's here.
+	/// Each piece's first unit, and its bytes: whole units.
+	fn pieces(&self) -> impl Iterator<Item = (u64, &[u8])> {
+		let ends = self.pieces.iter().skip(1).map(|next| next.1);
+		let ends = ends.chain([self.bytes.len()]);
+		let pieces = self.pieces.iter().zip(ends);
+		pieces.map(|((start, at), end)| (*start, &self.bytes[*at..end]))
+	}
+
+	/// Adds a page that goes at unit `start`. There has to be room.
+	fn add(&mut self, start: u64, contents: &[u8]) {
+		let at = self.bytes.len();
+		let next = self.pieces.last().map(|p| p.0 + ((at - p.1) / UNIT) as u64);
+		if next != Some(start) {
+			self.pieces.push((start, at));
+		}
+		self.bytes.extend_from_slice(contents);
+		self.bytes
+			.resize(at + units(contents.len()) as usize * UNIT, 0);
+	}
+
+	/// The contents of `page`, if it's here. Its space may have been another
+	/// page's before, in the same transaction, so the last one counts.
 	fn get(&self, page: PageRef) -> Option<&[u8]> {
-		let units = page.start.checked_sub(self.start)?;
-		self.bytes.get(units as usize * UNIT..)?.get(..page.len())
+		let found = self.pieces().filter_map(|(start, bytes)| {
+			let units = page.start.checked_sub(start)?;
+			bytes.get(units as usize * UNIT..)?.get(..page.len())
+		});
+		found.last()
+	}
+
+	fn clear(&mut self) {
+		self.bytes.clear();
+		self.pieces.clear();
+	}
+}
+
+/// An area's pages waiting to be written.
+///
+/// The OS keeps files in memory in blocks. To write only part of one it
+/// doesn't have, it first reads it, and the write waits for that. So when
+/// `filling` is full, the blocks it will write in part are read ahead, and
+/// what's written is `waiting`, for which that was done a buffer ago.
+struct Buffers {
+	filling: Buffer,
+	waiting: Buffer,
+}
+
+impl Buffers {
+	fn new() -> Self {
+		Self {
+			filling: Buffer::new(),
+			waiting: Buffer::new(),
+		}
 	}
 }
 
@@ -470,6 +523,8 @@ impl<D: Disk> PageFile<D> {
 			list
 		};
 		let (map_list, new_map_list) = (list(), list());
+		let mut blocks = Vec::with_capacity(2 * WRITE_BUFFER / UNIT);
+		touch::vec(&mut blocks, PageRef::from_bytes(&[1; PageRef::SIZE]));
 		let mut file = Self {
 			disk,
 			path: path.into(),
@@ -478,7 +533,13 @@ impl<D: Disk> PageFile<D> {
 			space,
 			map_list,
 			new_map_list,
-			buffers: std::array::from_fn(|_| Buffer::new()),
+			buffers: std::array::from_fn(|_| Buffers::new()),
+			ahead: None,
+			blocks: {
+				let mut blocks = Vec::with_capacity(2 * WRITE_BUFFER / UNIT);
+				touch::vec(&mut blocks, PageRef::from_bytes(&[1; PageRef::SIZE]));
+				blocks
+			},
 			failed: false,
 		};
 		file.load_map()?;
@@ -657,16 +718,59 @@ impl<D: Disk> PageFile<D> {
 		Ok(list)
 	}
 
-	/// Writes the pages of `area` waiting in its buffer.
-	fn flush(&mut self, area: Area) -> Result<(), Error> {
-		let buffer = &mut self.buffers[area as usize];
-		if buffer.bytes.is_empty() {
-			return Ok(());
+	/// Has the blocks read ahead that `filling` of `area` will write in part.
+	fn read_blocks_ahead(&mut self, area: Area) {
+		let Some(ahead) = &self.ahead else {
+			return;
+		};
+		let per_block = (FILE_BLOCK / UNIT) as u64;
+		self.blocks.clear();
+		for (start, bytes) in self.buffers[area as usize].filling.pieces() {
+			let end = start + (bytes.len() / UNIT) as u64;
+			for edge in [start, end] {
+				if !edge.is_multiple_of(per_block) {
+					self.blocks.push(PageRef {
+						start: edge / per_block * per_block,
+						len: FILE_BLOCK as u32,
+						checksum: [0; 8],
+					});
+				}
+			}
 		}
-		let offset = buffer.start * UNIT as u64;
-		let result = self.disk.write_at(&buffer.bytes, offset);
-		buffer.bytes.clear();
+		self.blocks.sort_unstable_by_key(|block| block.start);
+		self.blocks.dedup();
+		ahead.fetch(&self.blocks);
+	}
+
+	/// Writes what's `waiting` in `area`; what was `filling` is now.
+	fn write_waiting(&mut self, area: Area) -> Result<(), Error> {
+		let Buffers { filling, waiting } = &mut self.buffers[area as usize];
+		let mut result = Ok(());
+		for (start, bytes) in waiting.pieces() {
+			if result.is_ok() {
+				result = self.disk.write_at(bytes, start * UNIT as u64);
+			}
+		}
+		waiting.clear();
+		std::mem::swap(filling, waiting);
 		result.map_err(|e| io_error(&self.path, &e))
+	}
+
+	/// Writes all pages waiting.
+	fn flush(&mut self) -> Result<(), Error> {
+		for area in [Area::Main, Area::Index] {
+			self.read_blocks_ahead(area);
+		}
+		for area in [Area::Main, Area::Index] {
+			self.write_waiting(area)?;
+			self.write_waiting(area)?;
+		}
+		Ok(())
+	}
+
+	/// Has `ahead`, which reads this file, read pages before they're needed.
+	pub fn set_read_ahead(&mut self, ahead: ReadAhead) {
+		self.ahead = Some(ahead);
 	}
 }
 
@@ -722,7 +826,13 @@ impl<D: Disk> Transaction<'_, D> {
 	/// See `PageFile::read`. Pages this transaction wrote can be read too.
 	pub fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
 		let file = &*self.file;
-		match file.buffers.iter().find_map(|b| b.get(page)) {
+		// Nearly all are of the state on disk, so they aren't waiting.
+		let mut waiting = None;
+		if !file.space.is_on_disk(page.start) {
+			let buffers = file.buffers.iter().flat_map(|b| [&b.filling, &b.waiting]);
+			waiting = buffers.into_iter().find_map(|b| b.get(page));
+		}
+		match waiting {
 			Some(contents) => {
 				buf[..page.len()].copy_from_slice(contents);
 				file.verified(page, &buf[..page.len()])
@@ -731,29 +841,10 @@ impl<D: Disk> Transaction<'_, D> {
 		}
 	}
 
-	/// Has the disk read where the next `count` pages of about `len` bytes
-	/// will go in `area` (`len` is less than 63 units).
-	///
-	/// The OS keeps files in memory in blocks of 4 KiB. To write only part of
-	/// one it doesn't have, it first reads it, and the write waits for that.
-	pub fn read_space_ahead(&mut self, ahead: &ReadAhead, area: Area, count: usize, len: usize) {
-		let n = units(len);
-		let per_block = (OS_BLOCK / UNIT) as u64;
-		let mut left = count as u64;
-		while left > 0
-			&& let Some((start, free)) = self.file.space.next_run(area, n)
-		{
-			let end = start + free.min(left * n);
-			left = left.saturating_sub(free / n);
-			let block = |unit: u64| PageRef {
-				start: unit / per_block * per_block,
-				len: OS_BLOCK as u32,
-				checksum: [0; 8],
-			};
-			// Only the blocks at its ends can have something else in them.
-			let ends = [block(start), block(end - 1)];
-			let one = ends[0] == ends[1];
-			ahead.fetch(&ends[..if one { 1 } else { 2 }]);
+	/// Has `pages` read ahead, in about this order, if that's set up.
+	pub fn read_ahead(&self, pages: &[PageRef]) {
+		if let Some(ahead) = &self.file.ahead {
+			ahead.fetch(pages);
 		}
 	}
 
@@ -785,24 +876,19 @@ impl<D: Disk> Transaction<'_, D> {
 			checksum: page_checksum(contents),
 		};
 		let size = units as usize * UNIT;
-		let buffer = &file.buffers[area as usize];
-		let next = buffer.start + (buffer.bytes.len() / UNIT) as u64;
-		if start != next || buffer.bytes.len() + size > WRITE_BUFFER {
-			file.flush(area)?;
-		}
 		if size > WRITE_BUFFER {
+			// Those before it go first: one may have had this space.
+			file.flush()?;
 			file.disk
 				.write_at(contents, page.offset())
 				.map_err(|e| io_error(&file.path, &e))?;
 			return Ok(page);
 		}
-		let buffer = &mut file.buffers[area as usize];
-		if buffer.bytes.is_empty() {
-			buffer.start = start;
+		if file.buffers[area as usize].filling.bytes.len() + size > WRITE_BUFFER {
+			file.read_blocks_ahead(area);
+			file.write_waiting(area)?;
 		}
-		let end = buffer.bytes.len() + size;
-		buffer.bytes.extend_from_slice(contents);
-		buffer.bytes.resize(end, 0);
+		file.buffers[area as usize].filling.add(start, contents);
 		Ok(page)
 	}
 
@@ -833,8 +919,7 @@ impl<D: Disk> Transaction<'_, D> {
 
 	fn commit_pages(&mut self, root: &[u8]) -> Result<(), Error> {
 		let file = &mut *self.file;
-		file.flush(Area::Main)?;
-		file.flush(Area::Index)?;
+		file.flush()?;
 		let map = file.write_map()?;
 		file.sync()?;
 		let root = Root::new(file.root.sequence + 1, Some(map), root);
@@ -853,8 +938,9 @@ impl<D: Disk> Transaction<'_, D> {
 impl<D: Disk> Drop for Transaction<'_, D> {
 	fn drop(&mut self) {
 		// After a commit there's nothing left to give back.
-		for buffer in &mut self.file.buffers {
-			buffer.bytes.clear();
+		for buffers in &mut self.file.buffers {
+			buffers.filling.clear();
+			buffers.waiting.clear();
 		}
 		self.file.space.abort();
 	}
@@ -864,7 +950,7 @@ impl<D: Disk> Drop for Transaction<'_, D> {
 pub(crate) mod tests {
 	use super::*;
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
-	use std::collections::BTreeMap;
+	use std::collections::{BTreeMap, HashSet};
 	use std::ops::Range;
 
 	const MAGIC: &[u8; 8] = b"TABTESTS";
@@ -898,6 +984,8 @@ pub(crate) mod tests {
 		operations: usize,
 		/// The size of each write.
 		writes: Vec<usize>,
+		/// Where, and how much.
+		written: Vec<(u64, usize)>,
 	}
 
 	impl SimDisk {
@@ -975,6 +1063,7 @@ pub(crate) mod tests {
 			if !matches!(self.fault, Some(Fault::PowerCut(_))) || result.is_ok() {
 				put(&mut self.now, offset as usize, data);
 				self.writes.push(data.len());
+				self.written.push((offset, data.len()));
 			}
 			result
 		}
@@ -1702,6 +1791,119 @@ pub(crate) mod tests {
 		txn.commit(b"").unwrap();
 		assert_eq!(result(&file, &[kept, other]), wrong);
 		assert_eq!(result(&file, &[kept]), Ok(()));
+	}
+
+	/// Writes wait until the blocks they write in part were read ahead, and
+	/// none is missed, whatever the sizes of the pages and of the free space.
+	#[test]
+	fn blocks_written_in_part_are_read_ahead() {
+		let mut rng = FuzzRng::new(3);
+		let mut file = open_disk(SimDisk::new()).unwrap();
+		file.set_read_ahead(ReadAhead::without_threads());
+		let mut pages: Vec<PageRef> = Vec::new();
+		let mut checked = 0;
+		for _ in 0..30 {
+			let mut txn = file.begin().unwrap();
+			for i in (0..pages.len()).rev() {
+				if rng.one_in(4) {
+					txn.free(pages.swap_remove(i)).unwrap();
+				}
+			}
+			let mut asked = HashSet::new();
+			for i in 0..=60 {
+				let before = asked.clone();
+				let writes = txn.file.disk.written.len();
+				if i < 60 {
+					pages.push(txn.write(&vec![1; 1 + rng.below(4000)]).unwrap());
+				} else {
+					txn.file.flush().unwrap();
+				}
+				let queued = txn.file.ahead.as_ref().unwrap().queued();
+				asked.extend(queued.iter().map(PageRef::offset));
+				// Only the last ones are written as soon as they're asked for.
+				let asked = if i < 60 { &before } else { &asked };
+				for (offset, len) in &txn.file.disk.written[writes..] {
+					let block = FILE_BLOCK as u64;
+					for edge in [*offset, offset + *len as u64] {
+						if !edge.is_multiple_of(block) {
+							assert!(asked.contains(&(edge / block * block)), "{edge}");
+							checked += 1;
+						}
+					}
+				}
+			}
+			txn.commit(b"").unwrap();
+		}
+		assert!(checked > 500, "{checked}");
+	}
+
+	/// Any write that fails makes the commit fail, also if the ones after it
+	/// work.
+	#[test]
+	fn a_failed_write_among_others_is_not_forgotten() {
+		let mut file = open_disk(SimDisk::new()).unwrap();
+		let mut txn = file.begin().unwrap();
+		let pages = [(); 9].map(|_| txn.write(&[1; UNIT]).unwrap());
+		txn.commit(b"").unwrap();
+		// Every other one's space, so that nothing written is together.
+		let mut txn = file.begin().unwrap();
+		for page in pages.iter().step_by(2) {
+			txn.free(*page).unwrap();
+		}
+		txn.commit(b"").unwrap();
+		let mut disk = file.into_disk();
+		for at in 0..5 {
+			disk = disk.with(Fault::Fails(at));
+			let mut file = open_disk(disk).unwrap();
+			let mut txn = file.begin().unwrap();
+			for _ in 0..5 {
+				txn.write(&[2; UNIT]).unwrap();
+			}
+			let e = txn.commit(b"").unwrap_err();
+			assert_eq!(store_problem(&e), StoreFileProblem::DiskFull);
+			assert_eq!(file.sequence(), 2);
+			disk = file.into_disk();
+		}
+	}
+
+	/// What a dropped transaction had waiting, in both buffers, isn't written
+	/// by the next.
+	#[test]
+	fn a_dropped_transaction_forgets_what_was_waiting() {
+		let mut file = open_disk(SimDisk::new()).unwrap();
+		let mut txn = file.begin().unwrap();
+		for _ in 0..2 {
+			txn.write(&[1; WRITE_BUFFER]).unwrap();
+		}
+		drop(txn);
+		let buffers = &file.buffers[Area::Main as usize];
+		for buffer in [&buffers.filling, &buffers.waiting] {
+			assert!(buffer.bytes.is_empty() && buffer.pieces.is_empty());
+		}
+	}
+
+	/// A page can take the space of one written and freed in the same
+	/// transaction. Then it's the one that's there.
+	#[test]
+	fn space_can_be_used_twice_in_a_transaction() {
+		// Pages that fill buffers in between, and the size of the last.
+		for (fill, len) in [(0, 400), (1, 400), (2, 400), (0, WRITE_BUFFER + 1)] {
+			let mut file = open_disk(SimDisk::new()).unwrap();
+			let mut txn = file.begin().unwrap();
+			let old = [WRITE_BUFFER, 2 * UNIT].map(|len| txn.write(&vec![1; len]).unwrap());
+			for _ in 0..fill {
+				txn.write(&[2; WRITE_BUFFER]).unwrap();
+			}
+			for old in old {
+				txn.free(old).unwrap();
+			}
+			let new = txn.write(&vec![3; len]).unwrap();
+			assert_eq!(new.start, old[0].start);
+			let mut buf = vec![0; len];
+			assert_eq!(txn.read(new, &mut buf).unwrap(), vec![3; len]);
+			txn.commit(b"").unwrap();
+			assert_eq!(file.read(new, &mut buf).unwrap(), vec![3; len]);
+		}
 	}
 
 	#[test]

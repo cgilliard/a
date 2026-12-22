@@ -264,7 +264,8 @@ impl<D: Disk> State<D> {
 	fn with_readers(mut self, path: &Path, readers: usize) -> Result<Self, Error> {
 		if readers > 0 {
 			let reads = ReadAhead::start(path, readers)?;
-			self.ahead = Some(Ahead::new(reads, MAX_CHANGES));
+			self.file.set_read_ahead(reads);
+			self.ahead = Some(Ahead::new(MAX_CHANGES));
 		}
 		Ok(self)
 	}
@@ -383,7 +384,7 @@ impl<D: Disk> State<D> {
 		};
 		if let Some(ahead) = &mut self.ahead {
 			self.tree
-				.read_ahead(&mut txn, &before.tree, &self.edits, ahead)?;
+				.read_ahead(&txn, &before.tree, &self.edits, ahead)?;
 		}
 		let tree = self
 			.tree
@@ -467,7 +468,7 @@ impl<D: Disk> State<D> {
 				self.outputs.push(output.try_into().unwrap());
 			}
 			if let Some(ahead) = &mut self.ahead {
-				self.tree.read_ahead(&mut txn, &tree, &self.edits, ahead)?;
+				self.tree.read_ahead(&txn, &tree, &self.edits, ahead)?;
 			}
 			tree = self
 				.tree

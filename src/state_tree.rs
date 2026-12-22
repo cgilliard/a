@@ -48,8 +48,6 @@
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
 use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction};
-use crate::read_ahead::ReadAhead;
-use crate::space_map::Area;
 use crate::touch;
 use std::array;
 use std::collections::VecDeque;
@@ -371,7 +369,6 @@ fn node_hash(left: &Hash, right: &Hash) -> Hash {
 /// where the next one's pages are. Then the leaves, all at once. Each lot is
 /// read in the order it's in the file.
 pub struct Ahead {
-	reads: ReadAhead,
 	/// Nodes to go through, each with its first position.
 	nodes: VecDeque<(PageRef, u64)>,
 	/// Leaves found, and after them the nodes of a level while they're put in
@@ -384,14 +381,13 @@ pub struct Ahead {
 
 impl Ahead {
 	/// For at most `edits` edits.
-	pub fn new(reads: ReadAhead, edits: usize) -> Self {
+	pub fn new(edits: usize) -> Self {
 		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
 		let mut nodes = Vec::with_capacity(edits);
 		touch::vec(&mut nodes, (nothing, 1));
 		let mut pages = Vec::with_capacity(edits);
 		touch::vec(&mut pages, nothing);
 		Self {
-			reads,
 			nodes: nodes.into(),
 			pages,
 			#[cfg(test)]
@@ -399,18 +395,13 @@ impl Ahead {
 		}
 	}
 
-	/// Has the pages from the `from`th on read, and where the ones that
-	/// replace them will go; and forgets them.
-	fn read<D: Disk>(&mut self, txn: &mut Transaction<'_, D>, from: usize, area: Area) {
+	/// Has the pages from the `from`th on read, and forgets them.
+	fn read<D: Disk>(&mut self, txn: &Transaction<'_, D>, from: usize) {
 		let pages = &mut self.pages[from..];
-		if let count @ 1.. = pages.len() {
-			let total: usize = pages.iter().map(PageRef::len).sum();
-			pages.sort_unstable_by_key(PageRef::offset);
-			self.reads.fetch(pages);
-			txn.read_space_ahead(&self.reads, area, count, total / count);
-			#[cfg(test)]
-			self.all.extend_from_slice(pages);
-		}
+		pages.sort_unstable_by_key(PageRef::offset);
+		txn.read_ahead(pages);
+		#[cfg(test)]
+		self.all.extend_from_slice(pages);
 		self.pages.truncate(from);
 	}
 }
@@ -504,7 +495,7 @@ impl StateTree {
 	/// Has the pages that `update` will read for `edits` read ahead.
 	pub fn read_ahead<D: Disk>(
 		&self,
-		txn: &mut Transaction<'_, D>,
+		txn: &Transaction<'_, D>,
 		root: &Root,
 		edits: &[Edit],
 		ahead: &mut Ahead,
@@ -521,7 +512,7 @@ impl StateTree {
 		while !ahead.nodes.is_empty() {
 			let leaves = ahead.pages.len();
 			ahead.pages.extend(ahead.nodes.iter().map(|node| node.0));
-			ahead.read(txn, leaves, Area::Index);
+			ahead.read(txn, leaves);
 			let mut edits = edits;
 			for _ in 0..ahead.nodes.len() {
 				let Some((page, base)) = ahead.nodes.pop_front() else {
@@ -549,7 +540,7 @@ impl StateTree {
 			}
 			height = slot_height(height);
 		}
-		ahead.read(txn, 0, Area::Main);
+		ahead.read(txn, 0);
 		Ok(())
 	}
 
@@ -880,6 +871,7 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::error::StoreFileProblem;
 	use crate::page_file::{create, open};
+	use crate::read_ahead::ReadAhead;
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::collections::BTreeMap;
 	use std::fs::{self, File};
@@ -1373,13 +1365,14 @@ pub(crate) mod tests {
 			change: Change::Remove,
 		});
 		let reads = ReadAhead::start(&store.dir.join("state.dat"), 2).unwrap();
-		let mut ahead = Ahead::new(reads, edits.len());
-		let mut txn = store.file.begin().unwrap();
+		store.file.set_read_ahead(reads);
+		let mut ahead = Ahead::new(edits.len());
+		let txn = store.file.begin().unwrap();
 		let allocations = allocations_during(|| {
 			let root = &store.root;
 			store
 				.tree
-				.read_ahead(&mut txn, root, &edits, &mut ahead)
+				.read_ahead(&txn, root, &edits, &mut ahead)
 				.unwrap();
 		});
 		assert_eq!(allocations, 0);

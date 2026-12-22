@@ -380,14 +380,17 @@ fn blocks(what: &str, count: usize, mut apply: impl FnMut() -> Duration) {
 	report(what, format!("median {median:.3?}, longest {longest:.3?}"));
 	let spending = SPENDING.take();
 	let each = |time: Duration| format!("{:.3?}", time / count as u32);
+	let running = match spending.running {
+		Duration::ZERO => String::new(),
+		time => format!("; running {}", each(time)),
+	};
 	report(
 		&format!("  of {}", each(times.iter().sum())),
 		format!(
-			"reads {}, writes {}, syncs {}; running {}",
+			"reads {}, writes {}, syncs {}{running}",
 			each(spending.read),
 			each(spending.write),
 			each(spending.sync),
-			each(spending.running)
 		),
 	);
 }

@@ -76,7 +76,7 @@ impl ReadAhead {
 		Ok(ahead)
 	}
 
-	fn without_threads() -> Self {
+	pub(crate) fn without_threads() -> Self {
 		let shared = Shared {
 			queue: Mutex::new(Queue {
 				pages: VecDeque::with_capacity(QUEUE),
@@ -119,6 +119,14 @@ impl ReadAhead {
 				self.shared.filled.notify_all();
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+impl ReadAhead {
+	/// Takes all that's waiting to be read.
+	pub(crate) fn queued(&self) -> Vec<PageRef> {
+		self.shared.queue.lock().unwrap().pages.drain(..).collect()
 	}
 }
 
