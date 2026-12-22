@@ -32,12 +32,14 @@
 //! # Memory
 //!
 //! All of it is taken when the file is opened (see `touch`), for the largest
-//! block there can be: about 6 MB, besides the page file's.
+//! block there can be: about 20 MB, besides the page file's. Most of that is
+//! for reading pages ahead.
 
 use crate::domain::Hash;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::page_file::{self, Disk, PageFile, PageRef, Transaction};
-use crate::state_tree::{Change, Edit, OUTPUT, Output, Pages, Root, StateTree};
+use crate::read_ahead::ReadAhead;
+use crate::state_tree::{Ahead, Change, Edit, OUTPUT, Output, Pages, Root, StateTree};
 use crate::touch;
 use std::fs::File;
 use std::path::Path;
@@ -50,6 +52,10 @@ pub const WINDOW: usize = 1008;
 const MAX_BLOCK: usize = 2_000_000;
 /// The most outputs a block can spend or add: a spend takes 6 bytes.
 pub const MAX_CHANGES: usize = MAX_BLOCK / 6;
+
+/// How many threads read pages ahead. More are no faster on an SSD, and on a
+/// hard disk it's the order that matters.
+pub const READERS: usize = 16;
 
 /// Before the outputs in an undo page.
 const UNDO_HEAD: usize = 56;
@@ -74,13 +80,29 @@ pub struct StateChange<'a> {
 /// What a valid block does: its proof was checked, and so was that this is
 /// what its header says. Only that shows that whoever spends an output may.
 #[derive(Clone, Copy, Debug)]
-pub struct Verified<'a>(StateChange<'a>);
+pub struct Verified<'a> {
+	change: StateChange<'a>,
+	/// Whether the state has to have the hash the block says.
+	hash_matters: bool,
+}
 
 impl<'a> Verified<'a> {
 	/// For tests, benchmarks, and until there are proofs. Never for a block
 	/// that came from someone else.
 	pub fn without_checking(change: StateChange<'a>) -> Self {
-		Self(change)
+		Self {
+			change,
+			hash_matters: true,
+		}
+	}
+
+	/// For benchmarks: `change.hash` isn't compared, since working it out
+	/// would bring the pages into memory.
+	pub fn without_a_hash(change: StateChange<'a>) -> Self {
+		Self {
+			change,
+			hash_matters: false,
+		}
 	}
 }
 
@@ -159,7 +181,15 @@ pub fn create(path: &Path) -> Result<(), Error> {
 
 /// Opens the state at `path`, as of the last block applied.
 pub fn open(path: &Path) -> Result<State<File>, Error> {
-	State::load(page_file::open(path, MAGIC)?, WINDOW)
+	let state = State::load(page_file::open(path, MAGIC)?, WINDOW)?;
+	state.with_readers(path, READERS)
+}
+
+/// The same with the state on `disk`, which is the file at `path`, and
+/// `readers` threads to read ahead.
+pub fn open_on<D: Disk>(disk: D, path: &Path, readers: usize) -> Result<State<D>, Error> {
+	let state = State::load(page_file::open_on(disk, path, MAGIC)?, WINDOW)?;
+	state.with_readers(path, readers)
 }
 
 pub struct State<D: Disk> {
@@ -170,6 +200,8 @@ pub struct State<D: Disk> {
 	now: Now,
 	/// The last undo page of each block that can be undone, oldest first.
 	records: Vec<PageRef>,
+	/// `None` if nothing is read ahead.
+	ahead: Option<Ahead>,
 
 	// Room for what applying or undoing a block takes.
 	edits: Vec<Edit>,
@@ -209,6 +241,7 @@ impl<D: Disk> State<D> {
 			window,
 			now,
 			records: room(window, nothing),
+			ahead: None,
 			edits: room(MAX_CHANGES, edit),
 			outputs: room(UNDO_OUTPUTS, [1; OUTPUT]),
 			undo: room(UNDO_PAGE, 1),
@@ -226,6 +259,52 @@ impl<D: Disk> State<D> {
 				.extend(records.iter().map(PageRef::from_bytes));
 		}
 		Ok(state)
+	}
+
+	fn with_readers(mut self, path: &Path, readers: usize) -> Result<Self, Error> {
+		if readers > 0 {
+			let reads = ReadAhead::start(path, readers)?;
+			self.ahead = Some(Ahead::new(reads, MAX_CHANGES));
+		}
+		Ok(self)
+	}
+
+	/// For benchmarks: makes a state of `count` outputs at once, in place of
+	/// the blocks that would have. The `i`th is at `position(i)`, which has to
+	/// go up, and is one of `outputs`. Only for a new state.
+	pub fn fill(
+		&mut self,
+		count: u64,
+		position: impl Fn(u64) -> u64,
+		outputs: &[Output],
+	) -> Result<(), Error> {
+		assert!(self.now.blocks == 0 && self.now.next == 0);
+		let mut from = 0;
+		while from < count {
+			let to = count.min(from + MAX_CHANGES as u64);
+			self.edits.clear();
+			self.edits.extend((from..to).map(|i| Edit {
+				position: position(i),
+				change: Change::Add((i % outputs.len() as u64) as u32),
+			}));
+			let mut now = self.now;
+			let mut txn = self.file.begin()?;
+			now.tree =
+				self.tree
+					.update(&mut txn, &now.tree, &self.edits, outputs, &mut |_, _, _| {
+						Ok(())
+					})?;
+			now.next = position(to - 1) + 1;
+			txn.commit(&now.to_bytes())?;
+			self.now = now;
+			from = to;
+		}
+		Ok(())
+	}
+
+	/// The bytes in use in the file, and its length.
+	pub fn space(&self) -> (u64, u64) {
+		self.file.space()
 	}
 
 	/// The hash of the state.
@@ -264,7 +343,7 @@ impl<D: Disk> State<D> {
 			spent,
 			outputs,
 			hash,
-		} = block.0;
+		} = block.change;
 		assert!(spent.len() + outputs.len() <= MAX_CHANGES);
 		if !spent.is_sorted_by(|a, b| a < b) {
 			return Err(Error::new(Code::SpentOutOfOrder));
@@ -302,10 +381,14 @@ impl<D: Disk> State<D> {
 			undo.extend_from_slice(output);
 			Ok(())
 		};
+		if let Some(ahead) = &mut self.ahead {
+			self.tree
+				.read_ahead(&mut txn, &before.tree, &self.edits, ahead)?;
+		}
 		let tree = self
 			.tree
 			.update(&mut txn, &before.tree, &self.edits, outputs, &mut keep)?;
-		if self.tree.hash(&tree) != hash {
+		if block.hash_matters && self.tree.hash(&tree) != hash {
 			return Err(Error::new(Code::StateHashWrong));
 		}
 		let record = txn.write(&self.undo)?;
@@ -382,6 +465,9 @@ impl<D: Disk> State<D> {
 					change: Change::Add(i),
 				});
 				self.outputs.push(output.try_into().unwrap());
+			}
+			if let Some(ahead) = &mut self.ahead {
+				self.tree.read_ahead(&mut txn, &tree, &self.edits, ahead)?;
 			}
 			tree = self
 				.tree

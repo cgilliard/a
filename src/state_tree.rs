@@ -48,7 +48,11 @@
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
 use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction};
+use crate::read_ahead::ReadAhead;
+use crate::space_map::Area;
+use crate::touch;
 use std::array;
+use std::collections::VecDeque;
 
 /// The bytes of an output.
 pub const OUTPUT: usize = 60;
@@ -362,6 +366,55 @@ fn node_hash(left: &Hash, right: &Hash) -> Hash {
 	domain::hash(Domain::StateNode, &[left, right])
 }
 
+/// Has the pages a change needs read ahead: all those on the way to its edits.
+/// The nodes go first, a level of the tree at a time, since each level says
+/// where the next one's pages are. Then the leaves, all at once. Each lot is
+/// read in the order it's in the file.
+pub struct Ahead {
+	reads: ReadAhead,
+	/// Nodes to go through, each with its first position.
+	nodes: VecDeque<(PageRef, u64)>,
+	/// Leaves found, and after them the nodes of a level while they're put in
+	/// order. (Each has edits of its own, so that's never more than the edits.)
+	pages: Vec<PageRef>,
+	/// All that was read ahead.
+	#[cfg(test)]
+	all: Vec<PageRef>,
+}
+
+impl Ahead {
+	/// For at most `edits` edits.
+	pub fn new(reads: ReadAhead, edits: usize) -> Self {
+		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
+		let mut nodes = Vec::with_capacity(edits);
+		touch::vec(&mut nodes, (nothing, 1));
+		let mut pages = Vec::with_capacity(edits);
+		touch::vec(&mut pages, nothing);
+		Self {
+			reads,
+			nodes: nodes.into(),
+			pages,
+			#[cfg(test)]
+			all: Vec::with_capacity(1000),
+		}
+	}
+
+	/// Has the pages from the `from`th on read, and where the ones that
+	/// replace them will go; and forgets them.
+	fn read<D: Disk>(&mut self, txn: &mut Transaction<'_, D>, from: usize, area: Area) {
+		let pages = &mut self.pages[from..];
+		if let count @ 1.. = pages.len() {
+			let total: usize = pages.iter().map(PageRef::len).sum();
+			pages.sort_unstable_by_key(PageRef::offset);
+			self.reads.fetch(pages);
+			txn.read_space_ahead(&self.reads, area, count, total / count);
+			#[cfg(test)]
+			self.all.extend_from_slice(pages);
+		}
+		self.pages.truncate(from);
+	}
+}
+
 /// Called with each output removed from the tree, and its position.
 pub type Removed<'a, D> =
 	dyn FnMut(&mut Transaction<'_, D>, u64, &Output) -> Result<(), Error> + 'a;
@@ -446,6 +499,58 @@ impl StateTree {
 		};
 		update.part(&mut above, HEIGHT, all)?;
 		Ok(Root(above.as_slice().first().copied()))
+	}
+
+	/// Has the pages that `update` will read for `edits` read ahead.
+	pub fn read_ahead<D: Disk>(
+		&self,
+		txn: &mut Transaction<'_, D>,
+		root: &Root,
+		edits: &[Edit],
+		ahead: &mut Ahead,
+	) -> Result<(), Error> {
+		ahead.nodes.clear();
+		ahead.pages.clear();
+		match &root.0 {
+			Some(top) if top.is_node => ahead.nodes.push_back((top.page, top.base)),
+			// One page, or none.
+			_ => return Ok(()),
+		}
+		// All the nodes of a level are of the same height.
+		let mut height = HEIGHT;
+		while !ahead.nodes.is_empty() {
+			let leaves = ahead.pages.len();
+			ahead.pages.extend(ahead.nodes.iter().map(|node| node.0));
+			ahead.read(txn, leaves, Area::Index);
+			let mut edits = edits;
+			for _ in 0..ahead.nodes.len() {
+				let Some((page, base)) = ahead.nodes.pop_front() else {
+					break;
+				};
+				let node = Entry {
+					base,
+					height,
+					is_node: true,
+					hash: NOTHING,
+					page,
+				};
+				for entry in txn.node(&node)?.as_slice() {
+					edits = split(edits, entry.base, |e| e.position).1;
+					let last = end(entry.base, entry.height);
+					if edits.first().is_none_or(|e| e.position >= last) {
+						continue;
+					}
+					if entry.is_node {
+						ahead.nodes.push_back((entry.page, entry.base));
+					} else {
+						ahead.pages.push(entry.page);
+					}
+				}
+			}
+			height = slot_height(height);
+		}
+		ahead.read(txn, 0, Area::Main);
+		Ok(())
 	}
 
 	/// Marks the state's pages for a check of the page file, and checks that
@@ -1153,6 +1258,53 @@ pub(crate) mod tests {
 	#[ignore = "fuzz: slow, has its own CI job"]
 	fn fuzz_the_state_tree() {
 		fuzz("state tree", |seed| round(seed, "fuzz_state_tree"));
+	}
+
+	/// What's read ahead is what's replaced, each page once.
+	#[test]
+	fn the_pages_a_change_needs_are_read_ahead() {
+		let mut store = Store::new("state_ahead");
+		let far = 1 << 30;
+		let mut outputs = run(0..4000);
+		outputs.extend(run(far..far + 300));
+		store.change(&[], &outputs);
+		let pages = |store: &Store| {
+			let mut pages = Vec::new();
+			let mut entries = vec![store.root.0.unwrap()];
+			while let Some(entry) = entries.pop() {
+				pages.push(entry.page.to_bytes());
+				if entry.is_node {
+					entries.extend(store.file.node(&entry).unwrap().as_slice());
+				}
+			}
+			pages
+		};
+		let before = pages(&store);
+		let removes = [3, 5, 700, 2000, 2001, 3999, far + 9];
+		let edits = removes.map(|position| Edit {
+			position,
+			change: Change::Remove,
+		});
+		let reads = ReadAhead::start(&store.dir.join("state.dat"), 2).unwrap();
+		let mut ahead = Ahead::new(reads, edits.len());
+		let mut txn = store.file.begin().unwrap();
+		let allocations = allocations_during(|| {
+			let root = &store.root;
+			store
+				.tree
+				.read_ahead(&mut txn, root, &edits, &mut ahead)
+				.unwrap();
+		});
+		assert_eq!(allocations, 0);
+		drop(txn);
+		store.change(&removes, &[]);
+		let after = pages(&store);
+		let mut replaced = before;
+		replaced.retain(|page| !after.contains(page));
+		replaced.sort();
+		let mut read: Vec<_> = ahead.all.iter().map(PageRef::to_bytes).collect();
+		read.sort();
+		assert!(read == replaced && read.len() > 10);
 	}
 
 	#[test]

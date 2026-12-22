@@ -1,6 +1,6 @@
-//! How long the chain's storage takes at the size of a chain that has run for
-//! years. Slow, and needs a lot of disk, so ignored; CI has a job for it. To
-//! run it:
+//! How long the chain's state takes to change at the size of a chain that has
+//! run for years. Slow, and needs a lot of disk, so ignored; CI has a job for
+//! it. To run it:
 //!
 //! ```text
 //! cargo test --release --test store_bench -- --ignored --nocapture
@@ -14,51 +14,36 @@
 //!
 //! Every result is a line `BENCH <what>: <value>`. Times differ from machine
 //! to machine and run to run, so none fails the test; what does is a state
-//! that isn't right at the end.
+//! that isn't right.
 //!
-//! There's no state tree yet. `Tree` stands in for it: it reads and writes
-//! the pages the tree would, but doesn't hash outputs into a state root or
-//! keep an undo record. So these are times for the page file alone.
+//! It's all of what a node does to apply a block it has checked: the state
+//! tree with its hashes, the undo record, and the commit.
 //!
 //! It's not a unit test because those have smaller sizes compiled in.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tabminer::error::Error;
-use tabminer::page_file::{self, Check, PageFile, PageRef, Transaction};
-use tabminer::read_ahead::ReadAhead;
-use tabminer::space_map::Area;
-
-const MAGIC: &[u8; 8] = b"TABBENCH";
+use tabminer::page_file::Disk;
+use tabminer::state::{self, READERS, State, StateChange, Verified};
+use tabminer::state_tree::{OUTPUT, Output};
 
 /// What a block has room for besides its proof, in bytes.
 const BLOCK: usize = 1_600_000;
 const INPUT: usize = 6;
-const OUTPUT: usize = 60;
+/// How many outputs there have been for each that's unspent.
+const EVER: u64 = 18;
 
-/// An output in a leaf: which of the leaf's positions it's at, and itself.
-const RECORD: usize = 1 + OUTPUT;
-/// The most outputs in a leaf. The leaves made first have half to all of it.
-const LEAF: usize = 64;
-/// A node's children, and what it has for each: a reference and a hash.
-const CHILDREN: usize = 16;
-const CHILD: usize = 16 + 32;
-/// Pages are read ahead for this many changes at a time. The more, the fewer
-/// times a hard disk goes over the file, but the more of it the OS has to keep
-/// in memory: 4 KB or so for each.
-const BATCH: usize = 1 << 19;
-/// Threads that read ahead, if `TABMINER_BENCH_READERS` doesn't say.
-const READERS: usize = 16;
-/// The pages a block reads and writes, for `hard_disk`.
+/// The bytes of the file a block reads and writes, for `hard_disk`: offsets
+/// and lengths.
 #[derive(Default)]
 struct Log {
-	/// Read together, each lot once the one before is there.
-	reads: Vec<Vec<PageRef>>,
-	written: Vec<PageRef>,
+	reads: Vec<(u64, usize)>,
+	writes: Vec<(u64, usize)>,
 }
 
 thread_local! {
@@ -70,25 +55,40 @@ fn log(add: impl FnOnce(&mut Log)) {
 	LOG.with_borrow_mut(|log| log.as_mut().map(add));
 }
 
-/// Writes a leaf, or a node at a higher level.
-fn write(
-	txn: &mut Transaction<'_, fs::File>,
-	level: usize,
-	contents: &[u8],
-) -> Result<PageRef, Error> {
-	let page = match level {
-		0 => txn.write(contents)?,
-		_ => txn.write_index(contents)?,
-	};
-	log(|log| log.written.push(page));
-	Ok(page)
+/// The file, with what's read and written logged. (What's read ahead isn't,
+/// but the same is read here after.)
+struct Logged(File);
+
+impl Disk for Logged {
+	fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+		log(|log| log.reads.push((offset, buf.len())));
+		self.0.read_at(buf, offset)
+	}
+
+	fn write_at(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+		log(|log| log.writes.push((offset, data.len())));
+		self.0.write_at(data, offset)
+	}
+
+	fn sync(&mut self) -> io::Result<()> {
+		Disk::sync(&mut self.0)
+	}
+
+	fn size(&self) -> io::Result<u64> {
+		self.0.size()
+	}
+}
+
+fn open(path: &Path, readers: usize) -> State<Logged> {
+	let file = File::options().read(true).write(true).open(path).unwrap();
+	state::open_on(Logged(file), path, readers).unwrap()
 }
 
 /// How many seconds an ordinary hard disk would take for these reads and
-/// writes, with none of the file in memory: each lot of reads, then the blocks
-/// written in part, then the writes. It's worked out, not measured: the disk
-/// goes over the file once for each, passing over short gaps and seeking past
-/// long ones.
+/// writes, with none of the file in memory: the reads, then the blocks written
+/// in part, then the writes. It's worked out, not measured: the disk goes over
+/// the file once for each lot, passing over short gaps and seeking past long
+/// ones.
 fn hard_disk(log: &Log, file_end: u64) -> [f64; 3] {
 	/// What OSes keep in memory.
 	const BLOCK: u64 = 4096;
@@ -105,26 +105,42 @@ fn hard_disk(log: &Log, file_end: u64) -> [f64; 3] {
 		}
 		time
 	};
-	let unit = page_file::UNIT as u64;
-	let units = |page: &PageRef| {
-		let start = page.offset() / unit;
-		start..start + (page.len() as u64).div_ceil(unit)
-	};
-	let per_block = BLOCK / unit;
+	let blocks =
+		|(offset, len): &(u64, usize)| offset / BLOCK..(offset + *len as u64).div_ceil(BLOCK);
+	// The nodes are read a level at a time, then the leaves at once. The nodes
+	// are the ones before the first that's read again. Each has up to 16 below
+	// it, so lots of 16 times as many each are about the levels.
+	let mut seen = HashSet::new();
+	let again = log.reads.iter().position(|read| !seen.insert(read.0));
+	let (mut nodes, leaves) = log.reads.split_at(again.unwrap_or(0));
+	let mut lots = Vec::new();
+	let mut size = 1;
+	while !nodes.is_empty() {
+		let (lot, rest) = nodes.split_at(size.min(nodes.len()));
+		lots.push(lot);
+		nodes = rest;
+		size *= 16;
+	}
+	lots.push(leaves);
 	let mut there = BTreeSet::new();
 	let mut reads = 0.0;
-	for lot in &log.reads {
-		let blocks = lot.iter().flat_map(units).map(|unit| unit / per_block);
-		let blocks: BTreeSet<u64> = blocks.filter(|b| !there.contains(b)).collect();
-		reads += sweep(&blocks);
-		there.extend(blocks);
+	for lot in lots {
+		let new = lot.iter().flat_map(blocks).filter(|b| !there.contains(b));
+		let new: BTreeSet<u64> = new.collect();
+		reads += sweep(&new);
+		there.extend(new);
 	}
+	// How many bytes of each block are written.
 	let mut written: BTreeMap<u64, u64> = BTreeMap::new();
-	for unit in log.written.iter().flat_map(units) {
-		*written.entry(unit / per_block).or_default() += 1;
+	for write in &log.writes {
+		let end = write.0 + write.1 as u64;
+		for block in blocks(write) {
+			let start = block * BLOCK;
+			*written.entry(block).or_default() += end.min(start + BLOCK) - write.0.max(start);
+		}
 	}
-	let in_part = written.iter().filter(|(block, units)| {
-		**units < per_block && !there.contains(*block) && **block * BLOCK < file_end
+	let in_part = written.iter().filter(|(block, bytes)| {
+		**bytes < BLOCK && !there.contains(*block) && **block * BLOCK < file_end
 	});
 	let in_part = in_part.map(|(block, _)| *block).collect();
 	[
@@ -144,9 +160,6 @@ enum Spent {
 	Recent,
 }
 
-/// More than the levels of nodes there can be.
-const MAX_LEVELS: usize = 16;
-
 /// What it spends, how many outputs that is, and how many it adds.
 type Block = (Spent, usize, usize);
 
@@ -163,263 +176,98 @@ impl Rng {
 	}
 }
 
-type Node = [u8; CHILDREN * CHILD];
-
-fn child(node: &Node, i: usize) -> Option<PageRef> {
-	let bytes = node[i * CHILD..][..16].try_into().unwrap();
-	let page = PageRef::from_bytes(bytes);
-	(page.len() > 0).then_some(page)
+/// Makes blocks: knows which outputs are spent.
+struct Chain {
+	rng: Rng,
+	/// How many outputs there were at first. The first blocks' are the
+	/// farthest apart, as most of them have been spent since.
+	first: u64,
+	/// How many have been added in all, and a bit for each that's spent.
+	outputs: u64,
+	gone: Vec<u64>,
+	unspent: u64,
+	/// What new outputs are.
+	new: Vec<Output>,
+	/// What the last block spends: which outputs, and their positions.
+	last: Vec<u64>,
+	spent: Vec<u64>,
 }
 
-fn set_child(node: &mut Node, i: usize, page: PageRef) {
-	node[i * CHILD..][..16].copy_from_slice(&page.to_bytes());
+/// Where the `i`th of the `first` outputs is: between `EVER` * 2 positions on
+/// from the one before, at first, and the next one, at the end.
+fn position(i: u64, first: u64) -> u64 {
+	i + 2 * (EVER - 1) * i - (EVER - 1) * i * i / first
 }
 
-/// Leaves by number, under nodes of 16 children.
-struct Tree {
-	root: PageRef,
-	/// Levels of nodes above the leaves.
-	levels: usize,
-	leaves: usize,
-}
-
-/// Reads ahead what a batch of changes needs.
-struct Warmer {
-	ahead: ReadAhead,
-	/// The nodes of one level, and of the next, each with its first leaf.
-	level: Vec<(PageRef, usize)>,
-	next: Vec<(PageRef, usize)>,
-	/// The pages to read of the next level, in the order they're in the file.
-	fetch: Vec<PageRef>,
-}
-
-impl Warmer {
-	fn new(path: &Path, readers: usize, most: usize) -> Self {
-		let most = most.min(BATCH);
+impl Chain {
+	fn new(first: u64, most_new: usize, blocks: usize) -> Self {
+		let mut rng = Rng(2);
+		let output = |_| std::array::from_fn(|_| rng.below(256) as u8);
+		let new = (0..most_new).map(output).collect();
+		let outputs = first as usize + blocks * most_new;
 		Self {
-			ahead: ReadAhead::start(path, readers).unwrap(),
-			level: Vec::with_capacity(most),
-			next: Vec::with_capacity(most),
-			fetch: Vec::with_capacity(most),
+			rng,
+			first,
+			outputs: first,
+			gone: vec![0; outputs.div_ceil(64)],
+			unspent: first,
+			new,
+			last: Vec::with_capacity(BLOCK / INPUT),
+			spent: Vec::with_capacity(BLOCK / INPUT),
 		}
 	}
 
-	/// Has the pages at and below `page` that `edits` changes read, a level
-	/// at a time: the nodes of each say where those of the next are.
-	fn warm(
-		&mut self,
-		txn: &mut Transaction<'_, fs::File>,
-		level: usize,
-		page: PageRef,
-		first: usize,
-		edits: &[usize],
-	) -> Result<(), Error> {
-		self.level.clear();
-		self.level.push((page, first));
-		let mut node = [0; CHILDREN * CHILD];
-		for level in (1..=level).rev() {
-			let size = CHILDREN.pow(level as u32 - 1);
-			let mut edits = edits;
-			self.next.clear();
-			self.fetch.clear();
-			for (page, first) in &self.level {
-				txn.read(*page, &mut node)?;
-				// Edits before this node are of leaves that aren't there yet.
-				edits = &edits[edits.partition_point(|e| e < first)..];
-				while let Some(next) = edits.first()
-					&& (next - first) / size < CHILDREN
-				{
-					let i = (next - first) / size;
-					let start = first + i * size;
-					edits = &edits[edits.partition_point(|e| *e < start + size)..];
-					if let Some(page) = child(&node, i) {
-						self.fetch.push(page);
-						if level > 1 {
-							self.next.push((page, start));
-						}
-					}
+	fn flip(&mut self, i: u64) {
+		self.gone[i as usize / 64] ^= 1 << (i % 64);
+	}
+
+	/// Applies a block; returns how long that took.
+	fn apply(&mut self, state: &mut State<Logged>, (kind, spends, adds): Block) -> Duration {
+		self.last.clear();
+		while self.last.len() < spends {
+			let i = match kind {
+				Spent::Any => self.rng.below(self.outputs as usize) as u64,
+				Spent::Recent => {
+					let part = self.rng.below(1 << 32) as f64 / (1u64 << 32) as f64;
+					let age = (self.outputs as f64).powf(part) as u64;
+					self.outputs - age.clamp(1, self.outputs)
 				}
-			}
-			self.fetch.sort_unstable_by_key(PageRef::offset);
-			log(|log| log.reads.push(self.fetch.clone()));
-			self.ahead.fetch(&self.fetch);
-			// About as many new pages are written, of the same sizes.
-			let (area, len) = match level {
-				1 => (Area::Main, LEAF * RECORD * 3 / 4),
-				_ => (Area::Index, node.len()),
 			};
-			txn.read_space_ahead(&self.ahead, area, self.fetch.len(), len);
-			std::mem::swap(&mut self.level, &mut self.next);
-		}
-		Ok(())
-	}
-}
-
-impl Tree {
-	/// Writes a tree of `outputs` outputs, in commits of about 1 GB.
-	fn build(file: &mut PageFile<fs::File>, outputs: usize) -> Result<Self, Error> {
-		let mut rng = Rng(1);
-		let records = [7; LEAF * RECORD];
-		// For each level, the node being filled, and its children so far.
-		let mut open = [([0; CHILDREN * CHILD], 0); MAX_LEVELS];
-		let mut txn = file.begin()?;
-		let (mut made, mut leaves) = (0, 0);
-		while made < outputs {
-			let n = (LEAF / 2 + 1 + rng.below(LEAF / 2)).min(outputs - made);
-			let mut page = txn.write(&records[..n * RECORD])?;
-			made += n;
-			leaves += 1;
-			for (node, children) in &mut open {
-				set_child(node, *children, page);
-				*children += 1;
-				if *children < CHILDREN {
-					break;
-				}
-				page = txn.write_index(node)?;
-				(*node, *children) = ([0; CHILDREN * CHILD], 0);
-			}
-			if leaves % 300_000 == 0 {
-				txn.commit(b"")?;
-				txn = file.begin()?;
+			if self.gone[i as usize / 64] >> (i % 64) & 1 == 0 {
+				self.flip(i);
+				self.last.push(i);
 			}
 		}
-		// The nodes not full yet, up to one that has all the others below it.
-		// It has room for the leaves the blocks add.
-		let mut below: Option<PageRef> = None;
-		let mut level = 0;
-		loop {
-			let (node, children) = &mut open[level];
-			if let Some(page) = below {
-				set_child(node, *children, page);
-				*children += 1;
-			}
-			level += 1;
-			// (A node with nothing in it is left out.)
-			if *children > 0 {
-				below = Some(txn.write_index(node)?);
-			}
-			if CHILDREN.pow(level as u32) > leaves + 20_000 {
-				break;
-			}
-		}
-		let root = below.expect("there are outputs");
-		txn.commit(&root.to_bytes())?;
-		Ok(Self {
-			root,
-			levels: level,
-			leaves,
-		})
-	}
-
-	/// Spends `spends` outputs, adds `outputs` at the end, and
-	/// commits. `edits` has room for them. Returns how long that took, and the
-	/// commit alone.
-	fn apply(
-		&mut self,
-		file: &mut PageFile<fs::File>,
-		warmer: Option<&mut Warmer>,
-		rng: &mut Rng,
-		edits: &mut Vec<usize>,
-		(spent, spends, outputs): Block,
-	) -> Result<[Duration; 2], Error> {
-		edits.clear();
-		edits.extend((0..spends).map(|_| match spent {
-			Spent::Any => rng.below(self.leaves),
-			Spent::Recent => {
-				let part = rng.below(1 << 32) as f64 / (1u64 << 32) as f64;
-				let age = (self.leaves as f64).powf(part) as usize;
-				self.leaves - age.clamp(1, self.leaves)
-			}
-		}));
-		let end = self.leaves + outputs.div_ceil(LEAF);
-		edits.extend(self.leaves..end);
-		assert!(end <= CHILDREN.pow(self.levels as u32));
-
-		// As the block's lists: in order already.
-		edits.sort_unstable();
+		let after_first = position(self.first - 1, self.first) + 1;
+		self.spent.clear();
+		self.spent
+			.extend(self.last.iter().map(|i| match i.checked_sub(self.first) {
+				None => position(*i, self.first),
+				Some(later) => after_first + later,
+			}));
+		// As in a block: in order already.
+		self.spent.sort_unstable();
+		let block = Verified::without_a_hash(StateChange {
+			spent: &self.spent,
+			outputs: &self.new[..adds],
+			hash: [0; 32],
+		});
 		let start = Instant::now();
-		let mut txn = file.begin()?;
-		let root = update(&mut txn, warmer, self.levels, Some(self.root), 0, edits)?;
-		let committing = Instant::now();
-		txn.commit(&root.to_bytes())?;
-		let times = [start.elapsed(), committing.elapsed()];
-		self.root = root;
-		self.leaves = end;
-		Ok(times)
+		state.apply(block).unwrap();
+		let time = start.elapsed();
+		self.outputs += adds as u64;
+		self.unspent = self.unspent + adds as u64 - spends as u64;
+		time
 	}
-}
 
-/// Rewrites the part of the tree at `page`, whose first leaf is `first`, with
-/// one output less in a leaf for each time it's in `edits`. If there's no such
-/// leaf, it's added. `warmer` is there until this part has been read ahead.
-fn update(
-	txn: &mut Transaction<'_, fs::File>,
-	warmer: Option<&mut Warmer>,
-	level: usize,
-	page: Option<PageRef>,
-	first: usize,
-	edits: &[usize],
-) -> Result<PageRef, Error> {
-	if level == 0 {
-		let mut leaf = [9; LEAF * RECORD];
-		let mut len = leaf.len();
-		if let Some(page) = page {
-			txn.read(page, &mut leaf)?;
-			// A leaf keeps its last output, so that none has to be removed.
-			len = page.len().saturating_sub(edits.len() * RECORD).max(RECORD);
-			txn.free(page)?;
+	/// The last block, of this size, was undone.
+	fn undone(&mut self, (_, spends, adds): Block) {
+		for i in 0..spends {
+			self.flip(self.last[i]);
 		}
-		return write(txn, 0, &leaf[..len]);
+		self.outputs -= adds as u64;
+		self.unspent = self.unspent + spends as u64 - adds as u64;
 	}
-	let mut warmer = warmer;
-	if edits.len() <= BATCH
-		&& let (Some(page), Some(warmer)) = (page, warmer.take())
-	{
-		warmer.warm(txn, level, page, first, edits)?;
-	}
-	let mut node = [0; CHILDREN * CHILD];
-	if let Some(page) = page {
-		txn.read(page, &mut node)?;
-		txn.free(page)?;
-	}
-	let size = CHILDREN.pow(level as u32 - 1);
-	let mut edits = edits;
-	while let Some(next) = edits.first() {
-		let i = (next - first) / size;
-		let start = first + i * size;
-		let (here, rest) = edits.split_at(edits.partition_point(|e| *e < start + size));
-		let new = update(
-			txn,
-			warmer.as_deref_mut(),
-			level - 1,
-			child(&node, i),
-			start,
-			here,
-		)?;
-		set_child(&mut node, i, new);
-		edits = rest;
-	}
-	write(txn, level, &node)
-}
-
-/// Marks everything at and below `page`; returns how many outputs there are.
-fn walk(
-	file: &PageFile<fs::File>,
-	check: &mut Check<'_, fs::File>,
-	level: usize,
-	page: PageRef,
-) -> Result<usize, Error> {
-	check.mark(page)?;
-	if level == 0 {
-		return Ok(page.len() / RECORD);
-	}
-	let mut node = [0; CHILDREN * CHILD];
-	file.read(page, &mut node)?;
-	let mut outputs = 0;
-	for page in (0..CHILDREN).filter_map(|i| child(&node, i)) {
-		outputs += walk(file, check, level - 1, page)?;
-	}
-	Ok(outputs)
 }
 
 /// The file, removed at the end even if the test fails.
@@ -457,113 +305,117 @@ fn report(what: &str, value: impl std::fmt::Display) {
 	println!("BENCH {what}: {value}");
 }
 
+fn megabytes(bytes: u64) -> String {
+	format!("{:.0} MB", bytes as f64 / 1e6)
+}
+
 /// Applies `count` blocks and reports the times.
-fn blocks(what: &str, count: usize, size: Block, mut apply: impl FnMut(Block) -> [Duration; 2]) {
-	let mut times: Vec<[Duration; 2]> = (0..count).map(|_| apply(size)).collect();
+fn blocks(what: &str, count: usize, mut apply: impl FnMut() -> Duration) {
+	let mut times: Vec<Duration> = (0..count).map(|_| apply()).collect();
 	times.sort();
-	let ([median, commit], [longest, _]) = (times[count / 2], times[count - 1]);
-	report(
-		what,
-		format!("median {median:.3?} (commit {commit:.3?}), longest {longest:.3?}"),
-	);
+	let (median, longest) = (times[count / 2], times[count - 1]);
+	report(what, format!("median {median:.3?}, longest {longest:.3?}"));
+}
+
+/// A number from the environment.
+fn setting(name: &str, default: usize) -> usize {
+	std::env::var(name).map_or(default, |n| {
+		n.parse().unwrap_or_else(|_| panic!("{name} is a number"))
+	})
 }
 
 #[test]
 #[ignore = "slow, and needs a lot of disk"]
 fn store_at_scale() {
-	let outputs = match std::env::var("TABMINER_BENCH_OUTPUTS") {
-		Ok(n) => n.parse().expect("TABMINER_BENCH_OUTPUTS is a number"),
-		Err(_) => 2_000_000,
-	};
-	assert!(outputs > 0);
-	// On the disk the project is on: the temp directory may be in memory.
-	let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-		.join(format!("store_bench-{}.dat", std::process::id()));
-	let path = TestFile(path);
-	let path = path.0.as_path();
-	report("outputs", outputs);
-
-	page_file::create(path, MAGIC).unwrap();
-	let mut file = page_file::open(path, MAGIC).unwrap();
-	let start = Instant::now();
-	let mut tree = Tree::build(&mut file, outputs).unwrap();
-	report("build", format!("{:.1?}", start.elapsed()));
-	let mb = |bytes: u64| bytes as f64 / 1e6;
-	report("file when built", format!("{:.0} MB", mb(file.space().1)));
-
+	let outputs = setting("TABMINER_BENCH_OUTPUTS", 2_000_000) as u64;
+	let readers = setting("TABMINER_BENCH_READERS", READERS);
 	// What a block of payments has, each with one input and two outputs, and
 	// the most any block can spend: it has to have an output.
 	let payments = BLOCK / (INPUT + 2 * OUTPUT);
 	let recent = (Spent::Recent, payments, 2 * payments);
 	let payments = (Spent::Any, payments, 2 * payments);
 	let spends = (Spent::Any, (BLOCK - OUTPUT) / INPUT, 1);
-	let mut rng = Rng(2);
-	let mut edits = Vec::with_capacity(spends.1 + LEAF);
-	let readers = match std::env::var("TABMINER_BENCH_READERS") {
-		Ok(n) => n.parse().expect("TABMINER_BENCH_READERS is a number"),
-		Err(_) => READERS,
-	};
-	report("threads reading ahead", readers);
-	let mut warmer = (readers > 0).then(|| Warmer::new(path, readers, spends.1 + LEAF));
-	let mut apply = |file: &mut PageFile<fs::File>, size| {
-		tree.apply(file, warmer.as_mut(), &mut rng, &mut edits, size)
-			.unwrap()
-	};
-	blocks("full block, recent payments", 10, recent, |size| {
-		apply(&mut file, size)
-	});
-	blocks("full block, payments", 10, payments, |size| {
-		apply(&mut file, size)
-	});
-	blocks("full block, one output", 3, spends, |size| {
-		apply(&mut file, size)
-	});
-	drop(file);
+	// Enough for the blocks below.
+	assert!(outputs >= 2_000_000);
 
-	let open = |what: &str| {
+	// On the disk the project is on: the temp directory may be in memory.
+	let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+		.join(format!("store_bench-{}.dat", std::process::id()));
+	let path = TestFile(path);
+	let path = path.0.as_path();
+	report("outputs", outputs);
+	report("threads reading ahead", readers);
+
+	let mut chain = Chain::new(outputs, payments.2, 50);
+	state::create(path).unwrap();
+	let mut state = open(path, readers);
+	let start = Instant::now();
+	state
+		.fill(outputs, |i| position(i, outputs), &chain.new)
+		.unwrap();
+	report("build", format!("{:.1?}", start.elapsed()));
+	report("file when built", megabytes(state.space().1));
+
+	for (what, count, size) in [
+		("recent payments", 10, recent),
+		("payments", 10, payments),
+		("one output", 3, spends),
+	] {
+		blocks(&format!("full block, {what}"), count, || {
+			chain.apply(&mut state, size)
+		});
+		// One more, to undo it.
+		let before = (state.hash(), state.next_position());
+		chain.apply(&mut state, size);
+		assert_ne!(state.hash(), before.0);
+		blocks(&format!("undoing it, {what}"), 1, || {
+			let start = Instant::now();
+			state.undo().unwrap();
+			start.elapsed()
+		});
+		assert!((state.hash(), state.next_position()) == before);
+		chain.undone(size);
+	}
+	let hash = state.hash();
+	drop(state);
+
+	let reopen = |what: &str| {
 		let start = Instant::now();
-		let file = page_file::open(path, MAGIC).unwrap();
+		let state = open(path, readers);
 		report(what, format!("{:.1?}", start.elapsed()));
-		file
+		assert_eq!(state.hash(), hash);
+		state
 	};
-	drop(open("open"));
-	let cold = drop_from_cache(path);
-	let mut file = if cold {
-		let mut file = open("open, not cached");
+	let mut state = reopen("open");
+	if drop_from_cache(path) {
+		drop(state);
+		// (Opening it brought some of it back.)
+		drop_from_cache(path);
+		state = reopen("open, not cached");
 		// As after a restart. The first has to read the disk for what it
 		// writes over in part too; those after use the space the one before
 		// left.
-		blocks(
-			"first full block, payments, not cached",
-			1,
-			payments,
-			|size| apply(&mut file, size),
-		);
-		blocks("the ones after it", 5, payments, |size| {
-			apply(&mut file, size)
+		blocks("first full block, payments, not cached", 1, || {
+			chain.apply(&mut state, payments)
 		});
-		file
-	} else {
-		page_file::open(path, MAGIC).unwrap()
-	};
-	// The next block has whatever the last one left in memory.
-	apply(&mut file, payments);
-	let (used, length) = file.space();
-	let space = format!("{:.0} MB, {:.0} MB in use", mb(length), mb(used));
+		blocks("the ones after it", 5, || chain.apply(&mut state, payments));
+	}
+	let (used, length) = state.space();
+	let space = format!("{}, {} in use", megabytes(length), megabytes(used));
 	report("file after the blocks", space);
 
 	let start = Instant::now();
-	let mut check = file.check().unwrap();
-	let left = walk(&file, &mut check, tree.levels, tree.root).unwrap();
-	check.finish().unwrap();
+	assert_eq!(state.check(false).unwrap(), chain.unspent);
 	report("walk of the whole tree", format!("{:.1?}", start.elapsed()));
-	// Every leaf keeps an output.
-	assert!(left >= tree.leaves);
 	if let Some(kb) = memory() {
-		let mb = kb as f64 / 1024.0;
+		let own = chain.gone.len() * 8 + chain.new.len() * OUTPUT + chain.spent.capacity() * 16;
 		report(
-			"most memory used, all of the process",
-			format!("{mb:.1} MB"),
+			"most memory used",
+			format!(
+				"{}, and {} of the benchmark's own",
+				megabytes((kb * 1024 - own) as u64),
+				megabytes(own as u64)
+			),
 		);
 	}
 
@@ -576,18 +428,16 @@ fn store_at_scale() {
 		("one output", spends),
 	] {
 		LOG.set(Some(Log::default()));
-		let end = file.space().1;
-		tree.apply(&mut file, warmer.as_mut(), &mut rng, &mut edits, size)
-			.unwrap();
+		let end = state.space().1;
+		chain.apply(&mut state, size);
 		let log = LOG.take().unwrap();
-		let count: usize = log.reads.iter().map(Vec::len).sum();
 		let [read, in_part, write] = hard_disk(&log, end);
 		let total = read + in_part + write;
 		report(
 			&format!("full block, {what}, on a hard disk (worked out)"),
 			format!(
-				"{total:.0} s: reads {read:.0} s ({count} pages), \
-				 blocks written in part {in_part:.0} s, writes {write:.0} s"
+				"{total:.0} s: reads {read:.0} s, blocks written in part {in_part:.0} s, \
+				 writes {write:.0} s"
 			),
 		);
 	}

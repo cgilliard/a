@@ -323,6 +323,11 @@ pub fn create(path: &Path, magic: &[u8; 8]) -> Result<(), Error> {
 	result.map_err(fail)
 }
 
+/// Opens the page file on `disk`. `path` is for errors.
+pub fn open_on<D: Disk>(disk: D, path: &Path, magic: &[u8; 8]) -> Result<PageFile<D>, Error> {
+	PageFile::open(disk, path, magic)
+}
+
 /// Opens the page file at `path`.
 pub fn open(path: &Path, magic: &[u8; 8]) -> Result<PageFile<File>, Error> {
 	// Checked first because OSes report opening a directory differently.
@@ -330,7 +335,7 @@ pub fn open(path: &Path, magic: &[u8; 8]) -> Result<PageFile<File>, Error> {
 		return Err(problem(path, StoreFileProblem::IsDirectory));
 	}
 	let file = platform::open_read_write(path).map_err(|e| io_error(path, &e))?;
-	PageFile::open(file, path, magic)
+	open_on(file, path, magic)
 }
 
 /// `<path>.tmp`.
