@@ -20,6 +20,7 @@
 
 use crate::logger::Logger;
 use crate::packet::Type;
+use crate::panic_log::named_thread;
 use std::fmt;
 use std::net::SocketAddrV4;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -86,7 +87,7 @@ impl RequestLog {
 }
 
 fn spawn_writer(entries: Receiver<Entry>, mut logger: Logger) -> thread::JoinHandle<()> {
-	thread::spawn(move || {
+	named_thread("request log", move || {
 		loop {
 			let woke = Instant::now();
 			// Everything queued; `try_recv` never waits, so the reader never

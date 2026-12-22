@@ -564,7 +564,7 @@ impl<const N: usize> fmt::Write for LineBuf<N> {
 	}
 }
 
-fn open_log_file(name: LogName, path: &Path) -> Result<File, Error> {
+pub fn open_log_file(name: LogName, path: &Path) -> Result<File, Error> {
 	platform::open_append(path).map_err(|e| {
 		Error::new(match e.kind() {
 			io::ErrorKind::NotFound => Code::LogDirNotFound(name),
@@ -576,6 +576,16 @@ fn open_log_file(name: LogName, path: &Path) -> Result<File, Error> {
 			},
 		})
 	})
+}
+
+/// The main log's line for a panic on `thread`, `message` being std's, which
+/// says where: on one line, like every other.
+pub fn panic_line(time: SystemTime, thread: &str, message: &str) -> String {
+	let message = message.replace('\n', " ");
+	format!(
+		"[{}] PANIC in thread '{thread}': {message}\n",
+		Timestamp(time)
+	)
 }
 
 /// No `flush`: a `File` and stderr are unbuffered, and stdout flushes at each
@@ -1234,6 +1244,15 @@ mod tests {
 		assert_eq!(read(&archived[1]), lines(&[2]));
 		assert_eq!(read(&path), lines(&[3]));
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_panic_is_one_line_saying_where() {
+		let time = UNIX_EPOCH + Duration::from_millis(1);
+		assert_eq!(
+			panic_line(time, "timer", "panicked at src/x.rs:1:2:\nit broke"),
+			"[1970-01-01 00:00:00:001] PANIC in thread 'timer': panicked at src/x.rs:1:2: it broke\n"
+		);
 	}
 
 	#[test]

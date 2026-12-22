@@ -38,6 +38,7 @@ use crate::address_book::BookFile;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, MAX_ANNOUNCED, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
+use crate::panic_log::named_thread;
 use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers, addresses_for};
 use crate::rand::Rng;
 use crate::seeds::MAX_SEED_ADDRESSES;
@@ -198,7 +199,7 @@ impl Timer {
 	/// Starts the timer thread. It runs until the server that owns the peer
 	/// table is gone (in a node, until the process is killed).
 	pub fn spawn(self) -> thread::JoinHandle<()> {
-		thread::spawn(move || self.run())
+		named_thread("timer", move || self.run())
 	}
 
 	fn run(mut self) {

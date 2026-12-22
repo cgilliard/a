@@ -5601,4 +5601,253 @@ mod tests {
 			assert!(asked <= 10, "{asked} GET_PEERS in a minute");
 		}
 	}
+
+	/// Random peers, honest and not, against the table: every message, valid
+	/// and forged, with time jumping ahead, and the timer's jobs. After every
+	/// step, everything the table and the book keep count of must agree with
+	/// a recount, and every limit must hold.
+	mod fuzzing {
+		use super::*;
+		use crate::packet::{self, Header, MAX_PACKET_SIZE, Type};
+		use crate::test_support::{FuzzRng, fuzz};
+
+		/// One of a few dozen addresses, of every sort, so they keep meeting.
+		fn any_addr(r: &mut FuzzRng) -> SocketAddrV4 {
+			let ip = match r.below(6) {
+				0 => [10, 0, 0, 1 + r.below(3) as u8],
+				1 => [127, 0, 0, 1],
+				2 => [100, 64, 0, 1],
+				3 => [20, r.below(12) as u8, 1, 1],
+				_ => [
+					30 + r.below(12) as u8,
+					r.below(3) as u8,
+					1,
+					r.below(3) as u8,
+				],
+			};
+			SocketAddrV4::new(ip.into(), 1 + r.below(3) as u16)
+		}
+
+		fn any_id(r: &mut FuzzRng) -> [u8; 16] {
+			let mut id = [1; 16];
+			id[..8].copy_from_slice(&r.next().to_le_bytes());
+			id
+		}
+
+		fn any_picks(r: &mut FuzzRng, most: usize) -> Vec<u32> {
+			(0..r.below(most + 1)).map(|_| r.next() as u32).collect()
+		}
+
+		fn check(p: &Peers) {
+			let count = |f: &dyn Fn(&Peer) -> bool| p.map.values().filter(|&x| f(x)).count();
+			let on = |x: &Peer| x.state == State::Connected;
+			let c = p.stats.connections();
+			assert_eq!(c.inbound, count(&|x| x.kind == Kind::Inbound));
+			assert_eq!(c.outbound, count(&|x| on(x) && x.kind.outbound()));
+			assert_eq!(c.introducing, count(&|x| !on(x) && x.kind == Kind::Fixed));
+			let dials = |x: &Peer| !on(x) && matches!(x.kind, Kind::Dialed | Kind::Seed);
+			assert_eq!(c.dialing, count(&dials));
+			let ours = |x: &Peer| x.accepted && matches!(x.kind, Kind::Fixed | Kind::Dialed);
+			assert_eq!(p.stats.accepted(), count(&ours));
+			assert_eq!(p.stats.seeds_active(), count(&|x| x.kind == Kind::Seed));
+			let seeds = count(&|x| on(x) && x.kind == Kind::Seed);
+			assert_eq!(p.stats.seeds_connected(), seeds);
+			assert!(c.inbound <= p.limits.max_inbound());
+			assert!(c.outbound <= p.limits.max_outbound);
+			assert!(p.map.len() <= p.max_entries);
+			// Per network: the inbound counts and limits, and one dial each.
+			let (mut per_ip, mut per_16) = (HashMap::new(), HashMap::new());
+			let mut dialed = Vec::new();
+			for (addr, peer) in p.map.iter().filter(|(a, _)| !is_local(*a.ip())) {
+				let net = slash_16(*addr.ip());
+				match peer.kind {
+					Kind::Inbound => {
+						*per_ip.entry(*addr.ip()).or_insert(0) += 1;
+						*per_16.entry(net).or_insert(0) += 1;
+					}
+					Kind::Dialed => {
+						assert!(!dialed.contains(&net), "two dialed in {net:?}");
+						dialed.push(net);
+					}
+					_ => {}
+				}
+			}
+			assert_eq!(p.inbound_counts.per_ip, per_ip);
+			assert_eq!(p.inbound_counts.per_16, per_16);
+			let within = |n: &u32, limit| *n as usize <= limit;
+			assert!(
+				per_ip
+					.values()
+					.all(|n| within(n, p.limits.max_inbound_per_ip))
+			);
+			assert!(
+				per_16
+					.values()
+					.all(|n| within(n, p.limits.max_inbound_per_16))
+			);
+			// The fixed-size lists.
+			assert!(p.announce.len() <= ANNOUNCE_QUEUE);
+			assert_eq!(p.stats.queued_announcements(), p.announce.len());
+			assert!(p.observations.len() <= MAX_OBSERVATIONS);
+			assert!(p.shared.len() <= MAX_PEERS);
+			let mut never = p.seeds.iter().chain(&p.own);
+			assert!(never.all(|addr| p.book.get(addr).is_none()));
+			p.book.check();
+		}
+
+		/// A table with random limits, fixed peers and seeds.
+		fn any_table(r: &mut FuzzRng, now: Instant) -> Peers {
+			let limits = Limits {
+				max_peers: 8 + r.below(8),
+				max_outbound: 1 + r.below(6),
+				max_inbound_per_ip: 2,
+				max_inbound_per_16: 3,
+				enough_peers: 3,
+			};
+			let mut fixed: Vec<_> = (0..r.below(4)).map(|_| (any_addr(r), any_id(r))).collect();
+			fixed.sort();
+			fixed.dedup_by_key(|f| f.0);
+			let mut p = Peers::new(limits, fixed.into_iter(), now, &Arc::default());
+			p.book = AddressBook::new(4 + r.below(20), now);
+			p.set_listener(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 2));
+			let external = any_addr(r);
+			if r.one_in(4) && !p.map.contains_key(&external) {
+				p.set_external(external);
+			}
+			let seeds: Vec<_> = (0..r.below(4)).map(|_| any_addr(r)).collect();
+			p.set_seeds(&seeds);
+			p
+		}
+
+		fn round(seed: u64, steps: usize) {
+			let mut r = FuzzRng::new(seed);
+			let mut now = Instant::now();
+			let mut p = any_table(&mut r, now);
+			let mut due = Vec::with_capacity(p.max_due());
+			for _ in 0..steps {
+				now += match r.below(40) {
+					0 => Duration::from_secs(r.next() % 100_000),
+					1..=5 => secs(r.next() % 30),
+					6..=20 => Duration::from_millis(r.next() % 1500),
+					_ => Duration::ZERO,
+				};
+				step(&mut p, &mut r, now, &mut due);
+				check(&p);
+			}
+			p.book.check_networks();
+		}
+
+		/// One message, or one of the timer's jobs.
+		fn step(p: &mut Peers, r: &mut FuzzRng, now: Instant, due: &mut Vec<Due>) {
+			let mut buf = [0u8; MAX_PACKET_SIZE];
+			// Mostly from an address in the table, and mostly with what that
+			// peer would know.
+			let mut known: Vec<_> = p.map.keys().copied().collect();
+			known.sort();
+			let from = if known.is_empty() || r.one_in(3) {
+				any_addr(r)
+			} else {
+				known[r.below(known.len())]
+			};
+			let entry = p.map.get(&from);
+			let (ours, theirs) = entry.map_or(([7; 16], [8; 16]), |x| (x.our_id, x.their_id));
+			let nonce = entry
+				.and_then(|x| x.waiting_ping)
+				.map_or([0; 8], |w| w.nonce);
+			let some_id = |r: &mut FuzzRng| match r.below(8) {
+				0 => any_id(r),
+				1 => NO_ECHO,
+				2 | 3 => theirs,
+				_ => ours,
+			};
+			match r.below(20) {
+				0..=4 => {
+					let id = if r.one_in(3) { some_id(r) } else { any_id(r) };
+					let echo = if r.one_in(2) { NO_ECHO } else { some_id(r) };
+					let cookie = if echo == NO_ECHO {
+						Cookie::Answer([7; 16])
+					} else {
+						Cookie::Echoed(!r.one_in(4))
+					};
+					p.on_hello(from, id, echo, cookie, now);
+				}
+				5 => drop(p.on_ping(&from, some_id(r), now)),
+				6 => drop(p.on_pong(&from, theirs, nonce, now)),
+				7 => drop(p.on_reset(&from, theirs, now)),
+				8 => {
+					let mut out = [from; MAX_PEERS];
+					let _ = p.on_get_peers(&from, ours, &mut out, now);
+				}
+				9 | 10 => {
+					let list: Vec<_> = (0..r.below(12)).map(|_| any_addr(r)).collect();
+					let mut len = packet::peers(theirs, any_addr(r), &list, &mut buf);
+					if r.one_in(5) {
+						buf[r.below(len)] ^= r.next() as u8;
+						len = r.below(len + 1);
+					}
+					if let Ok(header) = Header::parse(&buf[..len])
+						&& header.kind == Type::Peers
+						&& let Some((seen, addrs)) = packet::peers_payload(&buf[..len])
+					{
+						let _ = p.on_peers(&from, header.id, seen, addrs, now);
+					}
+				}
+				11..=13 => {
+					let own = |r: &mut FuzzRng| if r.one_in(3) { from } else { any_addr(r) };
+					let list: Vec<_> = (0..r.below(12)).map(|_| own(r)).collect();
+					let len = packet::announce(ours, &list, &mut buf);
+					let addrs = packet::announced_addresses(&buf[..len]).unwrap();
+					let _ = p.on_announce(&from, ours, addrs, now);
+				}
+				14 | 15 => {
+					due.clear();
+					let room = due.capacity();
+					let mut nonces: Vec<_> =
+						(0..r.below(20)).map(|_| r.next().to_le_bytes()).collect();
+					p.due(now, due, &mut nonces);
+					assert_eq!(due.capacity(), room, "more than max_due");
+				}
+				16 => drop(p.dial(&any_picks(r, 16), any_id(r), now)),
+				17 => {
+					let ids: Vec<_> = (0..p.seed_count()).map(|_| any_id(r)).collect();
+					if r.one_in(4) {
+						p.drop_seeds();
+					} else {
+						p.dial_seeds(&ids, now);
+					}
+				}
+				18 => {
+					let (mut batch, mut to) = (Vec::new(), Vec::new());
+					let picks = [r.next() as u32, r.next() as u32];
+					p.take_announcements(picks, &mut batch, &mut to);
+					let mut out = [from; MAX_ANNOUNCED];
+					// Nobody is picked who'd be sent nothing.
+					assert!(to.iter().all(|t| addresses_for(t.0, &batch, &mut out) > 0));
+					p.refresh_shared(&any_picks(r, 8), now);
+				}
+				_ => {
+					let mut file = Vec::new();
+					p.encode_addresses(true, &mut file);
+					crate::address_book::seal(&mut file);
+					let mut loaded = AddressBook::new(64, now);
+					assert_eq!(loaded.decode(&file), Ok(p.book.len()));
+					loaded.check();
+				}
+			}
+		}
+
+		/// A taste of `fuzz_the_table` in every test run.
+		#[test]
+		fn the_table_agrees_with_itself_whatever_happens() {
+			for seed in 0..20 {
+				round(seed, 250);
+			}
+		}
+
+		#[test]
+		#[ignore = "fuzz: slow, has its own CI job"]
+		fn fuzz_the_table() {
+			fuzz("peer table", |seed| round(seed, 1500));
+		}
+	}
 }

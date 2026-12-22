@@ -1,0 +1,48 @@
+//! What a panic does to the node.
+//!
+//! A panic is a bug, and stops the whole node, whichever thread it's on:
+//! `panic = "abort"` in `Cargo.toml` sees to that, for the node, not the
+//! tests. (Otherwise only the thread would stop, and the node would go on
+//! without its timer, say, looking alive.) The node can be killed at any
+//! moment without harm, so a restart is safer than carrying on in a state
+//! nobody planned for.
+//!
+//! All this adds is a line in the main log first, saying why.
+
+use crate::logger::{LogName, open_log_file, panic_line};
+use std::io::Write;
+use std::panic::{self, PanicHookInfo};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::SystemTime;
+
+/// From now on, a panic on any thread is logged to the main log, at `path`,
+/// before it goes to stderr as usual.
+pub fn install(path: PathBuf) {
+	let usual = panic::take_hook();
+	panic::set_hook(Box::new(move |info| {
+		log(&path, info);
+		usual(info);
+	}));
+}
+
+/// Starts a thread with a name, so a panic says which it was. Panics if the
+/// OS can't start one, as `thread::spawn` does: only at startup.
+pub fn named_thread(name: &str, run: impl FnOnce() + Send + 'static) -> thread::JoinHandle<()> {
+	let thread = thread::Builder::new().name(name.to_string()).spawn(run);
+	thread.expect("the OS can't start a thread")
+}
+
+/// Opens the log itself rather than using the node's logger: the panic may
+/// have happened inside it, with its lock held.
+fn log(path: &Path, info: &PanicHookInfo<'_>) {
+	let thread = thread::current();
+	let line = panic_line(
+		SystemTime::now(),
+		thread.name().unwrap_or("unnamed"),
+		&info.to_string(),
+	);
+	if let Ok(mut file) = open_log_file(LogName::Main, path) {
+		let _ = file.write_all(line.as_bytes());
+	}
+}

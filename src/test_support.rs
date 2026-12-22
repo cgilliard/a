@@ -13,6 +13,60 @@ pub fn temp_dir(name: &str) -> PathBuf {
 	dir
 }
 
+/// Repeatable pseudo-random numbers for the fuzz tests (splitmix64).
+pub struct FuzzRng(u64);
+
+impl FuzzRng {
+	pub fn new(seed: u64) -> Self {
+		Self(seed)
+	}
+
+	pub fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+		z ^ (z >> 31)
+	}
+
+	/// Less than `n`.
+	pub fn below(&mut self, n: usize) -> usize {
+		(self.next() % n as u64) as usize
+	}
+
+	/// True once in `n`.
+	pub fn one_in(&mut self, n: usize) -> bool {
+		self.below(n) == 0
+	}
+}
+
+/// Runs `round` with one seed after another, for as long as a slow fuzz test
+/// takes: `TABMINER_FUZZ_SECS`, or 30. The seeds start from
+/// `TABMINER_FUZZ_SEED`, which CI changes every time. If a round panics, the
+/// seed printed is the one to start from to see it again.
+pub fn fuzz(name: &str, mut round: impl FnMut(u64)) {
+	struct Round<'a>(&'a str, u64);
+	impl Drop for Round<'_> {
+		fn drop(&mut self) {
+			if std::thread::panicking() {
+				println!("{} failed: TABMINER_FUZZ_SEED={}", self.0, self.1);
+			}
+		}
+	}
+	let var = |name| std::env::var(name).ok()?.parse::<u64>().ok();
+	let secs = var("TABMINER_FUZZ_SECS").unwrap_or(30);
+	// Runs of CI are far apart, so they don't repeat each other's rounds.
+	let first = var("TABMINER_FUZZ_SEED").unwrap_or(0);
+	let start = std::time::Instant::now();
+	let mut rounds = 0;
+	while start.elapsed().as_secs() < secs {
+		let _round = Round(name, first.wrapping_add(rounds));
+		round(first.wrapping_add(rounds));
+		rounds += 1;
+	}
+	println!("{name}: {rounds} rounds from seed {first}");
+}
+
 // Counts heap allocations per thread, so tests can check that hot paths
 // don't allocate. Per thread because tests run in parallel.
 thread_local! {

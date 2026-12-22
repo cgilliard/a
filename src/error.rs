@@ -236,7 +236,10 @@ impl fmt::Display for Code {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
 			Code::InvalidDuration(option) => {
-				write!(f, "{option} expects a time like 90s, 30m, 1h or 7d")
+				write!(
+					f,
+					"{option} expects a time like 90s, 30m, 1h or 7d, at most 365d"
+				)
 			}
 			Code::DataDirUnknown => f.write_str(
 				"can't find a home directory for the default data directory; set one with --data-dir",
@@ -482,7 +485,7 @@ mod tests {
 			),
 			(
 				Code::InvalidDuration("--stat-log-max-age"),
-				"--stat-log-max-age expects a time like 90s, 30m, 1h or 7d",
+				"--stat-log-max-age expects a time like 90s, 30m, 1h or 7d, at most 365d",
 			),
 			(
 				Code::DataDirUnknown,

@@ -6,6 +6,7 @@ pub mod error;
 pub mod ip;
 pub mod logger;
 pub mod packet;
+pub mod panic_log;
 pub mod peers;
 pub mod platform;
 pub mod rand;

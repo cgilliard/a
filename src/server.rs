@@ -4,6 +4,8 @@ use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
+#[cfg(not(test))]
+use crate::panic_log;
 use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply};
 use crate::platform;
 use crate::rand::Rng;
@@ -143,6 +145,8 @@ impl Server {
 		// Unit tests don't fill the terminal with what goes to stderr.
 		#[cfg(test)]
 		let logger = Logger::without_stderr(config.main_log_config(&paths))?;
+		#[cfg(not(test))]
+		panic_log::install(paths.main_log.clone());
 		// Only written with `log` (file only), so tests need no quiet version.
 		let request_logger = Logger::new(config.request_log_config(&paths))?;
 		let requests = RequestLog::start(request_logger, config.request_log_queue);
@@ -827,11 +831,11 @@ mod tests {
 	use crate::address_book::{AddressBook, MAX_ADDRESSES};
 	use crate::error::PeersFileProblem;
 	use crate::logger::LogName;
-	use crate::packet::{NONCE_SIZE, PING_SIZE};
+	use crate::packet::{HEADER_SIZE, HELLO_SIZE, NONCE_SIZE, PING_SIZE};
 	use crate::peers::{Due, OurAddress, PING_AFTER, RoundTrip, State};
 	use crate::request_log::POLL_INTERVAL;
 	use crate::stats::Connections;
-	use crate::test_support::allocations_during;
+	use crate::test_support::{FuzzRng, allocations_during, fuzz};
 	use std::fs;
 	use std::path::{Path, PathBuf};
 	use std::thread;
@@ -2269,5 +2273,72 @@ mod tests {
 				errno: Some(12345)
 			}
 		);
+	}
+
+	/// Packets of every sort, from noise to nearly right, as the reader gets
+	/// them. Never a panic. (Only from 127.x addresses: it really answers.)
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	fn fuzz_packets() {
+		let dir = temp_dir("fuzz_packets");
+		let mut server = bind(&dir, false);
+		let mut now = Instant::now();
+		fuzz("packets", |seed| {
+			let mut r = FuzzRng::new(seed);
+			let mut buf = [0u8; 2 * MAX_PACKET_SIZE];
+			for _ in 0..200 {
+				now += Duration::from_millis(r.next() % 3000);
+				let ip = Ipv4Addr::new(127, 0, 0, 1 + r.below(4) as u8);
+				let from = SocketAddrV4::new(ip, 20_600 + r.below(8) as u16);
+				let ours = server.peers.lock().unwrap().our_id(&from);
+				if ours.is_none() && r.one_in(3) {
+					let id = [r.next() as u8; 16];
+					let cookie = server.cookies.make(from, id, now);
+					server.on_packet(&packet::hello(id, cookie), from, now);
+					continue;
+				}
+				buf[..64].fill_with(|| r.next() as u8);
+				// Mostly a good header, mostly with our challenge.
+				let kind = 1 + r.below(9) as u8;
+				if !r.one_in(8) {
+					buf[..2].copy_from_slice(&[1, kind]);
+				}
+				if let Some(id) = ours
+					&& !r.one_in(4)
+				{
+					buf[2..18].copy_from_slice(&id);
+				}
+				if !r.one_in(8) {
+					buf[18..22].copy_from_slice(&[0, 0, 0, 1]);
+				}
+				let count = r.below(12);
+				let right = match kind {
+					1 | 2 => PING_SIZE,
+					3 => HELLO_SIZE,
+					4 => GET_PEERS_SIZE,
+					5 => {
+						buf[28..30].copy_from_slice(&[0, count as u8]);
+						30 + 6 * count
+					}
+					9 => {
+						buf[22..24].copy_from_slice(&[0, count as u8]);
+						24 + 6 * count
+					}
+					_ => HEADER_SIZE,
+				};
+				let len = match r.below(6) {
+					0 => r.below(buf.len()),
+					1 => r.below(64),
+					_ => right,
+				};
+				server.on_packet(&buf[..len], from, now);
+			}
+			let (mut due, mut nonces) = (Vec::new(), vec![NONCE; 600]);
+			let mut peers = server.peers.lock().unwrap();
+			peers.due(now, &mut due, &mut nonces);
+		});
+		assert!(server.stats.totals().requests > 1000);
+		drop(server);
+		let _ = fs::remove_dir_all(dir);
 	}
 }

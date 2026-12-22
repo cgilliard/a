@@ -850,8 +850,14 @@ fn count(value: &str, min: u16, invalid: Code) -> Result<usize, Error> {
 	}
 }
 
+/// The longest `--...-interval` or `--...-max-age`. Far more than makes sense;
+/// but one near the largest number there is would overflow the clock when
+/// added to it.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 fn duration_value(value: &str, option: &'static str) -> Result<Duration, Error> {
-	parse_duration(value).ok_or_else(|| Error::new(Code::InvalidDuration(option)))
+	let duration = parse_duration(value).filter(|&d| d <= MAX_DURATION);
+	duration.ok_or_else(|| Error::new(Code::InvalidDuration(option)))
 }
 
 /// A config file's value without one pair of matching quotes around it, as
@@ -885,6 +891,7 @@ fn config_file_error(e: &io::Error) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_support::{FuzzRng, fuzz};
 
 	fn parse(args: &[&str]) -> Result<NodeConfig, Error> {
 		parse_at(args).map_err(|e| e.error)
@@ -1370,7 +1377,10 @@ mod tests {
 			interval(&["--stat-log-interval", "1m"]),
 			Duration::from_secs(60)
 		);
-		for bad in ["0", "0s", "-1", "soon", "10ms"] {
+		let longest = interval(&["--stat-log-interval", "365d"]);
+		assert_eq!(longest, MAX_DURATION);
+		let huge = "18446744073709551615";
+		for bad in ["0", "0s", "-1", "soon", "10ms", "366d", huge] {
 			assert_eq!(
 				parse_err(&["--stat-log-interval", bad]),
 				Code::InvalidDuration("--stat-log-interval"),
@@ -1848,5 +1858,92 @@ mod tests {
 			assert_eq!((c.max_peers, c.max_outbound_peers), (32, Some(20)));
 			let _ = fs::remove_dir_all(dir);
 		}
+	}
+
+	/// Options and config files made of plausible scraps: accepted or an
+	/// error. Never a panic.
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	fn fuzz_options() {
+		const SCRAPS: [&str; 36] = [
+			"0",
+			"1",
+			"-1",
+			"18446744073709551615",
+			"18446744073709551616",
+			"18446744073709551615s",
+			"307445734561825860m",
+			"213503982334601d",
+			"17179869183G",
+			"99999999999G",
+			"none",
+			"",
+			" ",
+			"é",
+			"\0",
+			"'",
+			"\"",
+			"\"x\"",
+			"''",
+			"=",
+			"@",
+			"@@",
+			"1.2.3.4:5",
+			"1.2.3.4:0",
+			"[::1]:3",
+			"0.0.0.0:3737",
+			"a:1",
+			":1",
+			"1é",
+			"M",
+			"/x y",
+			"65535",
+			"65536",
+			"\u{feff}",
+			"#",
+			"日本語:9",
+		];
+		let dir = crate::test_support::temp_dir("fuzz_options");
+		let file = dir.join("node.conf");
+		let option = |r: &mut FuzzRng| OPTIONS[r.below(OPTIONS.len())].0;
+		let value = |r: &mut FuzzRng| {
+			let part = |r: &mut FuzzRng| match r.one_in(4) {
+				true => option(r),
+				false => SCRAPS[r.below(SCRAPS.len())],
+			};
+			let first = part(r).to_string();
+			if r.one_in(3) { first + part(r) } else { first }
+		};
+		fuzz("options", |seed| {
+			let mut r = FuzzRng::new(seed);
+			let mut args = Vec::new();
+			for _ in 0..r.below(4) {
+				args.push(option(&mut r).to_string());
+				if !r.one_in(6) {
+					args.push(value(&mut r));
+				}
+			}
+			if r.one_in(16) {
+				let mut text = Vec::new();
+				for _ in 0..r.below(5) {
+					let end = ["\n", "\r\n", "\r", ""][r.below(4)];
+					let line = format!("{} {}{end}", option(&mut r), value(&mut r));
+					text.extend(line.bytes());
+					if r.one_in(9) {
+						text.push(r.next() as u8);
+					}
+				}
+				std::fs::write(&file, text).unwrap();
+				args.push(format!("@{}", file.display()));
+			}
+			match NodeConfig::try_parse(&args) {
+				Ok(config) => {
+					let _ = config.peer_limits().max_inbound();
+					let _ = config.seed_names();
+				}
+				Err(e) => drop(e.to_string()),
+			}
+		});
+		let _ = std::fs::remove_dir_all(dir);
 	}
 }

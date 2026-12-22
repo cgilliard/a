@@ -1043,7 +1043,7 @@ named on the command line with `@<file>`:
   `NO_COLOR` environment variable is set (see <https://no-color.org>); the
   file always gets plain text.
 - **After "Server is ready!", nothing goes to stderr without `--debug`**
-  (**Decided**): every message the running node writes uses `log` (the main
+  (**Decided**), except a panic, which goes to both: every message the running node writes uses `log` (the main
   log only), unless it's a debug message. No test checks this (unit tests
   throw stderr away, and capturing it would slow them), so it's kept by
   review: a new message uses `log` unless it's behind `--debug`.
@@ -1388,7 +1388,7 @@ types implemented (fragments are dropped until implemented).
 | Attack | Result |
 |---|---|
 | **Filling the inbound slots** | **Possible**; see below. |
-| Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). |
+| Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). Measured: an x86-64 laptop answers about 250,000 introductions a second. A riscv64 server, where a send takes about 0.25 ms, would manage about 4,000 (calculated), roughly 2 Mbit/s of them. **Decided: no cap on answers to strangers.** It would protect the peers we have by shutting out new ones, and floods are for the network level. |
 | Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 15 lines a minute per connection, about 4 KB/s or 350 MB a day with every slot taken by bots; reconnecting over and over can roughly double that, for now), and main-log errors are throttled. |
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. The memory is used at startup too, not just reserved, so it stays flat (measured: the same with an empty or a full address book, and through a flood). |
 | Filling the request-log queue | Not possible at a few entries a second. |
@@ -1453,6 +1453,13 @@ peers we choose ourselves are at most one per /16 (fixed peers are exempt).
 handling: it stops when the process is killed (Ctrl-C, `SIGTERM`, a crash),
 and correctness comes from always being able to recover from that.
 
+- **A panic stops the whole node,** whichever thread it's on (`panic =
+  "abort"` in `Cargo.toml`; `src/panic_log.rs`), after a line in the main log
+  saying which thread and where. Otherwise only that thread would stop: a
+  node without its timer looks alive, but sends no `PING`s and loses its
+  peers. A panic is a bug, and a restart is safer than going on in a state
+  nobody planned for. So run the node under something that restarts it, like
+  systemd.
 - **The block store must be crash-safe (ACID)** anyway, because power loss,
   out-of-memory kills and panics happen regardless. A separate clean-shutdown
   path would be rarely exercised, while the crash path is exercised every
@@ -1511,6 +1518,8 @@ and correctness comes from always being able to recover from that.
 | Stat log and its thread: a line per interval (`--stat-log-interval`, default 10 s), a summary every 6; counters and the peer table's connection counts as atomics, so the stat thread locks nothing (no locked instruction on the reader's path) | done |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
+| Fuzz tests of the peer table, packets, peers files, and options (`cargo test --lib fuzz -- --ignored`), in a CI job of their own with a new seed each run; a short one of the peer table in every test run | done |
+| A panic on any thread is logged and stops the node | done |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |

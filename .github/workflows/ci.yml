@@ -63,6 +63,22 @@ jobs:
           qemu-riscv64 --version
       - run: cargo test --locked --target riscv64gc-unknown-linux-gnu
 
+  # The slow fuzz tests, which plain `cargo test` leaves out. A different seed
+  # every run, so they keep covering new ground; a failure prints the seed to
+  # run again with. In debug, so arithmetic that overflows panics.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    env:
+      TABMINER_FUZZ_SECS: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          export TABMINER_FUZZ_SEED=${GITHUB_RUN_NUMBER}000000000
+          cargo test --locked --lib fuzz -- --ignored --nocapture
+
   lint:
     name: lint (fmt + clippy)
     runs-on: ubuntu-latest

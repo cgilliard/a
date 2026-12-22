@@ -273,6 +273,32 @@ impl AddressBook {
 		self.changed
 	}
 
+	/// For tests: everything the book keeps track of agrees with its slots.
+	#[cfg(test)]
+	pub fn check(&self) {
+		assert!(self.slots.len() <= self.capacity);
+		assert_eq!(self.index.len(), self.slots.len());
+		let mut per_ip = HashMap::new();
+		for (i, (addr, entry)) in self.slots.iter().enumerate() {
+			assert_eq!(self.index[addr] as usize, i);
+			assert_eq!(entry.tried, i < self.tried);
+			if entry.tried {
+				*per_ip.entry(*addr.ip()).or_insert(0) += 1;
+			}
+		}
+		assert_eq!(self.tried_per_ip, per_ip);
+	}
+
+	/// The same for the counts per /16, which takes longer.
+	#[cfg(test)]
+	pub fn check_networks(&self) {
+		let mut per_16 = vec![0; 1 << 16];
+		for (addr, _) in &self.slots[..self.tried] {
+			per_16[net_16(*addr.ip())] += 1;
+		}
+		assert!(self.tried_per_16 == per_16);
+	}
+
 	/// How many times an address became tried, ever (not counting the
 	/// file's, at startup).
 	pub fn became_tried(&self) -> u64 {
@@ -946,7 +972,7 @@ fn io_error(path: &Path, e: &io::Error) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::test_support::{allocations_during, temp_dir};
+	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 
 	fn addr(last: u8, port: u16) -> SocketAddrV4 {
 		SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, last), port)
@@ -1110,21 +1136,6 @@ mod tests {
 			x ^= x << 17;
 			x % n
 		};
-		let check = |book: &AddressBook| {
-			let mut per_ip = HashMap::new();
-			let mut per_16 = vec![0; 1 << 16];
-			for (addr, _) in book.slots.iter().filter(|s| s.1.tried) {
-				*per_ip.entry(*addr.ip()).or_insert(0) += 1;
-				per_16[net_16(*addr.ip())] += 1;
-			}
-			assert_eq!(book.tried_per_ip, per_ip);
-			for (i, (addr, entry)) in book.slots.iter().enumerate() {
-				assert_eq!(entry.tried, i < book.tried);
-				assert_eq!(book.index[addr] as usize, i);
-			}
-			assert_eq!(book.index.len(), book.slots.len());
-			assert!(book.tried_per_16 == per_16);
-		};
 		for step in 0..5000 {
 			let now = start + Duration::from_secs(step * 600);
 			let ip = Ipv4Addr::new(8, next(6) as u8, 1, next(6) as u8);
@@ -1139,12 +1150,15 @@ mod tests {
 				_ => drop(book.pick(&[next(99) as u32], now, |_| false)),
 			}
 			if step % 50 == 0 {
-				check(&book);
+				book.check();
+				book.check_networks();
 			}
 		}
 		// And loaded from the file.
 		assert!(book.len() > 10);
-		check(&decoded(&encoded(&mut book), 48).unwrap());
+		let loaded = decoded(&encoded(&mut book), 48).unwrap();
+		loaded.check();
+		loaded.check_networks();
 	}
 
 	#[test]
@@ -1769,5 +1783,71 @@ mod tests {
 		book.decode(&file).unwrap();
 		let later = now + 2 * MAX_REDIAL;
 		assert_eq!(book.pick(&[0], later, |_| false), Some(peer));
+	}
+
+	/// Damaged peers files, most with a good checksum: refused, or loaded and
+	/// then as good as any. Never a panic.
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	fn fuzz_peers_files() {
+		fuzz("peers files", |seed| {
+			let mut r = FuzzRng::new(seed);
+			let now = Instant::now();
+			let any = |r: &mut FuzzRng| {
+				let ip = Ipv4Addr::new(1 + r.below(250) as u8, 1, 1, 1);
+				SocketAddrV4::new(ip, 1 + r.below(9) as u16)
+			};
+			let mut book = AddressBook::new(12, now);
+			for _ in 0..r.below(12) {
+				let addr = any(&mut r);
+				if r.one_in(2) {
+					book.learned(addr, now);
+				} else {
+					book.vouched(addr, now);
+				}
+			}
+			let mut file = encoded(&mut book);
+			for _ in 0..r.below(6) {
+				if file.is_empty() {
+					break;
+				}
+				let i = r.below(file.len());
+				match r.below(6) {
+					0 => file.truncate(i),
+					1 => file.push(r.next() as u8),
+					2 => file.iter_mut().skip(i).take(8).for_each(|b| *b = 0xFF),
+					_ => file[i] = r.next() as u8,
+				}
+			}
+			if file.len() >= HEADER_SIZE && !r.one_in(8) {
+				seal(&mut file);
+			}
+			let mut book = AddressBook::new(12, now);
+			if book.decode(&file).is_err() {
+				return;
+			}
+			book.check();
+			for _ in 0..40 {
+				let t = now + Duration::from_secs(r.next() % 10_000_000);
+				let addr = match book.slots.get(r.below(12)) {
+					Some(slot) => slot.0,
+					None => any(&mut r),
+				};
+				let picks = [r.next() as u32, r.next() as u32];
+				let mut out = Vec::new();
+				match r.below(9) {
+					0 => drop(book.pick(&picks, t, |_| false)),
+					1 => book.failed(&addr, t),
+					2 => book.failed_offline(&addr, t),
+					3 => book.connected(addr, t),
+					4 => drop(book.vouched(addr, t)),
+					5 => drop(book.learned(addr, t)),
+					6 => book.seen(&addr, t),
+					7 => book.attempted(&addr, t),
+					_ => book.sample(&picks, t, 3, &mut out),
+				}
+				book.check();
+			}
+		});
 	}
 }

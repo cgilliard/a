@@ -21,6 +21,7 @@
 //! never takes its lock: the thread locks nothing at all.
 
 use crate::logger::Logger;
+use crate::panic_log::named_thread;
 use crate::units::Count;
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -385,7 +386,7 @@ impl StatLog {
 	/// the server with its peer table, and then the timer, at its next tick
 	/// (in a node, until the process is killed).
 	pub fn spawn(self) -> thread::JoinHandle<()> {
-		thread::spawn(move || self.run())
+		named_thread("stat log", move || self.run())
 	}
 
 	/// A summary at once, then a line every interval, and a summary every
