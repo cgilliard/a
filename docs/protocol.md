@@ -1414,8 +1414,13 @@ floods; see [Per-transfer budgets](#per-transfer-budgets)).
 
 ### Inbound eviction (planned)
 
-**Proposed, for when block and transaction relay exist** (it depends on
-them). When inbound is full and a stranger completes a handshake, evict an
+**Deferred until block and transaction relay exist** (**Decided**). We
+shouldn't just refuse newcomers, but choosing whom to drop needs a good
+measure of who is a good peer, and relaying valid blocks is the best one.
+Until then, whoever holds the inbound slots keeps them: all of them, a
+/16's 8, or an IP's 2, even without ever answering a `PING`. Four ignored
+tests say what should happen instead (`cargo test audit -- --ignored`).
+The plan: When inbound is full and a stranger completes a handshake, evict an
 existing inbound peer to make room, rather than refusing the newcomer.
 Bitcoin Core does this; its rules change between versions, but the shape is
 stable:

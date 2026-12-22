@@ -5109,7 +5109,7 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11: open"]
+		#[ignore = "audit P2P-11: deferred until there are blocks (inbound eviction)"]
 		fn neighbours_holding_connections_do_not_lock_a_node_out() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5479,7 +5479,7 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11b: open"]
+		#[ignore = "audit P2P-11b: deferred until there are blocks (inbound eviction)"]
 		fn someone_behind_the_same_nat_does_not_lock_a_node_out() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5492,7 +5492,7 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11c: open"]
+		#[ignore = "audit P2P-11c: deferred until there are blocks (inbound eviction)"]
 		fn full_inbound_slots_do_not_lock_everyone_out() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5504,7 +5504,7 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11d: open"]
+		#[ignore = "audit P2P-11d: deferred until there are blocks (inbound eviction)"]
 		fn a_peer_that_never_answers_a_ping_does_not_keep_its_slot() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
