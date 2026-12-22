@@ -82,6 +82,69 @@ fn entropy_status(status: i32) -> Result<(), Error> {
 	}
 }
 
+// Files and directories, at startup.
+
+/// Creates `dir`, which must not exist, for its owner only: on Unix with mode
+/// 0700. On Windows it takes its parent's permissions, which in the default
+/// place, the user's profile, already keep others out. Missing parents are
+/// created as usual.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+	if let Some(parent) = dir.parent() {
+		std::fs::create_dir_all(parent)?;
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::DirBuilderExt;
+		std::fs::DirBuilder::new().mode(0o700).create(dir)
+	}
+	#[cfg(windows)]
+	std::fs::create_dir(dir)
+}
+
+/// Whether `path` is something other than a file or a directory: a device or
+/// a pipe, or a link to one. On Windows, devices have names that work in any
+/// directory.
+pub fn is_device(path: &Path) -> bool {
+	if cfg!(windows) && path.file_name().is_some_and(is_windows_device) {
+		return true;
+	}
+	std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir())
+}
+
+/// Whether Windows takes a file name for a device: `NUL`, `con`, `COM1`.
+fn is_windows_device(name: &std::ffi::OsStr) -> bool {
+	let name = name.to_string_lossy().to_ascii_uppercase();
+	match name.as_str() {
+		"NUL" | "CON" | "PRN" | "AUX" => true,
+		_ => ["COM", "LPT"].iter().any(|port| {
+			let number = name.strip_prefix(port).unwrap_or_default();
+			number.len() == 1 && number.as_bytes()[0].is_ascii_digit()
+		}),
+	}
+}
+
+/// For tests: a device that's always there and swallows what's written to it.
+#[cfg(all(test, not(windows)))]
+pub const NULL_DEVICE: &str = "/dev/null";
+#[cfg(all(test, windows))]
+pub const NULL_DEVICE: &str = "NUL";
+
+/// For tests: whether other users can get at `path`. On Windows that's up to
+/// the directory it's in, so this has nothing to look at.
+#[cfg(test)]
+pub fn open_to_others(path: &Path) -> bool {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::metadata(path).unwrap().permissions().mode() & 0o077 != 0
+	}
+	#[cfg(windows)]
+	{
+		let _ = path;
+		false
+	}
+}
+
 // Files, for the logger. On Unix these are std's own functions, which pass
 // paths shorter than 384 bytes to the OS from the stack. On Windows, std
 // copies every path to a UTF-16 buffer on the heap, so these call Windows
@@ -324,6 +387,25 @@ mod tests {
 		assert!(dir.is_absolute(), "{}", dir.display());
 		let name = dir.file_name().unwrap().to_str().unwrap();
 		assert_eq!(name.trim_start_matches('.').to_lowercase(), "tabminer");
+	}
+
+	#[test]
+	fn devices_are_told_from_files() {
+		let dir = temp_dir("devices");
+		let file = dir.join("file");
+		assert!(is_device(Path::new(NULL_DEVICE)));
+		assert!(!is_device(&file), "nothing there");
+		fs::write(&file, "").unwrap();
+		assert!(!is_device(&file));
+		assert!(!is_device(&dir));
+		let _ = fs::remove_dir_all(dir);
+
+		for name in ["NUL", "nul", "Con", "COM1", "lpt9"] {
+			assert!(is_windows_device(name.as_ref()), "{name}");
+		}
+		for name in ["main.log", "null", "COM", "COM10", "COMX", "é"] {
+			assert!(!is_windows_device(name.as_ref()), "{name}");
+		}
 	}
 
 	#[test]

@@ -95,7 +95,8 @@ pub struct Server {
 	/// Everything the stat thread needs, until `run` starts it.
 	stat_log: Option<StatLog>,
 	/// The queue to the request-log thread, which `bind` starts.
-	requests: RequestLog,
+	/// `None` with `--disable-request-log`.
+	requests: Option<RequestLog>,
 	/// Failed sends and receives are logged at most once per
 	/// `ERROR_INTERVAL` each, so they can't flood the main log.
 	send_errors: Throttle,
@@ -122,7 +123,8 @@ impl Server {
 	/// Fails with the directory errors (`DataDirUnknown`,
 	/// `DataDirNotADirectory`, `DataDirPermissionDenied`, `DataDirInUse`,
 	/// `StateDirNotADirectory`, `LogsDirNotFound`, `LogsDirNotADirectory`,
-	/// `LogDirNotFound`, `LogFileIsDirectory`), the main log's
+	/// `LogDirNotFound`, `LogFileIsDirectory`, `LogFileNotRegular`,
+	/// `LogFileShared`, `LogFileReserved`), the main log's
 	/// (`LogFilePermissionDenied`), the random number generator's
 	/// (`EntropySourceNotFound`, `EntropySourcePermissionDenied`,
 	/// `EntropySourceFailed`), the peers file's (`PeersFile`, for one that
@@ -148,8 +150,12 @@ impl Server {
 		#[cfg(not(test))]
 		panic_log::install(paths.main_log.clone());
 		// Only written with `log` (file only), so tests need no quiet version.
-		let request_logger = Logger::new(config.request_log_config(&paths))?;
-		let requests = RequestLog::start(request_logger, config.request_log_queue);
+		let requests = if config.disable_request_log {
+			None
+		} else {
+			let logger = Logger::new(config.request_log_config(&paths))?;
+			Some(RequestLog::start(logger, config.request_log_queue))
+		};
 		let mut rng = Rng::new()?;
 		let socket = UdpSocket::bind(config.listener).map_err(|e| bind_error(&e))?;
 		let local_addr = match socket.local_addr().map_err(|e| unknown_io_error(&e))? {
@@ -265,10 +271,14 @@ impl Server {
 		setting("stat_log_max_age", &Span(config.stat_log.max_age));
 		setting("stat_log_max_size", &Size(config.stat_log.max_size));
 		setting("stat_log_interval", &Span(config.stat_log_interval));
-		setting("request_log", &Quoted(&paths.request_log));
-		setting("request_log_max_age", &Span(config.request_log.max_age));
-		setting("request_log_max_size", &Size(config.request_log.max_size));
-		setting("request_log_queue", &Count(config.request_log_queue as u64));
+		if config.disable_request_log {
+			setting("request_log", &"disabled");
+		} else {
+			setting("request_log", &Quoted(&paths.request_log));
+			setting("request_log_max_age", &Span(config.request_log.max_age));
+			setting("request_log_max_size", &Size(config.request_log.max_size));
+			setting("request_log_queue", &Count(config.request_log_queue as u64));
+		}
 		setting("peers_file", &Quoted(&paths.peers_file));
 		setting("peers_write_interval", &Span(config.peers_write_interval));
 		setting("addresses_loaded", &Count(addresses_loaded as u64));
@@ -426,7 +436,9 @@ impl Server {
 			Ok(Handled::Logged) => {
 				let entry = request.log_entry();
 				self.stats.request(entry.latency);
-				if !self.requests.push(entry) {
+				if let Some(log) = &mut self.requests
+					&& !log.push(entry)
+				{
 					self.stats.log_dropped();
 				}
 			}
@@ -2078,6 +2090,35 @@ mod tests {
 		assert!(totals.latency_nanos > 0);
 		assert_eq!(totals.log_dropped, 0);
 		server.stop();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn without_a_request_log_packets_are_still_acted_on_and_counted() {
+		let dir = temp_dir("no_request_log");
+		let config = NodeConfig {
+			disable_request_log: true,
+			..test_config(&dir, false)
+		};
+		let mut server = Server::bind(&config).unwrap();
+		let (now, from) = (
+			Instant::now(),
+			SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_699),
+		);
+		let id = [1; 16];
+		let cookie = server.cookies.make(from, id, now);
+		server.on_packet(&packet::hello(id, cookie), from, now);
+		assert!(server.peers.lock().unwrap().is_connected(&from));
+		let totals = server.stats.totals();
+		assert_eq!((totals.requests, totals.log_dropped), (1, 0));
+		drop(server);
+		assert!(!dir.join("request.log").exists());
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(
+			log.contains("] request_log:             disabled\n"),
+			"{log}"
+		);
+		assert!(!log.contains("request_log_"), "{log}");
 		let _ = fs::remove_dir_all(dir);
 	}
 

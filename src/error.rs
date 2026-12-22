@@ -149,6 +149,12 @@ pub enum Code {
 	LogFilePermissionDenied(LogName),
 	/// This log's path is a directory.
 	LogFileIsDirectory(LogName),
+	/// This log's path is a device or a pipe, say, which can't be rotated.
+	LogFileNotRegular(LogName),
+	/// Two logs with one file: each would rotate it away from the other.
+	LogFileShared(LogName, LogName),
+	/// This log's path is one of the node's own files.
+	LogFileReserved(LogName),
 	LogRotatePermissionDenied(LogName),
 	/// The OS's random number source isn't there (on Unix, `/dev/urandom`,
 	/// e.g. in a chroot or container without `/dev`).
@@ -273,6 +279,14 @@ impl fmt::Display for Code {
 			Code::LogDirNotFound(log) => write!(f, "{log} directory does not exist"),
 			Code::LogFilePermissionDenied(log) => write!(f, "permission denied opening {log}"),
 			Code::LogFileIsDirectory(log) => write!(f, "{log} path is a directory"),
+			Code::LogFileNotRegular(log) => {
+				write!(f, "{log} path is not a regular file (a device or a pipe?)")
+			}
+			Code::LogFileShared(a, b) => write!(f, "{a} and {b} are the same file"),
+			Code::LogFileReserved(log) => write!(
+				f,
+				"{log} path is one the node keeps its own data in; choose another"
+			),
 			Code::LogRotatePermissionDenied(log) => {
 				write!(f, "permission denied renaming {log} to rotate it")
 			}
@@ -543,6 +557,18 @@ mod tests {
 				"stat log path is a directory",
 			),
 			(
+				Code::LogFileNotRegular(LogName::Request),
+				"request log path is not a regular file (a device or a pipe?)",
+			),
+			(
+				Code::LogFileShared(LogName::Main, LogName::Stat),
+				"main log and stat log are the same file",
+			),
+			(
+				Code::LogFileReserved(LogName::Main),
+				"main log path is one the node keeps its own data in; choose another",
+			),
+			(
 				Code::LogRotatePermissionDenied(LogName::Main),
 				"permission denied renaming main log to rotate it",
 			),
@@ -606,6 +632,9 @@ mod tests {
 				| Code::LogDirNotFound(_)
 				| Code::LogFilePermissionDenied(_)
 				| Code::LogFileIsDirectory(_)
+				| Code::LogFileNotRegular(_)
+				| Code::LogFileShared(..)
+				| Code::LogFileReserved(_)
 				| Code::LogRotatePermissionDenied(_)
 				| Code::EntropySourceNotFound
 				| Code::EntropySourcePermissionDenied

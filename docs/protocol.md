@@ -1019,9 +1019,16 @@ named on the command line with `@<file>`:
 - **The data directory** (`--data-dir`) defaults to Bitcoin Core's
   conventions: `~/.tabminer` on Linux, `~/Library/Application
   Support/Tabminer` on macOS, `%LOCALAPPDATA%\Tabminer` on Windows. It's
-  created at startup if missing. `--logs-dir`, by contrast, must already
-  exist. Startup also fails if a log's path is a directory or its directory
-  doesn't exist.
+  created at startup if missing, readable by its owner only (mode 0700 on
+  Linux and macOS). One that exists keeps the permissions it has.
+  `--logs-dir`, by contrast, must already exist.
+- **What a log can't be** (**Decided**: the node stops with an error). A
+  directory, or a file in a directory that doesn't exist. Anything else that
+  isn't a regular file, like `/dev/null`: rotating the log would rename it,
+  for the whole system if the node runs as root. Another log's file, since
+  each would rotate it away from the other. The node's own `.lock` or
+  anything in `state/`. Two nodes given the same `--logs-dir` aren't caught:
+  give each its own.
 - **What's in the data directory:**
   - `.lock`: locked (std's `File::try_lock`) for as long as the node runs, so
     a second node given the same data directory fails to start
@@ -1057,6 +1064,9 @@ named on the command line with `@<file>`:
   agreeing). Deleting old archives is left
   to the operator (e.g. a cron job): archive names sort by time, and the
   write rate is bounded.
+- **`--disable-request-log`** turns the request log off: no file, no queue
+  and no thread. The stat log still counts requests. The other two logs are
+  small and always on.
 - **The request log** (`src/request_log.rs`) has a line for each packet the
   reader acts on from a sender whose address is proven: a PING it answers, a
   PONG it accepts, a HELLO echoing our challenge (completing a handshake, or

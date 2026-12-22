@@ -1,6 +1,7 @@
 use crate::error::{Code, Error};
 use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
+use crate::platform;
 use crate::seeds::DEFAULT_SEEDS;
 use crate::units::{parse_duration, parse_size};
 use std::fmt;
@@ -78,6 +79,9 @@ pub struct NodeConfig {
 	/// A line for each packet the reader acts on, written only by its own
 	/// thread, so not sync.
 	pub request_log: LogOptions,
+	/// `--disable-request-log`: no request log at all, and no thread for it.
+	/// Its other options then do nothing.
+	pub disable_request_log: bool,
 	/// `--request-log-queue`: how many entries can wait for the request-log
 	/// thread. When it's full, entries are dropped (and counted).
 	pub request_log_queue: usize,
@@ -114,6 +118,7 @@ impl Default for NodeConfig {
 			logs_dir: None,
 			main_log: LogOptions::default(),
 			request_log: LogOptions::default(),
+			disable_request_log: false,
 			request_log_queue: Self::DEFAULT_REQUEST_LOG_QUEUE,
 			stat_log: LogOptions::default(),
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
@@ -144,6 +149,7 @@ enum Opt {
 	LogsDir,
 	Log(LogName, LogOption),
 	RequestLogQueue,
+	DisableRequestLog,
 	StatLogInterval,
 	PeersWriteInterval,
 }
@@ -151,7 +157,10 @@ enum Opt {
 impl Opt {
 	/// Whether a value follows it. Only the switches have none.
 	fn takes_value(self) -> bool {
-		!matches!(self, Opt::Help | Opt::Version | Opt::Debug)
+		!matches!(
+			self,
+			Opt::Help | Opt::Version | Opt::Debug | Opt::DisableRequestLog
+		)
 	}
 }
 
@@ -165,7 +174,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 26] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 27] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -207,6 +216,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 26] = [
 		log(LogName::Request, LogOption::MaxSize),
 	),
 	("--request-log-queue", None, Opt::RequestLogQueue),
+	("--disable-request-log", None, Opt::DisableRequestLog),
 	("--stat-log", None, log(LogName::Stat, LogOption::Path)),
 	(
 		"--stat-log-max-age",
@@ -327,6 +337,7 @@ options:
       --request-log-max-size <size>
       --request-log-queue <n>     request log entries that can wait to be written;
                                   more are dropped (default 8192)
+      --disable-request-log       write no request log
       --stat-log <file>           stat log file (default <logs dir>/stat.log)
       --stat-log-max-age <time>
       --stat-log-max-size <size>
@@ -512,6 +523,7 @@ options:
 			Opt::Help => self.help = true,
 			Opt::Version => self.version = true,
 			Opt::Debug => self.debug = true,
+			Opt::DisableRequestLog => self.disable_request_log = true,
 			Opt::Listener => {
 				self.listener =
 					ipv4_value(value, Code::InvalidListenerAddress, Code::ListenerIsIpv6)?;
@@ -653,7 +665,7 @@ options:
 				return Err(Error::new(Code::LogsDirNotADirectory));
 			}
 		}
-		for name in [LogName::Main, LogName::Request, LogName::Stat] {
+		for &name in self.logs() {
 			let path = paths.log(name);
 			if path.is_dir() {
 				return Err(Error::new(Code::LogFileIsDirectory(name)));
@@ -663,8 +675,23 @@ options:
 			if !parent.unwrap_or(Path::new(".")).is_dir() {
 				return Err(Error::new(Code::LogDirNotFound(name)));
 			}
+			// Rotating renames whatever is at the path, which must not be
+			// `/dev/null`.
+			if platform::is_device(path) {
+				return Err(Error::new(Code::LogFileNotRegular(name)));
+			}
 		}
+		check_log_files(paths, self.logs())?;
 		Ok(lock)
+	}
+
+	/// The logs this node writes.
+	fn logs(&self) -> &'static [LogName] {
+		if self.disable_request_log {
+			&[LogName::Main, LogName::Stat]
+		} else {
+			&[LogName::Main, LogName::Request, LogName::Stat]
+		}
 	}
 
 	/// The main log's logger configuration. It's sync, so any thread can
@@ -771,7 +798,42 @@ fn create_state_dir(dir: &Path) -> Result<(), Error> {
 	}
 }
 
-/// Creates the data directory (and any missing parents) unless it exists.
+/// Each log must have a file to itself: neither another log's, nor one of
+/// the node's own. All their directories exist.
+fn check_log_files(paths: &Paths, logs: &[LogName]) -> Result<(), Error> {
+	let state_dir = real_path(&paths.state_dir);
+	let lock_file = real_path(&paths.data_dir.join(LOCK_FILE));
+	let files: Vec<_> = logs
+		.iter()
+		.map(|&name| real_path(paths.log(name)))
+		.collect();
+	for (i, file) in files.iter().enumerate() {
+		if file.starts_with(&state_dir) || *file == lock_file {
+			return Err(Error::new(Code::LogFileReserved(logs[i])));
+		}
+		if let Some(first) = files[..i].iter().position(|f| f == file) {
+			return Err(Error::new(Code::LogFileShared(logs[first], logs[i])));
+		}
+	}
+	Ok(())
+}
+
+/// `path` with links and `..` resolved, so two ways to write one file's path
+/// compare equal. The file itself may not exist yet, but its directory does.
+fn real_path(path: &Path) -> PathBuf {
+	if let Ok(real) = path.canonicalize() {
+		return real;
+	}
+	let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+	let parent = parent.unwrap_or(Path::new("."));
+	match (parent.canonicalize(), path.file_name()) {
+		(Ok(parent), Some(name)) => parent.join(name),
+		_ => path.to_path_buf(),
+	}
+}
+
+/// Creates the data directory (and any missing parents) unless it exists. A
+/// new one is for its owner only.
 fn create_data_dir(dir: &Path) -> Result<(), Error> {
 	// Something that isn't a directory, at the path or in the way of it.
 	// Checked up front because OSes report this with different errors.
@@ -782,7 +844,14 @@ fn create_data_dir(dir: &Path) -> Result<(), Error> {
 	{
 		return Err(Error::new(Code::DataDirNotADirectory));
 	}
-	fs::create_dir_all(dir).map_err(|e| data_dir_error(&e))
+	if dir.is_dir() {
+		return Ok(());
+	}
+	match platform::create_private_dir(dir) {
+		// Another node just made it: the lock settles which goes on.
+		Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+		result => result.map_err(|e| data_dir_error(&e)),
+	}
 }
 
 fn data_dir_error(e: &io::Error) -> Error {
@@ -1414,6 +1483,18 @@ mod tests {
 	}
 
 	#[test]
+	fn the_request_log_can_be_disabled() {
+		assert!(!parse(&[]).unwrap().disable_request_log);
+		let args = ["--disable-request-log", "--request-log", "x.log"];
+		assert!(parse(&args).unwrap().disable_request_log);
+		// It's a switch.
+		assert_eq!(
+			parse_err(&["--disable-request-log", "yes"]),
+			Code::UnknownArgument("yes".into())
+		);
+	}
+
+	#[test]
 	fn request_log_is_not_sync_and_uses_its_options() {
 		let c = parse(&["--request-log-max-age", "1d", "--request-log", "r.log"]).unwrap();
 		let paths = c.paths(Some("/d".into())).unwrap();
@@ -1437,6 +1518,7 @@ mod tests {
 
 	mod prepare {
 		use super::*;
+		use crate::platform::open_to_others;
 		use crate::test_support::temp_dir;
 
 		fn prepare(dir: &Path, args: &[&str]) -> Result<(), Error> {
@@ -1549,6 +1631,93 @@ mod tests {
 				err(&dir, &["--stat-log", d]),
 				Code::LogFileIsDirectory(LogName::Stat)
 			);
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		/// Rotating renames the log: as root, `/dev/null` for everyone.
+		#[test]
+		fn a_log_that_is_not_a_regular_file_is_an_error() {
+			let dir = temp_dir("prepare_log_device");
+			for (option, log) in [
+				("--main-log", LogName::Main),
+				("--request-log", LogName::Request),
+				("--stat-log", LogName::Stat),
+			] {
+				let null = crate::platform::NULL_DEVICE;
+				assert_eq!(err(&dir, &[option, null]), Code::LogFileNotRegular(log));
+			}
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn a_disabled_request_logs_path_does_not_matter() {
+			let dir = temp_dir("prepare_log_disabled");
+			let main = dir.join("main.log");
+			let main = main.to_str().unwrap();
+			for path in [main, dir.to_str().unwrap(), "no-such-dir/request.log"] {
+				let args = ["--main-log", main, "--request-log", path];
+				prepare(&dir, &args).unwrap_err();
+				prepare(&dir, &[&args[..], &["--disable-request-log"]].concat()).unwrap();
+			}
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn two_logs_with_one_file_are_an_error() {
+			let dir = temp_dir("prepare_log_shared");
+			fs::create_dir(dir.join("sub")).unwrap();
+			let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+			let (one, same) = (path("one.log"), path("sub/../one.log"));
+			let shared = Code::LogFileShared(LogName::Main, LogName::Stat);
+			let args = ["--main-log", &one, "--stat-log", &same];
+			assert_eq!(err(&dir, &args), shared, "before there's a file");
+			fs::write(&one, "").unwrap();
+			assert_eq!(err(&dir, &args), shared, "and after");
+			// Another log's default.
+			assert_eq!(
+				err(
+					&dir,
+					&["--logs-dir", &path(""), "--stat-log", &path("request.log")]
+				),
+				Code::LogFileShared(LogName::Request, LogName::Stat)
+			);
+			// The same name in another directory is fine.
+			let other = path("sub/one.log");
+			prepare(&dir, &["--main-log", &one, "--stat-log", &other]).unwrap();
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn a_log_over_the_nodes_own_files_is_an_error() {
+			let dir = temp_dir("prepare_log_reserved");
+			let data = dir.join("own");
+			let data_dir = data.to_str().unwrap();
+			for own in ["state/peers.dat", "state/peers.dat.tmp", "state/x", ".lock"] {
+				let log = data.join(own);
+				assert_eq!(
+					err(
+						&dir,
+						&["--data-dir", data_dir, "--main-log", log.to_str().unwrap()]
+					),
+					Code::LogFileReserved(LogName::Main),
+					"{own}"
+				);
+			}
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn a_new_data_directory_is_for_its_owner_only() {
+			let dir = temp_dir("prepare_private");
+			let data = dir.join("parent").join("data");
+			prepare(&dir, &["--data-dir", data.to_str().unwrap()]).unwrap();
+			assert!(!open_to_others(&data));
+			// One that was there already is left as it was.
+			let ours = dir.join("ours");
+			fs::create_dir(&ours).unwrap();
+			let before = open_to_others(&ours);
+			prepare(&dir, &["--data-dir", ours.to_str().unwrap()]).unwrap();
+			assert_eq!(open_to_others(&ours), before);
 			let _ = fs::remove_dir_all(dir);
 		}
 
