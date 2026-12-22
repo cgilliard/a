@@ -2114,7 +2114,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-5: open"]
 		fn a_peer_cannot_flood_the_request_log_with_announces() {
 			let dir = temp_dir("audit_announces");
 			let now = Instant::now();
@@ -2131,7 +2130,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-5c: open"]
 		fn a_peer_cannot_flood_the_request_log_over_its_allowance() {
 			let dir = temp_dir("audit_allowance");
 			let now = Instant::now();
@@ -2149,7 +2147,38 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-5: open"]
+		fn a_peer_trying_everything_logs_a_few_lines_a_minute() {
+			let dir = temp_dir("audit_everything");
+			let start = Instant::now();
+			// Small challenges, so it's the pinger, and we accept its PINGs.
+			let small = |n: u16| {
+				let mut id = [0; 16];
+				id[14..].copy_from_slice(&n.to_be_bytes());
+				id
+			};
+			let (mut server, from, our_id) = connected(&dir, small(1), start);
+			let mut packet = [0u8; MAX_PACKET_SIZE];
+			// Every second for 10 minutes: a new address, a PING, a request
+			// for addresses, and a restart.
+			for s in 1..=600u16 {
+				let now = start + Duration::from_secs(s.into());
+				let [high, low] = s.to_be_bytes();
+				let addr = SocketAddrV4::new(Ipv4Addr::new(9, 9, high, low), 3737);
+				let len = packet::announce(our_id, &[addr], &mut packet);
+				let id = small(s + 1);
+				server.on_packet(&packet[..len], from, now);
+				server.on_packet(&ping(our_id), from, now);
+				server.on_packet(&packet::get_peers(our_id), from, now);
+				server.on_packet(&packet::hello(id, NO_ECHO), from, now);
+				server.on_packet(&packet::hello(id, our_id), from, now);
+			}
+			let logged = server.stats.totals().requests;
+			let _ = fs::remove_dir_all(dir);
+			// 6 announcements, 5 PINGs, 3 requests and a restart a minute.
+			assert!((140..=200).contains(&logged), "{logged} in 10 minutes");
+		}
+
+		#[test]
 		fn a_peer_cannot_flood_the_request_log_by_restarting() {
 			let dir = temp_dir("audit_restarts");
 			let now = Instant::now();

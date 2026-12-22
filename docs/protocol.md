@@ -351,7 +351,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     and only repeating that `PING`'s nonce: one `PONG` per `PING`. A new
     `PING` replaces one still waiting, so a late `PONG` to an older one is
     dropped;
-  - a restart is request-logged at most once a minute (`RESTART_LOG_GAP`),
+  - a restart is request-logged at most once a minute (`RESTART_GAP`),
     though every one is accepted.
 
   Anything else is dropped unanswered and unlogged. Measured: a connected
@@ -728,7 +728,9 @@ find its addresses dead.
   connection carries on, but both "asked" and "answered" start over: the
   new instance gets an answer to its `GET_PEERS`, and we ask it again if
   it's outbound. (Before, a peer restarting within 20 minutes found its
-  `GET_PEERS` ignored as already answered.) Its `ANNOUNCE` allowance
+  `GET_PEERS` ignored as already answered.) At most once a minute
+  (`RESTART_GAP`), though: "restarting" is two small packets, so a peer
+  could otherwise ask, or be asked, without end. Its `ANNOUNCE` allowance
   carries on, so restarting doesn't refill it.
 - **Amplification:** a `PEERS` answer is bigger than a minimal request,
   which would let a forged request aim a bigger answer at a victim. So
@@ -876,8 +878,9 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
   carrying our challenge, with at most 10 addresses. Each peer has an
   allowance: 10 addresses at once, then one per 10 seconds, kept as a
   single "next due" time per peer (a token bucket in one field). Addresses
-  beyond it are dropped. Bitcoin limits addresses per peer to the same
-  average rate. Those taken get the same filters as a `PEERS`'s, and go in
+  beyond it are dropped, and an `ANNOUNCE` with none within it (or none at
+  all) is dropped whole: unlogged, and not counted as hearing from the
+  peer. Bitcoin limits addresses per peer to the same average rate. Those taken get the same filters as a `PEERS`'s, and go in
   untried. No reply, so no amplification.
 - **Payload:** like a `PEERS`, less the address at the start: a 2-byte
   count, then 6 bytes per address.
@@ -992,7 +995,8 @@ named on the command line with `@<file>`:
   reader acts on from a sender whose address is proven: a PING it answers, a
   PONG it accepts, a HELLO echoing our challenge (completing a handshake, or
   from a peer that restarted, at most once a minute per peer), a `RESET` it
-  acts on. Introductions are answered but not logged,
+  acts on, a `GET_PEERS` it answers, a `PEERS` it asked for, and an
+  `ANNOUNCE` with something within the sender's allowance. Introductions are answered but not logged,
   since anyone can forge one. Dropped packets (floods, bad headers,
   strangers, wrong IDs, over the per-peer limits) aren't logged. The line is `ip:port TYPE N ->
   RESPONSE LATENCY`, e.g. `127.0.0.1:3738 PING 1 -> PONG 11us`. The latency
@@ -1319,10 +1323,10 @@ types implemented (fragments are dropped until implemented).
 |---|---|
 | **Filling the inbound slots** | **Possible**; see below. |
 | Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). |
-| Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 5 lines a minute per peer, about 2 KB/s with every slot taken by bots), and main-log errors are throttled. |
+| Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 15 lines a minute per connection, about 4 KB/s or 350 MB a day with every slot taken by bots; reconnecting over and over can roughly double that, for now), and main-log errors are throttled. |
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. |
 | Filling the request-log queue | Not possible at a few entries a second. |
-| Getting more than its share of answers | Not possible: per-peer limits (one `PING` a minute, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection, restarts request-logged once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
+| Getting more than its share of answers | Not possible: per-peer limits (one `PING` per 12 seconds, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection or restart, and restarts counted once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses per connection (`PEERS`), and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses never push out tried ones, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, so one per address it really holds, within the inbound limits (2 per IP, 8 per /16). Fixed peers and anchors keep their slots. Buckets and per-/16 outbound limits are still to come. |
 | Lying about our address (in `PEERS`) | Limited: it takes 2 of the outbound peers we chose agreeing. A wrong address would be advertised (if it has our port) and remembered as ours, so never dialed; the cost is a useless advertisement and one address we'd skip. `--external` overrides it. |
 | Spreading made-up addresses through gossip | Bounded: each node passes an address on once, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |

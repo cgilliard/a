@@ -84,10 +84,11 @@ pub const PROBE_AFTER: Duration = Duration::from_secs(40);
 pub const MIN_PING_GAP: Duration = Duration::from_secs(PING_AFTER.as_secs() / 2);
 
 /// The shortest time between two restarts of a peer that go in the request
-/// log. Every restart is accepted, since dropping one would leave the two
-/// sides disagreeing about the peer's challenge, but more than one a minute
-/// isn't logged.
-pub const RESTART_LOG_GAP: Duration = Duration::from_secs(60);
+/// log and start its address exchange over (`GET_PEERS`, both ways, and
+/// telling it our address). Every restart is accepted, since dropping one
+/// would leave the two sides disagreeing about the peer's challenge, but one
+/// sooner than this changes nothing else.
+pub const RESTART_GAP: Duration = Duration::from_secs(60);
 
 /// A connected peer we haven't heard from for this long is dropped (a fixed peer
 /// is introduced to again): nearly 50 missed rounds, so lost packets or an
@@ -260,7 +261,7 @@ struct Peer {
 	/// next must come at least `MIN_PING_GAP` later.
 	last_ping_in: Option<Instant>,
 	/// Connected: the last restart (a HELLO with a new challenge) that went
-	/// in the request log. Another is logged only `RESTART_LOG_GAP` later.
+	/// in the request log. Another is logged only `RESTART_GAP` later.
 	last_hello_in: Option<Instant>,
 	/// Connected: when we last answered an introduction from this peer. A
 	/// peer that restarted introduces itself again, and only within
@@ -414,7 +415,7 @@ pub enum HelloEvent {
 	Connected,
 	/// From a connected peer that restarted: echoing our challenge, with a
 	/// new challenge of its own. Always accepted, since it's proven, but
-	/// `log` is false for one within `RESTART_LOG_GAP` of the last one logged, so
+	/// `log` is false for one within `RESTART_GAP` of the last one logged, so
 	/// a connected peer can't make us log lines as fast as it can restart.
 	Restarted { log: bool },
 	/// Ignored, for this reason.
@@ -753,20 +754,24 @@ impl Peers {
 			// The peer restarted. The connection carries on (the pinger's
 			// schedule, the limits on it, such as its ANNOUNCE allowance),
 			// but the new instance hasn't asked us for addresses, or been
-			// asked: per connection means per instance.
+			// asked: per connection means per instance. At most once in
+			// RESTART_GAP, though: "restarting" is two small packets, so a
+			// peer could otherwise lift those limits as often as it liked.
+			// (One that really restarts twice in a minute still has the
+			// rest of its GET_PEERS_TRIES answers.)
 			State::Connected => {
 				peer.their_id = id;
 				peer.last_heard = now;
 				peer.intro_answered = None;
-				peer.peers_answered = 0;
-				peer.exchange = Exchange::NotAsked;
-				peer.start_advertising(now);
 				if matches!(peer.kind, Kind::Fixed | Kind::Dialed) {
 					self.book.connected(from, now);
 				}
-				let log = !too_soon(peer.last_hello_in, now, RESTART_LOG_GAP);
+				let log = !too_soon(peer.last_hello_in, now, RESTART_GAP);
 				if log {
 					peer.last_hello_in = Some(now);
+					peer.peers_answered = 0;
+					peer.exchange = Exchange::NotAsked;
+					peer.start_advertising(now);
 				}
 				outcome(None, HelloEvent::Restarted { log })
 			}
@@ -1399,6 +1404,10 @@ impl Peers {
 	/// itself: the peer advertising its own address, the one it's connected
 	/// from, vouches for it, so it goes in tried (see `AddressBook::vouched`),
 	/// and is shared in `PEERS` from then on.
+	///
+	/// One with nothing within the allowance, or empty, is dropped, and
+	/// doesn't count as hearing from the peer. So the request log, which has
+	/// a line for each that isn't, grows no faster than the allowance.
 	pub fn on_announce(
 		&mut self,
 		from: &SocketAddrV4,
@@ -1413,7 +1422,6 @@ impl Peers {
 		if id != peer.our_id {
 			return Err("not our challenge");
 		}
-		peer.last_heard = now;
 		let local_sender = is_local(*from.ip());
 		let ahead = ANNOUNCE_RATE * (ANNOUNCE_BURST - 1);
 		let mut announced = Announced::default();
@@ -1424,6 +1432,7 @@ impl Peers {
 				continue;
 			}
 			peer.announce_at = due + ANNOUNCE_RATE;
+			peer.last_heard = now;
 			announced.taken += 1;
 			if !usable(addr, local_sender) || self.own.contains(&addr) || self.seeds.contains(&addr)
 			{
@@ -1438,6 +1447,9 @@ impl Peers {
 				announced.new += 1;
 				queue_announcement(&mut self.announce, &self.stats, addr, *from);
 			}
+		}
+		if announced.taken == 0 {
+			return Err("nothing within its allowance");
 		}
 		self.stats.learned(announced.new);
 		Ok(announced)
@@ -2814,7 +2826,7 @@ mod tests {
 		);
 		let logged = HelloEvent::Restarted { log: true };
 		assert_eq!(restart(&mut b, 7, now).event, logged);
-		// Another within RESTART_LOG_GAP is accepted too (dropping it would leave
+		// Another within RESTART_GAP is accepted too (dropping it would leave
 		// B with A's old challenge), but not logged.
 		let t = now + secs(59);
 		assert_eq!(
@@ -2822,10 +2834,10 @@ mod tests {
 			HelloEvent::Restarted { log: false }
 		);
 		assert_eq!(b.map[&A].their_id, [8; 16]);
-		// RESTART_LOG_GAP after the last one logged, logged again.
-		assert_eq!(restart(&mut b, 6, now + RESTART_LOG_GAP).event, logged);
+		// RESTART_GAP after the last one logged, logged again.
+		assert_eq!(restart(&mut b, 6, now + RESTART_GAP).event, logged);
 		// The introduction counts only for HANDSHAKE_TIME.
-		let t = now + RESTART_LOG_GAP * 3;
+		let t = now + RESTART_GAP * 3;
 		b.on_hello(A, [9; 16], NO_ECHO, NO_COOKIE, t);
 		assert_eq!(
 			b.on_hello(A, [9; 16], B_ID, NO_COOKIE, t + HANDSHAKE_TIME),
@@ -3502,10 +3514,17 @@ mod tests {
 			// Ten at once; then none until 10 seconds on, then one.
 			let got = announce(&mut b, &list(1, 10), now).unwrap();
 			assert_eq!((got.taken, got.new, got.dropped), (10, 10, 0));
-			let got = announce(&mut b, &list(11, 2), now + secs(9)).unwrap();
-			assert_eq!((got.taken, got.dropped), (0, 2));
+			// (None at all: it's dropped, and isn't hearing from A.)
+			for addrs in [list(11, 2), list(11, 0)] {
+				assert_eq!(
+					announce(&mut b, &addrs, now + secs(9)),
+					Err("nothing within its allowance")
+				);
+			}
+			assert_eq!(b.map[&A].last_heard, now);
 			let got = announce(&mut b, &list(11, 2), now + secs(10)).unwrap();
 			assert_eq!((got.taken, got.new, got.dropped), (1, 1, 1));
+			assert_eq!(b.map[&A].last_heard, now + secs(10));
 			// After a long quiet, ten again, but no more.
 			let got = announce(&mut b, &list(20, 12), now + secs(1000)).unwrap();
 			assert_eq!((got.taken, got.dropped), (10, 2));
@@ -4458,7 +4477,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-4: open"]
 		fn restarting_does_not_get_peers_after_peers_taken() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
@@ -4757,7 +4775,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-2e: open"]
 		fn colluding_peers_cannot_keep_changing_our_address() {
 			let start = Instant::now();
 			let mut a = connected_to(&COLLUDERS, start);
@@ -4996,13 +5013,13 @@ mod tests {
 			let start = Instant::now();
 			let mut a = node(&[], start);
 			a.on_hello(evil(1), challenge(1), OUR_ID, Cookie::Echoed(true), start);
-			// 3 hours of PINGs, not one PONG; just an empty ANNOUNCE every 19
+			// 3 hours of PINGs, not one PONG; just an ANNOUNCE every 19
 			// minutes.
 			for minute in 1..=180 {
 				let now = start + secs(60 * minute);
 				due_all(&mut a, now, NONCE);
 				if minute % 19 == 0 {
-					let _ = a.on_announce(&evil(1), OUR_ID, std::iter::empty(), now);
+					let _ = a.on_announce(&evil(1), OUR_ID, [evil(1)].into_iter(), now);
 				}
 			}
 			assert!(!a.is_connected(&evil(1)), "still connected");
@@ -5064,7 +5081,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-4c: open"]
 		fn restarting_does_not_bring_get_peers_without_end() {
 			let start = Instant::now();
 			let mut a = connected_to(&COLLUDERS[..1], start);
