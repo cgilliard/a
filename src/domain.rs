@@ -17,6 +17,16 @@ pub enum Domain {
 	Output = 1,
 	/// A node of the state tree: the hashes of the two halves below it.
 	StateNode = 2,
+	/// What a transaction's signers sign starts from this: the network's
+	/// nonce. Then each of the next three takes in one thing more: the hash so
+	/// far, and what's added.
+	Transaction = 3,
+	/// A signer's public key.
+	Signer = 4,
+	/// An input of the signer before it: position, value and nonce.
+	Input = 5,
+	/// The hash of an output the transaction makes, as in the state tree.
+	NewOutput = 6,
 }
 
 /// The hash of `parts`, one after the other: at most 1,024 bytes.

@@ -16,7 +16,7 @@
 //!    0..8   the next position before the block
 //!    8..40  the hash of the state before the block
 //!   40..56  reference to the page before this one, or zeros
-//!   56..    outputs it spent: position (6) | output (60)
+//!   56..    outputs it spent: position (6) | output (56)
 //! list page: a reference to the last undo page of each block, oldest first
 //! root record's payload:
 //!    0..49  the state tree's root (see `Root`)
@@ -49,7 +49,7 @@ const MAGIC: &[u8; 8] = b"TABSTATE";
 /// How many blocks can be undone: the horizon, a week.
 pub const WINDOW: usize = 1008;
 /// A block is at most this many bytes.
-const MAX_BLOCK: usize = 2_000_000;
+pub const MAX_BLOCK: usize = 2_000_000;
 /// The most outputs a block can spend or add: a spend takes 6 bytes.
 pub const MAX_CHANGES: usize = MAX_BLOCK / 6;
 
@@ -540,7 +540,7 @@ fn read_undo<'b>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
 	use crate::state_tree::tests::{Model, hash_of, output};
@@ -598,7 +598,7 @@ mod tests {
 		}
 	}
 
-	fn load(disk: SimDisk, window: usize) -> State<SimDisk> {
+	pub(crate) fn load(disk: SimDisk, window: usize) -> State<SimDisk> {
 		State::load(open_disk(disk).unwrap(), window).unwrap()
 	}
 

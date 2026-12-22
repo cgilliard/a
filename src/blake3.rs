@@ -63,6 +63,21 @@ pub fn keyed_hash_parts(key: &[u8; KEY_LEN], parts: &[&[u8]]) -> [u8; OUT_LEN] {
 	out
 }
 
+/// Fills `out` with the keyed hash of `input`, of any length. Quicker for up
+/// to 1,024 bytes (one chunk), which need none of `Hasher`'s stack of
+/// subtrees.
+pub fn keyed_hash_into(key: &[u8; KEY_LEN], input: &[u8], out: &mut [u8]) {
+	if input.len() <= CHUNK_LEN {
+		let mut chunk = ChunkState::new(words(key), 0, KEYED_HASH);
+		chunk.update(input);
+		chunk.output().root_output_bytes(out);
+		return;
+	}
+	let mut hasher = Hasher::new_keyed(key);
+	hasher.update(input);
+	hasher.finalize_xof(out);
+}
+
 /// Fills `out` with the hash of `parts`, one after the other. The same as
 /// `Hasher`, but quicker for up to 1,024 bytes (one chunk), which need none of
 /// its stack of subtrees.
@@ -658,6 +673,20 @@ mod tests {
 			hash_parts(&[a, &[], b], &mut got);
 			Hasher::new().update(&input).finalize_xof(&mut expected);
 			assert_eq!(got, expected, "{len} bytes");
+		}
+	}
+
+	#[test]
+	fn keyed_hashing_into_is_the_same_as_the_hasher() {
+		for len in [0, 1, 16, 63, 64, 65, 1023, 1024, 1025, 1088, 5000] {
+			let input = input(len);
+			for out_len in [16, 32, 100] {
+				let (mut got, mut expected) = ([0; 100], [0; 100]);
+				keyed_hash_into(KEY, &input, &mut got[..out_len]);
+				let mut hasher = Hasher::new_keyed(KEY);
+				hasher.update(&input).finalize_xof(&mut expected[..out_len]);
+				assert_eq!(got, expected, "{len} bytes, {out_len} out");
+			}
 		}
 	}
 

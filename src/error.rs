@@ -201,6 +201,31 @@ pub enum Code {
 	StateHashWrong,
 	/// The last block applied can't be undone: it's past the horizon.
 	NothingToUndo,
+	/// A transaction's bytes aren't as many as it says it has.
+	TransactionLength,
+	/// A transaction with no signers and no outputs.
+	TransactionEmpty,
+	/// A transaction's signers aren't by key, or one is there twice.
+	SignersOutOfOrder,
+	/// A transaction has a signer who spends nothing.
+	SignerWithoutInputs,
+	/// A signer's inputs aren't by position, or one is there twice.
+	InputsOutOfOrder,
+	/// A transaction makes an output worth nothing.
+	OutputWithoutValue,
+	/// This signer (counting from 0) didn't sign the transaction.
+	SignatureInvalid(u32),
+	/// The output at this position isn't what the input says: another owner,
+	/// value or nonce.
+	OutputDiffers(u64),
+	/// A block spends the output at this position twice.
+	SpentTwice(u64),
+	/// There's no room in the block.
+	BlockTooLong,
+	/// A block's outputs aren't worth its inputs and new coins together.
+	BlockUnbalanced,
+	/// There are no blocks at this height: the chain has ended.
+	PastLastBlock(u32),
 	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
 	/// created.
 	LogsDirNotFound,
@@ -343,6 +368,22 @@ impl fmt::Display for Code {
 			Code::SpentOutOfOrder => f.write_str("spent outputs are out of order"),
 			Code::StateHashWrong => f.write_str("the state after the block has the wrong hash"),
 			Code::NothingToUndo => f.write_str("no block that can be undone"),
+			Code::TransactionLength => {
+				f.write_str("a transaction's length doesn't match its contents")
+			}
+			Code::TransactionEmpty => f.write_str("a transaction does nothing"),
+			Code::SignersOutOfOrder => f.write_str("a transaction's signers are out of order"),
+			Code::SignerWithoutInputs => f.write_str("a transaction's signer has no inputs"),
+			Code::InputsOutOfOrder => f.write_str("a transaction's inputs are out of order"),
+			Code::OutputWithoutValue => f.write_str("a transaction's output has no value"),
+			Code::SignatureInvalid(n) => write!(f, "signature {n} of a transaction is invalid"),
+			Code::OutputDiffers(n) => write!(f, "the output at {n} isn't the one the input spends"),
+			Code::SpentTwice(n) => write!(f, "the output at {n} is spent twice"),
+			Code::BlockTooLong => f.write_str("the block is too long"),
+			Code::BlockUnbalanced => {
+				f.write_str("the block's outputs don't match its inputs and new coins")
+			}
+			Code::PastLastBlock(n) => write!(f, "no block can be at height {n}"),
 			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
 			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
 			Code::LoggerNotSync => f.write_str(
@@ -619,6 +660,42 @@ mod tests {
 			),
 			(Code::NothingToUndo, "no block that can be undone"),
 			(
+				Code::TransactionLength,
+				"a transaction's length doesn't match its contents",
+			),
+			(Code::TransactionEmpty, "a transaction does nothing"),
+			(
+				Code::SignersOutOfOrder,
+				"a transaction's signers are out of order",
+			),
+			(
+				Code::SignerWithoutInputs,
+				"a transaction's signer has no inputs",
+			),
+			(
+				Code::InputsOutOfOrder,
+				"a transaction's inputs are out of order",
+			),
+			(
+				Code::OutputWithoutValue,
+				"a transaction's output has no value",
+			),
+			(
+				Code::SignatureInvalid(7),
+				"signature 7 of a transaction is invalid",
+			),
+			(
+				Code::OutputDiffers(7),
+				"the output at 7 isn't the one the input spends",
+			),
+			(Code::SpentTwice(7), "the output at 7 is spent twice"),
+			(Code::BlockTooLong, "the block is too long"),
+			(
+				Code::BlockUnbalanced,
+				"the block's outputs don't match its inputs and new coins",
+			),
+			(Code::PastLastBlock(7), "no block can be at height 7"),
+			(
 				Code::StoreFile {
 					path: Path::new("a.dat").into(),
 					problem: StoreFileProblem::WrongKind,
@@ -791,6 +868,18 @@ mod tests {
 				| Code::SpentOutOfOrder
 				| Code::StateHashWrong
 				| Code::NothingToUndo
+				| Code::TransactionLength
+				| Code::TransactionEmpty
+				| Code::SignersOutOfOrder
+				| Code::SignerWithoutInputs
+				| Code::InputsOutOfOrder
+				| Code::OutputWithoutValue
+				| Code::SignatureInvalid(_)
+				| Code::OutputDiffers(_)
+				| Code::SpentTwice(_)
+				| Code::BlockTooLong
+				| Code::BlockUnbalanced
+				| Code::PastLastBlock(_)
 				| Code::StoreFile { .. }
 				| Code::LogsDirNotFound
 				| Code::LogsDirNotADirectory

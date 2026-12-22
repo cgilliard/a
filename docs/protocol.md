@@ -1488,8 +1488,8 @@ files in `<data dir>/state/`:
   for a branch with more work than ours. As a height passes the horizon, its
   header moves to `headers.dat`, and every block and other header at that
   height goes. A block is at most 2 MB, its proof (about 400 KB) included.
-- **`state_tree.dat`**: the unspent outputs, 60 bytes each (public key hash
-  32, value 8, memo 20), in a sparse binary hash tree by position, and the
+- **`state_tree.dat`**: the unspent outputs, 56 bytes each (address 32,
+  value 8, nonce 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
   used again. An output's height isn't stored: no rule needs it. That a
   block doesn't spend its own outputs follows from the proof showing that
@@ -1566,7 +1566,7 @@ block's proof shows how it changed. It's the root of a binary tree with 2^41
 places, one for each position. All hashes are BLAKE3, keyed with a number for
 each use (`src/domain.rs`: 4 bytes little-endian, then zeros):
 
-- a place with an output: the hash of its 60 bytes, with key 1;
+- a place with an output: the hash of its 56 bytes, with key 1;
 - a place without: 32 zero bytes;
 - a node: the hash of the two below it, left then right, with key 2.
 
@@ -1605,26 +1605,82 @@ that a block changed; they aren't in the records yet.
 ## Signatures
 
 **Decided: SPHINCS+ with BLAKE3** (`src/sphincs.rs`), as standardized in
-FIPS 205 (SLH-DSA) with the "128s" parameters. Nothing uses it yet.
+FIPS 205 (SLH-DSA), with a parameter set of our own: see
+[below](#our-parameters-and-labels). Transactions use it.
 
-- **Sizes:** public key 32 bytes, secret key 64, signature 7,856. So a
-  signature takes 6 packets.
+- **Sizes:** public key 32 bytes, secret key 64, signature 6,208. So a
+  signature takes 5 packets.
 - **Security:** 128 bits, against quantum computers too, resting on nothing
   but the hash function.
-- **BLAKE3 in place of SHAKE256** makes it about 3 times faster, but it's not
-  one of the standard's hashes: other SLH-DSA software can't check our
-  signatures. BLAKE3's output takes SHAKE256's place, with the same input;
-  nothing else differs.
-- **Testing:** the hash is a type parameter, and with SHAKE256 it's checked
-  against NIST's vectors for SLH-DSA-SHAKE-128s, which covers everything but
-  the hash. The BLAKE3 version was checked against a separate implementation.
-- **Speed** (dev machine, one core, portable code): 250 ms to sign, 0.27 ms
-  to verify, so about 3,700 a second; 33 ms to make a key. Signing is meant
+- **Not the standard:** BLAKE3 in place of SHAKE256, and our own sizes, so
+  other SLH-DSA software can't check our signatures.
+- **Testing:** the parameter set is a type parameter. With SHAKE256 and
+  NIST's 128s, the code is checked against NIST's vectors for
+  SLH-DSA-SHAKE-128s, which covers all that the two share. Ours is checked
+  against a separate implementation.
+- **Speed** (dev machine, one core, portable code): 250 ms to sign, 0.06 ms
+  to verify, so about 16,000 a second; 66 ms to make a key. Signing is meant
   to be rare; each node verifies.
 - **Context:** each signature is bound to a short string saying what it's
   for, so one made for one purpose can't be used for another.
 - **Not yet:** secret keys aren't wiped from memory after use, and how they're
   stored is up to the wallet, later.
+
+### Our parameters and labels
+
+**Decided, built.** Smaller than 128s, and each hash keyed so that it takes
+fewer BLAKE3 compressions.
+[The proof](proof.md#smaller-sphincs-signatures-agreed) has why, and the
+security.
+
+| | 128s, as now | Ours |
+|---|---|---|
+| Trees | 7 layers, 9 high | 3 layers, 11 high |
+| FORS | 14 trees of height 12 | 10 trees of height 14 |
+| Chains (`w`) | 35 of 15 steps (16) | 68 of 3 steps (4) |
+| Signature | 7,856 bytes | 6,208 bytes |
+| Compressions to check one | about 2,424 | about 549 |
+| Signatures a key | 2^64 | 2^30 |
+
+The message's digest is 23 bytes: 140 bits for FORS, 22 for the tree, 11 for the
+leaf.
+
+**Every hash is keyed.** FIPS 205 hashes the public seed (16 bytes), a 32-byte
+label of where the hash is (`ADRS`), and then the input. Ours puts the seed and
+a 16-byte label in BLAKE3's 32-byte key, so the input is all the data there is.
+The label holds the same fields as `ADRS`, each in the bytes its largest value
+needs, big-endian:
+
+| Bytes | Field | Largest value |
+|---|---|---|
+| 0 | Layer | 2 |
+| 1–4 | Tree in the layer | 2^22 - 1 |
+| 5 | Type, as in FIPS 205 | 6 |
+| 6–7 | Key pair, or FORS's leaf | 2^11 - 1 |
+| 8–11 | Chain, or height in a tree | 67 |
+| 12–15 | Step in a chain, or node at that height | 10 × 2^14 - 1 |
+
+So no two hashes have the same key unless they're the same hash, as with
+`ADRS`. FIPS 205 does the same for its SHA-2 sets, in 22 bytes. A test
+checks, for every hash of making a key and signing, that the bytes a label
+leaves out are nothing. A slow one keeps every label of a key and three
+signatures, and checks that no two places share one.
+
+| Hash | Input | Compressions |
+|---|---|---|
+| A step in a chain, a FORS leaf, a secret value | 16 bytes | 1 |
+| Two nodes of a tree | 32 bytes | 1 |
+| The ends of a key's 68 chains | 1,088 bytes | 18: two BLAKE3 chunks |
+| The roots of the 10 FORS trees | 160 bytes | 3 |
+
+Keyed BLAKE3 also never gives what an unkeyed hash elsewhere in the network
+does, as a flag tells them apart.
+
+The proof's table of hashing has to take a hash of two chunks, for a key's
+chain ends.
+
+With SHAKE256, the code goes on doing exactly FIPS 205's 128s, which NIST's
+vectors test. Ours are tested against a separate implementation.
 
 ## Shutdown
 
@@ -1702,7 +1758,8 @@ and correctness comes from always being able to recover from that.
 | SPHINCS+ signatures (FIPS 205, 128s) with BLAKE3, tested with SHAKE256 against NIST's vectors; signing tests in a CI job of their own | done, not used yet |
 | Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; the real state, with its hashes and undo records; every night on all platforms at 100 million | done |
 | Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
-| Reading pages ahead (`read_ahead`) | done, used by the benchmark only |
+| Reading pages ahead (`read_ahead`) | done, used by `state` |
+| Transactions (`transaction`), what a block's do together (`block_body`), new coins (`coins`), and the networks' nonces (`network`): see [Transactions](transactions.md) | done, not used yet |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
 | State tree (`state_tree`): the state's hash, and changing it; tested against the definition, and with a fuzz test in the fuzz job | done, not used yet |
 | Applying and undoing blocks (`state`), tested with a power cut at every write and sync, and with a fuzz test in the fuzz job | done, not used yet |

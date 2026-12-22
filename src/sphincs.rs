@@ -1,36 +1,41 @@
 //! SPHINCS+ signatures, as standardized by NIST in FIPS 205 (SLH-DSA)
-//! (<https://doi.org/10.6028/NIST.FIPS.205>), with the "128s" parameters: 128
-//! bits of security, against quantum computers too, and small signatures.
+//! (<https://doi.org/10.6028/NIST.FIPS.205>): 128 bits of security, against
+//! quantum computers too, resting on nothing but a hash function.
 //!
-//! | | bytes |
-//! |---|---|
-//! | public key | 32 |
-//! | secret key | 64 |
-//! | signature | 7,856 |
+//! Two parameter sets, each with its own hash ([`Params`]):
 //!
-//! It rests on nothing but its hash function, which is a type parameter:
+//! - [`Blake3`], the default, is what the node uses: smaller signatures, and
+//!   about a quarter of the hashing to check one, for up to 2^30 signatures a
+//!   key. Each hash is BLAKE3, keyed with the public seed and a 16-byte label
+//!   of where it is. It isn't SLH-DSA, and there are no official test vectors
+//!   for it: it's checked against a separate implementation.
+//! - [`Shake`] is SLH-DSA-SHAKE-128s, and is tested against NIST's vectors.
+//!   The two share every line but their sizes and the hash itself, so that
+//!   tests what the node uses as well.
 //!
-//! - `Blake3`, the default, is what the node uses. It isn't one of FIPS 205's
-//!   hashes, so signatures made with it aren't SLH-DSA, and there are no
-//!   official test vectors for it.
-//! - `Shake` is SLH-DSA-SHAKE-128s, and is tested against NIST's vectors.
-//!   The two share every line but the hash itself, so that tests what the
-//!   node uses as well.
+//! | | `Blake3` | `Shake` |
+//! |---|---|---|
+//! | public key | 32 bytes | 32 bytes |
+//! | secret key | 64 bytes | 64 bytes |
+//! | signature | 6,208 bytes | 7,856 bytes |
+//! | hashes to check one | about 549 | about 2,390 |
+//! | signatures a key, at 128 bits | 2^30 | 2^64 |
 //!
 //! How it works, from the bottom up:
 //!
-//! - **WOTS+** signs one message, a node of a tree: it's cut in 4-bit digits,
-//!   each saying how far along a chain of 15 hashes the signature reveals. The
+//! - **WOTS+** signs one message, a node of a tree: it's cut in digits, each
+//!   saying how far along a chain of hashes the signature reveals. The
 //!   verifier walks the rest of each chain, and hashes the ends together.
-//! - An **XMSS** tree has 512 WOTS+ keys as its leaves, under one root. A
+//! - An **XMSS** tree has WOTS+ keys as its leaves, under one root. A
 //!   signature has the path from its leaf to the root.
-//! - The **hypertree** is 7 layers of XMSS trees. Each signs the root of one
-//!   below. Only the top root is in the public key, so there are 2^63 leaves
-//!   at the bottom, none of which need storing: they all come from the seed.
-//! - **FORS** signs the message, with a key that a bottom leaf signs. It's 14
-//!   trees of 4,096 secret values. A signature reveals one from each tree,
+//! - The **hypertree** is layers of XMSS trees. Each signs the root of one
+//!   below. Only the top root is in the public key, so none of the leaves at
+//!   the bottom need storing: they all come from the seed.
+//! - **FORS** signs the message, with a key that a bottom leaf signs. It's a
+//!   few trees of secret values. A signature reveals one from each tree,
 //!   chosen by the message's hash. The leaf is chosen at random, so nothing
-//!   needs to be remembered between signatures.
+//!   needs to be remembered between signatures. This is the only part that
+//!   gets weaker as a key signs more.
 //!
 //! What's hashed, and when, never depends on a secret. Nothing is allocated,
 //! and there's no `unsafe`. Secret keys aren't wiped from memory after use.
@@ -44,71 +49,141 @@ use std::marker::PhantomData;
 
 /// Bytes in a hash, a seed, and each value in a signature: FIPS 205's `n`.
 const N: usize = 16;
-/// The height of each XMSS tree (`h'`), and how many layers of them (`d`).
-const XMSS_HEIGHT: usize = 9;
-const LAYERS: usize = 7;
-/// The height of each FORS tree (`a`), and how many there are (`k`).
-const FORS_HEIGHT: usize = 12;
-const FORS_TREES: usize = 14;
-/// WOTS+ chains: 32 digits of 4 bits, and 3 for their checksum (`len`).
-const DIGITS: usize = 2 * N;
-const CHAINS: usize = DIGITS + 3;
-/// The largest digit: the hashes in a whole chain.
-const CHAIN_END: u8 = 15;
 
-/// Bytes of the message's hash that choose the FORS values, the XMSS tree
-/// and its leaf.
-const FORS_DIGEST: usize = FORS_TREES * FORS_HEIGHT / 8;
-const TREE_BITS: usize = XMSS_HEIGHT * (LAYERS - 1);
-const TREE_DIGEST: usize = TREE_BITS.div_ceil(8);
-const LEAF_DIGEST: usize = XMSS_HEIGHT.div_ceil(8);
-const DIGEST: usize = FORS_DIGEST + TREE_DIGEST + LEAF_DIGEST;
-
-/// In a signature: the randomizer; for each FORS tree, a secret value and its
-/// path; for each layer, a WOTS+ signature and its path.
-const FORS_TREE_SIZE: usize = N * (1 + FORS_HEIGHT);
-const FORS_SIZE: usize = FORS_TREES * FORS_TREE_SIZE;
-const WOTS_SIZE: usize = N * CHAINS;
-const XMSS_SIZE: usize = WOTS_SIZE + N * XMSS_HEIGHT;
+/// The most of each, in either set: for arrays that fit both.
+const MAX_CHAINS: usize = 68;
+const MAX_FORS_TREES: usize = 14;
+const MAX_HEIGHT: usize = 14;
 
 pub const PUBLIC_KEY_SIZE: usize = 2 * N;
 pub const SECRET_KEY_SIZE: usize = 4 * N;
-pub const SIGNATURE_SIZE: usize = N + FORS_SIZE + LAYERS * XMSS_SIZE;
+/// A signature of the node's own set, [`Blake3`].
+pub const SIGNATURE_SIZE: usize = 6208;
 /// The longest context string.
 pub const MAX_CONTEXT: usize = 255;
 
-const _: () = assert!(DIGEST == 30 && SIGNATURE_SIZE == 7856);
-
 type Node = [u8; N];
 
-/// The hash function everything is made of.
-pub trait Hash {
-	/// Fills `out` with the hash of `parts`, one after the other.
+/// A parameter set, and the hash it's made of.
+pub trait Params {
+	/// The height of each XMSS tree (`h'`), and how many layers of them
+	/// (`d`).
+	const XMSS_HEIGHT: usize;
+	const LAYERS: usize;
+	/// The height of each FORS tree (`a`), and how many there are (`k`).
+	const FORS_HEIGHT: usize;
+	const FORS_TREES: usize;
+	/// Bits in a WOTS+ digit (`lg_w`): 2 or 4.
+	const DIGIT_BITS: usize;
+
+	/// A signature's bytes: `[u8; SIGNATURE_SIZE]`.
+	type Signature: AsRef<[u8]> + AsMut<[u8]> + Copy + PartialEq + std::fmt::Debug;
+	const EMPTY: Self::Signature;
+
+	/// Fills `out` with the hash of `parts`, one after the other: for the
+	/// message, and the randomizer (FIPS 205's `H_msg` and `PRF_msg`).
 	fn hash(parts: &[&[u8]], out: &mut [u8]);
+
+	/// The hash of `input` at `address`, for the key with public seed
+	/// `seed`: FIPS 205's `F`, `H`, `T` and `PRF`.
+	fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node;
+
+	// What the sizes above make.
+
+	/// The largest digit: the hashes in a whole chain.
+	const CHAIN_END: u8 = (1 << Self::DIGIT_BITS) - 1;
+	/// WOTS+ chains: a node's digits, then their checksum's (`len`).
+	const DIGITS: usize = 8 * N / Self::DIGIT_BITS;
+	const CHAINS: usize = Self::DIGITS
+		+ (Self::DIGITS * Self::CHAIN_END as usize).ilog2() as usize / Self::DIGIT_BITS
+		+ 1;
+
+	/// Bytes of the message's hash that choose the FORS values, the XMSS
+	/// tree and its leaf.
+	const FORS_DIGEST: usize = (Self::FORS_TREES * Self::FORS_HEIGHT).div_ceil(8);
+	const TREE_BITS: usize = Self::XMSS_HEIGHT * (Self::LAYERS - 1);
+	const TREE_DIGEST: usize = Self::TREE_BITS.div_ceil(8);
+	const LEAF_DIGEST: usize = Self::XMSS_HEIGHT.div_ceil(8);
+	const DIGEST: usize = Self::FORS_DIGEST + Self::TREE_DIGEST + Self::LEAF_DIGEST;
+
+	/// In a signature: the randomizer; for each FORS tree, a secret value
+	/// and its path; for each layer, a WOTS+ signature and its path.
+	const FORS_TREE_SIZE: usize = N * (1 + Self::FORS_HEIGHT);
+	const FORS_SIZE: usize = Self::FORS_TREES * Self::FORS_TREE_SIZE;
+	const WOTS_SIZE: usize = N * Self::CHAINS;
+	const XMSS_SIZE: usize = Self::WOTS_SIZE + N * Self::XMSS_HEIGHT;
+	const SIGNATURE_SIZE: usize = N + Self::FORS_SIZE + Self::LAYERS * Self::XMSS_SIZE;
 }
 
-/// BLAKE3, in place of SHAKE256.
+/// The node's own set: BLAKE3, keyed, with 3 layers of trees 11 high, 10 FORS
+/// trees of height 14, and digits of 2 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Blake3;
 
-impl Hash for Blake3 {
+impl Params for Blake3 {
+	const XMSS_HEIGHT: usize = 11;
+	const LAYERS: usize = 3;
+	const FORS_HEIGHT: usize = 14;
+	const FORS_TREES: usize = 10;
+	const DIGIT_BITS: usize = 2;
+	type Signature = [u8; SIGNATURE_SIZE];
+	const EMPTY: Self::Signature = [0; SIGNATURE_SIZE];
+
 	fn hash(parts: &[&[u8]], out: &mut [u8]) {
 		blake3::hash_parts(parts, out);
 	}
-}
 
-/// SHAKE256: this is SLH-DSA-SHAKE-128s.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shake;
-
-impl Hash for Shake {
-	fn hash(parts: &[&[u8]], out: &mut [u8]) {
-		shake::shake256(parts, out);
+	fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
+		let mut key = [0; blake3::KEY_LEN];
+		key[..N].copy_from_slice(seed);
+		key[N..].copy_from_slice(&address.label());
+		let mut out = [0; N];
+		blake3::keyed_hash_into(&key, input, &mut out);
+		out
 	}
 }
 
+const _: () = {
+	assert!(Blake3::CHAINS == 68 && Blake3::DIGEST == 23);
+	assert!(Blake3::SIGNATURE_SIZE == SIGNATURE_SIZE);
+	// Each field of an address fits where its label has it.
+	assert!(Blake3::LAYERS <= 1 << 8 && Blake3::TREE_BITS <= 32);
+	assert!(Blake3::XMSS_HEIGHT <= 16 && Blake3::CHAINS <= 1 << 8);
+};
+
+/// SLH-DSA-SHAKE-128s: SHAKE256, with 7 layers of trees 9 high, 14 FORS trees
+/// of height 12, and digits of 4 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PublicKey<H: Hash = Blake3> {
+pub struct Shake;
+
+const SHAKE_SIGNATURE_SIZE: usize = 7856;
+
+impl Params for Shake {
+	const XMSS_HEIGHT: usize = 9;
+	const LAYERS: usize = 7;
+	const FORS_HEIGHT: usize = 12;
+	const FORS_TREES: usize = 14;
+	const DIGIT_BITS: usize = 4;
+	type Signature = [u8; SHAKE_SIGNATURE_SIZE];
+	const EMPTY: Self::Signature = [0; SHAKE_SIGNATURE_SIZE];
+
+	fn hash(parts: &[&[u8]], out: &mut [u8]) {
+		shake::shake256(parts, out);
+	}
+
+	fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
+		let mut out = [0; N];
+		shake::shake256(&[seed, &address.0, input], &mut out);
+		out
+	}
+}
+
+const _: () = assert!(
+	Shake::CHAINS == 35 && Shake::DIGEST == 30 && Shake::SIGNATURE_SIZE == SHAKE_SIGNATURE_SIZE
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicKey<H: Params = Blake3> {
 	seed: Node,
 	root: Node,
 	hash: PhantomData<H>,
@@ -116,7 +191,7 @@ pub struct PublicKey<H: Hash = Blake3> {
 
 /// Deliberately not `Debug`.
 #[derive(Clone)]
-pub struct SecretKey<H: Hash = Blake3> {
+pub struct SecretKey<H: Params = Blake3> {
 	/// Every secret value comes from this.
 	seed: Node,
 	/// Goes into each signature's randomizer.
@@ -124,14 +199,14 @@ pub struct SecretKey<H: Hash = Blake3> {
 	public: PublicKey<H>,
 }
 
-impl<H: Hash> SecretKey<H> {
+impl<H: Params> SecretKey<H> {
 	/// A new key.
 	pub fn generate(rng: &mut Rng) -> Self {
 		Self::from_seeds(rng.bytes(), rng.bytes(), rng.bytes())
 	}
 
 	/// The key these three random values make: the first two secret, the last
-	/// part of the public key. Takes about an eighth as long as signing.
+	/// part of the public key. Takes about a quarter as long as signing.
 	pub fn from_seeds(seed: [u8; N], prf: [u8; N], public_seed: [u8; N]) -> Self {
 		let mut public = PublicKey {
 			seed: public_seed,
@@ -140,8 +215,8 @@ impl<H: Hash> SecretKey<H> {
 		};
 		// The one tree of the top layer. No leaf is to be signed with, so
 		// its path isn't needed.
-		let top = Address::new(LAYERS as u32 - 1, 0);
-		public.root = xmss_tree(&public, &seed, top, 0, &mut [0; N * XMSS_HEIGHT]);
+		let top = Address::new(H::LAYERS as u32 - 1, 0);
+		public.root = xmss_tree(&public, &seed, top, 0, &mut [0; N * MAX_HEIGHT]);
 		Self { seed, prf, public }
 	}
 
@@ -185,17 +260,17 @@ impl<H: Hash> SecretKey<H> {
 		message: &[u8],
 		context: &[u8],
 		random: Option<&[u8; N]>,
-	) -> Option<[u8; SIGNATURE_SIZE]> {
+	) -> Option<H::Signature> {
 		let header = header(context)?;
 		Some(self.sign_parts([&header, context, message], random))
 	}
 
 	/// FIPS 205's `slh_sign_internal`.
-	fn sign_parts(&self, message: [&[u8]; 3], random: Option<&Node>) -> [u8; SIGNATURE_SIZE] {
+	fn sign_parts(&self, message: [&[u8]; 3], random: Option<&Node>) -> H::Signature {
 		let public = &self.public;
-		let mut signature = [0; SIGNATURE_SIZE];
-		let (randomizer, rest) = signature.split_at_mut(N);
-		let (fors, hypertree) = rest.split_at_mut(FORS_SIZE);
+		let mut signature = H::EMPTY;
+		let (randomizer, rest) = signature.as_mut().split_at_mut(N);
+		let (fors, hypertree) = rest.split_at_mut(H::FORS_SIZE);
 
 		let [a, b, c] = message;
 		let random = random.unwrap_or(&public.seed);
@@ -204,10 +279,10 @@ impl<H: Hash> SecretKey<H> {
 
 		// FORS signs the message's hash.
 		let address = Address::new(0, digest.tree).with_key_pair(digest.leaf);
-		let mut roots = [[0; N]; FORS_TREES];
-		for (i, out) in fors.chunks_mut(FORS_TREE_SIZE).enumerate() {
+		let mut roots = [[0; N]; MAX_FORS_TREES];
+		for (i, out) in fors.chunks_mut(H::FORS_TREE_SIZE).enumerate() {
 			let (value, path) = out.split_at_mut(N);
-			let first = (i << FORS_HEIGHT) as u32;
+			let first = (i << H::FORS_HEIGHT) as u32;
 			let chosen = digest.fors[i];
 			value.copy_from_slice(&fors_secret(public, &self.seed, address, first + chosen));
 			let leaf = |leaf| {
@@ -215,28 +290,29 @@ impl<H: Hash> SecretKey<H> {
 				fors_leaf(public, address, first + leaf, &secret)
 			};
 			let nodes = address.of_type(Type::ForsTree);
-			roots[i] = tree(public, nodes, FORS_HEIGHT, first, chosen, path, leaf);
+			roots[i] = tree(public, nodes, H::FORS_HEIGHT, first, chosen, path, leaf);
 		}
-		let mut node = fors_public_key(public, address, &roots);
+		let mut node = fors_public_key(public, address, &roots[..H::FORS_TREES]);
 
 		// Each layer's tree signs the root of the one below.
 		let (mut tree, mut leaf) = (digest.tree, digest.leaf);
-		for (layer, out) in hypertree.chunks_mut(XMSS_SIZE).enumerate() {
+		for (layer, out) in hypertree.chunks_mut(H::XMSS_SIZE).enumerate() {
 			let address = Address::new(layer as u32, tree);
-			let (wots, path) = out.split_at_mut(WOTS_SIZE);
+			let (wots, path) = out.split_at_mut(H::WOTS_SIZE);
 			let key_pair = address.with_key_pair(leaf);
-			for ((i, digit), out) in (0..).zip(digits(&node)).zip(wots.chunks_mut(N)) {
+			let digits = digits::<H>(&node);
+			for ((i, &digit), out) in (0..).zip(&digits[..H::CHAINS]).zip(wots.chunks_mut(N)) {
 				let secret = wots_secret(public, &self.seed, key_pair, i);
 				out.copy_from_slice(&chain(public, key_pair, i, secret, 0..digit));
 			}
 			node = xmss_tree(public, &self.seed, address, leaf, path);
-			(tree, leaf) = parent(tree);
+			(tree, leaf) = parent::<H>(tree);
 		}
 		signature
 	}
 }
 
-impl<H: Hash> PublicKey<H> {
+impl<H: Params> PublicKey<H> {
 	pub fn from_bytes(bytes: &[u8; PUBLIC_KEY_SIZE]) -> Self {
 		let (parts, _) = bytes.as_chunks::<N>();
 		Self {
@@ -261,47 +337,45 @@ impl<H: Hash> PublicKey<H> {
 
 	/// FIPS 205's `slh_verify_internal`.
 	fn verify_parts(&self, message: [&[u8]; 3], signature: &[u8]) -> bool {
-		if signature.len() != SIGNATURE_SIZE {
+		if signature.len() != H::SIGNATURE_SIZE {
 			return false;
 		}
 		let (randomizer, rest) = signature.split_at(N);
-		let (fors, hypertree) = rest.split_at(FORS_SIZE);
+		let (fors, hypertree) = rest.split_at(H::FORS_SIZE);
 		let digest = Digest::new(self, randomizer, message);
 
 		let address = Address::new(0, digest.tree).with_key_pair(digest.leaf);
 		let nodes = address.of_type(Type::ForsTree);
-		let mut roots = [[0; N]; FORS_TREES];
-		for (i, given) in fors.chunks(FORS_TREE_SIZE).enumerate() {
+		let mut roots = [[0; N]; MAX_FORS_TREES];
+		for (i, given) in fors.chunks(H::FORS_TREE_SIZE).enumerate() {
 			let (value, path) = given.split_at(N);
-			let index = (i << FORS_HEIGHT) as u32 + digest.fors[i];
+			let index = (i << H::FORS_HEIGHT) as u32 + digest.fors[i];
 			let leaf = fors_leaf(self, address, index, value);
 			roots[i] = climb(self, nodes, index, leaf, path);
 		}
-		let mut node = fors_public_key(self, address, &roots);
+		let mut node = fors_public_key(self, address, &roots[..H::FORS_TREES]);
 
 		let (mut tree, mut leaf) = (digest.tree, digest.leaf);
-		for (layer, given) in hypertree.chunks(XMSS_SIZE).enumerate() {
+		for (layer, given) in hypertree.chunks(H::XMSS_SIZE).enumerate() {
 			let address = Address::new(layer as u32, tree);
-			let (wots, path) = given.split_at(WOTS_SIZE);
+			let (wots, path) = given.split_at(H::WOTS_SIZE);
 			let (wots, _) = wots.as_chunks::<N>();
 			let key_pair = address.with_key_pair(leaf);
-			let mut ends = [[0; N]; CHAINS];
-			for (i, digit) in digits(&node).into_iter().enumerate() {
-				ends[i] = chain(self, key_pair, i as u32, wots[i], digit..CHAIN_END);
+			let mut ends = [[0; N]; MAX_CHAINS];
+			let digits = digits::<H>(&node);
+			for (i, &digit) in digits[..H::CHAINS].iter().enumerate() {
+				ends[i] = chain(self, key_pair, i as u32, wots[i], digit..H::CHAIN_END);
 			}
-			let key = wots_public_key(self, key_pair, &ends);
+			let key = wots_public_key(self, key_pair, &ends[..H::CHAINS]);
 			node = climb(self, address.of_type(Type::Tree), leaf, key, path);
-			(tree, leaf) = parent(tree);
+			(tree, leaf) = parent::<H>(tree);
 		}
 		node == self.root
 	}
 
-	/// The hash of `parts` at `address`: FIPS 205's `F`, `H`, `T` and `PRF`,
-	/// which with these hashes are all the same.
-	fn hash_at(&self, address: &Address, parts: &[u8]) -> Node {
-		let mut out = [0; N];
-		H::hash(&[&self.seed, &address.0, parts], &mut out);
-		out
+	/// The hash of `input` at `address`.
+	fn hash_at(&self, address: &Address, input: &[u8]) -> Node {
+		H::hash_at(&self.seed, address, input)
 	}
 }
 
@@ -314,7 +388,7 @@ fn header(context: &[u8]) -> Option<[u8; 2]> {
 /// What a message's hash chooses.
 struct Digest {
 	/// One value in each FORS tree.
-	fors: [u32; FORS_TREES],
+	fors: [u32; MAX_FORS_TREES],
 	/// The bottom XMSS tree, and the leaf in it, whose key signs the FORS
 	/// key.
 	tree: u64,
@@ -322,27 +396,38 @@ struct Digest {
 }
 
 impl Digest {
-	fn new<H: Hash>(public: &PublicKey<H>, randomizer: &[u8], message: [&[u8]; 3]) -> Self {
+	fn new<H: Params>(public: &PublicKey<H>, randomizer: &[u8], message: [&[u8]; 3]) -> Self {
 		let [a, b, c] = message;
-		let mut digest = [0; DIGEST];
+		let mut digest = [0; 30];
+		let digest = &mut digest[..H::DIGEST];
 		let parts = [randomizer, &public.seed, &public.root, a, b, c];
-		H::hash(&parts, &mut digest);
+		H::hash(&parts, digest);
+		Self::of::<H>(digest)
+	}
 
+	/// What the hash `digest` chooses.
+	fn of<H: Params>(digest: &[u8]) -> Self {
 		let number = |bytes: &[u8]| bytes.iter().fold(0, |n, &b| n << 8 | u64::from(b));
-		let (fors_part, rest) = digest.split_at(FORS_DIGEST);
-		let (tree, leaf) = rest.split_at(TREE_DIGEST);
-		let mut fors = [0; FORS_TREES];
-		// 12 bits each: two in every 3 bytes.
-		for (pair, bytes) in fors.chunks_mut(2).zip(fors_part.chunks(3)) {
-			let both = number(bytes) as u32;
-			pair.copy_from_slice(&[both >> FORS_HEIGHT, both & ((1 << FORS_HEIGHT) - 1)]);
+		let (fors_part, rest) = digest.split_at(H::FORS_DIGEST);
+		let (tree, leaf) = rest.split_at(H::TREE_DIGEST);
+		let mut fors = [0; MAX_FORS_TREES];
+		for (i, value) in fors[..H::FORS_TREES].iter_mut().enumerate() {
+			*value = bits(fors_part, i * H::FORS_HEIGHT, H::FORS_HEIGHT);
 		}
 		Self {
 			fors,
-			tree: number(tree) & ((1 << TREE_BITS) - 1),
-			leaf: number(leaf) as u32 & ((1 << XMSS_HEIGHT) - 1),
+			tree: number(tree) & ((1 << H::TREE_BITS) - 1),
+			leaf: number(leaf) as u32 & ((1 << H::XMSS_HEIGHT) - 1),
 		}
 	}
+}
+
+/// The `count` bits of `bytes` from bit `at` on, the first bit of each byte
+/// its highest: FIPS 205's `base_2b`, one value at a time.
+fn bits(bytes: &[u8], at: usize, count: usize) -> u32 {
+	(at..at + count).fold(0, |value, bit| {
+		value << 1 | u32::from(bytes[bit / 8] >> (7 - bit % 8) & 1)
+	})
 }
 
 /// What a hash is for, in an `Address`.
@@ -362,8 +447,8 @@ enum Type {
 /// layer (4 bytes), the tree in it (12), the type (4), and for most types
 /// the key pair (4). The last two words depend on the type: a chain and a
 /// place in it, or a height and a node there.
-#[derive(Clone, Copy)]
-struct Address([u8; 32]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Address([u8; 32]);
 
 impl Address {
 	fn new(layer: u32, tree: u64) -> Self {
@@ -393,16 +478,32 @@ impl Address {
 		self.set(28, b);
 		self
 	}
+
+	/// The same fields in 16 bytes, for [`Blake3`]: the layer (1 byte), the
+	/// tree (4), the type (1), the key pair (2) and the last two words (4
+	/// each). Its sizes keep each value small enough to fit, so two places
+	/// never have the same label.
+	fn label(&self) -> [u8; 16] {
+		let a = &self.0;
+		debug_assert!(a[..3] == [0; 3] && a[4..12] == [0; 8], "{self:?}");
+		debug_assert!(a[16..19] == [0; 3] && a[20..22] == [0; 2], "{self:?}");
+		let mut label = [0; 16];
+		label[0] = a[3];
+		label[1..5].copy_from_slice(&a[12..16]);
+		label[5] = a[19];
+		label[6..16].copy_from_slice(&a[22..32]);
+		label
+	}
 }
 
 /// The tree above, and the leaf there that signs tree `tree`'s root.
-fn parent(tree: u64) -> (u64, u32) {
-	let leaf = tree & ((1 << XMSS_HEIGHT) - 1);
-	(tree >> XMSS_HEIGHT, leaf as u32)
+fn parent<H: Params>(tree: u64) -> (u64, u32) {
+	let leaf = tree & ((1 << H::XMSS_HEIGHT) - 1);
+	(tree >> H::XMSS_HEIGHT, leaf as u32)
 }
 
 /// The parent of two nodes.
-fn join<H: Hash>(public: &PublicKey<H>, address: &Address, left: &Node, right: &Node) -> Node {
+fn join<H: Params>(public: &PublicKey<H>, address: &Address, left: &Node, right: &Node) -> Node {
 	let mut both = [0; 2 * N];
 	both[..N].copy_from_slice(left);
 	both[N..].copy_from_slice(right);
@@ -413,7 +514,7 @@ fn join<H: Hash>(public: &PublicKey<H>, address: &Address, left: &Node, right: &
 /// the path from leaf `chosen` to the root: the sibling at each height.
 /// `first` is the number of the tree's first leaf (FORS numbers those of all
 /// its trees in one go).
-fn tree<H: Hash>(
+fn tree<H: Params>(
 	public: &PublicKey<H>,
 	nodes: Address,
 	height: usize,
@@ -424,7 +525,7 @@ fn tree<H: Hash>(
 ) -> Node {
 	// At each height, the last left node, waiting for its sibling; and in
 	// the end, the root.
-	let mut waiting = [[0; N]; FORS_HEIGHT + 1];
+	let mut waiting = [[0; N]; MAX_HEIGHT + 1];
 	for i in 0..1 << height {
 		let mut node = leaf(i);
 		let (mut at, mut index) = (0, i);
@@ -449,7 +550,7 @@ fn tree<H: Hash>(
 
 /// The root of the tree that has `node` as leaf number `index`, given the
 /// path from there.
-fn climb<H: Hash>(
+fn climb<H: Params>(
 	public: &PublicKey<H>,
 	nodes: Address,
 	mut index: u32,
@@ -469,7 +570,7 @@ fn climb<H: Hash>(
 }
 
 /// An XMSS tree's root, and the path from leaf `chosen`.
-fn xmss_tree<H: Hash>(
+fn xmss_tree<H: Params>(
 	public: &PublicKey<H>,
 	seed: &Node,
 	address: Address,
@@ -478,24 +579,24 @@ fn xmss_tree<H: Hash>(
 ) -> Node {
 	let leaf = |leaf| {
 		let key_pair = address.with_key_pair(leaf);
-		let mut ends = [[0; N]; CHAINS];
-		for (i, end) in (0..).zip(&mut ends) {
+		let mut ends = [[0; N]; MAX_CHAINS];
+		for (i, end) in (0..).zip(&mut ends[..H::CHAINS]) {
 			let secret = wots_secret(public, seed, key_pair, i);
-			*end = chain(public, key_pair, i, secret, 0..CHAIN_END);
+			*end = chain(public, key_pair, i, secret, 0..H::CHAIN_END);
 		}
-		wots_public_key(public, key_pair, &ends)
+		wots_public_key(public, key_pair, &ends[..H::CHAINS])
 	};
 	let nodes = address.of_type(Type::Tree);
-	tree(public, nodes, XMSS_HEIGHT, 0, chosen, path, leaf)
+	tree(public, nodes, H::XMSS_HEIGHT, 0, chosen, path, leaf)
 }
 
 /// The start of a WOTS+ key pair's chain number `i`.
-fn wots_secret<H: Hash>(public: &PublicKey<H>, seed: &Node, key_pair: Address, i: u32) -> Node {
+fn wots_secret<H: Params>(public: &PublicKey<H>, seed: &Node, key_pair: Address, i: u32) -> Node {
 	public.hash_at(&key_pair.of_type(Type::WotsSecret).at(i, 0), seed)
 }
 
 /// Takes `node` along chain number `i`, over `steps`.
-fn chain<H: Hash>(
+fn chain<H: Params>(
 	public: &PublicKey<H>,
 	key_pair: Address,
 	i: u32,
@@ -511,51 +612,45 @@ fn chain<H: Hash>(
 }
 
 /// A WOTS+ public key: the ends of its chains, hashed together.
-fn wots_public_key<H: Hash>(
-	public: &PublicKey<H>,
-	key_pair: Address,
-	ends: &[Node; CHAINS],
-) -> Node {
+fn wots_public_key<H: Params>(public: &PublicKey<H>, key_pair: Address, ends: &[Node]) -> Node {
 	public.hash_at(&key_pair.of_type(Type::WotsKey), ends.as_flattened())
 }
 
 /// The digits WOTS+ signs for `node`: its own, then their checksum. Moving
 /// along a chain is easy, but only one way: to forge a signature by raising
 /// some digit, one of the checksum's would have to go down.
-fn digits(node: &Node) -> [u8; CHAINS] {
-	let mut digits = [0; CHAINS];
-	for (pair, byte) in digits.chunks_mut(2).zip(node) {
-		pair.copy_from_slice(&[byte >> 4, byte & 15]);
+fn digits<H: Params>(node: &Node) -> [u8; MAX_CHAINS] {
+	let mut digits = [0; MAX_CHAINS];
+	for (i, digit) in digits[..H::DIGITS].iter_mut().enumerate() {
+		*digit = bits(node, i * H::DIGIT_BITS, H::DIGIT_BITS) as u8;
 	}
-	let sum: u16 = digits[..DIGITS].iter().map(|&d| u16::from(d)).sum();
-	let checksum = DIGITS as u16 * u16::from(CHAIN_END) - sum;
-	for (digit, shift) in digits[DIGITS..].iter_mut().zip([8, 4, 0]) {
-		*digit = (checksum >> shift & 15) as u8;
+	let sum: u32 = digits[..H::DIGITS].iter().map(|&d| u32::from(d)).sum();
+	let checksum = H::DIGITS as u32 * u32::from(H::CHAIN_END) - sum;
+	// Its digits, the highest first.
+	let (checksum_digits, _) = digits[H::DIGITS..].split_at_mut(H::CHAINS - H::DIGITS);
+	for (i, digit) in checksum_digits.iter_mut().rev().enumerate() {
+		*digit = (checksum >> (i * H::DIGIT_BITS)) as u8 & H::CHAIN_END;
 	}
 	digits
 }
 
 /// FORS's secret value number `index`, counting through all its trees.
-fn fors_secret<H: Hash>(public: &PublicKey<H>, seed: &Node, key: Address, index: u32) -> Node {
+fn fors_secret<H: Params>(public: &PublicKey<H>, seed: &Node, key: Address, index: u32) -> Node {
 	public.hash_at(&key.of_type(Type::ForsSecret).at(0, index), seed)
 }
 
 /// The leaf that secret value is under.
-fn fors_leaf<H: Hash>(public: &PublicKey<H>, key: Address, index: u32, value: &[u8]) -> Node {
+fn fors_leaf<H: Params>(public: &PublicKey<H>, key: Address, index: u32, value: &[u8]) -> Node {
 	public.hash_at(&key.of_type(Type::ForsTree).at(0, index), value)
 }
 
 /// A FORS public key: the roots of its trees, hashed together.
-fn fors_public_key<H: Hash>(
-	public: &PublicKey<H>,
-	key: Address,
-	roots: &[Node; FORS_TREES],
-) -> Node {
+fn fors_public_key<H: Params>(public: &PublicKey<H>, key: Address, roots: &[Node]) -> Node {
 	public.hash_at(&key.of_type(Type::ForsRoots), roots.as_flattened())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::test_support::allocations_during;
 
@@ -649,10 +744,11 @@ mod tests {
 		}
 		// A bit changed in any part: the randomizer, each FORS tree's value
 		// and path, each layer's WOTS+ signature and path.
-		let fors = (0..FORS_TREES).map(|i| N + i * FORS_TREE_SIZE);
-		let layers = (0..LAYERS).map(|i| N + FORS_SIZE + i * XMSS_SIZE);
+		type B = Blake3;
+		let fors = (0..B::FORS_TREES).map(|i| N + i * B::FORS_TREE_SIZE);
+		let layers = (0..B::LAYERS).map(|i| N + B::FORS_SIZE + i * B::XMSS_SIZE);
 		let starts = fors.flat_map(|at| [at, at + N]);
-		let starts = starts.chain(layers.flat_map(|at| [at, at + WOTS_SIZE]));
+		let starts = starts.chain(layers.flat_map(|at| [at, at + B::WOTS_SIZE]));
 		for at in starts.chain([0, SIGNATURE_SIZE - 1]) {
 			let mut bad = signature.clone();
 			bad[at] ^= 0x80;
@@ -672,16 +768,23 @@ mod tests {
 	#[ignore = "slow: has its own CI job"]
 	#[cfg(not(coverage))]
 	fn slow_blake3_signing() {
-		let f = cases("blake3").next().unwrap();
-		let key = SecretKey::<Blake3>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
-		let (context, message) = (hex(f[5]), hex(f[6]));
-		assert_eq!(key.public_key().to_bytes(), array(f[4]));
-		let signature = key.sign(&message, &context, None).unwrap();
-		assert_eq!(signature.as_slice(), hex(f[8]));
+		let mut signatures = Vec::new();
+		for f in cases("blake3") {
+			let key = SecretKey::<Blake3>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
+			let (context, message) = (hex(f[5]), hex(f[6]));
+			assert_eq!(key.public_key().to_bytes(), array(f[4]));
+			let random = (f[7] != "-").then(|| array(f[7]));
+			let signature = key.sign(&message, &context, random.as_ref()).unwrap();
+			assert_eq!(signature.as_slice(), hex(f[8]));
+			signatures.push(signature);
+		}
 		// With randomness it's another signature, just as good.
-		let random = key.sign(&message, &context, Some(&[7; N])).unwrap();
-		assert_ne!(random, signature);
-		assert!(key.public_key().verify(&message, &context, &random));
+		assert_eq!(signatures.len(), 2);
+		assert_ne!(signatures[0], signatures[1]);
+		for f in cases("blake3-key") {
+			let key = SecretKey::<Blake3>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
+			assert_eq!(key.public_key().to_bytes(), array(f[4]));
+		}
 	}
 
 	#[test]
@@ -702,38 +805,186 @@ mod tests {
 		assert_eq!(allocations, 0);
 	}
 
-	/// Not a hash function, but quick: a signature takes 2 million hashes.
-	/// Good enough to see that each part of one is where it should be.
-	struct Quick;
+	/// [`Blake3`]'s sizes, with a hash that isn't one, but is quick: a
+	/// signature takes 2 million hashes. Good enough to see that each part
+	/// of one is where it should be.
+	///
+	/// It also checks that [`Address::label`] would leave out only bytes
+	/// that are nothing, and keeps the kinds of hash it was asked for.
+	pub(crate) struct Quick;
 
-	impl Hash for Quick {
+	impl Params for Quick {
+		const XMSS_HEIGHT: usize = Blake3::XMSS_HEIGHT;
+		const LAYERS: usize = Blake3::LAYERS;
+		const FORS_HEIGHT: usize = Blake3::FORS_HEIGHT;
+		const FORS_TREES: usize = Blake3::FORS_TREES;
+		const DIGIT_BITS: usize = Blake3::DIGIT_BITS;
+		type Signature = [u8; SIGNATURE_SIZE];
+		const EMPTY: Self::Signature = [0; SIGNATURE_SIZE];
+
 		fn hash(parts: &[&[u8]], out: &mut [u8]) {
-			// The steps along WOTS+ chains, nearly all there are. (They come
-			// with an address of type 0.)
-			if let [_, address, node] = parts
-				&& address.len() == 32
-				&& address[19] == Type::WotsHash as u8
-			{
-				out.copy_from_slice(node);
-				out[0] = out[0].wrapping_add(address[31] + 1);
-				return;
+			quick(parts, out);
+		}
+
+		fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
+			let a = &address.0;
+			let nothing = a[..3] == [0; 3] && a[4..12] == [0; 8];
+			assert!(
+				nothing && a[16..19] == [0; 3] && a[20..22] == [0; 2],
+				"{address:?}"
+			);
+			KINDS.set(KINDS.get() | 1 << a[19]);
+			let mut out = [0; N];
+			// The steps along WOTS+ chains, nearly all there are.
+			if address.0[19] == Type::WotsHash as u8 {
+				out.copy_from_slice(input);
+				out[0] = out[0].wrapping_add(address.0[31] + 1);
+			} else {
+				quick(&[seed, &address.0, input], &mut out);
 			}
-			let mut state = 7u64;
-			for part in parts {
-				let (words, rest) = part.as_chunks();
-				for word in words {
-					state = (state ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-					state ^= state >> 29;
-				}
-				for byte in rest {
-					state = (state ^ u64::from(*byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-				}
+			out
+		}
+	}
+
+	fn quick(parts: &[&[u8]], out: &mut [u8]) {
+		let mut state = 7u64;
+		for part in parts {
+			let (words, rest) = part.as_chunks();
+			for word in words {
+				state = (state ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+				state ^= state >> 29;
 			}
-			for out in out.chunks_mut(8) {
-				state = (state ^ state >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-				out.copy_from_slice(&state.to_le_bytes()[..out.len()]);
+			for byte in rest {
+				state = (state ^ u64::from(*byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 			}
 		}
+		for out in out.chunks_mut(8) {
+			state = (state ^ state >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+			out.copy_from_slice(&state.to_le_bytes()[..out.len()]);
+		}
+	}
+
+	/// [`Quick`], but keeping each address hashed at, with its label.
+	#[cfg(not(coverage))]
+	struct Recording;
+
+	#[cfg(not(coverage))]
+	thread_local! {
+		static SEEN: std::cell::RefCell<Vec<([u8; 16], Address)>> = const {
+			std::cell::RefCell::new(Vec::new())
+		};
+	}
+
+	thread_local! {
+		static KINDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+	}
+
+	#[cfg(not(coverage))]
+	impl Params for Recording {
+		const XMSS_HEIGHT: usize = Blake3::XMSS_HEIGHT;
+		const LAYERS: usize = Blake3::LAYERS;
+		const FORS_HEIGHT: usize = Blake3::FORS_HEIGHT;
+		const FORS_TREES: usize = Blake3::FORS_TREES;
+		const DIGIT_BITS: usize = Blake3::DIGIT_BITS;
+		type Signature = [u8; SIGNATURE_SIZE];
+		const EMPTY: Self::Signature = [0; SIGNATURE_SIZE];
+
+		fn hash(parts: &[&[u8]], out: &mut [u8]) {
+			quick(parts, out);
+		}
+
+		fn hash_at(seed: &Node, address: &Address, input: &[u8]) -> Node {
+			SEEN.with_borrow_mut(|seen| seen.push((address.label(), *address)));
+			Quick::hash_at(seed, address, input)
+		}
+	}
+
+	/// Of all the places a key and a few signatures hash at, no two have
+	/// the same label. (`signing_with_a_quick_hash` checks the same more
+	/// quickly, another way.)
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_labels_are_never_the_same_for_two_places() {
+		let key = SecretKey::<Recording>::from_seeds([1; N], [2; N], [3; N]);
+		for message in [&b"a"[..], b"b", b"c"] {
+			let signature = key.sign(message, b"", None).unwrap();
+			assert!(key.public_key().verify(message, b"", &signature));
+		}
+		let mut seen = SEEN.take();
+		seen.sort_unstable();
+		seen.dedup();
+		let kinds: std::collections::BTreeSet<_> = seen.iter().map(|(label, _)| label[5]).collect();
+		assert_eq!(kinds.len(), 7);
+		assert!(seen.len() > 1_000_000);
+		for pair in seen.windows(2) {
+			assert_ne!(pair[0].0, pair[1].0, "{:?} and {:?}", pair[0].1, pair[1].1);
+		}
+	}
+
+	#[test]
+	fn a_label_has_each_field_of_its_address() {
+		let address = Address::new(2, 0x3f_ffff)
+			.with_key_pair(0x7ff)
+			.of_type(Type::ForsSecret)
+			.at(0x0102_0304, 0x0506_0708);
+		let expected = [2, 0, 0x3f, 0xff, 0xff, 6, 7, 0xff, 1, 2, 3, 4, 5, 6, 7, 8];
+		assert_eq!(address.label(), expected);
+	}
+
+	#[test]
+	fn a_digest_chooses_from_all_there_is() {
+		fn largest<H: Params>() {
+			let digest = Digest::of::<H>(&[0xff; 30][..H::DIGEST]);
+			let fors = [(1 << H::FORS_HEIGHT) - 1; MAX_FORS_TREES];
+			assert_eq!(digest.fors[..H::FORS_TREES], fors[..H::FORS_TREES]);
+			assert_eq!(digest.tree, (1 << H::TREE_BITS) - 1);
+			assert_eq!(digest.leaf, (1 << H::XMSS_HEIGHT) - 1);
+		}
+		largest::<Blake3>();
+		largest::<Shake>();
+		// For FORS 18 bytes, of which 140 bits are used; then 3 for the
+		// tree, of which 22 bits; then 2 for the leaf, of which 11 bits.
+		let digest = Digest::of::<Blake3>(&[&[0; 17][..], &[0xf0; 6]].concat());
+		assert_eq!(digest.fors[..10], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0b1111]);
+		assert_eq!(digest.tree, 0x30_f0f0);
+		assert_eq!(digest.leaf, 0x0f0);
+	}
+
+	/// FIPS 205's `base_2b`.
+	#[test]
+	fn bits_are_taken_highest_first() {
+		let bytes = [0b1011_0010, 0b0111_1111];
+		assert_eq!(bits(&bytes, 0, 4), 0b1011);
+		assert_eq!(bits(&bytes, 4, 6), 0b00_1001);
+		assert_eq!(bits(&bytes, 2, 14), 0b11_0010_0111_1111);
+	}
+
+	#[test]
+	fn digits_end_with_their_checksum() {
+		let node = [0xff; N];
+		// All digits largest: a checksum of nothing.
+		assert_eq!(
+			digits::<Blake3>(&node)[..68],
+			[&[3; 64][..], &[0; 4]].concat()[..]
+		);
+		assert_eq!(
+			digits::<Shake>(&node)[..35],
+			[&[15; 32][..], &[0; 3]].concat()[..]
+		);
+		// All smallest: the largest checksum, 64 × 3 = 192 = 3000 in base 4.
+		let zero = digits::<Blake3>(&[0; N]);
+		assert_eq!(zero[..68], [&[0; 64][..], &[3, 0, 0, 0]].concat()[..]);
+		// 32 × 15 = 480 = 1e0 in base 16.
+		assert_eq!(
+			digits::<Shake>(&[0; N])[..35],
+			[&[0; 32][..], &[1, 14, 0]].concat()[..]
+		);
+		let mut node = [0; N];
+		node[0] = 0b1110_0100;
+		assert_eq!(digits::<Blake3>(&node)[..4], [3, 2, 1, 0]);
+		// 192 - 6 = 186 = 2322 in base 4.
+		assert_eq!(digits::<Blake3>(&node)[64..68], [2, 3, 2, 2]);
 	}
 
 	/// All of signing, but for the hash function. (With the real ones it's
@@ -745,12 +996,18 @@ mod tests {
 		let public = key.public_key();
 		let signature = key.sign(b"message", b"context", None).unwrap();
 		assert!(public.verify(b"message", b"context", &signature));
+		// A label is its address without bytes that are always nothing, as
+		// `Quick` checked. So two places, which FIPS 205 gives two
+		// addresses, have two labels. Making a key and signing went through
+		// every kind of hash, and the largest values of nearly every field.
+		assert_eq!(KINDS.get(), 0b111_1111);
 		assert!(!public.verify(b"another", b"context", &signature));
 		assert!(!public.verify(b"message", b"another", &signature));
 		// Each part matters.
-		let layers = (0..LAYERS).map(|i| N + FORS_SIZE + i * XMSS_SIZE);
+		type Q = Quick;
+		let layers = (0..Q::LAYERS).map(|i| N + Q::FORS_SIZE + i * Q::XMSS_SIZE);
 		for at in layers
-			.flat_map(|at| [at, at + WOTS_SIZE])
+			.flat_map(|at| [at, at + Q::WOTS_SIZE])
 			.chain([0, N, 2 * N])
 		{
 			let mut bad = signature;

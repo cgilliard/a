@@ -29,7 +29,7 @@
 //!
 //! ```text
 //! leaf page: for each output, by position:
-//!   where it is in the leaf's part (as many bytes as that needs) | output (60)
+//!   where it is in the leaf's part (as many bytes as that needs) | output (56)
 //! node page: for each entry, by position:
 //!   kind (1): bits 0-3 its first slot, bits 4-6 how many slots it has (as a
 //!             power of two), bit 7 set if it's a node
@@ -53,7 +53,7 @@ use std::array;
 use std::collections::VecDeque;
 
 /// The bytes of an output.
-pub const OUTPUT: usize = 60;
+pub const OUTPUT: usize = 56;
 pub type Output = [u8; OUTPUT];
 
 /// Levels of the tree: positions are below 2^41.
@@ -1039,7 +1039,7 @@ pub(crate) mod tests {
 		store.check_hash();
 		// It's part of the protocol, so it mustn't change.
 		let hash = store.tree.hash(&store.root);
-		assert_eq!(hash[..8], [122, 82, 220, 63, 190, 5, 244, 215]);
+		assert_eq!(hash[..8], [97, 102, 102, 160, 157, 65, 21, 200]);
 	}
 
 	#[test]

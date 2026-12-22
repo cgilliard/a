@@ -3,12 +3,15 @@
 
 pub mod address_book;
 pub mod blake3;
+pub mod block_body;
+pub mod coins;
 pub mod config;
 pub mod cookie;
 pub mod domain;
 pub mod error;
 pub mod ip;
 pub mod logger;
+pub mod network;
 pub mod packet;
 pub mod page_file;
 pub mod panic_log;
@@ -28,6 +31,7 @@ pub mod state_tree;
 pub mod stats;
 pub mod timer;
 pub mod touch;
+pub mod transaction;
 pub mod units;
 
 #[cfg(test)]
