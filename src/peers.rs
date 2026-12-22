@@ -121,7 +121,9 @@ pub const GET_PEERS_RETRY: Duration = Duration::from_secs(5);
 
 /// An outbound peer that has answered isn't asked again this soon, however
 /// often it restarts: it could otherwise fill our address book, 228
-/// addresses at a time.
+/// addresses at a time. While we're short of peers, it's asked again this
+/// often: otherwise, if none of the addresses came to anything, we'd never
+/// hear of others.
 pub const REASK_GAP: Duration = Duration::from_secs(60 * 60);
 
 /// The dialer gives up on an address that hasn't answered this many
@@ -235,8 +237,8 @@ impl Kind {
 	}
 }
 
-/// Asking a connected outbound peer for addresses: answered once per
-/// connection, asked up to `GET_PEERS_TRIES` times until then.
+/// Asking a connected outbound peer for addresses: up to `GET_PEERS_TRIES`
+/// times, until it answers. Later again if we're short of peers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exchange {
 	NotAsked,
@@ -300,12 +302,14 @@ struct Peer {
 	/// outbound peer isn't tried in the address book, or one of the peers
 	/// that make seeds unnecessary; and it's soon given up on.
 	accepted: bool,
-	/// Connected, outbound: our `GET_PEERS`, answered once per connection.
+	/// Connected, outbound: our `GET_PEERS`, each answered once.
 	exchange: Exchange,
 	/// Connected: how many of the peer's `GET_PEERS` we've answered, up to
-	/// `GET_PEERS_TRIES` per connection (it asks again if our `PEERS` is
-	/// lost).
+	/// `GET_PEERS_TRIES` (it asks again if our `PEERS` is lost), and when
+	/// the last was. It starts over after half of `REASK_GAP`, comfortably
+	/// before a peer that's short of peers asks again.
 	peers_answered: u8,
+	peers_answered_at: Option<Instant>,
 	/// Connected: when to tell the peer our address next, if we advertise
 	/// it (`None`: as soon as we do), and how many times we've told it since
 	/// that schedule started: a new connection or instance, or our address
@@ -354,6 +358,7 @@ impl Peer {
 			accepted: false,
 			exchange: Exchange::NotAsked,
 			peers_answered: 0,
+			peers_answered_at: None,
 			advertise_at: None,
 			advertised: 0,
 			announce_at: now + ANNOUNCE_RATE * (ANNOUNCE_BURST - ANNOUNCE_START),
@@ -1067,10 +1072,16 @@ impl Peers {
 		let book = &mut self.book;
 		// Hearing from someone, at least: then an address that doesn't answer
 		// is to blame for it, not our own network. (A live peer is heard from
-		// every PING_AFTER.)
-		let online = self.map.values().any(|p| {
-			p.state == State::Connected && too_soon(Some(p.last_heard), now, 2 * PING_AFTER)
-		});
+		// every PING_AFTER.) For an address out on the internet, someone out
+		// there: a peer on our own network answers through any outage.
+		let (mut online, mut on_internet) = (false, false);
+		for (addr, p) in &self.map {
+			if p.state == State::Connected && too_soon(Some(p.last_heard), now, 2 * PING_AFTER) {
+				online = true;
+				on_internet |= !is_local(*addr.ip());
+			}
+		}
+		let short = stats.accepted() < self.limits.enough_peers;
 		let advertised = self.our_address.filter(|o| o.advertised).map(|o| o.addr);
 		self.map.retain(|&to, peer| match peer.state {
 			State::Introducing => {
@@ -1087,7 +1098,7 @@ impl Peers {
 						stats.seed_dial_ended();
 					} else {
 						stats.dial_ended();
-						if online {
+						if on_internet || (online && is_local(*to.ip())) {
 							book.failed(&to, now);
 						} else {
 							book.failed_offline(&to, now);
@@ -1170,7 +1181,7 @@ impl Peers {
 					// A new outbound connection: ask for the addresses it
 					// knows; again while no answer comes (the request or
 					// the answer may have been lost), up to GET_PEERS_TRIES
-					// times.
+					// times. And every REASK_GAP while we're short of peers.
 					let ask = match peer.exchange {
 						Exchange::NotAsked => Some(1),
 						Exchange::Asked { at, tries }
@@ -1178,6 +1189,11 @@ impl Peers {
 								&& now.saturating_duration_since(at) >= GET_PEERS_RETRY =>
 						{
 							Some(tries + 1)
+						}
+						Exchange::Asked { at, .. } | Exchange::Answered { at }
+							if short && !too_soon(Some(at), now, REASK_GAP) =>
+						{
+							Some(1)
 						}
 						_ => None,
 					};
@@ -1399,8 +1415,8 @@ impl Peers {
 	}
 
 	/// Handles a `GET_PEERS` from `from`, carrying `id`: from a connected
-	/// peer, carrying our challenge, and no more than `GET_PEERS_TRIES`
-	/// since connecting (it asks again if our answer is lost). Copies the
+	/// peer, carrying our challenge, and no more than `GET_PEERS_TRIES` at a
+	/// time (it asks again if our answer is lost). Copies the
 	/// addresses to answer with (see `refresh_shared`) into `out`, and
 	/// returns how many.
 	pub fn on_get_peers(
@@ -1414,10 +1430,14 @@ impl Peers {
 		if id != peer.our_id {
 			return Err("not our challenge");
 		}
+		if !too_soon(peer.peers_answered_at, now, REASK_GAP / 2) {
+			peer.peers_answered = 0;
+		}
 		if peer.peers_answered >= GET_PEERS_TRIES {
 			return Err("already answered 3 times");
 		}
 		peer.peers_answered += 1;
+		peer.peers_answered_at = Some(now);
 		peer.last_heard = now;
 		took_us(peer, *from, now, &self.stats, &mut self.book);
 		// Addresses on our network aren't for strangers (see `gets`).
@@ -1838,13 +1858,14 @@ fn took_us(
 }
 
 /// The connection to `peer`, a fixed peer or a dialed address, ended. If it
-/// never took us as a peer, that was a failed attempt.
+/// never took us as a peer, most likely because it's full, that was a failed
+/// attempt; but it did answer, so it isn't given up as dead.
 fn ended(peer: &Peer, addr: &SocketAddrV4, now: Instant, stats: &Counters, book: &mut AddressBook) {
 	if peer.accepted {
 		stats.accepted_ended();
 		book.disconnected(addr);
 	} else {
-		book.failed(addr, now);
+		book.refused(addr, now);
 	}
 }
 
@@ -4777,27 +4798,125 @@ mod tests {
 			);
 		}
 
+		/// A new node whose seed gives it 20 honest addresses, all of them
+		/// full for its first hour: it must find room once there is some.
+		#[test]
+		fn full_nodes_are_not_given_up_as_dead() {
+			let start = Instant::now();
+			let seed = public(9, 9, 9, 9, 3737);
+			let mut a = node(&[], start);
+			a.set_seeds(&[seed]);
+			a.dial_seeds(&[OUR_ID], start);
+			let every: Vec<u32> = (0..64).collect();
+			for s in 0..2 * 3600 {
+				let now = start + secs(s);
+				while a.dial(&every, OUR_ID, now).is_some() {}
+				for due in due_all(&mut a, now, NONCE) {
+					match due {
+						Due::Hello { to, id } => {
+							a.on_hello(to, challenge(1), id, NO_COOKIE, now);
+							if to != seed && s < 3600 {
+								a.on_reset(&to, challenge(1), now).unwrap();
+							}
+						}
+						Due::Ping { to, id, nonce } => {
+							a.on_pong(&to, id, nonce, now).unwrap();
+						}
+						Due::GetPeers { to, id } => {
+							let known = if to == seed { 20 } else { 0 };
+							let addrs = (0..known).map(honest);
+							a.on_peers(&to, id, ELSEWHERE, addrs, now).unwrap();
+						}
+						_ => {}
+					}
+				}
+				if s == 3599 {
+					assert_eq!((a.stats.accepted(), a.address_book().len()), (0, 20));
+				}
+			}
+			assert_eq!(a.stats.accepted(), DEFAULTS.max_outbound - 1);
+		}
+
+		/// Otherwise a node whose address book came to nothing, while its
+		/// seed stays connected, would never hear of anyone again.
+		#[test]
+		fn a_node_short_of_peers_asks_again_every_hour() {
+			let now = Instant::now();
+			let hour = REASK_GAP;
+			// Connected to `n` peers, which all answered `now`. Whether the
+			// first is asked again at `t`.
+			let asked = |n: u8, t: Instant| {
+				let peers: Vec<_> = (0..n).map(|i| (honest(i), OUR_ID)).collect();
+				let mut a = node(&peers, now);
+				for (addr, _) in &peers {
+					a.on_hello(*addr, challenge(1), OUR_ID, NO_COOKIE, now);
+				}
+				due_all(&mut a, now, NONCE);
+				for (addr, _) in &peers {
+					let none = std::iter::empty();
+					a.on_peers(addr, challenge(1), ELSEWHERE, none, now)
+						.unwrap();
+					a.map.get_mut(addr).unwrap().last_heard = t;
+				}
+				let due = due_all(&mut a, t, NONCE);
+				due.contains(&Due::GetPeers {
+					to: honest(0),
+					id: challenge(1),
+				})
+			};
+			assert!(!asked(1, now + hour - secs(1)));
+			assert!(asked(1, now + hour));
+			let enough = DEFAULTS.enough_peers as u8;
+			assert!(asked(enough - 1, now + hour));
+			assert!(!asked(enough, now + hour));
+		}
+
+		/// The other side: it answers an hourly GET_PEERS too, but no more
+		/// than 3 in half an hour.
+		#[test]
+		fn get_peers_is_answered_again_later() {
+			let now = Instant::now();
+			let mut b = node(&[], now);
+			let peer = honest(1);
+			connect_stranger(&mut b, peer, now);
+			let id = b.our_id(&peer).unwrap();
+			let mut out = [peer; MAX_PEERS];
+			let mut answers = |t: Instant| {
+				let answers = (0..5).filter(|_| b.on_get_peers(&peer, id, &mut out, t).is_ok());
+				answers.count()
+			};
+			assert_eq!(answers(now), 3);
+			assert_eq!(answers(now + REASK_GAP / 2 - secs(1)), 0);
+			assert_eq!(answers(now + REASK_GAP), 3);
+			assert_eq!(answers(now + REASK_GAP + secs(60)), 0);
+		}
+
 		#[test]
 		fn an_outage_of_ours_is_not_held_against_anyone() {
 			let start = Instant::now();
 			// Dials honest(1), which never answers, over and over for a day,
 			// with or without another peer to hear from meanwhile.
-			let left_after_a_day = |online: bool| {
+			let left_after_a_day = |dialed: SocketAddrV4, other: SocketAddrV4, online: bool| {
 				let mut a = node(&[], start);
-				connect_stranger(&mut a, evil(1), start);
-				a.address_book_mut().learned(honest(1), start);
+				connect_stranger(&mut a, other, start);
+				a.address_book_mut().learned(dialed, start);
 				for s in (60..24 * 3600).step_by(10) {
 					let now = start + secs(s);
-					if online && let Some(peer) = a.map.get_mut(&evil(1)) {
+					if online && let Some(peer) = a.map.get_mut(&other) {
 						peer.last_heard = now;
 					}
 					a.dial(&[0], OUR_ID, now);
 					due_all(&mut a, now, NONCE);
 				}
-				a.address_book().get(&honest(1)).is_some()
+				a.address_book().get(&dialed).is_some()
 			};
-			assert!(!left_after_a_day(true));
-			assert!(left_after_a_day(false));
+			assert!(!left_after_a_day(honest(1), evil(1), true));
+			assert!(left_after_a_day(honest(1), evil(1), false));
+			// A peer on our own network doesn't show the internet is there.
+			let [near, nearer] = [2, 3].map(|n| public(10, 0, 0, n, 3737));
+			assert!(left_after_a_day(honest(1), near, true));
+			// But it does show our own network is.
+			assert!(!left_after_a_day(nearer, near, true));
 		}
 
 		#[test]

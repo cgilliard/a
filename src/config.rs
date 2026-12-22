@@ -676,8 +676,8 @@ options:
 				return Err(Error::new(Code::LogDirNotFound(name)));
 			}
 			// Rotating renames whatever is at the path, which must not be
-			// `/dev/null`.
-			if platform::is_device(path) {
+			// `/dev/null`, or a link like `/dev/stdout`.
+			if platform::is_special(path) {
 				return Err(Error::new(Code::LogFileNotRegular(name)));
 			}
 		}
@@ -1518,7 +1518,7 @@ mod tests {
 
 	mod prepare {
 		use super::*;
-		use crate::platform::open_to_others;
+		use crate::platform::{make_link, open_to_others};
 		use crate::test_support::temp_dir;
 
 		fn prepare(dir: &Path, args: &[&str]) -> Result<(), Error> {
@@ -1658,6 +1658,22 @@ mod tests {
 				let args = ["--main-log", main, "--request-log", path];
 				prepare(&dir, &args).unwrap_err();
 				prepare(&dir, &[&args[..], &["--disable-request-log"]].concat()).unwrap();
+			}
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		/// Rotating would rename the link, not the file: as root, perhaps
+		/// `/dev/stdout`.
+		#[test]
+		fn a_log_that_is_a_link_is_an_error() {
+			let dir = temp_dir("prepare_log_link");
+			let (file, link) = (dir.join("file.log"), dir.join("link.log"));
+			if make_link(&file, &link) {
+				let args = ["--stat-log", link.to_str().unwrap()];
+				let not_regular = Code::LogFileNotRegular(LogName::Stat);
+				assert_eq!(err(&dir, &args), not_regular, "to nothing yet");
+				fs::write(&file, "").unwrap();
+				assert_eq!(err(&dir, &args), not_regular, "to a regular file");
 			}
 			let _ = fs::remove_dir_all(dir);
 		}

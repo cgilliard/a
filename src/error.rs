@@ -149,7 +149,8 @@ pub enum Code {
 	LogFilePermissionDenied(LogName),
 	/// This log's path is a directory.
 	LogFileIsDirectory(LogName),
-	/// This log's path is a device or a pipe, say, which can't be rotated.
+	/// This log's path is a link, a device or a pipe, say, which can't be
+	/// rotated.
 	LogFileNotRegular(LogName),
 	/// Two logs with one file: each would rotate it away from the other.
 	LogFileShared(LogName, LogName),
@@ -280,7 +281,10 @@ impl fmt::Display for Code {
 			Code::LogFilePermissionDenied(log) => write!(f, "permission denied opening {log}"),
 			Code::LogFileIsDirectory(log) => write!(f, "{log} path is a directory"),
 			Code::LogFileNotRegular(log) => {
-				write!(f, "{log} path is not a regular file (a device or a pipe?)")
+				write!(
+					f,
+					"{log} path is not a regular file (a link, a device or a pipe?)"
+				)
 			}
 			Code::LogFileShared(a, b) => write!(f, "{a} and {b} are the same file"),
 			Code::LogFileReserved(log) => write!(
@@ -558,7 +562,7 @@ mod tests {
 			),
 			(
 				Code::LogFileNotRegular(LogName::Request),
-				"request log path is not a regular file (a device or a pipe?)",
+				"request log path is not a regular file (a link, a device or a pipe?)",
 			),
 			(
 				Code::LogFileShared(LogName::Main, LogName::Stat),

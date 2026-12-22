@@ -101,14 +101,14 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 	std::fs::create_dir(dir)
 }
 
-/// Whether `path` is something other than a file or a directory: a device or
-/// a pipe, or a link to one. On Windows, devices have names that work in any
-/// directory.
-pub fn is_device(path: &Path) -> bool {
+/// Whether there's something at `path` other than a file or a directory: a
+/// link (whatever it leads to), a device or a pipe. On Windows, devices have
+/// names that work in any directory.
+pub fn is_special(path: &Path) -> bool {
 	if cfg!(windows) && path.file_name().is_some_and(is_windows_device) {
 		return true;
 	}
-	std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir())
+	std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir())
 }
 
 /// Whether Windows takes a file name for a device: `NUL`, `con`, `COM1`.
@@ -128,6 +128,17 @@ fn is_windows_device(name: &std::ffi::OsStr) -> bool {
 pub const NULL_DEVICE: &str = "/dev/null";
 #[cfg(all(test, windows))]
 pub const NULL_DEVICE: &str = "NUL";
+
+/// For tests: makes `link` a symbolic link to `target`. False if it can't:
+/// Windows may not let an ordinary user.
+#[cfg(test)]
+pub fn make_link(target: &Path, link: &Path) -> bool {
+	#[cfg(unix)]
+	let made = std::os::unix::fs::symlink(target, link);
+	#[cfg(windows)]
+	let made = std::os::windows::fs::symlink_file(target, link);
+	made.is_ok()
+}
 
 /// For tests: whether other users can get at `path`. On Windows that's up to
 /// the directory it's in, so this has nothing to look at.
@@ -390,14 +401,16 @@ mod tests {
 	}
 
 	#[test]
-	fn devices_are_told_from_files() {
+	fn devices_and_links_are_told_from_files() {
 		let dir = temp_dir("devices");
 		let file = dir.join("file");
-		assert!(is_device(Path::new(NULL_DEVICE)));
-		assert!(!is_device(&file), "nothing there");
+		assert!(is_special(Path::new(NULL_DEVICE)));
+		assert!(!is_special(&file), "nothing there");
 		fs::write(&file, "").unwrap();
-		assert!(!is_device(&file));
-		assert!(!is_device(&dir));
+		assert!(!is_special(&file));
+		assert!(!is_special(&dir));
+		let link = dir.join("link");
+		assert!(!make_link(&file, &link) || is_special(&link));
 		let _ = fs::remove_dir_all(dir);
 
 		for name in ["NUL", "nul", "Con", "COM1", "lpt9"] {

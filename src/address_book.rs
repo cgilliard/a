@@ -85,6 +85,12 @@ pub const REDIAL_AFTER_FAILURE: Duration = Duration::from_secs(10 * 60);
 /// ...up to this.
 pub const MAX_REDIAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// A clock before this, the start of 2026, hasn't been set. (Unix seconds.)
+const CLOCK_SET: u64 = 1_767_225_600;
+
+/// And no time in a peers file is believed from this on, the year 2106.
+const CLOCK_BROKEN: u64 = 1 << 32;
+
 /// An address forgotten because it never answered isn't learned again for
 /// this long: otherwise it would be news each time, passed on and dialed all
 /// over again.
@@ -437,8 +443,10 @@ impl AddressBook {
 	///
 	/// If its IP address or /16 network has its share of tried addresses
 	/// (`MAX_VOUCHED_PER_IP`, `MAX_VOUCHED_PER_16`; local ones aside), it's
-	/// only `learned`: a connection to it can still make it tried.
+	/// only `learned`: a connection to it can still make it tried. Either
+	/// way it's no longer dead.
 	pub fn vouched(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
+		self.dead.remove(&addr);
 		let ip = *addr.ip();
 		let at_ip = self.tried_per_ip.get(&ip).copied().unwrap_or(0);
 		let full = !is_local(ip)
@@ -568,6 +576,15 @@ impl AddressBook {
 			}
 			self.remove_at(i as usize);
 		}
+	}
+
+	/// `addr` answered, but didn't take us as a peer: it's full, most likely.
+	/// It waits longer for its next try, and is no longer an anchor, but
+	/// isn't forgotten for it: when many nodes are full, a new node would
+	/// otherwise soon have no addresses left.
+	pub fn refused(&mut self, addr: &SocketAddrV4, now: Instant) {
+		self.failed_offline(addr, now);
+		self.disconnected(addr);
 	}
 
 	/// Like `failed`, but we're hearing from nobody, so it may well be our
@@ -749,12 +766,21 @@ impl AddressBook {
 		if header[CHECKSUM_AT..] != checksum(file) {
 			return Err(BadChecksum);
 		}
+		// The length check above means there's nothing left over.
+		let (records, _) = file[HEADER_SIZE..].as_chunks::<RECORD_SIZE>();
+		// The clock isn't set (a board with none of its own, before it gets
+		// the time from the network): the newest time in the file is nearer.
+		// Going by the clock, every address would be saved as last seen in
+		// 1970, and be forgotten once it's right.
+		if self.base_unix < CLOCK_SET {
+			let seen = records.iter().map(|record| u64_at(record, 8));
+			let newest = seen.filter(|&t| t < CLOCK_BROKEN).max();
+			self.base_unix = self.base_unix.max(newest.unwrap_or(0));
+		}
 		// A time still to come means the clock was wrong, then or now. Left
 		// alone, it would keep the address from being dialed, or forgotten,
 		// until then.
 		let now = self.base_unix;
-		// The length check above means there's nothing left over.
-		let (records, _) = file[HEADER_SIZE..].as_chunks::<RECORD_SIZE>();
 		for (i, record) in records.iter().enumerate() {
 			let ip = Ipv4Addr::new(record[0], record[1], record[2], record[3]);
 			let addr = SocketAddrV4::new(ip, u16::from_le_bytes([record[4], record[5]]));
@@ -1123,6 +1149,70 @@ mod tests {
 			book.vouched(addr(n, 1), now);
 			assert_eq!(is_tried(&book, addr(n, 1)), n <= 31, "{n}");
 		}
+	}
+
+	/// As on a board with no clock of its own, until it gets the time from
+	/// the network.
+	#[test]
+	fn a_start_with_the_clock_unset_does_not_cost_the_book() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(200, now);
+		for n in 1..=100 {
+			book.vouched(addr(n, 1), now);
+		}
+		let file = encoded(&mut book);
+		let mut unset = AddressBook::new(200, now);
+		unset.base_unix = 60;
+		unset.decode(&file).unwrap();
+		unset.learned(addr(101, 1), now);
+		let mut book = decoded(&encoded(&mut unset), 200).unwrap();
+		for i in 0..200 {
+			book.pick(&[i], now, |_| true);
+		}
+		assert_eq!(book.len(), 101);
+		// A file saying nothing better doesn't set it back, or break it.
+		for time in [0, u64::MAX] {
+			let mut file = file.clone();
+			for record in file[HEADER_SIZE..].chunks_mut(RECORD_SIZE) {
+				record[8..16].copy_from_slice(&time.to_le_bytes());
+			}
+			seal(&mut file);
+			let mut unset = AddressBook::new(200, now);
+			unset.base_unix = 60;
+			unset.decode(&file).unwrap();
+			assert!(unset.unix(now + Duration::from_secs(1 << 30)) >= 60);
+		}
+	}
+
+	#[test]
+	fn a_refusal_ends_being_an_anchor_but_never_forgets() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(8, now);
+		book.connected(addr(1, 1), now);
+		book.learned(addr(2, 1), now);
+		assert_eq!(book.anchors().count(), 1);
+		for n in 0..20 {
+			let t = now + Duration::from_secs(n * 24 * 60 * 60);
+			book.refused(&addr(1, 1), t);
+			book.refused(&addr(2, 1), t);
+		}
+		assert_eq!((book.anchors().count(), book.len()), (0, 2));
+	}
+
+	#[test]
+	fn vouching_ends_being_dead_even_with_no_room_among_the_tried() {
+		let now = Instant::now();
+		let mut book = AddressBook::new(20, now);
+		let ip = Ipv4Addr::new(203, 0, 113, 5);
+		let at = |port| SocketAddrV4::new(ip, port);
+		for port in 1..=MAX_VOUCHED_PER_IP as u16 {
+			book.vouched(at(port), now);
+		}
+		let t = book.unix(now);
+		remember(&mut book.dead, MAX_DEAD, at(9), t);
+		assert!(!book.learned(at(9), now));
+		assert!(book.vouched(at(9), now));
+		assert!(!book.get(&at(9)).unwrap().tried);
 	}
 
 	#[test]

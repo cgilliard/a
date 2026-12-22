@@ -587,12 +587,20 @@ itself again), and outbound peers are chosen from the book, as well as the
   learned again for a day (`DEAD_FOR`), or it would be news each time, and
   be passed on and dialed all over again. Its node turning up and vouching
   for it ends that.
+- **A refusal isn't a failure to answer:** a node that answers but doesn't
+  take us, most likely because it's full, is tried less often (10, then 20
+  minutes apart), but isn't forgotten for it. Otherwise a new node would
+  soon run out of addresses while the network is busy.
 - **An outage of ours** isn't held against anyone: a dial that fails while
   we've heard from no peer for 50 seconds only makes the address wait longer.
+  For an address on the internet, a peer on our own network doesn't count:
+  it answers through any outage.
   It isn't forgotten, and stays an anchor.
 - **A wrong clock:** a time in the file that's still to come is read as now.
   Otherwise a file saved while the clock was ahead would keep every address
-  from being dialed until then.
+  from being dialed until then. If our own clock is before 2026, it hasn't
+  been set (a board with no clock of its own, before it gets the time from
+  the network), and the newest time in the file is used instead.
 - **Two sorts, kept apart:** tried addresses come first in the array, then
   the untried ones, so either can be picked from at random. However many
   untried addresses peers send, the dialer and `PEERS` still find the tried
@@ -765,15 +773,20 @@ find its addresses dead.
   connection (it happened between a home node and Scaleway). So while no
   `PEERS` has come, it's asked again every 5 seconds (`GET_PEERS_RETRY`), 3
   times at most (`GET_PEERS_TRIES`); and a peer's `GET_PEERS` is answered
-  up to 3 times per connection, in case our answer is what was lost. Only
-  the first `PEERS` is taken; one arriving after it is dropped.
+  up to 3 times, in case our answer is what was lost. Only the first `PEERS`
+  is taken; one arriving after it is dropped.
+- **Again while short of peers:** with fewer than `--enough-peers`, we ask
+  each outbound peer again an hour after the last time (`REASK_GAP`).
+  Otherwise a node whose addresses all came to nothing, while its seed stays
+  connected, would never hear of others. So a peer's 3 answers start over
+  after half an hour.
 - **Taken as a peer:** a node answers any introduction, before it knows
   whether it has room, and so can anything else. So on the side that dialed,
   an answer isn't enough: the peer counts as one of ours, and goes in the
   book as tried, only once it sends something that only a connection gets (a
   `PEERS`, `PING`, `PONG`, `GET_PEERS` or `ANNOUNCE`). Until then it doesn't
   help make the seeds unnecessary. One that sends nothing for 5 seconds after
-  the third `GET_PEERS` is given up on, as a failed attempt. A node with no
+  the third `GET_PEERS` is given up on, as a refusal. A node with no
   room for a stranger that completed the handshake says so with a `RESET`
   repeating the challenge it gave (the address is proven, and it's smaller
   than the HELLO), and that ends it at once. A fixed peer is introduced to
@@ -902,7 +915,8 @@ others can reach it.
   `port mismatch: [203.0.113.5:33812, 3737]. Not Advertising.`
 - **Known gap:** a NAT that keeps the port but drops unsolicited packets
   passes the check, so its address is advertised though strangers can't
-  reach it; their dials fail and it's forgotten after 3. Bitcoin has the
+  reach it; their dials fail, and it's forgotten after 3, or, by the peers
+  it was vouched to, after 10 and a week. Bitcoin has the
   same gap, and closes it with UPnP or NAT-PMP port mapping, which we
   could add later.
 
@@ -1024,8 +1038,9 @@ named on the command line with `@<file>`:
   `--logs-dir`, by contrast, must already exist.
 - **What a log can't be** (**Decided**: the node stops with an error). A
   directory, or a file in a directory that doesn't exist. Anything else that
-  isn't a regular file, like `/dev/null`: rotating the log would rename it,
-  for the whole system if the node runs as root. Another log's file, since
+  isn't a regular file, like `/dev/null`, or a link, even to a regular file:
+  rotating the log would rename it, for the whole system if the node runs as
+  root. Another log's file, since
   each would rotate it away from the other. The node's own `.lock` or
   anything in `state/`. Two nodes given the same `--logs-dir` aren't caught:
   give each its own.
