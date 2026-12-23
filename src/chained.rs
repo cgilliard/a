@@ -126,7 +126,10 @@ pub struct Chained {
 pub struct Chaining<'p> {
 	nodes: &'p Nodes,
 	shapes: &'p [Shape<'p>],
-	wraps: Vec<Option<Node<'p>>>,
+	/// The kind of each leaf, as a node checks it.
+	kinds: Vec<Leaf<'p>>,
+	/// The name of each kind's wrap, if a chain begins with it.
+	begins: Vec<Option<Hash>>,
 	steps: Vec<Node<'p>>,
 	set: Set,
 	proving: node::Proving<'p>,
@@ -137,8 +140,10 @@ pub struct Chaining<'p> {
 
 impl<'p> Chaining<'p> {
 	/// The chain `chain`'s nodes laid out, and named: a wrap of each kind
-	/// of leaf a chain begins with, and a step by each kind. Allocates:
-	/// made once, and takes some time, as every node is laid out.
+	/// of leaf a chain begins with, and a step by each kind. Only the steps
+	/// are kept laid out, as a chain is begun once: a wrap is laid out again
+	/// then, and let go after ([`Chaining::take`]). Allocates: made once, and takes some
+	/// time, as every node is laid out.
 	pub fn new(chain: &'p Chain<'p>) -> Self {
 		let nodes = &chain.nodes;
 		let template = nodes.template();
@@ -149,21 +154,21 @@ impl<'p> Chaining<'p> {
 			state: Transcript::new(LEAF).state(),
 		};
 		let shapes = &chain.shapes[..];
-		let wrap = |shape: &'p Shape<'p>| shape.begins.then(|| nodes.wrap(kind(shape)));
-		let wraps: Vec<Option<Node>> = shapes.iter().map(wrap).collect();
-		let steps: Vec<Node> = shapes
-			.iter()
-			.map(|shape| nodes.step(kind(shape), nodes))
-			.collect();
+		let kinds: Vec<Leaf> = shapes.iter().map(kind).collect();
+		let wrap =
+			|(shape, kind): (&Shape, &Leaf<'p>)| shape.begins.then(|| nodes.wrap(*kind).name());
+		let begins: Vec<Option<Hash>> = shapes.iter().zip(&kinds).map(wrap).collect();
+		let steps: Vec<Node> = kinds.iter().map(|kind| nodes.step(*kind, nodes)).collect();
 		// Each kind's wrap, if it has one, and its step.
-		let names = (wraps.iter().zip(&steps))
-			.flat_map(|(wrap, step)| wrap.iter().chain([step]).map(Node::name));
+		let names = (begins.iter().zip(&steps))
+			.flat_map(|(wrap, step)| wrap.iter().copied().chain([step.name()]));
 		let names: Vec<Hash> = names.collect();
 		let others: Vec<&[Stated]> = shapes.iter().map(|shape| &shape.stated[..]).collect();
 		Self {
 			nodes,
 			shapes,
-			wraps,
+			kinds,
+			begins,
 			steps,
 			set: Set::new(SET, &names),
 			proving: node::Proving::with_room(nodes, &others),
@@ -182,8 +187,7 @@ impl<'p> Chaining<'p> {
 	/// The name of the wrap of a leaf of the kind `kind` (in the order the
 	/// chain has them), and of the step by one.
 	pub fn names(&self, kind: usize) -> (Option<Hash>, Hash) {
-		let wrap = self.wraps[kind].as_ref().map(Node::name);
-		(wrap, self.steps[kind].name())
+		(self.begins[kind], self.steps[kind].name())
 	}
 
 	/// Room for a chain's proof, of no leaf yet: one that begins a chain.
@@ -205,7 +209,8 @@ impl<'p> Chaining<'p> {
 	/// chain doesn't begin with a leaf of that kind, or a proof is seen not
 	/// to be one as the node's check runs: what isn't as it should be, and
 	/// isn't seen not to be, leaves a proof that isn't taken. Nothing
-	/// allocates.
+	/// allocates, but as a chain is begun: its wrap is laid out then, and
+	/// let go after.
 	pub fn take(&mut self, tables: &[Table], chained: &mut Chained) -> Option<()> {
 		let kind = self.shapes.iter().position(|shape| shape.fits(tables));
 		let kind = kind.expect("a leaf of no kind the chain has");
@@ -219,11 +224,14 @@ impl<'p> Chaining<'p> {
 		let stated = &stated[..tables.len()];
 		let set = self.set.root();
 		let public = stated[0].public;
-		let (node, begin, checked) = match chained.name {
+		// A wrap, laid out for the chain's first leaf, and let go after.
+		let mut laid = None;
+		let (node, named, begin, checked) = match chained.name {
 			None => {
-				let wrap = self.wraps[kind].as_mut()?;
+				let named = self.begins[kind]?;
+				let wrap = laid.insert(self.nodes.wrap(self.kinds[kind]));
 				let checked = wrap.wrapped(stated, proof, &set);
-				(wrap, digest(&public[..WORDS / 2]), checked)
+				(wrap, named, digest(&public[..WORDS / 2]), checked)
 			}
 			Some(name) => {
 				let child = Child {
@@ -234,13 +242,14 @@ impl<'p> Chaining<'p> {
 				};
 				let step = &mut self.steps[kind];
 				let checked = step.stepped(&self.set, &child, stated, proof);
-				(step, chained.said.begin, checked)
+				let named = step.name();
+				(step, named, chained.said.begin, checked)
 			}
 		};
 		checked?;
 		self.proving.prove(node, &mut chained.proof);
 		let end = digest(&public[WORDS / 2..]);
-		chained.name = Some(node.name());
+		chained.name = Some(named);
 		chained.said = Said { set, begin, end };
 		Some(())
 	}
@@ -483,7 +492,8 @@ mod tests {
 		// the part; the second of a reward alone, a step by the root's leaf.
 		// Each proof states where the chain began and how far it has come:
 		// and the last block's leaf is taken in with nothing allocated (the
-		// tests' state allocates as it changes).
+		// tests' state allocates as it changes, and the first leaf as the
+		// wrap is laid out for it).
 		use crate::block_proof::Proving;
 		use crate::block_proof::tests::{
 			LITTLE, PARTS, SMALL, State, came, circuits, header, paid, spend,

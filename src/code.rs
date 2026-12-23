@@ -294,6 +294,33 @@ impl Code {
 		);
 		let len = 1usize << (self.log_len - layer);
 		assert!(word.len() == len, "a word of another length");
+		self.encode_part(message, layer, 0, word);
+	}
+
+	/// Into `part`, the entries of [`Code::encode_from`]'s word from copy
+	/// `first` of the message on, as many copies as `part` has room for:
+	/// each copy is the transform of the message on points of its own, so
+	/// a word may be made a copy at a time, in room for one.
+	pub fn encode_part(&self, message: &[F], layer: usize, first: usize, part: &mut [F]) {
+		assert!(message.len().is_power_of_two(), "no message of that length");
+		let log_message = message.len().trailing_zeros() as usize;
+		assert!(
+			layer + log_message <= self.log_len,
+			"a message longer than a word"
+		);
+		let copies = part.len() / message.len();
+		assert!(
+			copies > 0 && copies * message.len() == part.len(),
+			"not whole copies"
+		);
+		assert!(
+			(first + copies) << log_message <= 1usize << (self.log_len - layer),
+			"copies the word has not"
+		);
+		// Where the part begins in the word.
+		let base = first << log_message;
+		let word = part;
+		let len = word.len();
 		// The message over and over: each copy is the polynomial, for the
 		// points that share the bits above its highest layer.
 		par::chunks(word, message.len(), LEAST, |_, part| {
@@ -318,15 +345,15 @@ impl Code {
 				par::chunks(word, block_len, LEAST, |from, part| {
 					let mut twiddles = [F::ZERO; MOST_TWIDDLES];
 					for (at, block) in part.chunks_exact_mut(block_len).enumerate() {
-						let count =
-							self.twiddles_of(low, high, from / block_len + at, &mut twiddles);
+						let number = (base + from) / block_len + at;
+						let count = self.twiddles_of(low, high, number, &mut twiddles);
 						across(block, lanes, &twiddles[..count], false);
 					}
 				});
 			} else {
 				// The blocks are few: each is divided among the threads.
 				for (at, block) in word.chunks_exact_mut(block_len).enumerate() {
-					let count = self.twiddles_of(low, high, at, &mut twiddles);
+					let count = self.twiddles_of(low, high, base / block_len + at, &mut twiddles);
 					across(block, lanes, &twiddles[..count], true);
 				}
 			}
@@ -337,7 +364,7 @@ impl Code {
 		let near = 1usize << (long - layer);
 		par::chunks(word, near, LEAST, |from, part| {
 			for (at, run) in part.chunks_exact_mut(near).enumerate() {
-				let begins = from + near * at;
+				let begins = base + from + near * at;
 				for i in (layer..long).rev() {
 					let half = 1usize << (i - layer);
 					let twiddles = self.twiddles_from(i, begins / (2 * half));
@@ -669,6 +696,54 @@ mod tests {
 
 	fn encode(code: &Code, message: &[F]) -> Vec<F> {
 		encode_from(code, message, 0)
+	}
+
+	#[test]
+	fn a_word_a_copy_at_a_time() {
+		copy_at_a_time();
+	}
+
+	#[test]
+	fn on_threads_a_word_a_copy_at_a_time() {
+		// A copy's long layers divided among the threads.
+		crate::par::tests::started();
+		copy_at_a_time();
+	}
+
+	/// Each copy of the message, made by itself, is the word's: of words
+	/// short and long, from the first layer and from others, and a run of
+	/// copies at once as well.
+	fn copy_at_a_time() {
+		for (log_len, log_message, layer) in [(6, 2, 0), (6, 3, 2), (12, 9, 0), (12, 7, 3)] {
+			let code = Code::new(log_len);
+			let message = some_elements(log_len as u64, 1 << log_message);
+			let word = encode_from(&code, &message, layer);
+			let copies = word.len() >> log_message;
+			let mut copy = vec![F::ZERO; message.len()];
+			for at in 0..copies {
+				code.encode_part(&message, layer, at, &mut copy);
+				assert_eq!(
+					copy,
+					word[at * message.len()..][..message.len()],
+					"{log_len} {at}"
+				);
+			}
+			let mut two = vec![F::ZERO; 2 * message.len()];
+			code.encode_part(&message, layer, copies - 2, &mut two);
+			assert_eq!(two, word[word.len() - two.len()..]);
+		}
+	}
+
+	#[test]
+	#[should_panic(expected = "copies the word has not")]
+	fn a_copy_the_word_has_not() {
+		Code::new(4).encode_part(&[F::ONE; 4], 0, 4, &mut [F::ZERO; 4]);
+	}
+
+	#[test]
+	#[should_panic(expected = "not whole copies")]
+	fn not_whole_copies() {
+		Code::new(4).encode_part(&[F::ONE; 4], 0, 0, &mut [F::ZERO; 6]);
 	}
 
 	#[test]

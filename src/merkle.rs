@@ -217,7 +217,14 @@ impl Tree {
 			word.len().is_multiple_of(leaf_len),
 			"a word that is not whole leaves"
 		);
-		let leaves = word.len() / leaf_len;
+		self.begin(word.len() / leaf_len);
+		self.leaves(0, word, leaf_len);
+		self.finish();
+	}
+
+	/// Begins a tree of `leaves` leaves, to be built a part at a time: each
+	/// leaf ([`Tree::leaves`]), and then what's over them ([`Tree::finish`]).
+	pub fn begin(&mut self, leaves: usize) {
 		assert!(leaves.is_power_of_two(), "leaves that make no tree");
 		assert!(
 			2 * leaves - 1 <= self.hashes.capacity(),
@@ -227,10 +234,30 @@ impl Tree {
 		self.hashes.clear();
 		self.hashes.resize(2 * leaves - 1, [0; 32]);
 		self.height = leaves.trailing_zeros() as usize;
-		par::fill(&mut self.hashes[..leaves], HASHES, |at| {
-			leaf(&word[leaf_len * at..leaf_len * (at + 1)])
+	}
+
+	/// The leaves from leaf `first` on, of the entries `part`, `leaf_len` to
+	/// a leaf: of a tree begun.
+	pub fn leaves(&mut self, first: usize, part: &[F], leaf_len: usize) {
+		assert!(
+			(1..=LEAF_MOST).contains(&leaf_len),
+			"no leaf of that length"
+		);
+		assert!(
+			part.len().is_multiple_of(leaf_len),
+			"a word that is not whole leaves"
+		);
+		let count = part.len() / leaf_len;
+		assert!(first + count <= 1 << self.height, "leaves the tree has not");
+		par::fill(&mut self.hashes[first..first + count], HASHES, |at| {
+			leaf(&part[leaf_len * at..leaf_len * (at + 1)])
 		});
+	}
+
+	/// What's over the leaves, of a tree begun and given every leaf.
+	pub fn finish(&mut self) {
 		// A level at a time, each divided among the threads.
+		let leaves = 1 << self.height;
 		let (mut begins, mut len) = (0, leaves);
 		while len > 1 {
 			let (done, above) = self.hashes.split_at_mut(begins + len);

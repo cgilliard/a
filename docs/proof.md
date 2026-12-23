@@ -183,9 +183,9 @@ memory. **[measure]**
 
 | | Reference | Ours |
 |---|---|---|
-| Block without payments | 23 s | 17.5 s on 12 threads, its leaf and the step (step 8) |
+| Block without payments | 23 s | 17 to 18 s on 12 threads, its leaf and the step (step 8) |
 | Block with 2 inputs | 32 s | about the same at first |
-| Most memory while proving | 4.9 GB, and 1 GB for the miner's table | **less**: 6.8 GB so far, every kind of node kept laid out (step 8) |
+| Most memory while proving | 4.9 GB, and 1 GB for the miner's table | **less**: 4.7 GB so far, every step kept laid out (step 8) |
 | Checking a block's proof | 9 to 20 ms | 4.7 to 5.2 ms |
 | The proof, as sent | 406 to 419 KB | 416 to 424 KB, as counted (its bytes are to come) |
 
@@ -195,6 +195,11 @@ the data itself, and its hash tree. What we can do **[measure]**:
 - **Take the memory once,** and use the same for the block's proof and then for the
   step. As everywhere here, nothing is allocated after that. *Done (step 8): one
   room, as large as the largest proof wants, for every leaf and every node.*
+- **Keep no codeword whole.** *Done (step 8): each is made a copy of the data at a
+  time, in room for one, to build its tree, and made again for the leaves the
+  queries ask for. The words after the first are encoded from the data as it's
+  folded, which is the same. That saves 1 GB of the room and costs about 2 s a
+  block.*
 - **Encode the block's own proof to twice its size, not four times.** That makes the
   proof longer, but it never leaves the miner. The step has more to check, and was
   about half full.
@@ -757,13 +762,14 @@ error type, our tests.
      it has come with its last leaf in. The set is the names of a wrap of
      the root's leaf (no chain begins with a part) and of a step by each
      kind of leaf: five, of the thirty-two it has room for. Each kind of
-     node is laid out and named once; every leaf and every node is proven
+     node is named once, and each step kept laid out; every leaf and every node is proven
      in one room, as much as the largest proof wants (a prover's room for
      several shapes, `argument::Prover::with_room`, and the commitment's,
      `commit::Prover::with_room`, each proof in the room's beginning); and
-     the codeword of a node's programs isn't kept, but made again in that
-     room as each proof is opened, which costs 1.2 s a block and saves
-     1.3 GB. Nothing allocates after setup.*
+     neither the codeword of a node's programs nor its tree is kept, but
+     made again in that room as each proof is opened, which costs 1.2 s a
+     block and saves 1.3 GB. Nothing allocates after setup, except as a
+     chain begins: its wrap is laid out then, and let go after.*
 
    *Tested: proofs of several shapes in one room, each as a room of its
    own makes it; a chain of the tests' leaves, wrapped and then stepped by
@@ -774,13 +780,14 @@ error type, our tests.
    payment and the reward in two leaves, the second a reward alone, taken
    in with nothing allocated. Measured at the main network's level on 12
    threads, with the root's room and the three parts': the five nodes laid
-   out and named in 8.7 s; each block of a reward alone, its leaf and the
-   step, proven in 17.3 to 17.7 s, at most 6.8 GB; the step's proof 416
-   to 424 KB as counted, checked in 4.7 to 5.2 ms. The memory is more than
-   the reference's, which lays out a node for each proof: the prover's
-   room is some 3.5 GB, and each kind of node laid out, with its programs,
-   some 350 MB. To come: the names built in, so that whoever only checks
-   lays out nothing; the proof's bytes; and the memory brought down.
+   out and named in 7.0 s; each block of a reward alone, its leaf and the
+   step, proven in 16.8 to 18.3 s, at most 4.7 GB; the step's proof 416
+   to 424 KB as counted, checked in 4.2 to 4.9 ms. Brought down from 6.8
+   GB: no codeword is kept whole, nor the tree over a program's (each is
+   made again as a proof is opened); and a wrap is laid out only as a
+   chain begins, and let go after, so only the steps are kept laid out.
+   To come: the names built in, so that whoever only checks lays out
+   nothing; the proof's bytes; and the memory brought down further.
    Mutation checks of the chain, the rooms and the node's room: 20, two of
    them of checks that did nothing and are gone, the rest caught, two by
    tests added for it.*
