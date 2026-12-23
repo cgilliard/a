@@ -183,17 +183,18 @@ memory. **[measure]**
 
 | | Reference | Ours |
 |---|---|---|
-| Block without payments | 23 s | about the same at first |
+| Block without payments | 23 s | 17.5 s on 12 threads, its leaf and the step (step 8) |
 | Block with 2 inputs | 32 s | about the same at first |
-| Most memory while proving | 4.9 GB, and 1 GB for the miner's table | **less** |
-| Checking a block's proof | 9 to 20 ms | the same |
-| The proof, as sent | 406 to 419 KB | the same |
+| Most memory while proving | 4.9 GB, and 1 GB for the miner's table | **less**: 6.8 GB so far, every kind of node kept laid out (step 8) |
+| Checking a block's proof | 9 to 20 ms | 4.7 to 5.2 ms |
+| The proof, as sent | 406 to 419 KB | 416 to 424 KB, as counted (its bytes are to come) |
 
 **Memory comes first.** Nearly all of it is the encoded data, four times the size of
 the data itself, and its hash tree. What we can do **[measure]**:
 
 - **Take the memory once,** and use the same for the block's proof and then for the
-  step. As everywhere here, nothing is allocated after that.
+  step. As everywhere here, nothing is allocated after that. *Done (step 8): one
+  room, as large as the largest proof wants, for every leaf and every node.*
 - **Encode the block's own proof to twice its size, not four times.** That makes the
   proof longer, but it never leaves the miner. The step has more to check, and was
   about half full.
@@ -749,8 +750,40 @@ error type, our tests.
      part of outputs, 430,732 and 31,874; the part of inputs, 436,322 and
      32,182. Each fits a node of 2^19 and 2^16 rows. Mutation checks of
      the part's row, the root's mark, the hash of how far a block has come
-     and the cutting: 20, every one caught. To come: the chain's step
-     through a block's leaves, proven.*
+     and the cutting: 20, every one caught.*
+   - *The chain (`chained`): a chain's proof, a leaf at a time. Its first
+     leaf is wrapped, and each after, of every block, is a step from the
+     proof before, so the proof states where the chain began and how far
+     it has come with its last leaf in. The set is the names of a wrap of
+     the root's leaf (no chain begins with a part) and of a step by each
+     kind of leaf: five, of the thirty-two it has room for. Each kind of
+     node is laid out and named once; every leaf and every node is proven
+     in one room, as much as the largest proof wants (a prover's room for
+     several shapes, `argument::Prover::with_room`, and the commitment's,
+     `commit::Prover::with_room`, each proof in the room's beginning); and
+     the codeword of a node's programs isn't kept, but made again in that
+     room as each proof is opened, which costs 1.2 s a block and saves
+     1.3 GB. Nothing allocates after setup.*
+
+   *Tested: proofs of several shapes in one room, each as a room of its
+   own makes it; a chain of the tests' leaves, wrapped and then stepped by
+   each kind, each proof taken from where the chain began to where it has
+   come and for nothing else, refused when it begins with a part, when a
+   leaf doesn't begin where the chain ends, or when the proof before isn't
+   one; and (a slow test) a chain of two blocks, the first a signed
+   payment and the reward in two leaves, the second a reward alone, taken
+   in with nothing allocated. Measured at the main network's level on 12
+   threads, with the root's room and the three parts': the five nodes laid
+   out and named in 8.7 s; each block of a reward alone, its leaf and the
+   step, proven in 17.3 to 17.7 s, at most 6.8 GB; the step's proof 416
+   to 424 KB as counted, checked in 4.7 to 5.2 ms. The memory is more than
+   the reference's, which lays out a node for each proof: the prover's
+   room is some 3.5 GB, and each kind of node laid out, with its programs,
+   some 350 MB. To come: the names built in, so that whoever only checks
+   lays out nothing; the proof's bytes; and the memory brought down.
+   Mutation checks of the chain, the rooms and the node's room: 20, two of
+   them of checks that did nothing and are gone, the rest caught, two by
+   tests added for it.*
 9. **Into the node:** mining beside proving, checking blocks, then sync.
 
 ## Settled before launch

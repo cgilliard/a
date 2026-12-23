@@ -412,6 +412,12 @@ impl Proving {
 		self.leaf
 	}
 
+	/// Every leaf it has room for: the root's, and a part of each room.
+	pub fn leaves(&self) -> impl Iterator<Item = Leaf> + use<> {
+		let parts = (0..self.rooms.len() - 1).map(Leaf::Part);
+		std::iter::once(Leaf::Root).chain(parts)
+	}
+
 	/// The most rows each table of `leaf` has, as [`Proving::most`].
 	pub fn most_of(&self, leaf: Leaf) -> [usize; TABLES] {
 		match leaf {
@@ -758,7 +764,7 @@ impl<'a> std::ops::Deref for Tables<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::circuit::balanced;
 	use crate::coins::{COIN, LAST_BLOCK, new_coins};
@@ -774,7 +780,7 @@ mod tests {
 	use std::sync::OnceLock;
 
 	/// Work that's quick, of three ages.
-	const SMALL: Params = Params {
+	pub(crate) const SMALL: Params = Params {
 		steps: 5,
 		reads: 3,
 		log_items: 6,
@@ -783,24 +789,24 @@ mod tests {
 		log_cache: 6,
 	};
 
-	fn circuits() -> &'static Circuits {
+	pub(crate) fn circuits() -> &'static Circuits {
 		static MADE: OnceLock<Circuits> = OnceLock::new();
 		MADE.get_or_init(|| Circuits::new(&DEV, SMALL))
 	}
 
 	// Keys whose halves differ, as a real key's do.
-	const A: Address = *b"one key, its halves not the same";
+	pub(crate) const A: Address = *b"one key, its halves not the same";
 	const B: Address = *b"and another key, of other halves";
 
-	fn paid(address: &Address, value: u64) -> Output {
+	pub(crate) fn paid(address: &Address, value: u64) -> Output {
 		output(address, value, &[9; 16])
 	}
 
 	/// The state as the leaves' hashes, by position.
-	struct State(BTreeMap<u64, Hash>);
+	pub(crate) struct State(BTreeMap<u64, Hash>);
 
 	impl State {
-		fn of(model: &Model) -> Self {
+		pub(crate) fn of(model: &Model) -> Self {
 			let leaves = model
 				.iter()
 				.map(|(at, output)| (*at, domain::hash(Domain::Output, &[output])));
@@ -825,12 +831,12 @@ mod tests {
 			domain::hash(Domain::StateNode, &[&low, &high])
 		}
 
-		fn root(&self) -> Hash {
+		pub(crate) fn root(&self) -> Hash {
 			self.node(0, LEVELS)
 		}
 
 		/// What gives each change its path, and makes it.
-		fn paths(&mut self) -> impl FnMut(&Change) -> [Hash; LEVELS] + '_ {
+		pub(crate) fn paths(&mut self) -> impl FnMut(&Change) -> [Hash; LEVELS] + '_ {
 			|change| self.changed(change)
 		}
 
@@ -847,11 +853,11 @@ mod tests {
 		}
 	}
 
-	fn unspent() -> Model {
+	pub(crate) fn unspent() -> Model {
 		[(3, paid(&A, 100)), (5, paid(&A, 200)), (8, paid(&B, 300))].into()
 	}
 
-	fn spend(unspent: &Model, positions: &[u64], outputs: &[Output]) -> Draft {
+	pub(crate) fn spend(unspent: &Model, positions: &[u64], outputs: &[Output]) -> Draft {
 		let key = |p: &u64| *crate::transaction::address(&unspent[p]);
 		let inputs: Vec<_> = positions
 			.iter()
@@ -861,7 +867,7 @@ mod tests {
 	}
 
 	/// Two payments, one with two signers, and the reward, after `came`.
-	fn drafts(came: &Reach) -> Vec<Draft> {
+	pub(crate) fn drafts(came: &Reach) -> Vec<Draft> {
 		let unspent = unspent();
 		let first = spend(&unspent, &[3, 8], &[paid(&B, 50), paid(&A, 240)]);
 		let second = spend(&unspent, &[5], &[paid(&B, 195)]);
@@ -870,11 +876,11 @@ mod tests {
 		vec![first, second, reward]
 	}
 
-	fn signed(draft: &Draft) -> Signed<'_> {
+	pub(crate) fn signed(draft: &Draft) -> Signed<'_> {
 		Signed::without_checking(Transaction::read(draft.as_bytes()).unwrap())
 	}
 
-	fn came() -> Reach {
+	pub(crate) fn came() -> Reach {
 		Reach {
 			height: 14,
 			next: 20,
@@ -885,7 +891,7 @@ mod tests {
 
 	/// The header the chain holds at `came`'s height, worked as `params`
 	/// has it.
-	fn header(came: &Reach, params: &Params) -> Header {
+	pub(crate) fn header(came: &Reach, params: &Params) -> Header {
 		let header = Header {
 			before: came.tip,
 			height: came.height,
@@ -1175,13 +1181,13 @@ mod tests {
 	/// Rooms so small a block is cut into parts: of one of each thing for
 	/// the root's leaf, and parts of one of each but two outputs, or of four
 	/// outputs alone.
-	const LITTLE: Room = Room {
+	pub(crate) const LITTLE: Room = Room {
 		transactions: 1,
 		signers: 1,
 		inputs: 1,
 		outputs: 1,
 	};
-	const PARTS: [Room; 2] = [
+	pub(crate) const PARTS: [Room; 2] = [
 		Room {
 			outputs: 2,
 			..LITTLE

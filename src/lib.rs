@@ -10,6 +10,7 @@ pub mod block;
 pub mod block_body;
 pub mod block_proof;
 pub mod bus;
+pub mod chained;
 pub mod change;
 pub mod circuit;
 pub mod climb;

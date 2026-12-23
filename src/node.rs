@@ -157,6 +157,11 @@ impl Set {
 		self.tree.root()
 	}
 
+	/// Whether `name` is in the set.
+	pub fn has(&self, name: &Hash) -> bool {
+		self.names.contains(name)
+	}
+
 	/// Where `name` is in the set, and into `siblings` the hashes beside the
 	/// way up from it: nothing, if it isn't in the set. With room for as
 	/// many as the set is high, nothing allocates.
@@ -208,7 +213,7 @@ pub struct Child<'a> {
 }
 
 /// The hash whose words are `words`.
-fn digest(words: &[u32]) -> Hash {
+pub(crate) fn digest(words: &[u32]) -> Hash {
 	let mut digest = [0; 32];
 	for (four, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(words) {
 		*four = word.to_le_bytes();
@@ -264,6 +269,16 @@ impl Nodes {
 			circuits: circuits(),
 			nothing: [0; 2 * WORDS],
 		}
+	}
+
+	/// The parameters a node is proven with.
+	pub fn template(&self) -> &Params {
+		&self.template
+	}
+
+	/// Room for a node's proof. Allocates: made once.
+	pub fn shaped(&self) -> Proof {
+		Proof::shaped(&self.template, &self.stated(&self.nothing[..WORDS]))
 	}
 
 	/// The state the transcript of a node's proof begins from.
@@ -654,11 +669,12 @@ impl<'n> Node<'n> {
 }
 
 /// The room for proving nodes of one shape: every kind's tables are of the
-/// same circuits and numbers of rows. Made once.
+/// same circuits and numbers of rows. Made once. It may be room for proofs
+/// of other shapes too, one at a time ([`Proving::with_room`]): as a
+/// chain's leaves are proven, each before the node that takes it in.
 pub struct Proving<'n> {
 	nodes: &'n Nodes,
 	prover: Prover<'n>,
-	proof: Proof,
 	results: Vec<F>,
 	machine: Vec<u32>,
 	hashes: Vec<u32>,
@@ -667,21 +683,35 @@ pub struct Proving<'n> {
 impl<'n> Proving<'n> {
 	/// Room for proving `nodes`. Allocates: made once.
 	pub fn new(nodes: &'n Nodes) -> Self {
+		Self::with_room(nodes, &[])
+	}
+
+	/// Room for proving `nodes`, and proofs of the shapes `others`, made
+	/// with the nodes' parameters ([`Proving::prover`]): only as much as the
+	/// largest wants. Allocates: made once.
+	pub fn with_room(nodes: &'n Nodes, others: &[&[Stated<'n>]]) -> Self {
 		let stated = nodes.stated(&nodes.nothing[..WORDS]);
+		let all: Vec<&[Stated]> = std::iter::once(&stated[..])
+			.chain(others.iter().copied())
+			.collect();
 		Self {
 			nodes,
-			prover: Prover::new(&nodes.template, &stated),
-			proof: Proof::shaped(&nodes.template, &stated),
+			prover: Prover::with_room(&nodes.template, &all),
 			results: Vec::with_capacity(1 << nodes.machine),
 			machine: vec![0; 1 << (crate::machine::LOG_COLS + nodes.machine)],
 			hashes: vec![0; 1 << (crate::hashes::LOG_COLS + nodes.hashes)],
 		}
 	}
 
-	/// The tables of `node` as they were last made, proven: the proof, to
-	/// be checked against the node's name. Nothing allocates, once the node
-	/// has its name.
-	pub fn prove(&mut self, node: &Node) -> &Proof {
+	/// The prover, for proofs of the other shapes it has room for.
+	pub fn prover(&mut self) -> &mut Prover<'n> {
+		&mut self.prover
+	}
+
+	/// The tables of `node` as they were last made, proven into `proof`, a
+	/// node's ([`Nodes::shaped`]): to be checked against the node's name.
+	/// Nothing allocates, once the node has its name.
+	pub fn prove(&mut self, node: &Node, proof: &mut Proof) {
 		assert!(
 			std::ptr::eq(node.nodes, self.nodes),
 			"a node of other nodes"
@@ -711,13 +741,8 @@ impl<'n> Proving<'n> {
 			},
 		];
 		let mut transcript = Transcript::new(WHAT);
-		self.prover.prove(
-			&tables,
-			Some(node.committed()),
-			&mut transcript,
-			&mut self.proof,
-		);
-		&self.proof
+		self.prover
+			.prove(&tables, Some(node.committed()), &mut transcript, proof);
 	}
 }
 
@@ -748,7 +773,7 @@ impl<'n> Verifying<'n> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::circuit::{Concrete, Ctx, Symbolic, balanced};
 	use crate::merkle;
@@ -1058,7 +1083,7 @@ mod tests {
 	}
 
 	/// A node of tables that check nothing, and only state `said`.
-	fn stating_only<'n>(nodes: &'n Nodes, said: &Said) -> Node<'n> {
+	pub(crate) fn stating_only<'n>(nodes: &'n Nodes, said: &Said) -> Node<'n> {
 		let mut compiler = Compiler::new([0; 32]);
 		let mut taken = [Sym::Const(F::ZERO); 6];
 		let hash = compiler.hash(&said.elements(), &mut taken);
@@ -1090,7 +1115,8 @@ mod tests {
 		assert_eq!(made.compiled().log_rows(), (4, 2));
 		let mut proving = Proving::new(&nodes);
 		let mut verifying = Verifying::new(&nodes);
-		let proof = proving.prove(&made).clone();
+		let mut proof = nodes.shaped();
+		proving.prove(&made, &mut proof);
 		let name = made.name();
 		assert!(verifying.verify(&name, &said, &proof));
 		// It's a proof of that and nothing else, for that program and no
@@ -1109,10 +1135,40 @@ mod tests {
 	}
 
 	#[test]
+	fn a_leaf_and_a_node_in_one_room() {
+		// One room, for a node's proofs and a leaf's: each proven in it, one
+		// after the other, is as a room of its own proves it.
+		let nodes = Nodes::new(small(), 4, 2, 0);
+		let circuit = circuit();
+		let (words, public) = leaf(&circuit, 1, 2);
+		let table = Table {
+			circuit: &circuit,
+			words: &words,
+			program: &[],
+			public: &public,
+		};
+		let stated = [Stated::of(&table)];
+		let mut proving = Proving::with_room(&nodes, &[&stated]);
+		let said = Said::default();
+		let made = stating_only(&nodes, &said);
+		let (mut proof, mut leafs) = (nodes.shaped(), Proof::shaped(&nodes.template, &stated));
+		for _ in 0..2 {
+			proving.prove(&made, &mut proof);
+			let mut transcript = Transcript::new(b"leaf");
+			proving
+				.prover()
+				.prove(&[table], None, &mut transcript, &mut leafs);
+		}
+		assert!(Verifying::new(&nodes).verify(&made.name(), &said, &proof));
+		assert_eq!(leafs, proven(&nodes.template, &circuit, &words, &public));
+	}
+
+	#[test]
 	#[should_panic(expected = "a node of other nodes")]
 	fn a_node_of_other_nodes() {
 		let (nodes, other) = (Nodes::new(small(), 4, 2, 0), Nodes::new(small(), 4, 2, 0));
-		Proving::new(&other).prove(&stating_only(&nodes, &Said::default()));
+		let mut proof = other.shaped();
+		Proving::new(&other).prove(&stating_only(&nodes, &Said::default()), &mut proof);
 	}
 
 	#[test]
@@ -1165,9 +1221,10 @@ mod tests {
 
 		/// A proof of a child that states `said`.
 		fn prove(&self, said: &Said) -> Proof {
-			Proving::new(&self.children)
-				.prove(&stating_only(&self.children, said))
-				.clone()
+			let mut proof = self.children.shaped();
+			let node = stating_only(&self.children, said);
+			Proving::new(&self.children).prove(&node, &mut proof);
+			proof
 		}
 
 		/// The child of the proof `proof`, said to state `said`.

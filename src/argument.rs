@@ -737,10 +737,11 @@ struct Scratch {
 }
 
 /// What proves tables of some circuits and numbers of rows: its memory,
-/// made once.
+/// made once. The room may be for proofs of several shapes
+/// ([`Prover::with_room`]), one at a time: each table of each, and the
+/// rows of them all, are in the beginning of the room's part for them.
 pub struct Prover<'c> {
-	plan: Plan,
-	circuits: Vec<&'c Circuit>,
+	planned: Vec<Planned<'c>>,
 	commit: commit::Prover,
 	/// The rows of all the tables as elements, and their weights in step 7:
 	/// and the programs'.
@@ -748,8 +749,26 @@ pub struct Prover<'c> {
 	under: Vec<F>,
 	programs: Vec<F>,
 	program_under: Vec<F>,
-	own: Vec<Own>,
 	scratch: Scratch,
+}
+
+/// A shape of proof a prover has room for: its plan, its tables' circuits,
+/// and what's kept of each table as it's proven.
+struct Planned<'c> {
+	plan: Plan,
+	circuits: Vec<&'c Circuit>,
+	own: Vec<Own>,
+}
+
+impl Planned<'_> {
+	/// Whether `tables` are of this shape's circuits and numbers of rows.
+	fn fits(&self, tables: &[Table]) -> bool {
+		let fits = |(at, table): (usize, &Table)| {
+			let (shape, stated) = (&self.plan.shapes[at], Stated::of(table));
+			std::ptr::eq(stated.circuit, self.circuits[at]) && stated.rows == shape.rows
+		};
+		tables.len() == self.circuits.len() && tables.iter().enumerate().all(fits)
+	}
 }
 
 impl<'c> Prover<'c> {
@@ -757,9 +776,21 @@ impl<'c> Prover<'c> {
 	/// `template` says: of those circuits and numbers of rows, in that
 	/// order. Their public values may be any. Allocates: made once.
 	pub fn new(template: &Params, stated: &[Stated<'c>]) -> Self {
-		let plan = Plan::new(template, stated);
-		let shapes = &plan.shapes;
-		let most = |of: &dyn Fn(&Shape) -> usize| shapes.iter().map(of).max().unwrap_or(0);
+		Self::with_room(template, &[stated])
+	}
+
+	/// Room for proving tables of any of the shapes `all`, one proof at a
+	/// time, each as [`Prover::new`] has it: of the most each part of the
+	/// room is for any of them. So whoever proves several shapes, one after
+	/// another, has only the room the largest wants. Allocates: made once.
+	pub fn with_room(template: &Params, all: &[&[Stated<'c>]]) -> Self {
+		let plans: Vec<Plan> = all
+			.iter()
+			.map(|stated| Plan::new(template, stated))
+			.collect();
+		let shapes: Vec<&Shape> = plans.iter().flat_map(|plan| &plan.shapes).collect();
+		let most = |of: &dyn Fn(&Shape) -> usize| shapes.iter().map(|s| of(s)).max().unwrap_or(0);
+		let most_of = |of: &dyn Fn(&Plan) -> usize| plans.iter().map(of).max().unwrap_or(0);
 		let zeros = |len: usize| vec![F::ZERO; len];
 		let constraint_variables = most(&|s| LOG_WORD + s.constraints + s.rows);
 		let mul_len = most(&|s| 1 << (s.muls + s.rows));
@@ -770,10 +801,8 @@ impl<'c> Prover<'c> {
 				0
 			}
 		});
-		let own = stated
-			.iter()
-			.zip(shapes)
-			.map(|(table, shape)| Own {
+		let own = |(stated, plan): (&&[Stated<'c>], &Plan)| -> Vec<Own> {
+			let own = stated.iter().zip(&plan.shapes).map(|(table, shape)| Own {
 				lefts: [Kind::Constraints, Kind::Muls, Kind::Bus].map(|kind| Left {
 					used: false,
 					kind,
@@ -783,10 +812,14 @@ impl<'c> Prover<'c> {
 				claim: Weights::none(table.circuit),
 				element: Vec::with_capacity(shape.variables()),
 				program_element: Vec::with_capacity(shape.program_variables().unwrap_or(0)),
-			})
-			.collect();
-		let join = plan.params.join;
-		let programs = join.map_or(0, |join| 1 << (plan.rows.variables - join));
+			});
+			own.collect()
+		};
+		let owns: Vec<Vec<Own>> = all.iter().zip(&plans).map(own).collect();
+		let programs = most_of(&|plan| {
+			let join = plan.params.join;
+			join.map_or(0, |join| 1 << (plan.rows.variables - join))
+		});
 		let scratch = Scratch {
 			sides: vec![[0; 3]; most(&|s| 1 << (s.constraints + s.rows))],
 			bits: BitsRoom::with_room(constraint_variables.max(LOG_WORD)),
@@ -808,18 +841,25 @@ impl<'c> Prover<'c> {
 			at_bits: zeros(most(&|s| LOG_WORD + s.cols)),
 			at_program: zeros(most(&|s| s.program.map_or(0, |cols| LOG_WORD + cols))),
 			public: zeros(most(&|s| s.public)),
-			at: zeros(plan.rows.variables),
+			at: zeros(most_of(&|plan| plan.rows.variables)),
 		};
+		let params: Vec<commit::Params> = plans.iter().map(|plan| plan.params).collect();
+		let rows = most_of(&|plan| 1 << plan.rows.variables);
+		let planned = (all.iter().zip(plans).zip(owns))
+			.map(|((stated, plan), own)| Planned {
+				plan,
+				circuits: stated.iter().map(|table| table.circuit).collect(),
+				own,
+			})
+			.collect();
 		Self {
-			commit: commit::Prover::new(plan.params),
-			packed: zeros(1 << plan.rows.variables),
-			under: zeros(1 << plan.rows.variables),
+			commit: commit::Prover::with_room(&params),
+			packed: zeros(rows),
+			under: zeros(rows),
 			programs: zeros(programs),
 			program_under: zeros(programs),
-			circuits: stated.iter().map(|table| table.circuit).collect(),
-			own,
+			planned,
 			scratch,
-			plan,
 		}
 	}
 
@@ -836,15 +876,8 @@ impl<'c> Prover<'c> {
 		transcript: &mut Transcript,
 		proof: &mut Proof,
 	) {
-		assert!(
-			tables.len() == self.circuits.len(),
-			"tables other than those planned for"
-		);
-		for (at, table) in tables.iter().enumerate() {
-			self.plan
-				.holds_for(at, self.circuits[at], &Stated::of(table));
-		}
-		let plan = &self.plan;
+		let planned = self.planned.iter_mut().find(|planned| planned.fits(tables));
+		let Planned { plan, own, .. } = planned.expect("tables other than those planned for");
 		assert!(
 			programs.is_some() == plan.params.join.is_some(),
 			"a program, or none"
@@ -859,10 +892,23 @@ impl<'c> Prover<'c> {
 			under,
 			programs: program_values,
 			program_under,
-			own,
 			scratch,
 			..
 		} = self;
+		// The room's beginning, as long as this shape's rows and programs
+		// are: where no part is, after the parts, is put to nothing, as a
+		// proof of another shape may have left it otherwise.
+		let rows = 1 << plan.rows.variables;
+		let (packed, under) = (&mut packed[..rows], &mut under[..rows]);
+		let program_len = plan.params.join.map_or(0, |join| rows >> join);
+		let program_values = &mut program_values[..program_len];
+		let program_under = &mut program_under[..program_len];
+		let parts = |layout: &Layout| layout.at.iter().flatten().map(|(_, v)| 1 << v).sum();
+		packed[parts(&plan.rows)..].fill(F::ZERO);
+		under[parts(&plan.rows)..].fill(F::ZERO);
+		program_values[parts(&plan.programs)..].fill(F::ZERO);
+		program_under[parts(&plan.programs)..].fill(F::ZERO);
+		commit.with(&plan.params);
 		// The rows of all the tables, as elements: and the programs'.
 		for (at, table) in tables.iter().enumerate() {
 			let range = plan.rows.range(at).expect("every table has rows");
@@ -871,9 +917,6 @@ impl<'c> Prover<'c> {
 				pack(table.program, &mut program_values[range]);
 			}
 		}
-		// Where no part is, after the parts, stays nothing from proof to
-		// proof, here and in the weights: nothing is put there, and a fold
-		// makes a place from it and the place half up, both after the parts.
 		proof.root = commit.commit(packed);
 		proof.nonces.clear();
 		let program_root = programs.map(Joiner::root);
@@ -960,7 +1003,7 @@ impl<'c> Prover<'c> {
 		for (range, theta) in with.zip(&program_thetas) {
 			switch::weigh(omega, *theta, &mut program_under[range]);
 		}
-		let at = &mut scratch.at[..];
+		let at = &mut scratch.at[..plan.rows.variables];
 		let mut products = [Product {
 			scale: F::ONE,
 			f: packed,
@@ -3147,6 +3190,80 @@ mod tests {
 	}
 
 	#[test]
+	fn a_room_for_several_shapes() {
+		// One prover, with room for proofs of three shapes, proves each in
+		// turn as a prover made for it alone does: what a larger leaves in
+		// the room is nothing to a smaller. And once each is shaped, nothing
+		// allocates.
+		let template = small();
+		let shapes = [
+			vec![mixed_table(4, &[9]), mixed_table(2, &[7]), additions(2)],
+			vec![compressions(1)],
+			vec![additions(32), mixed_table(16, &[5]), compressions(1)],
+		];
+		let stated: Vec<Vec<Stated>> = shapes.iter().map(|set| stated_of(set)).collect();
+		let all: Vec<&[Stated]> = stated.iter().map(Vec::as_slice).collect();
+		let mut prover = Prover::with_room(&template, &all);
+		let mut proofs: Vec<Proof> = all.iter().map(|s| Proof::shaped(&template, s)).collect();
+		let tables: Vec<Vec<Table>> = (shapes.iter())
+			.map(|set| set.iter().map(Whole::table).collect())
+			.collect();
+		let programs: Vec<Option<Joiner>> =
+			shapes.iter().map(|set| programs(&template, set)).collect();
+		let mut prove = |at: usize, proofs: &mut [Proof]| {
+			let mut transcript = Transcript::new(b"argument");
+			let (tables, programs) = (&tables[at], programs[at].as_ref());
+			prover.prove(tables, programs, &mut transcript, &mut proofs[at]);
+		};
+		for at in [2, 0, 1, 2, 0] {
+			prove(at, &mut proofs);
+			assert_eq!(proofs[at], prove_all(&template, &shapes[at]).0);
+		}
+		let n = allocations_during(|| {
+			for at in [1, 2, 0] {
+				prove(at, &mut proofs);
+			}
+		});
+		assert_eq!(n, 0);
+		assert_eq!(proofs[0], prove_all(&template, &shapes[0]).0);
+	}
+
+	#[test]
+	fn a_room_for_one_circuit_of_two_sizes() {
+		// Two shapes of one circuit, of other numbers of rows: each table is
+		// proven as the one of its rows.
+		let template = small();
+		let (one, two) = (compressions(1), compressions(2));
+		let circuit = &one.circuit;
+		let tables = [
+			one.table(),
+			Table {
+				circuit,
+				..two.table()
+			},
+		];
+		let stated = tables.map(|table| [Stated::of(&table)]);
+		let mut prover = Prover::with_room(&template, &[&stated[0], &stated[1]]);
+		for (at, whole) in [(1, &two), (0, &one), (1, &two)] {
+			let mut proof = Proof::shaped(&template, &stated[at]);
+			let mut transcript = Transcript::new(b"argument");
+			prover.prove(&tables[at..=at], None, &mut transcript, &mut proof);
+			assert_eq!(proof, whole.prove().0);
+		}
+	}
+
+	#[test]
+	#[should_panic(expected = "tables other than those planned for")]
+	fn a_shape_with_no_room() {
+		let template = small();
+		let (one, other) = ([additions(2)], [additions(4)]);
+		let mut prover = Prover::with_room(&template, &[&stated_of(&one)]);
+		let mut proof = Proof::shaped(&template, &stated_of(&other));
+		let mut transcript = Transcript::new(b"argument");
+		prover.prove(&[other[0].table()], None, &mut transcript, &mut proof);
+	}
+
+	#[test]
 	fn nothing_allocates() {
 		// Once made, a prover proves and a verifier checks with what they
 		// have.
@@ -3524,6 +3641,27 @@ mod tests {
 		let mut whole = mixed_table(2, &[9]);
 		whole.public.push(1);
 		Prover::new(&small(), &stated_of(std::slice::from_ref(&whole)));
+	}
+
+	#[test]
+	#[should_panic(expected = "not the public values")]
+	fn proving_public_values_of_another_number() {
+		let whole = [mixed_table(2, &[9])];
+		let stated = stated_of(&whole);
+		let mut proof = Proof::shaped(&small(), &stated);
+		let programs = programs(&small(), &whole);
+		let public = [9, 1];
+		let table = Table {
+			public: &public,
+			..whole[0].table()
+		};
+		let mut transcript = Transcript::new(b"argument");
+		Prover::new(&small(), &stated).prove(
+			&[table],
+			programs.as_ref(),
+			&mut transcript,
+			&mut proof,
+		);
 	}
 
 	#[test]

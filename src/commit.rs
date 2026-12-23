@@ -257,6 +257,11 @@ impl Params {
 		tree * self.arity
 	}
 
+	/// How many entries tree `tree`'s word has.
+	fn word_len(&self, tree: usize) -> usize {
+		1 << (self.log_len() - self.start(tree))
+	}
+
 	/// The round at which tree `tree`'s word gives way to the next committed
 	/// to, or to what's sent.
 	fn end(&self, tree: usize) -> usize {
@@ -386,14 +391,15 @@ pub(crate) fn drawn(transcript: &mut Transcript, bits: u32, nonces: &mut Vec<u64
 }
 
 /// A polynomial committed to for joining openings made with some
-/// parameters, and for nothing else: its values, its codeword in the code
-/// that starts where it joins, and the tree over that, whose leaves are as
+/// parameters, and for nothing else: its values, and the tree over its
+/// codeword in the code that starts where it joins, whose leaves are as
 /// many entries as a leaf of the tree it joins in has come to by then. Made
-/// once, for what it is: a circuit's fixed program.
+/// once, for what it is: a circuit's fixed program. The codeword isn't
+/// kept: it's made again as an opening is, in the prover's room, which is
+/// all of it a prover of several such has to keep.
 pub struct Joiner {
 	params: Params,
 	values: Vec<F>,
-	word: Vec<F>,
 	tree: Tree,
 }
 
@@ -415,7 +421,6 @@ impl Joiner {
 		Self {
 			params,
 			values: values.to_vec(),
-			word,
 			tree: hashes,
 		}
 	}
@@ -424,14 +429,26 @@ impl Joiner {
 	pub fn root(&self) -> Hash {
 		self.tree.root()
 	}
+
+	/// Into `word`, its codeword, of the code `code` its parameters' first
+	/// word is of.
+	fn encode(&self, code: &Code, word: &mut [F]) {
+		let (join, _) = self.params.joined().expect("somewhere to join");
+		code.encode_from(&self.values, join, word);
+	}
 }
 
 /// What the prover keeps of a commitment, to open it with: the polynomial,
 /// its codeword, and room for the words committed to while opening, with
-/// their trees.
+/// their trees. The room may be for commitments made with several
+/// parameters ([`Prover::with_room`]), one at a time: each is made in the
+/// room's beginning, of the length it is.
 pub struct Prover {
+	/// The parameters of the commitment last made, those the room is for,
+	/// and the code of each length of word they have.
 	params: Params,
-	code: Code,
+	all: Vec<Params>,
+	codes: Vec<Code>,
 	values: Vec<F>,
 	/// The codeword, then for each tree after it the word committed to: what
 	/// the one before folds to by the rounds' challenges between them. Only
@@ -441,6 +458,8 @@ pub struct Prover {
 	words: Vec<Vec<F>>,
 	challenges: Vec<F>,
 	trees: Vec<Tree>,
+	/// The codeword of what joins, if anything does: made as it's opened.
+	joined: Vec<F>,
 	weights: Vec<F>,
 	queries: Vec<usize>,
 	places: Vec<usize>,
@@ -448,40 +467,75 @@ pub struct Prover {
 	scratch: Vec<usize>,
 }
 
+/// The code of `codes` of words of `2^log_len` entries.
+fn code_of(codes: &[Code], log_len: usize) -> &Code {
+	let code = codes.iter().find(|code| code.log_len() == log_len);
+	code.expect("room for the parameters")
+}
+
 impl Prover {
 	/// Room for commitments made with `params`. Allocates: made once.
 	pub fn new(params: Params) -> Self {
-		params.check();
-		let log_len = params.log_len();
-		let trees = params.trees();
-		let word = |t: usize| vec![F::ZERO; 1 << (log_len - params.start(t))];
+		Self::with_room(&[params])
+	}
+
+	/// Room for commitments made with any of `all`, one at a time: of the
+	/// most each part of the room is for any of them. The first is the one
+	/// commitments are made with until another is chosen
+	/// ([`Prover::with`]). Allocates: made once.
+	pub fn with_room(all: &[Params]) -> Self {
+		let &params = all.first().expect("room for no commitment");
+		all.iter().for_each(Params::check);
+		let most = |of: &dyn Fn(&Params) -> usize| all.iter().map(of).max().unwrap_or(0);
+		let trees = most(&Params::trees);
+		// The most of tree `t`'s, of those that have it.
+		let of_tree = |t: usize, of: &dyn Fn(&Params) -> usize| {
+			most(&|p| if t < p.trees() { of(p) } else { 0 })
+		};
+		let word = |t: usize| vec![F::ZERO; of_tree(t, &|p| p.word_len(t))];
+		let height = |t: usize| of_tree(t, &|p| p.height(t));
+		let queries = most(&|p| p.queries);
+		let joined = most(&|p| p.join.map_or(0, |join| 1 << (p.log_len() - join)));
+		let mut lens: Vec<usize> = all.iter().map(Params::log_len).collect();
+		lens.sort_unstable();
+		lens.dedup();
 		Self {
 			params,
-			code: Code::new(log_len),
-			values: vec![F::ZERO; 1 << params.variables],
+			all: all.to_vec(),
+			codes: lens.into_iter().map(Code::new).collect(),
+			values: vec![F::ZERO; most(&|p| 1 << p.variables)],
 			words: (0..trees).map(word).collect(),
-			challenges: vec![F::ZERO; params.rounds()],
-			trees: (0..trees)
-				.map(|t| Tree::with_room(params.height(t)))
-				.collect(),
-			weights: vec![F::ZERO; 1 << params.variables.saturating_sub(1)],
-			queries: Vec::with_capacity(params.queries),
-			places: Vec::with_capacity(params.queries),
-			made: Vec::with_capacity(params.queries),
-			scratch: vec![0; params.queries],
+			challenges: vec![F::ZERO; most(&Params::rounds)],
+			trees: (0..trees).map(|t| Tree::with_room(height(t))).collect(),
+			joined: vec![F::ZERO; joined],
+			weights: vec![F::ZERO; most(&|p| 1 << p.variables.saturating_sub(1))],
+			queries: Vec::with_capacity(queries),
+			places: Vec::with_capacity(queries),
+			made: Vec::with_capacity(queries),
+			scratch: vec![0; queries],
 		}
+	}
+
+	/// Has the commitments made from now be made with `params`: which the
+	/// room must have been made for.
+	pub fn with(&mut self, params: &Params) {
+		assert!(self.all.contains(params), "parameters there's no room for");
+		self.params = *params;
 	}
 
 	/// Commits to the polynomial whose values on the cube are `values`, and
 	/// returns the root: what's given to be held to it.
 	pub fn commit(&mut self, values: &[F]) -> Hash {
 		assert!(
-			values.len() == self.values.len(),
+			values.len() == 1 << self.params.variables,
 			"values of another length"
 		);
-		self.values.copy_from_slice(values);
-		self.code.encode(values, &mut self.words[0]);
-		self.trees[0].build(&self.words[0], 1 << self.params.leaf_log(0));
+		self.values[..values.len()].copy_from_slice(values);
+		let len = self.params.word_len(0);
+		let code = code_of(&self.codes, self.params.log_len());
+		let word = &mut self.words[0][..len];
+		code.encode(values, word);
+		self.trees[0].build(word, 1 << self.params.leaf_log(0));
 		self.trees[0].root()
 	}
 
@@ -506,10 +560,18 @@ impl Prover {
 			"one to join made for other parameters"
 		);
 		let joining = p.joined().zip(joiner);
+		let joined = match joining {
+			Some(((join, _), joiner)) => {
+				let joined = &mut self.joined[..1 << (p.log_len() - join)];
+				joiner.encode(code_of(&self.codes, p.log_len()), joined);
+				&*joined
+			}
+			None => &[],
+		};
 		let mut theta = F::ZERO;
 		out.clear();
 		let log_len = p.log_len();
-		let mut len = self.values.len();
+		let mut len = 1 << p.variables;
 		// The weights of the corners of the variables after the round's own,
 		// as in a sumcheck under weights.
 		if let Some(after) = point.get(1..) {
@@ -532,21 +594,22 @@ impl Prover {
 			}
 			if round % p.arity == 0 && round > 0 {
 				let tree = round / p.arity;
+				let lens = (p.word_len(tree - 1), p.word_len(tree));
+				let code = code_of(&self.codes, log_len);
 				let (before, word) = self.words.split_at_mut(tree);
+				let (before, word) = (&before[tree - 1][..lens.0], &mut word[0][..lens.1]);
 				let challenges = &self.challenges[p.start(tree - 1)..round];
 				let from = p.start(tree - 1);
-				self.code
-					.folded_by(&before[tree - 1], from, challenges, &mut word[0]);
+				code.folded_by(before, from, challenges, word);
 				// Folding is linear: the word that the first's folds to, with
 				// the second's added as it joins, is the two folded and added.
-				if let Some(((join, joins_in), joiner)) = joining
+				if let Some(((join, joins_in), _)) = joining
 					&& joins_in == tree - 1
 				{
 					let challenges = &self.challenges[join..round];
-					let code = &self.code;
-					code.folded_adding(&joiner.word, join, challenges, theta, &mut word[0]);
+					code.folded_adding(joined, join, challenges, theta, word);
 				}
-				self.trees[tree].build(&word[0], 1 << p.leaf_log(tree));
+				self.trees[tree].build(word, 1 << p.leaf_log(tree));
 				let root = self.trees[tree].root();
 				transcript.absorb(&root);
 				out.roots.push(root);
@@ -624,7 +687,7 @@ impl Prover {
 			let leaf = 1 << (p.end(tree) - join);
 			for &place in &self.places {
 				out.joined
-					.extend_from_slice(&joiner.word[place * leaf..(place + 1) * leaf]);
+					.extend_from_slice(&joined[place * leaf..(place + 1) * leaf]);
 			}
 			joiner
 				.tree
@@ -1322,19 +1385,20 @@ mod tests {
 			multilinear::fold(&mut values[..left], r);
 			left /= 2;
 		}
-		assert_eq!(joiner.word.len(), len);
+		let mut joined = vec![F::ZERO; len];
+		joiner.encode(&code, &mut joined);
 		let theta = F(77);
 		let add = |a: &[F], b: &[F]| -> Vec<F> {
 			a.iter().zip(b).map(|(a, b)| *a + theta * *b).collect()
 		};
-		let sum = add(&word[..len], &joiner.word);
+		let sum = add(&word[..len], &joined);
 		let mut encoded = vec![F::ZERO; len];
 		code.encode_from(&add(&values[..left], &joiner.values), 2, &mut encoded);
 		assert_eq!(sum, encoded);
 		// Its leaves are as many entries as a leaf of the first tree has come
 		// to when it joins: here, one.
 		let mut tree = Tree::with_room(params.height(0));
-		tree.build(&joiner.word, 1);
+		tree.build(&joined, 1);
 		assert_eq!(joiner.root(), tree.root());
 	}
 
@@ -1608,6 +1672,67 @@ mod tests {
 		});
 		assert_eq!(n, 0);
 		assert!(held);
+	}
+
+	#[test]
+	fn a_room_for_several_parameters() {
+		// One room, for commitments made with any of three sets of
+		// parameters, one after another: each opening as a room of its own
+		// makes it, and nothing allocated.
+		let all = [
+			small(9, 2, 3, 2).joined_by(5),
+			small(6, 1, 2, 1),
+			small(10, 1, 4, 3),
+		];
+		let opened = |params: &Params, prover: &mut Prover, opening: &mut Opening| {
+			let values = some_elements(params.variables as u64, 1 << params.variables);
+			let point = some_elements(7, params.variables);
+			let second = params.join.map(|join| {
+				let values = some_elements(8, 1 << (params.variables - join));
+				Joiner::new(*params, &values)
+			});
+			let root = prover.commit(&values);
+			let mut transcript = Transcript::new(b"opening");
+			prover.open(&point, second.as_ref(), &mut transcript, opening);
+			(root, transcript)
+		};
+		let mut alone: Vec<(Hash, Opening)> = Vec::new();
+		for params in &all {
+			let mut opening = Opening::with_room(params);
+			let (root, _) = opened(params, &mut Prover::new(*params), &mut opening);
+			alone.push((root, opening));
+		}
+		let mut prover = Prover::with_room(&all);
+		let mut openings: Vec<Opening> = all.iter().map(Opening::with_room).collect();
+		for at in [2, 0, 1, 2, 1, 0] {
+			prover.with(&all[at]);
+			let (root, _) = opened(&all[at], &mut prover, &mut openings[at]);
+			assert_eq!((root, &openings[at]), (alone[at].0, &alone[at].1));
+		}
+		// Once each is made: nothing allocates.
+		let values = some_elements(3, 1 << 6);
+		let point = some_elements(4, 6);
+		let n = allocations_during(|| {
+			prover.with(&all[2]);
+			prover.with(&all[1]);
+			prover.commit(&values);
+			let mut transcript = Transcript::new(b"opening");
+			prover.open(&point, None, &mut transcript, &mut openings[1]);
+		});
+		assert_eq!(n, 0);
+	}
+
+	#[test]
+	#[should_panic(expected = "parameters there's no room for")]
+	fn parameters_with_no_room() {
+		let mut prover = Prover::with_room(&[small(6, 1, 2, 1), small(9, 2, 3, 2)]);
+		prover.with(&small(10, 1, 2, 1));
+	}
+
+	#[test]
+	#[should_panic(expected = "room for no commitment")]
+	fn room_for_none() {
+		Prover::with_room(&[]);
 	}
 
 	#[test]
