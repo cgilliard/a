@@ -11,9 +11,11 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 
-# `unsafe` is denied everywhere but the Windows calls (`platform::windows`)
-# and the tests' counting allocator (`test_support`), which allow it, and
-# every unsafe block must say why it's sound.
+# `unsafe` is denied everywhere but the Windows calls (`platform::windows`),
+# the processor's carry-less product (`field`), a prover's thread taking up
+# its part of the work (`par`) and the tests' counting allocator
+# (`test_support`), which allow it, and every unsafe block must say why it's
+# sound.
 [lints.rust]
 unsafe_code = "deny"
 # Set by cargo-llvm-cov: tests that `cargo test` skips aren't in its build, or

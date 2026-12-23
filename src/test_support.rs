@@ -81,6 +81,12 @@ pub fn allocations_during(f: impl FnOnce()) -> usize {
 	ALLOCATIONS.with(|n| n.get()) - before
 }
 
+/// How many heap allocations (including reallocations) this thread has
+/// made so far.
+pub fn allocations_here() -> usize {
+	ALLOCATIONS.with(|n| n.get())
+}
+
 fn count_allocation() {
 	let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
 }

@@ -94,7 +94,11 @@ would have had the same cost, for every new node, forever.
    milliseconds, and gives everything the header needs: the state's hash, and what
    the proof is going to state.
 2. **It searches for a nonce, and at the same time makes the proof,** in threads of
-   the same process.
+   the same process. **[agreed]** The prover has threads of its own, started once
+   when the node begins to mine and never on a node that doesn't; between pieces
+   of work they wait, and handing them work allocates nothing and takes no lock
+   (`par`). How the processor is shared between them and the nonce search is a
+   setting, its default to be measured.
 3. When there's a nonce, it waits for the proof if that isn't finished, checks both,
    and sends the block.
 
@@ -302,7 +306,8 @@ dangerous. A service that signs 100 times a second reaches the limit in about fo
 months, so this matters.
 
 **Testing.** The code stays shared with NIST's parameters and hash, which are
-tested against NIST's vectors. Ours are tested against a separate implementation.
+tested against NIST's vectors. Ours are tested against a second implementation,
+written from FIPS 205 and the protocol apart from ours (`src/sphincs_check.rs`).
 What each hash takes in is in [the protocol](protocol.md#signatures).
 
 ## How we'll know it's right
@@ -330,8 +335,125 @@ adapted to this project's rules: memory taken once, no heap use after that, our
 error type, our tests.
 
 1. **The basics:** field, polynomials, the code, Merkle trees, challenges, sumcheck.
+   *Done: the field (`field`), taken as it was. A product takes 6 ns with the
+   processor's carry-less instruction, 43 ns without; using it is the one
+   `unsafe` for speed. Multilinear polynomials (`multilinear`): the caller
+   hands in the memory, and folding in one pass instead of two; the byte tables come with sumcheck, their only user. The transcript
+   (`transcript`), with hash domains 7 to 11: elements absorbed without
+   allocating. The code (`code`): encoding and folding into memory the caller
+   hands in; the verifier's
+   half comes with the commitment. Measured on one thread, encoding 2^21
+   coefficients into 2^23 entries: 478 ms, 5.4 ns a product, and doing three
+   layers at once makes no difference, as products cost more than memory. With
+   the carry-less instruction usable in the whole loop (built for this
+   processor) it's 308 ms, and three layers at once save 17%: so they're
+   kept, and compiling the prover's loops with the instruction, chosen once
+   per call, is for when the prover is tuned. Merkle trees (`merkle`), with
+   hash domains 12 and 13: a tree takes its room once and is built again over
+   each word; opening and checking work in the caller's memory; `paths` comes
+   with the recursion, its only user. Building over 2^23 entries takes 220 to
+   500 ms on one thread (64 to 4 entries a leaf), about 100 ns a compression:
+   hashing several blocks at once with the processor's vector instructions is
+   for when the prover is tuned. Sumcheck (`sumcheck`): the prover folds the
+   caller's polynomials where they lie; the verifier is written once over an
+   arithmetic (`alg`, which grows with the verifier), so it can later check
+   proofs inside proofs. Keeping bits as bits through the first rounds
+   (`prove_bits`) comes with the argument, its only user. The grand product
+   (`product`): a node is the product of the entries at `j` and `j + half`
+   below it, where the reference pairs `2j` with `2j + 1`, so each level's two
+   halves are folded where they lie with no copy; the new coordinate is then
+   the point's highest, not its lowest. The tables are spent by the proof,
+   and how many are proven together is fixed when compiled, so nothing
+   allocates.*
 2. **The commitment** and its opening. *Measure: time, memory, size.*
+   *Then threads (`par`), as the reference has them, for every long loop of
+   the pieces above, with the reference's interface. Its threads were begun
+   for each loop and its results were new vectors; ours are the prover's own,
+   started once, each loop's parts handed to them through atomic slots, and
+   results put in the caller's memory or on the stack: nothing allocates, no
+   lock is taken. Folding in place is kept: the half is made a run at a time,
+   `[s, 2s)` from `[2s, 4s)`, so threads never write where another has still
+   to read. The one `unsafe` is a worker taking up its part, sound because
+   the caller waits until every part is done. What's proven doesn't go by how
+   the work is divided. Measured on 12 threads (6 cores), against one: at
+   2^22 values committing 0.47 s (2.0), opening 0.66 s (2.4); at 2^24, 2.1 s
+   (8.5) and 1.5 s (5.4). The reference's step takes 3.1 s to commit and 1.5
+   s to open, on 12 threads.*
+   *Done (`commit`): one polynomial committed to and opened at a point, at
+   rate 1/4, four rounds a tree, the last 8 variables sent, 155 queries and
+   20 bits of work before them. A prover, a verifier and an opening each take
+   their memory once, for their parameters. The rounds' lines don't depend
+   on the word, so a committed word is folded by its tree's challenges at
+   once, block by block, straight into the next committed word: no word
+   between is kept, and this saves a fifth of the memory and of the time to
+   open. The verifier is written over an arithmetic, as sumcheck's is, and
+   the code's verifier half (`hats_at`, `fold_run(s)`, `entry_at`) came
+   with it. Measured on one thread at 2^20 values: committing 470 ms,
+   opening 530 ms, checking 1.1 ms, 203 KB, 109 MB for the prover. At 2^22:
+   1.9 s, 2.2 s (about 1 s of it the work asked for the challenges, which
+   threads would share), 1.3 ms, 253 KB, 437 MB (256 of them the codeword).
+   A second, smaller polynomial joins an opening where the first has been
+   folded to its size, as in the reference: how the witness and the
+   circuit's fixed program are opened together. Its argument is in
+   `commit`'s own documentation, in three parts that are this code's own:
+   the claim where it joins, the code it's committed in, and that no word
+   is committed where it joins. Since the first's word is folded at once
+   from one committed word to the next, the second's is folded from where
+   it joins and added to the next (`folded_adding`): folding is linear.
+   The tests hold it to what's true at every round it can join, and to
+   nothing false.*
 3. **Tables:** the hashing table, and several tables in one proof.
+   *Begun. Circuits (`circuit`): a row is 32-bit words, and a circuit says
+   `a AND b = c` of words XORed and turned, field products, and lists on the
+   bus. What a row computes is written once and run two ways, for the
+   constraints and for the row, so they can't disagree. A compression is
+   448 constraints in a row of 512 words. A circuit is made once, at
+   start; a row is made into its place in the table, the rest of it
+   zeroed, so making and checking rows allocates nothing. Counting what's
+   on the bus allocates, and is for tests.*
+
+   *The argument's pieces, begun. A side of a check, under the weights a
+   proof puts on it, is a sum over the bits of a row's words (`weights`):
+   whoever proves makes every weight, into room taken once, and whoever
+   checks works out the same weights at one point, as a sum a word at a
+   time. Ring switching (`switch`) turns a claim about a polynomial's bits
+   into a claim about its elements, which the commitment can open: 128
+   sums sent, and a challenge. The sum the constraints come to is proven
+   over the bits kept as words (`prove_bits`), a 128th of their size as
+   elements: 2^24 bits in 141 ms on one thread, 44 ms on twelve.*
+
+   *The argument (`argument`), as the reference has it: the constraints,
+   the multiplications and the bus of one table or several, each brought
+   to sums over the rows, then over a row's bits, then by ring switching
+   to one sum over the elements of all the tables' rows, proven to one
+   point where the commitment is opened, the programs' polynomial joining
+   it. It takes the reference's steps in the reference's order, and a
+   check over the counting arithmetic comes to the reference's count
+   exactly. A prover, a verifier and a proof take their memory once, for
+   the circuits and numbers of rows they're for, and nothing allocates
+   after. The prover's choices of its own: each table's part of the whole
+   polynomial and of its weights is written where it lies, and what's
+   after the parts is never written (a fold makes a place below half from
+   it and the one half up), so nothing is copied into a whole; the
+   programs' polynomial joins the last
+   sumcheck at its own size (`prove_joined`), where the reference spread
+   it over the whole cube; the bits of a row at the rows' point are summed
+   a part of the row to a thread. Measured with the commitment's
+   parameters above, a table of 2^12 compressions (8 MB of rows): proven
+   in 1.67 s on one thread and 0.37 s on twelve, in about 130 MB; checked
+   in 2.7 ms. The proof's encoding, and checking it inside another, come
+   with the step.*
+
+   *Done with the compression table (`compression`, `ask`), as the
+   reference has it: each row one compression, done for whoever asks,
+   which sends the list that says it (the kind, the length and flags, the
+   chaining value, the block, and what's given) and the row receives it.
+   No addresses: a list is matched by being the same list. A row not in
+   use says nothing, which the bus doesn't count. 485 constraints in a row
+   of 512 words. A hash of up to a chunk, in a domain, is gathered a
+   compression a block, into room taken once; the rows are made into the
+   caller's memory, on the prover's threads. Several tables in one proof
+   came with the argument.*
 4. **Signatures,** with the parameters above. *Measure: what one costs to
    prove.*
 5. **Transactions and state.**

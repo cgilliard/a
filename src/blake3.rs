@@ -12,24 +12,25 @@ pub const OUT_LEN: usize = 32;
 /// Key length in bytes, for `keyed_hash`.
 pub const KEY_LEN: usize = 32;
 
-const BLOCK_LEN: usize = 64;
-const CHUNK_LEN: usize = 1024;
+pub(crate) const BLOCK_LEN: usize = 64;
+pub(crate) const CHUNK_LEN: usize = 1024;
 
 // Domain flags.
-const CHUNK_START: u32 = 1 << 0;
-const CHUNK_END: u32 = 1 << 1;
+pub(crate) const CHUNK_START: u32 = 1 << 0;
+pub(crate) const CHUNK_END: u32 = 1 << 1;
 const PARENT: u32 = 1 << 2;
-const ROOT: u32 = 1 << 3;
-const KEYED_HASH: u32 = 1 << 4;
+pub(crate) const ROOT: u32 = 1 << 3;
+pub(crate) const KEYED_HASH: u32 = 1 << 4;
 const DERIVE_KEY_CONTEXT: u32 = 1 << 5;
 const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
 /// The same initial values as SHA-256.
-const IV: [u32; 8] = [
+pub(crate) const IV: [u32; 8] = [
 	0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 
-const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+pub(crate) const MSG_PERMUTATION: [usize; 16] =
+	[2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
 /// Hashes `input`.
 pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
@@ -328,7 +329,7 @@ fn parent_output(left: [u32; 8], right: [u32; 8], key_words: [u32; 8], flags: u3
 /// `SCHEDULE`, as BLAKE3's reference code does: that's as quick when
 /// optimized, and several times quicker in the unoptimized builds the tests
 /// use.
-fn compress(
+pub(crate) fn compress(
 	chaining_value: &[u32; 8],
 	block_words: &[u32; 16],
 	counter: u64,

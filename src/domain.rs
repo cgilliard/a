@@ -27,6 +27,21 @@ pub enum Domain {
 	Input = 5,
 	/// The hash of an output the transaction makes, as in the state tree.
 	NewOutput = 6,
+	/// What a proof's transcript starts from: what it's a proof of.
+	Transcript = 7,
+	/// A part of what a transcript takes in, with more of it to come.
+	AbsorbMore = 8,
+	/// What a transcript takes in, or the last part of it.
+	Absorb = 9,
+	/// A challenge a transcript gives.
+	Challenge = 10,
+	/// A challenge given only for work: for a number found to make its hash
+	/// end in zeros.
+	Ground = 11,
+	/// A leaf of a proof's tree of hashes: some entries of a word.
+	Leaf = 12,
+	/// A node of such a tree: the hashes of the two under it.
+	MerkleNode = 13,
 }
 
 /// The hash of `parts`, one after the other: at most 1,024 bytes.

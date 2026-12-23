@@ -1617,7 +1617,9 @@ FIPS 205 (SLH-DSA), with a parameter set of our own: see
 - **Testing:** the parameter set is a type parameter. With SHAKE256 and
   NIST's 128s, the code is checked against NIST's vectors for
   SLH-DSA-SHAKE-128s, which covers all that the two share. Ours is checked
-  against a separate implementation.
+  against a second implementation, written apart from it from FIPS 205's
+  pseudocode and the label below (`src/sphincs_check.rs`); the slow part,
+  making a key the long way, has its own CI job.
 - **Speed** (dev machine, one core, portable code): 250 ms to sign, 0.06 ms
   to verify, so about 16,000 a second; 66 ms to make a key. Signing is meant
   to be rare; each node verifies.
@@ -1680,7 +1682,7 @@ The proof's table of hashing has to take a hash of two chunks, for a key's
 chain ends.
 
 With SHAKE256, the code goes on doing exactly FIPS 205's 128s, which NIST's
-vectors test. Ours are tested against a separate implementation.
+vectors test. Ours are tested against a second implementation (`src/sphincs_check.rs`).
 
 ## Shutdown
 
@@ -1768,6 +1770,20 @@ and correctness comes from always being able to recover from that.
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block and transaction fragments | after the maximum sizes are decided |
 | `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
+| `field` module: GF(2^128) for the proofs; the carry-less product by `PCLMULQDQ` or `PMULL` where the processor has it, tested bit for bit against the portable one | done, not used yet |
+| `multilinear` module: polynomials by their values on the cube; `eq` and its table, folding a variable, the value at a point; no allocation | done, not used yet |
+| `transcript` module: Fiat–Shamir challenges from BLAKE3 in hash domains 7 to 11, absorbing framed by length, grinding; no allocation | done, not used yet |
+| `code` module: the Reed–Solomon code of the commitments, by the additive transform (Lin, Chung and Han), with folding as in FRI-Binius; no allocation | done, not used yet |
+| `merkle` module: trees of hashes over a word, in hash domains 12 and 13; opening several leaves together, and checking them; no allocation after a tree takes its room | done, not used yet |
+| `sumcheck` and `alg` modules: the sumcheck of sums of products, with and without weights, and of a sum of bits kept as words; its verifier written over any arithmetic; no allocation after setup | done, not used yet |
+| `product` module: grand products of several tables at once, on a tree of products checked by a sumcheck a level; no allocation | done, not used yet |
+| `circuit` module: circuits of 32-bit rows (AND constraints over XORs and rotations, field products, the bus), written once and run for the constraints or for the row; BLAKE3's compression as one; no allocation in making or checking rows | done, not used yet |
+| `par` module: the prover's threads, started once when mining begins; work divided among them with no allocation and no lock, the caller waiting for every part; all of the proof's long loops use it | done, not used yet |
+| `commit` module: committing to a multilinear polynomial by the code and Merkle trees, and opening it at a point (BaseFold, as FRI-Binius has it), with a second, smaller polynomial joining where the first is folded to its size, and work for the challenges where the level needs it; no allocation after setup | done, not used yet |
+| `weights` module: a circuit's checks as sums over the bits of a row's words, for whoever proves, and at a point for whoever checks; no allocation after setup | done, not used yet |
+| `switch` module: ring switching (Diamond and Posen), from a claim about a polynomial's bits to one about its elements, which the commitment opens; no allocation | done, not used yet |
+| `argument` module: the proof that tables satisfy their circuits and that what they send on the bus is what they receive, all brought down to one opening of the rows' commitment, the programs' joining it; the verifier written over any arithmetic; no allocation after setup | done, not used yet |
+| `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; hashes in a domain gathered a compression a block; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Workers, routing | next |
 | Flood counters, budgets, bans, retransmission | later |

@@ -8,7 +8,8 @@
 //!   about a quarter of the hashing to check one, for up to 2^30 signatures a
 //!   key. Each hash is BLAKE3, keyed with the public seed and a 16-byte label
 //!   of where it is. It isn't SLH-DSA, and there are no official test vectors
-//!   for it: it's checked against a separate implementation.
+//!   for it: it's checked by a second implementation, written apart from
+//!   this one, in the tests (`src/sphincs_check.rs`).
 //! - [`Shake`] is SLH-DSA-SHAKE-128s, and is tested against NIST's vectors.
 //!   The two share every line but their sizes and the hash itself, so that
 //!   tests what the node uses as well.
