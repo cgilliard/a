@@ -18,7 +18,7 @@ pub(crate) const CHUNK_LEN: usize = 1024;
 // Domain flags.
 pub(crate) const CHUNK_START: u32 = 1 << 0;
 pub(crate) const CHUNK_END: u32 = 1 << 1;
-const PARENT: u32 = 1 << 2;
+pub(crate) const PARENT: u32 = 1 << 2;
 pub(crate) const ROOT: u32 = 1 << 3;
 pub(crate) const KEYED_HASH: u32 = 1 << 4;
 const DERIVE_KEY_CONTEXT: u32 = 1 << 5;

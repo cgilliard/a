@@ -8,6 +8,11 @@ edition = "2024"
 [profile.dev]
 panic = "abort"
 
+# The tests are built a little optimized: five times quicker to run, for a
+# few seconds more to build. Debug assertions and overflow checks are kept.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 panic = "abort"
 

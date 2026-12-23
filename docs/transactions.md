@@ -31,7 +31,7 @@ An output is 56 bytes **[agreed]**:
 |---|---|---|
 | Address | 32 | The owner's SPHINCS+ public key |
 | Value | 8 | |
-| Nonce | 16 | Random, from the sender |
+| Memo | 16 | Whatever the sender puts there |
 
 - **The key isn't hashed.** Bitcoin hashes an elliptic-curve key, which stays
   hidden until the output is spent. Here the key is a random seed and the root of
@@ -39,16 +39,23 @@ An output is 56 bytes **[agreed]**:
   would add nothing, also against a quantum computer.
 - **One address can be paid any number of times.** Change goes back to an address
   of the wallet's.
+- **The memo is the sender's [agreed].** Consensus doesn't care what it is: all
+  zeros, or anything. An output is told from every other by its position, which an
+  input names and which is never used again, so two outputs can be the same, bytes
+  and all, and each is spent on its own. Wallets use the memo as they choose: to
+  tell which payment answers which request, or to find their outputs again from a
+  seed. Our wallet makes it random, which also keeps an old signature from
+  spending a payment after a reorg: see [What is signed](#what-is-signed).
 - **Anyone can see which outputs have the same address,** and so what an address
-  holds. Hashing the key with the nonce would have hidden that from those who
+  holds. Hashing the key with the memo would have hidden that from those who
   don't know the address, but only until it's first spent from: the transaction
   shows the key. Whoever wants outputs kept apart uses an address for each.
 
 ## Paying and being paid
 
 1. The recipient publishes their address, once.
-2. The sender picks a random nonce, and makes an output of the address, the value
-   and the nonce.
+2. The sender picks a memo (ours is random), and makes an output of the address,
+   the value and the memo.
 3. The recipient's wallet looks for its addresses among the new outputs.
 4. To spend one, they sign with its key.
 
@@ -59,10 +66,11 @@ mistake doesn't lose a payment. That's for the wallet's design.
 was paid and how much, not by whom. The payer's signature is only in the
 transaction, which isn't kept.
 
-**The nonce** is 16 random bytes, except for any part the recipient asks for. An
-exchange might want 4 for a customer number, leaving 12 random. The chain doesn't
-check it. The random bytes make each output different from any other, which
-matters after a reorg: see [What is signed](#what-is-signed).
+**The memo** is 16 bytes, which the chain doesn't check. Our wallet makes them
+random, except for any part the recipient asks for: an exchange might want 4 for
+a customer number, leaving 12 random. The random bytes make each output different
+from any other, which matters after a reorg: see [What is signed](#what-is-signed).
+A memo of zeros, or of anything else, is as good to the chain.
 
 ### Addresses of a wallet
 
@@ -77,7 +85,7 @@ gives them all.
   paid to the same address. Spending outputs of two addresses in one transaction
   shows whoever sees the transaction that they belong together.
 - **A service with many customers** can use one address and a customer number in
-  the nonce. Then all of them can see what the others paid. With an address for
+  the memo. Then all of them can see what the others paid. With an address for
   each customer they can't, but then every address needs its own signature.
 
 ### Recovery
@@ -101,8 +109,8 @@ A transaction has **[agreed]**:
 |---|---|---|
 | Counts | Signers, outputs | 4 + 4 |
 | Signers, by key | Public key, how many inputs | 32 + 4 |
-| Inputs, by signer and then position | Position, value, nonce | 6 + 8 + 16 |
-| Outputs | Address, value, nonce | 32 + 8 + 16 |
+| Inputs, by signer and then position | Position, value, memo | 6 + 8 + 16 |
+| Outputs | Address, value, memo | 32 + 8 + 16 |
 | Signatures, by signer | Signature | 6,208 |
 
 Numbers are little-endian.
@@ -119,7 +127,7 @@ What a block's proof has to show **[agreed]**:
 
 1. Each signature is valid for its key, over the commitment (below).
 2. Each input is in the state, at its position, with the signer's
-   key as its address, that value and that nonce, as the state was before
+   key as its address, that value and that memo, as the state was before
    the block. So a block can't spend its own outputs.
 3. No position is spent twice in a block.
 4. No output has a value of 0. **[proposed]**, as in the prototype.
@@ -168,7 +176,7 @@ from the height alone. The sums are made so that they can't overflow.
 
     c = H3(the network's nonce)
     for each signer:   c = H4(c || public key)
-       each input:     c = H5(c || position || value || nonce)
+       each input:     c = H5(c || position || value || memo)
     for each output:   c = H6(c || H1(output))
 
 Each `H` is BLAKE3 with a key for that use alone (`src/domain.rs`). `H1` is the output's hash
@@ -189,7 +197,7 @@ Inputs need both their position and their contents signed:
 - **A position alone isn't enough.** After a reorg, another output of the same
   key can be there, worth more.
 
-With both, and random bytes in the nonce, a signature is good for one payment
+With both, and random bytes in the memo, a signature is good for one payment
 received and no other. Without them, a payment of the same value to the same
 address could be at that position after a reorg, and be spent by the old
 signature.
@@ -205,7 +213,7 @@ doesn't change if someone signs again.
 
 | Who | Sees |
 |---|---|
-| Anyone with the state | Every unspent output: address, value and nonce |
+| Anyone with the state | Every unspent output: address, value and memo |
 | Anyone who sees a transaction before it's in a block | The keys that sign it, what each spends, and what it pays |
 | Anyone with the blocks | Which outputs were spent and made, but not which spent output paid for which new one |
 

@@ -26,12 +26,112 @@ use crate::circuit::Sum;
 /// One use of BLAKE3's compression ([`crate::compression`]).
 pub const COMPRESSION: u32 = 1 << 0;
 
-/// The list that says one compression. `head` is three words as one
-/// element: the kind, how many bytes of the block are hashed, and BLAKE3's
-/// flags. Then the chaining value, the block, and the first eight words of
+/// The list that says one compression. `head` is four words as one
+/// element: the kind, how many bytes of the block are hashed, BLAKE3's
+/// flags, and the counter's word. Then the chaining value, the block, and the first eight words of
 /// what's given, four words to an element. Allocates: circuits are made
 /// once.
 pub fn compression(head: Sum, cv: [Sum; 2], block: [Sum; 4], given: [Sum; 2]) -> Vec<Sum> {
 	let parts = cv.into_iter().chain(block).chain(given);
 	std::iter::once(head).chain(parts).collect()
+}
+
+/// A climb of a tree, from a leaf to its root ([`crate::climb`]). The
+/// reference numbers its climbs so.
+pub const CLIMB: u32 = 1 << 1;
+
+/// The list that says a climb. `head` is four words as one element: the
+/// kind, the first two words of the label each hash is at (the layer, type
+/// and key pair, then the tree) and how many levels. Then the public seed,
+/// the leaf, the leaf's place, and the root. Allocates: circuits are made
+/// once.
+pub fn climb(head: Sum, seed: Sum, leaf: Sum, place: Sum, root: Sum) -> Vec<Sum> {
+	vec![head, seed, leaf, place, root]
+}
+
+/// A leaf of the state's tree changed for another ([`crate::change`]): the
+/// reference numbers its changes so.
+pub const CHANGE: u32 = 1 << 2;
+
+/// The list that says what an input or output changes in the state. `head`
+/// is three words as one element: the kind, and the position as two words,
+/// the lower first. Then the leaf that was there and the leaf that's put,
+/// eight words each as two elements. Allocates: circuits are made once.
+pub fn change(head: Sum, before: [Sum; 2], after: [Sum; 2]) -> Vec<Sum> {
+	let parts = before.into_iter().chain(after);
+	std::iter::once(head).chain(parts).collect()
+}
+
+/// The registers of a block's logic as one item leaves them for the next
+/// ([`crate::items`]): a thread, so that every item is in it, each once, in
+/// the block's order. The list is the kind, then the item's number and what
+/// the item before was, and then the registers ([`crate::items::said`]).
+/// The reference numbers its logic's thread so.
+pub const LOGIC: u32 = 1 << 5;
+
+/// The state's root as one change leaves it for the next
+/// ([`crate::change`]): a thread, so that every change is in it, each once.
+/// The reference numbers what's kept of its tree of outputs so.
+pub const STATE: u32 = 1 << 6;
+
+/// The list that says the state's root after `head`'s number of changes.
+/// `head` is two words as one element: the kind, and the number. Then the
+/// root, eight words as two elements. Allocates: circuits are made once.
+pub fn state(head: Sum, root: [Sum; 2]) -> Vec<Sum> {
+	let [low, high] = root;
+	vec![head, low, high]
+}
+
+/// A WOTS+ key, from a signature of a message ([`crate::wots`]). The
+/// reference numbers its chains so.
+pub const WOTS: u32 = 1 << 3;
+
+/// The list that says a WOTS+ signature's key. `head` is three words as one
+/// element: the kind, the first word of the key pair's label (its layer,
+/// and the key pair from the third byte on) and the tree. Then the public
+/// seed, the message signed and the key, four words each. Allocates:
+/// circuits are made once.
+pub fn wots(head: Sum, seed: Sum, message: Sum, key: Sum) -> Vec<Sum> {
+	vec![head, seed, message, key]
+}
+
+/// A window of the text the work reads, with how many times it had been
+/// read ([`crate::worked`]): the kind and the window's number as one element,
+/// the count, then its 16 words. The reference numbers it so.
+pub const TEXT: u32 = 1 << 8;
+
+/// An item of the table the work reads: the kind and its number as one
+/// element, then its 16 words ([`crate::worked`]).
+pub const ITEM: u32 = 1 << 9;
+
+/// What a header's work mixed: the kind and the mask of the pairs picked
+/// among, the seed, then the mix ([`crate::worked`]).
+pub const MIXED: u32 = 1 << 10;
+
+/// How far the chain had come before a block and has come with it: the two
+/// hashes a block's proof states, which its root asks of itself
+/// ([`crate::block`]). The reference numbers it so.
+pub const REACH: u32 = 1 << 11;
+
+/// An entry of the cache items are made from, with how many times it had
+/// been read: as a window of the text is ([`crate::worked`]).
+pub const CACHE: u32 = 1 << 12;
+
+/// The mix an item begins with: the kind and the item's number, then the
+/// mix ([`crate::worked`]).
+pub const BEGINS: u32 = 1 << 13;
+
+/// The mix an item's steps leave: likewise ([`crate::worked`]).
+pub const STEPPED: u32 = 1 << 14;
+
+/// A signature of a transaction ([`crate::signed`]). The reference numbers
+/// its signatures so.
+pub const SIGNED: u32 = 1 << 4;
+
+/// The list that says a signature: the kind (one word), the public key's
+/// seed and root, and the message signed, eight words as two elements.
+/// Allocates: circuits are made once.
+pub fn signed(kind: Sum, seed: Sum, root: Sum, message: [Sum; 2]) -> Vec<Sum> {
+	let [low, high] = message;
+	vec![kind, seed, root, low, high]
 }

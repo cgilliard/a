@@ -9,12 +9,12 @@
 //! output (56):
 //!    0..32  address: the owner's public key
 //!   32..40  value
-//!   40..56  nonce
+//!   40..56  memo
 //! transaction:
 //!   how many signers (4) | how many outputs (4)
 //!   for each signer, by key:   public key (32) | how many inputs (4)
 //!   for each input, by signer and then position:
-//!                              position (6) | value (8) | nonce (16)
+//!                              position (6) | value (8) | memo (16)
 //!   for each output:           the output (56)
 //!   for each signer:           signature (6,208)
 //! ```
@@ -39,25 +39,25 @@ use crate::state_tree::{OUTPUT, Output};
 /// What an output is paid to: a public key's bytes.
 pub type Address = [u8; PUBLIC_KEY_SIZE];
 
-pub const NONCE: usize = 16;
+pub const MEMO: usize = 16;
 /// Set by whoever makes an output: random, but for any part the recipient asks
 /// for, so that no two outputs are the same.
-pub type Nonce = [u8; NONCE];
+pub type Memo = [u8; MEMO];
 
 const COUNTS: usize = 8;
 const SIGNER: usize = PUBLIC_KEY_SIZE + 4;
 const POSITION: usize = 6;
-const INPUT: usize = POSITION + 8 + NONCE;
+pub(crate) const INPUT: usize = POSITION + 8 + MEMO;
 
 /// What a signature is for: `sphincs`'s context.
-const CONTEXT: &[u8] = b"tabminer transaction";
+pub(crate) const CONTEXT: &[u8] = b"tabminer transaction";
 
 /// The output that pays `value` to `address`.
-pub fn output(address: &Address, value: u64, nonce: &Nonce) -> Output {
+pub fn output(address: &Address, value: u64, memo: &Memo) -> Output {
 	let mut output = [0; OUTPUT];
 	output[..32].copy_from_slice(address);
 	output[32..40].copy_from_slice(&value.to_le_bytes());
-	output[40..].copy_from_slice(nonce);
+	output[40..].copy_from_slice(memo);
 	output
 }
 
@@ -70,7 +70,7 @@ pub fn value(output: &Output) -> u64 {
 	u64::from_le_bytes(output[32..40].try_into().unwrap())
 }
 
-pub fn nonce(output: &Output) -> Nonce {
+pub fn memo(output: &Output) -> Memo {
 	output[40..].try_into().unwrap()
 }
 
@@ -80,7 +80,7 @@ pub fn nonce(output: &Output) -> Nonce {
 pub struct Input {
 	pub position: u64,
 	pub value: u64,
-	pub nonce: Nonce,
+	pub memo: Memo,
 }
 
 impl Input {
@@ -89,23 +89,24 @@ impl Input {
 		Self {
 			position,
 			value: value(output),
-			nonce: nonce(output),
+			memo: memo(output),
 		}
 	}
 
-	fn to_bytes(self) -> [u8; INPUT] {
+	/// As a transaction has it, and its commitment takes it in.
+	pub(crate) fn to_bytes(self) -> [u8; INPUT] {
 		let mut bytes = [0; INPUT];
 		bytes[..POSITION].copy_from_slice(&self.position.to_le_bytes()[..POSITION]);
 		bytes[POSITION..POSITION + 8].copy_from_slice(&self.value.to_le_bytes());
-		bytes[POSITION + 8..].copy_from_slice(&self.nonce);
+		bytes[POSITION + 8..].copy_from_slice(&self.memo);
 		bytes
 	}
 
-	fn from_bytes(bytes: &[u8; INPUT]) -> Self {
+	pub(crate) fn from_bytes(bytes: &[u8; INPUT]) -> Self {
 		Self {
 			position: position(bytes),
 			value: u64::from_le_bytes(bytes[POSITION..POSITION + 8].try_into().unwrap()),
-			nonce: bytes[POSITION + 8..].try_into().unwrap(),
+			memo: bytes[POSITION + 8..].try_into().unwrap(),
 		}
 	}
 }
@@ -197,7 +198,7 @@ impl<'a> Transaction<'a> {
 	}
 
 	/// Each signer's key and inputs.
-	fn signers(&self) -> impl Iterator<Item = (&'a Address, &'a [[u8; INPUT]])> {
+	pub(crate) fn signers(&self) -> impl Iterator<Item = (&'a Address, &'a [[u8; INPUT]])> {
 		let mut rest = self.inputs;
 		self.signers.iter().map(move |signer| {
 			let (inputs, after) = rest.split_at(inputs_of(signer) as usize);
@@ -211,7 +212,7 @@ impl<'a> Transaction<'a> {
 		self.signers().flat_map(|(key, inputs)| {
 			inputs.iter().map(move |input| {
 				let input = Input::from_bytes(input);
-				(input.position, output(key, input.value, &input.nonce))
+				(input.position, output(key, input.value, &input.memo))
 			})
 		})
 	}
@@ -223,6 +224,11 @@ impl<'a> Transaction<'a> {
 
 	pub fn outputs(&self) -> &'a [Output] {
 		self.outputs
+	}
+
+	/// Its signatures, a signer's each, in its signers' order.
+	pub(crate) fn signatures(&self) -> &'a [[u8; SIGNATURE_SIZE]] {
+		self.signatures
 	}
 
 	/// What its inputs have over its outputs, for whoever makes the block.
@@ -352,11 +358,11 @@ mod tests {
 	const A: Address = [1; 32];
 	const B: Address = [2; 32];
 
-	fn input(position: u64, value: u64, nonce: u8) -> Input {
+	fn input(position: u64, value: u64, memo: u8) -> Input {
 		Input {
 			position,
 			value,
-			nonce: [nonce; NONCE],
+			memo: [memo; MEMO],
 		}
 	}
 
@@ -367,7 +373,7 @@ mod tests {
 			(A, input((1 << 40) + 9, 2000, 4)),
 			(A, input(3, 1000, 3)),
 		];
-		let outputs = [output(&A, 500, &[6; NONCE]), output(&B, 5400, &[7; NONCE])];
+		let outputs = [output(&A, 500, &[6; MEMO]), output(&B, 5400, &[7; MEMO])];
 		Draft::new(&inputs, &outputs).unwrap()
 	}
 
@@ -397,11 +403,11 @@ mod tests {
 
 	#[test]
 	fn the_parts_of_an_output() {
-		let output = output(&A, 5, &[7; NONCE]);
+		let output = output(&A, 5, &[7; MEMO]);
 		let expected = [&[1; 32][..], &[5, 0, 0, 0, 0, 0, 0, 0], &[7; 16]].concat();
 		assert_eq!(output[..], expected);
 		assert_eq!(address(&output), &A);
-		assert_eq!((value(&output), nonce(&output)), (5, [7; NONCE]));
+		assert_eq!((value(&output), memo(&output)), (5, [7; MEMO]));
 	}
 
 	#[test]
@@ -414,15 +420,15 @@ mod tests {
 		assert_eq!(
 			spends,
 			[
-				(3, output(&A, 1000, &[3; NONCE])),
-				((1 << 40) + 9, output(&A, 2000, &[4; NONCE])),
-				(4, output(&B, 3000, &[5; NONCE])),
+				(3, output(&A, 1000, &[3; MEMO])),
+				((1 << 40) + 9, output(&A, 2000, &[4; MEMO])),
+				(4, output(&B, 3000, &[5; MEMO])),
 			]
 		);
 		assert!(transaction.positions().eq([3, (1 << 40) + 9, 4]));
 		assert_eq!(
 			transaction.outputs(),
-			[output(&A, 500, &[6; NONCE]), output(&B, 5400, &[7; NONCE])]
+			[output(&A, 500, &[6; MEMO]), output(&B, 5400, &[7; MEMO])]
 		);
 		assert_eq!(transaction.fee(), Some(100));
 		assert_eq!(Input::of(3, &spends[0].1), input(3, 1000, 3));
@@ -431,7 +437,7 @@ mod tests {
 	#[test]
 	fn fees() {
 		let fee = |inputs: &[(Address, Input)], values: &[u64]| {
-			let outputs: Vec<_> = values.iter().map(|v| output(&B, *v, &[0; NONCE])).collect();
+			let outputs: Vec<_> = values.iter().map(|v| output(&B, *v, &[0; MEMO])).collect();
 			let draft = Draft::new(inputs, &outputs).unwrap();
 			Transaction::read(draft.as_bytes()).unwrap().fee()
 		};
@@ -469,8 +475,8 @@ mod tests {
 	#[test]
 	fn each_rule_of_the_format() {
 		let (one, two) = (input(1, 10, 0), input(2, 10, 0));
-		let out = output(&A, 5, &[0; NONCE]);
-		let free = output(&A, 0, &[0; NONCE]);
+		let out = output(&A, 5, &[0; MEMO]);
+		let free = output(&A, 0, &[0; MEMO]);
 		assert!(Transaction::read(&raw(&[(A, &[one, two]), (B, &[one])], &[out])).is_ok());
 		for (bytes, code) in [
 			(raw(&[], &[]), Code::TransactionEmpty),
@@ -547,7 +553,7 @@ mod tests {
 	#[test]
 	fn no_two_transactions_share_a_commitment() {
 		let (one, two, three) = (input(1, 10, 0), input(2, 10, 0), input(3, 10, 0));
-		let out = output(&A, 5, &[0; NONCE]);
+		let out = output(&A, 5, &[0; MEMO]);
 		let mut seen = Vec::new();
 		for (signers, outputs) in [
 			(&[(A, &[one, two][..]), (B, &[three])][..], &[out][..]),
@@ -577,7 +583,7 @@ mod tests {
 			(b, input(2, 10, 0)),
 			(a, input(3, 10, 0)),
 		];
-		let mut draft = Draft::new(&inputs, &[output(&a, 30, &[0; NONCE])]).unwrap();
+		let mut draft = Draft::new(&inputs, &[output(&a, 30, &[0; MEMO])]).unwrap();
 		let check = |bytes: &[u8], network| {
 			let transaction = Transaction::read(bytes).unwrap();
 			transaction.verify_with::<Quick>(network).map(|_| ())
@@ -629,7 +635,7 @@ mod tests {
 		let key: SecretKey = SecretKey::generate(&mut rng);
 		let address = key.public_key().to_bytes();
 		let inputs = [(address, input(1, 10, 0)), (address, input(2, 10, 0))];
-		let mut draft = Draft::new(&inputs, &[output(&A, 15, &[0; NONCE])]).unwrap();
+		let mut draft = Draft::new(&inputs, &[output(&A, 15, &[0; MEMO])]).unwrap();
 		assert!(draft.sign(&MAIN, &key));
 		let transaction = Transaction::read(draft.as_bytes()).unwrap();
 		transaction.verify(&MAIN).unwrap();
@@ -646,7 +652,7 @@ mod tests {
 			})
 			.collect();
 		let outputs: Vec<_> = (0..1 + rng.below(4))
-			.map(|_| output(&A, rng.next() | 1, &[rng.next() as u8; NONCE]))
+			.map(|_| output(&A, rng.next() | 1, &[rng.next() as u8; MEMO]))
 			.collect();
 		let mut bytes = Draft::new(&inputs, &outputs).unwrap().as_bytes().to_vec();
 		for _ in 0..rng.below(4) {

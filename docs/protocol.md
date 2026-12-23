@@ -1489,7 +1489,7 @@ files in `<data dir>/state/`:
   header moves to `headers.dat`, and every block and other header at that
   height goes. A block is at most 2 MB, its proof (about 400 KB) included.
 - **`state_tree.dat`**: the unspent outputs, 56 bytes each (address 32,
-  value 8, nonce 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
+  value 8, memo 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
   used again. An output's height isn't stored: no rule needs it. That a
   block doesn't spend its own outputs follows from the proof showing that
@@ -1651,16 +1651,20 @@ leaf.
 label of where the hash is (`ADRS`), and then the input. Ours puts the seed and
 a 16-byte label in BLAKE3's 32-byte key, so the input is all the data there is.
 The label holds the same fields as `ADRS`, each in the bytes its largest value
-needs, big-endian:
+needs, lowest byte first:
 
 | Bytes | Field | Largest value |
 |---|---|---|
 | 0 | Layer | 2 |
-| 1–4 | Tree in the layer | 2^22 - 1 |
-| 5 | Type, as in FIPS 205 | 6 |
-| 6–7 | Key pair, or FORS's leaf | 2^11 - 1 |
+| 1 | Type, as in FIPS 205 | 6 |
+| 2–3 | Key pair, or FORS's leaf | 2^11 - 1 |
+| 4–7 | Tree in the layer | 2^22 - 1 |
 | 8–11 | Chain, or height in a tree | 67 |
 | 12–15 | Step in a chain, or node at that height | 10 × 2^14 - 1 |
+
+So the label is four 32-bit words as BLAKE3 reads its key, each field within
+one: a proof's table that hashes at a place puts its fields in the key as they
+are, with no bytes to move.
 
 So no two hashes have the same key unless they're the same hash, as with
 `ADRS`. FIPS 205 does the same for its SHA-2 sets, in 22 bytes. A test
@@ -1678,8 +1682,8 @@ signatures, and checks that no two places share one.
 Keyed BLAKE3 also never gives what an unkeyed hash elsewhere in the network
 does, as a flag tells them apart.
 
-The proof's table of hashing has to take a hash of two chunks, for a key's
-chain ends.
+The proof's table of hashing takes a hash of two chunks, for a key's chain
+ends: its list has the counter.
 
 With SHAKE256, the code goes on doing exactly FIPS 205's 128s, which NIST's
 vectors test. Ours are tested against a second implementation (`src/sphincs_check.rs`).
@@ -1783,7 +1787,19 @@ and correctness comes from always being able to recover from that.
 | `weights` module: a circuit's checks as sums over the bits of a row's words, for whoever proves, and at a point for whoever checks; no allocation after setup | done, not used yet |
 | `switch` module: ring switching (Diamond and Posen), from a claim about a polynomial's bits to one about its elements, which the commitment opens; no allocation | done, not used yet |
 | `argument` module: the proof that tables satisfy their circuits and that what they send on the bus is what they receive, all brought down to one opening of the rows' commitment, the programs' joining it; the verifier written over any arithmetic; no allocation after setup | done, not used yet |
-| `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; hashes in a domain gathered a compression a block; no allocation after setup | done, not used yet |
+| `reach`, `block` and `block_proof` modules: how far the chain has come, the root of a block's proof that states it before and after the block, and every table of a block's proof gathered from its transactions, the paths of its changes and the header before; a block proven in about 5 s and 2.4 GB on 12 threads | done, not used yet |
+| `machine`, `hashes` and `recursion` modules: a proof checked by two tables, the machine's operations and the hash table's compressions, laid out once from the proof's shape and then made of each proof with no allocation | done, not used yet |
+| `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | begun: wrap, step and join fit nodes of 2^19 and 2^16 rows; the chain's step to come |
+| `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
+| `worked` module: a header's work as the proof's tables (the text and the cache read as memories, the items, their steps, the mixing), the reference's | done, not used yet |
+| `header`, `target` and `work` modules: a block's header (the reference's, 236 bytes) and the checks of one that follows another; targets by `aserti3-2d`; the memory-hard work, from the text in `resources/` and a 16 MB cache, items of 256 steps | done, not used yet |
+| `items` module: the proof's tables of a block's items, heads, signers, inputs and outputs, a row an item: the logic's registers a thread through them, each row held to its rule; each hash asked of the compression table, each signer of the signature table, each input's and output's change of the change table | done, not used yet |
+| `change` module: the proof's table of changes of the state, a row a level of the tree: from the leaf before and the leaf after, beside the same nodes, to the root before and after; each change asked for by an input or output, and the roots a thread from one change to the next, in any order | done, not used yet |
+| `logic` module: a block's rules item by item, as the proof's tables are to hold them: the registers one item leaves for the next, what each signer asks to be signed, and what each input and output changes in the state | done, not used yet |
+| `signed` module: the proof's table of signatures of transactions, a row each, which checks a signature as `sphincs` does and asks the compression, WOTS+ and climb tables for its parts; says the key and the message on the bus. One signature proven in 0.18 s on 12 threads, checked in 2.9 ms | done, not used yet |
+| `climb` module: the proof's table of climbs of trees, FORS and XMSS, a row a level, each hash asked of the compression table, the root said on the bus; held row by row, with no program; no allocation after setup | done, not used yet |
+| `wots` module: the proof's table of WOTS+ keys, each from a signature of a message, at a layer: 273 rows of chain steps and the ends' one hash, every hash asked of the compression table, the key said on the bus; held row by row, with no program; no allocation after setup | done, not used yet |
+| `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; keyed hashes of any length gathered as BLAKE3 does them, a compression a block or parent; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Workers, routing | next |
 | Flood counters, budgets, bans, retransmission | later |

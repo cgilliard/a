@@ -361,13 +361,7 @@ impl<H: Params> PublicKey<H> {
 			let address = Address::new(layer as u32, tree);
 			let (wots, path) = given.split_at(H::WOTS_SIZE);
 			let (wots, _) = wots.as_chunks::<N>();
-			let key_pair = address.with_key_pair(leaf);
-			let mut ends = [[0; N]; MAX_CHAINS];
-			let digits = digits::<H>(&node);
-			for (i, &digit) in digits[..H::CHAINS].iter().enumerate() {
-				ends[i] = chain(self, key_pair, i as u32, wots[i], digit..H::CHAIN_END);
-			}
-			let key = wots_public_key(self, key_pair, &ends[..H::CHAINS]);
+			let key = wots_key(self, address.with_key_pair(leaf), &node, wots);
 			node = climb(self, address.of_type(Type::Tree), leaf, key, path);
 			(tree, leaf) = parent::<H>(tree);
 		}
@@ -480,21 +474,102 @@ impl Address {
 		self
 	}
 
-	/// The same fields in 16 bytes, for [`Blake3`]: the layer (1 byte), the
-	/// tree (4), the type (1), the key pair (2) and the last two words (4
-	/// each). Its sizes keep each value small enough to fit, so two places
-	/// never have the same label.
+	/// The same fields in 16 bytes, for [`Blake3`]: four words, each with its
+	/// lowest byte first, as BLAKE3 reads its key. The first is the layer (its
+	/// lowest byte), the type (the next) and the key pair (the two highest);
+	/// then the tree, and the last two words. Its sizes keep each value small
+	/// enough to fit, so two places never have the same label. Whole words,
+	/// so a circuit that hashes at a place reads them as they are.
 	fn label(&self) -> [u8; 16] {
 		let a = &self.0;
 		debug_assert!(a[..3] == [0; 3] && a[4..12] == [0; 8], "{self:?}");
 		debug_assert!(a[16..19] == [0; 3] && a[20..22] == [0; 2], "{self:?}");
+		let word = |at: usize| u32::from_be_bytes([a[at], a[at + 1], a[at + 2], a[at + 3]]);
+		let first = word(0) | word(16) << 8 | word(20) << 16;
 		let mut label = [0; 16];
-		label[0] = a[3];
-		label[1..5].copy_from_slice(&a[12..16]);
-		label[5] = a[19];
-		label[6..16].copy_from_slice(&a[22..32]);
+		for (four, word) in
+			label
+				.as_chunks_mut::<4>()
+				.0
+				.iter_mut()
+				.zip([first, word(12), word(24), word(28)])
+		{
+			*four = word.to_le_bytes();
+		}
 		label
 	}
+}
+
+/// The WOTS+ key that `values` come to, as a signature of `node` by the
+/// key pair at `key_pair`: each chain from where its digit says to its end,
+/// and the ends hashed as one.
+fn wots_key<H: Params>(
+	public: &PublicKey<H>,
+	key_pair: Address,
+	node: &Node,
+	values: &[Node],
+) -> Node {
+	let mut ends = [[0; N]; MAX_CHAINS];
+	let digits = digits::<H>(node);
+	for (i, &digit) in digits[..H::CHAINS].iter().enumerate() {
+		ends[i] = chain(public, key_pair, i as u32, values[i], digit..H::CHAIN_END);
+	}
+	wots_public_key(public, key_pair, &ends[..H::CHAINS])
+}
+
+/// The same, for our set: of the key whose public seed is `seed`, at
+/// `layer`, `tree` and `leaf`. For the tests of the proof's table of it
+/// ([`crate::wots`]).
+#[cfg(test)]
+pub(crate) fn wots_key_of(
+	seed: &Node,
+	(layer, tree, leaf): (u32, u64, u32),
+	node: &Node,
+	values: &[Node],
+) -> Node {
+	let public = PublicKey::<Blake3> {
+		seed: *seed,
+		root: [0; N],
+		hash: PhantomData,
+	};
+	wots_key(
+		&public,
+		Address::new(layer, tree).with_key_pair(leaf),
+		node,
+		values,
+	)
+}
+
+/// A climb of our set, as signatures are verified: from `leaf` at `index`
+/// up `path`, in a FORS tree (`fors`) of the key pair at `layer`, `tree`
+/// and `key_pair`, or in that layer's XMSS tree. Gives the root, and the
+/// first two words of the label each hash is at, as BLAKE3 reads them. For
+/// the tests of the proof's table of climbs ([`crate::climb`]).
+#[cfg(test)]
+pub(crate) fn climb_of(
+	seed: &Node,
+	(layer, tree, key_pair): (u32, u64, u32),
+	fors: bool,
+	(index, leaf): (u32, &Node),
+	path: &[u8],
+) -> (Node, [u32; 2]) {
+	let public = PublicKey::<Blake3> {
+		seed: *seed,
+		root: [0; N],
+		hash: PhantomData,
+	};
+	let nodes = match fors {
+		true => Address::new(layer, tree)
+			.with_key_pair(key_pair)
+			.of_type(Type::ForsTree),
+		false => Address::new(layer, tree).of_type(Type::Tree),
+	};
+	let label = nodes.label();
+	let word = |at: usize| u32::from_le_bytes(std::array::from_fn(|i| label[at + i]));
+	(
+		climb(&public, nodes, index, *leaf, path),
+		[word(0), word(4)],
+	)
 }
 
 /// The tree above, and the leaf there that signs tree `tree`'s root.
@@ -786,6 +861,13 @@ pub(crate) mod tests {
 			let key = SecretKey::<Blake3>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
 			assert_eq!(key.public_key().to_bytes(), array(f[4]));
 		}
+		// A transaction's, with its context.
+		let f = cases("transaction").next().unwrap();
+		let key = SecretKey::<Blake3>::from_seeds(array(f[1]), array(f[2]), array(f[3]));
+		assert_eq!(key.public_key().to_bytes(), array(f[4]));
+		assert_eq!(hex(f[5]), crate::transaction::CONTEXT);
+		let signature = key.sign(&hex(f[6]), &hex(f[5]), None).unwrap();
+		assert_eq!(signature.as_slice(), hex(f[7]));
 	}
 
 	#[test]
@@ -913,7 +995,7 @@ pub(crate) mod tests {
 		let mut seen = SEEN.take();
 		seen.sort_unstable();
 		seen.dedup();
-		let kinds: std::collections::BTreeSet<_> = seen.iter().map(|(label, _)| label[5]).collect();
+		let kinds: std::collections::BTreeSet<_> = seen.iter().map(|(label, _)| label[1]).collect();
 		assert_eq!(kinds.len(), 7);
 		assert!(seen.len() > 1_000_000);
 		// What a label leaves out is always nothing.
@@ -935,7 +1017,7 @@ pub(crate) mod tests {
 			.with_key_pair(0x7ff)
 			.of_type(Type::ForsSecret)
 			.at(0x0102_0304, 0x0506_0708);
-		let expected = [2, 0, 0x3f, 0xff, 0xff, 6, 7, 0xff, 1, 2, 3, 4, 5, 6, 7, 8];
+		let expected = [2, 6, 0xff, 7, 0xff, 0xff, 0x3f, 0, 4, 3, 2, 1, 8, 7, 6, 5];
 		assert_eq!(address.label(), expected);
 	}
 

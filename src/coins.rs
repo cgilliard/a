@@ -29,9 +29,31 @@ pub fn new_coins(height: u32) -> Option<u64> {
 	Some(coins * COIN)
 }
 
+/// The schedule as runs of heights: the first and the last of each, and the
+/// units each of its blocks creates. Every block after the first is in one.
+pub const ERAS: [(u32, u32, u64); 3] = [
+	(1, EARLY, 1500 * COIN),
+	(EARLY + 1, EARLY_END, 500 * COIN),
+	(EARLY_END + 1, LAST_BLOCK, 7 * COIN),
+];
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_eras_are_the_schedule() {
+		for (first, last, units) in ERAS {
+			for height in [first, first + 1, last - 1, last] {
+				assert_eq!(new_coins(height), Some(units), "{height}");
+			}
+		}
+		assert_eq!(ERAS[0].0, 1);
+		assert_eq!(ERAS[2].1, LAST_BLOCK);
+		for pair in ERAS.windows(2) {
+			assert_eq!(pair[0].1 + 1, pair[1].0);
+		}
+	}
 
 	#[test]
 	fn the_schedule() {

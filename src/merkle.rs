@@ -127,6 +127,68 @@ pub fn verify(root: &Hash, height: usize, leaves: &mut [(usize, Hash)], given: &
 	given.next().is_none() && leaves[0].1 == *root
 }
 
+/// Into `out`, each leaf's own way up, of the leaves `leaves` of a tree of
+/// `2^height` leaves: the hashes beside it, the lowest first, `height` to a
+/// leaf, the leaves in order. Worked out from the hashes `given`, which
+/// show the leaves together and leave out what their ways share
+/// ([`Tree::open`]): for whoever has such a showing and wants each leaf's
+/// own. The places must rise, none twice. `level` is room for as many as
+/// there are leaves. `None` if `given` runs out: whether the leaves are of
+/// any tree isn't looked at ([`verify`]).
+pub fn ways(
+	height: usize,
+	leaves: &[(usize, Hash)],
+	given: &[Hash],
+	level: &mut Vec<Way>,
+	out: &mut [Hash],
+) -> Option<()> {
+	assert!(out.len() == leaves.len() * height, "room for other ways");
+	// The hashes of a level, each with the leaves under it: some that lie
+	// together among the leaves.
+	level.clear();
+	let under = leaves.iter().enumerate();
+	level.extend(under.map(|(at, &(place, hash))| (place, hash, at, at + 1)));
+	let mut given = given.iter().copied();
+	let mut beside = |from: usize, to: usize, depth: usize, hash: Hash| {
+		for leaf in from..to {
+			out[leaf * height + depth] = hash;
+		}
+	};
+	for depth in 0..height {
+		let (mut read, mut written) = (0, 0);
+		while read < level.len() {
+			let (place, hash, from, to) = level[read];
+			read += 1;
+			let next = level.get(read).copied();
+			let (over, end) = match next {
+				// Two that are side by side are each beside the other's way.
+				Some((other, sibling, first, last)) if place % 2 == 0 && other == place + 1 => {
+					read += 1;
+					beside(from, to, depth, sibling);
+					beside(first, last, depth, hash);
+					(node(&hash, &sibling), last)
+				}
+				_ => {
+					let sibling = given.next()?;
+					beside(from, to, depth, sibling);
+					match place % 2 {
+						0 => (node(&hash, &sibling), to),
+						_ => (node(&sibling, &hash), to),
+					}
+				}
+			};
+			level[written] = (place / 2, over, from, end);
+			written += 1;
+		}
+		level.truncate(written);
+	}
+	Some(())
+}
+
+/// A hash of a level of a tree, as [`ways`] climbs: its place, the hash,
+/// and the leaves under it, from the first to before the last.
+pub type Way = (usize, Hash, usize, usize);
+
 /// The tree over a word: every hash of it, as its maker keeps it.
 pub struct Tree {
 	/// The hashes of the leaves, then those of the nodes over them, and so
@@ -241,6 +303,60 @@ mod tests {
 	use crate::blake3;
 	use crate::field::some_elements;
 	use crate::test_support::allocations_during;
+
+	#[test]
+	fn each_leafs_own_way() {
+		// From a showing of some leaves together, each one's own way up: the
+		// hashes beside it, which climbed alone come to the root.
+		let word = some_elements(3, 4 << 5);
+		let mut tree = Tree::with_room(5);
+		tree.build(&word, 4);
+		let leaf = |place: usize| leaf(&word[4 * place..4 * place + 4]);
+		for places in [
+			vec![0],
+			vec![6, 7],
+			vec![1, 2, 3, 30],
+			vec![0, 9, 10, 31],
+			(0..32).collect(),
+		] {
+			let mut given = Vec::new();
+			tree.open(&places, &mut vec![0; places.len()], &mut given);
+			let leaves: Vec<(usize, Hash)> = places.iter().map(|&p| (p, leaf(p))).collect();
+			let mut level = Vec::with_capacity(places.len());
+			let mut out = vec![[0; 32]; 5 * places.len()];
+			let n = allocations_during(|| {
+				assert!(ways(5, &leaves, &given, &mut level, &mut out).is_some());
+			});
+			assert_eq!(n, 0);
+			for (at, &(place, hash)) in leaves.iter().enumerate() {
+				let way = &out[5 * at..5 * at + 5];
+				let mut top = hash;
+				for (depth, sibling) in way.iter().enumerate() {
+					top = match place >> depth & 1 {
+						0 => node(&top, sibling),
+						_ => node(sibling, &top),
+					};
+				}
+				assert_eq!(top, tree.root(), "{places:?} at {place}");
+				// The way is what it is shown by alone.
+				let mut alone = Vec::new();
+				tree.open(&[place], &mut [0], &mut alone);
+				assert_eq!(way, &alone[..]);
+			}
+			// With too few hashes given, nothing.
+			if let Some((_, fewer)) = given.split_last() {
+				assert!(ways(5, &leaves, fewer, &mut level, &mut out).is_none());
+			}
+		}
+		// A tree of one leaf: no way at all.
+		assert!(ways(0, &[(0, [1; 32])], &[], &mut Vec::new(), &mut []).is_some());
+	}
+
+	#[test]
+	#[should_panic(expected = "room for other ways")]
+	fn room_for_other_ways() {
+		let _ = ways(2, &[(0, [1; 32])], &[], &mut Vec::new(), &mut []);
+	}
 
 	/// The root of the tree over the leaves with hashes `leaves`, by halves:
 	/// the node over the roots of the two halves.

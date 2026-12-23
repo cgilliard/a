@@ -446,20 +446,311 @@ error type, our tests.
 
    *Done with the compression table (`compression`, `ask`), as the
    reference has it: each row one compression, done for whoever asks,
-   which sends the list that says it (the kind, the length and flags, the
-   chaining value, the block, and what's given) and the row receives it.
-   No addresses: a list is matched by being the same list. A row not in
-   use says nothing, which the bus doesn't count. 485 constraints in a row
-   of 512 words. A hash of up to a chunk, in a domain, is gathered a
-   compression a block, into room taken once; the rows are made into the
-   caller's memory, on the prover's threads. Several tables in one proof
-   came with the argument.*
+   which sends the list that says it (the kind, the length, flags and
+   counter, the chaining value, the block, and what's given) and the row
+   receives it. No addresses: a list is matched by being the same list. A
+   row not in use says nothing, which the bus doesn't count. 486
+   constraints in a row of 512 words. Unlike the reference, the counter is
+   in the list, as a WOTS+ key's 68 chain ends are 1,088 bytes, two chunks:
+   a hash of any length with any key is gathered as BLAKE3 does it, a
+   compression a block and one for each parent (18 for those ends), into
+   room taken once; the rows are made into the caller's memory, on the
+   prover's threads. Several tables in one proof came with the argument.*
 4. **Signatures,** with the parameters above. *Measure: what one costs to
    prove.*
+
+   *Begun with the WOTS+ table (`wots`): a key from a signature of a
+   message, at each of the three layers. The reference's pattern, a row
+   for each step a chain might have and one that takes its end, held by
+   the row before, with no program; but its own rows, as ours are FIPS
+   205's: digits of two bits, and the 68 ends hashed as one BLAKE3 hash of
+   1,088 bytes, which is four ends to a block, two chunks and a parent.
+   273 rows a key, of 256 words and 349 constraints; a compression for
+   each step the digits leave (102 on average, at most 201) and 18 for
+   the ends. The message and checksum are the digits to come, moved up a
+   digit at each chain; the checksum is added up and checked at the last
+   row, which receives the key. Every word the prover gives is held: a
+   test changes a bit of each, at rows of each sort, and each change
+   breaks a row or what it asks or says. A label of whole words (in
+   `docs/protocol.md`) is what lets each hash's key be read from the row
+   as it is.*
+
+   *Then the climb table (`climb`): from a leaf to a root, a row a level,
+   for FORS trees (14 levels) and XMSS ones (11) alike, as the label says
+   which. The reference's climb, without its change of a leaf (which is
+   for the state, not signatures), and with the hash keyed by the seed
+   and the level's label: 64 words and 96 constraints a row, a
+   compression each. The last row receives the climb's label, height,
+   seed, leaf, place and root; one cut short or gone on says another
+   height, or doesn't hold.*
+
+   *And the signature table (`signed`): a row a signature of a
+   transaction, which checks it as `sphincs` does and asks the other
+   tables for each part, 31 lists: the digest's two compressions (BLAKE3
+   with no key, of 102 bytes whose layout is fixed, the context being
+   the transaction's and so constants), ten FORS leaves and their climbs,
+   the roots' three compressions, and each layer's key and climb, each
+   layer's tree and leaf those of the one below moved up eleven bits; and
+   the last root is the key's. The digest's indices, tree and leaf are
+   held to its bits, each word turned to have its first byte highest; the
+   bits nothing takes are let be. 512 words and 435 constraints. It
+   receives the key's seed and root and the message. A real signature of
+   a transaction (now in the vectors, and checked by the second
+   implementation) holds, and balances over all five tables; one with a
+   byte changed in any part, or of another message or key, doesn't.*
+
+   *Measured, one transaction's signature with the commitment's
+   parameters (154 queries, 20 bits of work): 527 compressions, 173
+   levels of climbs and three keys, in tables of 1,024, 256 and 1,024
+   rows and one row of the signature's. Proven in 0.68 s on one thread
+   and 0.18 s on twelve, in about 70 MB all told; checked in 2.9 ms; the
+   opening is 157 KB. The tables are rounded up to powers of two, so the
+   compression and key tables are nearly half rows not in use: a block's
+   other work fills them.*
 5. **Transactions and state.**
+   **[agreed]** An input or output tells the state's table what it changes
+   by a list of its own on the bus: the position, the leaf before and the
+   leaf after, one of them empty. Each change in the state's table receives
+   one. There's no hash of all the changes, as the reference has, and they
+   can come in any order: a leaf taken away has to be there, and one put
+   has to find its place empty, so nothing is spent twice. Spends are below
+   the block's first position and new outputs at it or above, so a block
+   can't spend what it makes.
+
+   *Done (`logic`): the rules as plain code, a step an item, as the
+   reference has them. The registers: the ID a transaction's head says and
+   what its parts have been hashed to, the signer in hand, what the last
+   item was, the block's first and next positions, and what has been spent
+   (with the new coins) and made. A head comes when the transaction before
+   is whole; a signer not after an output, and asking once that its key
+   signed the ID; an input after its signer, of an earlier block's output;
+   an output with a value, at the next position; and the end whole and
+   balanced. A refused step changes nothing. Tested against the block's
+   body (`block_body`) and the commitment, on given and random blocks.*
+
+   *And the state's table (`change`): a row a level of the tree, 41 to a
+   change, each with the node from below on the way up from the leaf
+   before and on the way up from the leaf after, the same node beside
+   both, and a compression asked for each (BLAKE3 keyed by the tree's
+   domain, so the key is a constant). The block hashed isn't given: it's
+   the two nodes, each with what turns them added, which is the two added
+   where the node from below is the second. The first row receives the
+   change an input or output asks for. The last receives the root before
+   it, numbered, and sends the root after with the next number: whoever
+   begins the block's changes sends the first root, numbered nothing, and
+   whoever ends them receives the last, numbered as many as there were. So
+   the changes are a thread, each in it once, in any order. A change that's
+   begun goes on to its last row, which is at the tree's height with
+   nothing left of the position: so each is a place of the tree. 128 words
+   and 152 constraints; 82 compressions a change. Tested against the state
+   tree's hash on the definition, in two orders, and with leaves taken that
+   aren't there, are other than what's there, or are taken twice.*
+
+   *And the item tables (`items`): a table each for heads, signers,
+   inputs and outputs, a row an item, threaded through the logic's
+   registers on the bus as the reference has them: each row receives them
+   with the item's number and sends them on with the next, the registers
+   it changes given again and held to how they're made. A head asks for no
+   hash: a transaction's parts are hashed from the network's nonce,
+   hashed, which is a constant of the network's circuits. A signer takes
+   their key into the body (a compression) and asks the signature table
+   that it signed the ID. An input is below the block's first position
+   (it, what it's short by and one come to the first, with nothing carried
+   out), adds its value to what's spent, and asks for the leaf of the
+   signer's output to be taken from its position; an output has a value
+   (one less than it, and one, come to it), adds it to what's made, and
+   asks for its leaf to be put at the next position: each two
+   compressions. Head 64 words and 69 constraints, signer 64 and 67,
+   input 128 and 129, output 128 and 122. Tested against the logic step by
+   step, with every rule broken in a row the circuit has, and balanced
+   with the hashing table and a table that stands for the block's ends,
+   the signatures and the changes. Next, the block's own proof (step 7)
+   puts these with the signature, change and hashing tables.*
 6. **Headers and proof of work,** first as plain code, then as tables.
-7. **The block's own proof.** *Measure: time and memory.*
+   As the reference has them **[agreed]**, but for one change:
+
+   - **The header** is the reference's, 236 bytes: the id of the header
+     before, the height, the time, the body's hash, the state after, what
+     the chain's proof states, the miner's own 32 bytes, the mix and the
+     nonce. It's hashed in three: the rest (height, time, body, state, the
+     miner's bytes); what the work is done on (the header before, the
+     statement, the rest); and the id (that, the nonce and the mix).
+   - **Targets and times:** a block every ten minutes; the target follows
+     from the heights and times by `aserti3-2d`, with two days to halve or
+     double it; a header's time is after the middle one of the eleven
+     before it and at most two hours ahead of now; the chain of the most
+     work is the chain. A header's claimed result is held against its
+     target first, for two hashes, and only then is its work done again.
+   - **The work** is the reference's: the text (the public-domain American
+     King James Bible, as its gzip file), a 16 MB cache made from it,
+     items made from the cache with a window of the text read at every
+     step, a miner's table of items (1 GB at first, twice as large each
+     year up to 32 GB), and 64 reads of two items each.
+   - **Ours: an item is 256 steps, where the reference has 512**, as many
+     as Ethash makes an item from. Doing a header's work again is the
+     most of what a new node spends on the headers: about 34 s for a
+     year of them on 12 threads in the reference's measurement, and
+     about 40% less with this (measured below). Each item made without
+     the table still costs 256 reads of the cache, against one of the
+     table. The proof doesn't get smaller: its rows must be more than its
+     programs, and the cache is a program of 2^23 words, so the step table
+     is kept at the reference's 65,536 rows.
+   - **Why the work stays in the proof:** without it, a new node would do
+     the work of every header ever made, and a cost to every node outweighs
+     one to provers: proving a block with it is about 5 s and 2.4 GB
+     (measured in step 7), nearly all of it the work.
+
+   *Done as plain code: `header`, `target` and `work`. With the reference's
+   domain numbers in place of ours, our work comes to the reference's own
+   pinned result, so the code is the same but for the step count; the
+   targets match `aserti3-2d` worked out apart, with numbers of any size.
+   Measured here: a header's work checked in 2.35 ms with 256 steps, 3.94 ms
+   with 512 (the hashes at each item's ends don't shrink with the steps);
+   the cache made in 0.35 s, once. A header that follows another is checked
+   by `Header::follows` for two hashes, and `Header::checked` with the work.*
+
+   *And the work's tables (`worked`): the reference's, with its layouts
+   and its constraints (39 an item, 201 a step, 408 a read), the text and
+   the cache read as memories by counts. Tested with the reference's own
+   tests: every rule broken by a prover who gives what might get by, no
+   word of a row changeable, the text read as a memory. One main-network
+   header's work proven, on 12 threads: 3.9 s, 2.4 GB at the most, an
+   opening of 361 KB, checked in 5 ms; on one thread 13.7 s. Committing to
+   the text's and the cache's programs is 0.8 s, done once. Next, the
+   block's own proof (step 7).*
+7. **The block's own proof.** As the reference has it, but for names
+   **[agreed]**: one proof of fifteen tables (of the sixteen a proof can
+   be of), whose root states two hashes: how far the chain had come before
+   the block, and how far it has come with it.
+
+   - **How far the chain has come** (`reach`): the last block's height,
+     the position the next output takes, the state's root, and the id of
+     the header before the last block's own, the last header whose work a
+     proof shows. A header states its hash.
+   - **The root** (`block`), one row: it opens how far the chain had come;
+     begins the logic as a block of the next height does, with what such a
+     block is given (by its era of coins), and ends it with no transaction
+     in hand and as much made as was spent and given; begins the state's
+     changes at the root the chain had and takes the root they leave;
+     opens the header before the block's, which goes on from the tip and
+     states the first hash, and takes what its work mixed, among the pairs
+     of its height (by its age of the table); and from those, its id, the
+     tip after. Eleven compressions; 127 constraints.
+   - **The tables** (`block_proof`): the root, the hashing, the signatures'
+     climbs, keys and rows, the four kinds of items, the changes, and the
+     work's five. Gathered in plain order: the block's beginning, each
+     transaction with the paths of its changes from whoever has the state,
+     and the end with the header before. No allocation after setup.
+
+   *Done. Tested: the root's every rule broken in a row, no word of it
+   changeable, every era's ends and every age's; whole blocks, after one
+   another, with every table holding and all that's asked done; a header
+   before that isn't the chain's; the same output twice in a block, each
+   in its place, one spent after. A main-network block of a signed payment
+   of two inputs and three outputs, and the reward, proven and checked,
+   and refused when told it came elsewhere (a slow test). Measured, with
+   the security's parameters: on 12 threads, a block of the reward alone
+   proven in 4.5 s, the payment's in 4.8 s, at most 2.45 GB either way, an
+   opening of 355 and 359 KB, checked in 4.4 ms; on one thread 13.6 s and
+   15.0 s. Committing to the programs is 0.7 s more (2.4 s on one thread):
+   it's of the text and the cache alone. Nearly all of the rows are the
+   work's: 18.3 of 19.4 million words. Next, the step (step 8).*
 8. **The step:** proofs that check proofs, the wrap and the join, the list of names.
+
+   *Begun, in the reference's order. So far:*
+   - *The machine (`machine`): a row an operation, `(a + d + k)(b + one)
+     + c`, its values going round on the bus by addresses its program
+     holds, the reference's.*
+   - *The hash table (`hashes`): a row a compression, for a transcript's
+     steps and for leaves and the ways up from them, the reference's. Its
+     programs can be fixed once, so a check's rows of another time go in
+     knowing nothing of what's sent where.*
+   - *The check of a proof as those two tables (`recursion`): the
+     verifier's arithmetic, its transcript and its leaves, run so that they
+     leave rows, the reference's, over our own check (`argument::check`
+     and `commit::check`, as they are). A check is run twice over: once
+     from the proof's shape, which lays out both tables and keeps their
+     programs, and then of each proof into that room, keeping only the
+     values, with no allocation. The tables state the hash of what was
+     checked: the programs' root and the public values.*
+
+   *Tested with the reference's tests: the arithmetic, the transcript, a
+   proof checked, the programs from the shape alone, two checks in one,
+   names found in a tree, and proofs that aren't ones seen not to be, or
+   leaving rows that don't hold; and our own, the same check run again of
+   another proof as rows found from it, with nothing allocated. Checking a
+   proof of the two tables at the main network's level takes 184,600 rows
+   of the machine and 16,800 of hashing at 2^18 and 2^15 rows; 191,526 and
+   17,835 at 2^19 and 2^16: the reference's counts, to the row. (At first
+   ours took 17% more of the machine: the opening's folds and evaluations
+   were sums and products where one operation, `(a + d + k) b + c`, does;
+   the same arithmetic, in fewer rows.) Room for two such checks in 2^19
+   rows of the machine and 2^16 of hashing, the sizes the reference's
+   nodes have. Mutation checks of the three, and of
+   `merkle::ways`: 45, every one caught, five of them by tests added for
+   it.*
+   - *The nodes (`node`): a wrap checks a leaf (a block's proof, whose
+     first table states where it begins and ends) and states the two with
+     the set; a step checks a node and a leaf that begins where the node
+     ends; a join checks two nodes, the first ending where the second
+     begins. Each checks that a node's name is in the set and that it
+     states the same set. A name is the root of the commitment to a node's
+     two programs, which go by the shapes it checks alone. Each kind of
+     node is laid out once; after, its rows are made of each proof into
+     that room, and proven in room every kind shares, with no allocation.*
+
+   *Tested with the reference's tests: what a node states, the set and
+   its ways, a wrap, a join and a step of real proofs stating what they
+   should, names not in the set refused, and (slow tests) their rows
+   holding and refused when nodes don't meet, a node is said to be other
+   than its proof or of another set, or a leaf doesn't begin where the
+   node ends. A node proven and taken against its name and what it states,
+   and against nothing else. At the main network's level, a wrap of a
+   small block (two inputs, three outputs and the reward, its tables at
+   its room's most) takes 304,120 rows of the machine and 19,494 of
+   hashing; a step from a node of 2^19 and 2^16 by such a block, 495,648
+   and 37,334; a join of two such nodes, 383,062 and 35,682: each in a node
+   of those sizes, the step with 28,640 rows of the machine to spare.
+   A block's tables are now of its room's most rows, the rows it doesn't
+   use idle, so every block of a room is one kind of leaf. Measured on 12
+   threads, a block of the reward alone: in a room for it, proven in 3.7
+   to 4.0 s; in a room of 16 transactions, 8 signers, 16 inputs and 32
+   outputs, 5.1 to 5.7 s; 0.7 s more for the programs either way, at most
+   2.45 and 2.49 GB. The step after it, a node of 2^19 and 2^16 rows, is
+   proven in 8.6 to 9.0 s, at most 4.56 GB: the most memory of the two,
+   whatever the block's room.*
+
+   *Decided: a block's only limit is its bytes (outputs × 56 + inputs × 6
+   + the header + the proof, at most 2,000,000), and a transaction may be
+   of any shape. Most blocks are proven in one leaf, the root's, of 16
+   transactions, 8 signers, 16 inputs and 32 outputs. A block of more is
+   proven in parts, cut wherever a leaf is full, within a transaction too:
+   each part after the first of 32 transactions, 16 signers, 32 inputs and
+   64 outputs; of 256 outputs, for payouts; or of one signer's 256 inputs,
+   for gathering coins together. Each part's leaf is of a little under 2^25
+   words, as the root's is, so a part needs no more of a prover's memory.
+   Which part comes next is the prover's to choose: every one is held to
+   the same rules, and has its own step in the set.*
+   - *Parts (`part`, `reach::Within`, `block_proof`): how far a block has
+     come part way through it (its logic's registers, height, changes,
+     state root and tip), hashed in its own domain so no proof takes it for
+     a chain's; the root's row marking whether the block ends with it, and
+     stating that or how far the chain has come; a part's own row, which
+     goes on from it in place of the root; and the gathering, which cuts a
+     block into leaves and gives each full one to be proven. Tested: each
+     leaf of a block in parts holds and begins where the one before ends,
+     the first from how far the chain had come and the last ending as the
+     block in one leaf does; a cut within a transaction; a run of outputs
+     given the part of outputs; rows that say the block ends where it
+     doesn't, or state other than they say, refused; and nothing allocated.
+     A step by each kind of leaf, at the main network's level and rooms:
+     the root's, 504,439 rows of the machine and 37,955 of hashing (19,849
+     of the machine to spare); the general part's, 443,220 and 32,596; the
+     part of outputs, 430,732 and 31,874; the part of inputs, 436,322 and
+     32,182. Each fits a node of 2^19 and 2^16 rows. Mutation checks of
+     the part's row, the root's mark, the hash of how far a block has come
+     and the cutting: 20, every one caught. To come: the chain's step
+     through a block's leaves, proven.*
 9. **Into the node:** mining beside proving, checking blocks, then sync.
 
 ## Settled before launch
@@ -479,5 +770,4 @@ a decision and a test before the network starts:
 - The exact SPHINCS+ parameters, after the security is worked out.
 - How large the miner's table is at first (1 GB in the reference, which marks it as
   open).
-- The header's exact layout.
 - With the pool's authors: larger parts, and signatures proven ahead of the block.

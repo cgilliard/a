@@ -3420,7 +3420,9 @@ mod tests {
 		for (set, proof) in sets.iter().zip(&made) {
 			assert!(takes_all(&small(), set, proof));
 		}
-		for seed in 0..200 {
+		// A few here: the fuzz job has many more. 63 and 97 are the first to
+		// change the bus's products and to cut the rows' ends short.
+		for seed in (0..50).chain([63, 97]) {
 			altered_is_refused(&sets, &made, seed);
 		}
 	}

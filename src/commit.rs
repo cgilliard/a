@@ -309,6 +309,19 @@ pub struct Opening {
 }
 
 impl Opening {
+	/// An opening made with `params` of nothing: what's sent in its rounds
+	/// all zeros, of the lengths it has, and no leaves. What stands in an
+	/// opening's place where only its shape is wanted. Allocates: made once.
+	pub fn shaped(params: &Params) -> Self {
+		let mut opening = Self::with_room(params);
+		opening.rounds.resize(params.rounds(), F::ZERO);
+		opening.roots.resize(params.trees() - 1, [0; 32]);
+		opening
+			.last
+			.resize(1 << (params.variables - params.rounds()), F::ZERO);
+		opening
+	}
+
 	/// Room for an opening made with `params`, which then never grows.
 	/// Allocates: made once.
 	pub fn with_room(params: &Params) -> Self {
@@ -704,13 +717,14 @@ impl<A: Alg, S: Script<A>> Room<A, S> {
 
 /// The polynomial `values` at `point`, folding `values` where they lie
 /// ([`crate::multilinear::evaluate`]).
-fn evaluate<A: Alg>(alg: &mut A, values: &mut [A::V], point: &[A::V]) -> A::V {
+pub(crate) fn evaluate<A: Alg>(alg: &mut A, values: &mut [A::V], point: &[A::V]) -> A::V {
 	let mut len = values.len();
 	for coordinate in point {
 		for corner in 0..len / 2 {
-			// The line through the two values, at the coordinate.
-			let rise = alg.add(&values[2 * corner], &values[2 * corner + 1]);
-			values[corner] = alg.add_mul(&values[2 * corner], coordinate, &rise);
+			// The line through the two values, at the coordinate: the first,
+			// and what the two differ by as far along as that. One operation.
+			let (zero, one) = (&values[2 * corner], &values[2 * corner + 1]);
+			values[corner] = alg.fused(zero, one, F::ZERO, coordinate, zero);
 		}
 		len /= 2;
 	}
@@ -880,13 +894,15 @@ pub fn check<A: Alg, S: Script<A>, O: Opens<A, S>>(
 }
 
 /// The leaves of an opening as it's sent: each tree's together, with what
-/// their ways up share left out. With the memory to put them back together.
-struct Shown<'a> {
-	opening: &'a Opening,
-	places: &'a mut Vec<usize>,
-	made: &'a mut Vec<(usize, F)>,
-	whole: &'a mut Vec<F>,
-	hashes: &'a mut Vec<(usize, Hash)>,
+/// their ways up share left out. With the memory to put them back together:
+/// after a tree's leaves are shown, `places` has where each is, rising and
+/// each once, and `whole` their entries, in that order.
+pub(crate) struct Shown<'a> {
+	pub(crate) opening: &'a Opening,
+	pub(crate) places: &'a mut Vec<usize>,
+	pub(crate) made: &'a mut Vec<(usize, F)>,
+	pub(crate) whole: &'a mut Vec<F>,
+	pub(crate) hashes: &'a mut Vec<(usize, Hash)>,
 }
 
 impl Opens<Field, Transcript> for Shown<'_> {

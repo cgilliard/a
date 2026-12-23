@@ -42,13 +42,51 @@ pub enum Domain {
 	Leaf = 12,
 	/// A node of such a tree: the hashes of the two under it.
 	MerkleNode = 13,
+	/// An item of the table the work reads: how it begins, and its two
+	/// halves at the end. The item's number, and which of those it is, are
+	/// in the key after the domain.
+	WorkItem = 14,
+	/// What a header's work begins from: what the work is done on, and the
+	/// nonce.
+	WorkSeed = 15,
+	/// What the work mixed, hashed: which the header holds.
+	WorkMix = 16,
+	/// What's held against the target: the mix's hash, and the seed.
+	WorkResult = 17,
+	/// The text, hashed: what the cache is made from.
+	WorkCache = 18,
+	/// A header's id: what the work is done on, the nonce and the mix.
+	Header = 19,
+	/// What a header's work is done on: the header before, what the chain's
+	/// proof states, and the rest.
+	HeaderWork = 20,
+	/// The rest of a header: the height, the time, the body, the state and
+	/// the miner's bytes.
+	HeaderRest = 21,
+	/// How far the chain has come ([`crate::reach`]): the height, the next
+	/// position, the state's root and the id of the header before the last.
+	Reach = 22,
+	/// What tables that check a proof state ([`crate::recursion`]): the
+	/// root of the programs it was checked against and its public values.
+	Statement = 23,
+	/// How far a block has come part way through it ([`crate::reach`]): the
+	/// logic's registers, the height, how many changes the state has had,
+	/// its root and the id of the header before the block's.
+	Within = 24,
+}
+
+impl Domain {
+	/// The key hashed under: the number, little-endian, then zeros.
+	pub fn key(self) -> [u8; 32] {
+		let mut key = [0; 32];
+		key[..4].copy_from_slice(&(self as u32).to_le_bytes());
+		key
+	}
 }
 
 /// The hash of `parts`, one after the other: at most 1,024 bytes.
 pub fn hash(domain: Domain, parts: &[&[u8]]) -> Hash {
-	let mut key = [0; 32];
-	key[..4].copy_from_slice(&(domain as u32).to_le_bytes());
-	blake3::keyed_hash_parts(&key, parts)
+	blake3::keyed_hash_parts(&domain.key(), parts)
 }
 
 #[cfg(test)]

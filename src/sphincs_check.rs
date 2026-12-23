@@ -46,15 +46,16 @@ const WOTS_PRF: u8 = 5;
 struct Adrs(u8, u32, u8, u16, u32, u32);
 
 /// Its label, as the protocol has it: each field in the bytes its largest
-/// value needs, the highest byte first.
+/// value needs, the lowest byte first. The layer, the type, the key pair,
+/// the tree, and the two words after.
 fn label(a: Adrs) -> [u8; 16] {
 	let mut label = [0; 16];
 	label[0] = a.0;
-	label[1..5].copy_from_slice(&a.1.to_be_bytes());
-	label[5] = a.2;
-	label[6..8].copy_from_slice(&a.3.to_be_bytes());
-	label[8..12].copy_from_slice(&a.4.to_be_bytes());
-	label[12..16].copy_from_slice(&a.5.to_be_bytes());
+	label[1] = a.2;
+	label[2..4].copy_from_slice(&a.3.to_le_bytes());
+	label[4..8].copy_from_slice(&a.1.to_le_bytes());
+	label[8..12].copy_from_slice(&a.4.to_le_bytes());
+	label[12..16].copy_from_slice(&a.5.to_le_bytes());
 	label
 }
 
@@ -268,6 +269,24 @@ mod tests {
 			assert!(!verify(&m, &sig, &other));
 			assert!(!verify(&m, &sig[1..], &pk));
 		}
+	}
+
+	#[test]
+	fn a_transactions_signature_is_checked_by_a_second_implementation() {
+		let all = cases("transaction");
+		assert_eq!(all.len(), 1);
+		let f = &all[0];
+		let (pk, context, message, sig) = (hex(f[4]), hex(f[5]), hex(f[6]), hex(f[7]));
+		assert_eq!(context, crate::transaction::CONTEXT);
+		let m = external(&context, &message);
+		assert!(verify(&m, &sig, &pk));
+		// With no randomness: the randomizer is of the public seed.
+		let mut randomizer = [0; N];
+		blake3::hash_parts(&[&hex(f[2]), &hex(f[3]), &m], &mut randomizer);
+		assert_eq!(randomizer, sig[..N]);
+		let mut bad = sig.clone();
+		bad[4000] ^= 4;
+		assert!(!verify(&m, &bad, &pk));
 	}
 
 	#[test]

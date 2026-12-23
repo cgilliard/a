@@ -522,9 +522,9 @@ impl Code {
 				out[layer - first] = alg.scale(&w, self.inverses[layer]);
 			}
 			if layer + 1 < end {
-				let root = alg.constant(self.roots[layer]);
-				let sum = alg.add(&w, &root);
-				w = alg.mul(&w, &sum);
+				// `w (w + root)`, as one operation.
+				let nothing = alg.zero();
+				w = alg.fused(&w, &nothing, self.roots[layer], &w, &nothing);
 			}
 		}
 	}
@@ -558,13 +558,13 @@ impl Code {
 				// The twiddle of a pair is that of the first run's first entry
 				// and what the pair's place among the entries adds: `Ŵ` of a
 				// sum being the sum.
-				let within = alg.constant(self.twiddle(layer + done, at));
-				let t = alg.add(hat, &within);
+				// `u = (Ŵ + within) v + lower`, then `(u + v) r + u`: each one
+				// operation.
+				let within = self.twiddle(layer + done, at);
+				let nothing = alg.zero();
 				let v = alg.add(&entries[2 * at], &entries[2 * at + 1]);
-				let u = alg.add_mul(&entries[2 * at], &t, &v);
-				// And `(1 + r) u + r v`.
-				let both = alg.add(&u, &v);
-				entries[at] = alg.add_mul(&u, r, &both);
+				let u = alg.fused(hat, &nothing, within, &v, &entries[2 * at]);
+				entries[at] = alg.fused(&u, &v, F::ZERO, r, &u);
 			}
 			len /= 2;
 		}
