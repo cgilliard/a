@@ -2101,7 +2101,7 @@ impl<'c> Verifier<'c> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::circuit::{Broken, Concrete, Ctx, Expr, Sum, Symbolic, balanced, compress};
 	use crate::field::some_elements;
@@ -2109,7 +2109,7 @@ mod tests {
 	use crate::test_support::{FuzzRng, allocations_during};
 
 	/// Parameters for a test: small, and with no work asked.
-	fn small() -> Params {
+	pub(crate) fn small() -> Params {
 		Params {
 			variables: 0,
 			log_rate: 1,
@@ -2135,7 +2135,7 @@ mod tests {
 	/// A table that's kept whole: a circuit, its rows, its program and its
 	/// public values.
 	#[derive(Clone)]
-	struct Whole {
+	pub(crate) struct Whole {
 		circuit: Circuit,
 		words: Vec<u32>,
 		program: Vec<u32>,
@@ -2164,7 +2164,7 @@ mod tests {
 	}
 
 	/// What's said of each of `wholes`.
-	fn stated_of(wholes: &[Whole]) -> Vec<Stated<'_>> {
+	pub(crate) fn stated_of(wholes: &[Whole]) -> Vec<Stated<'_>> {
 		wholes
 			.iter()
 			.map(|whole| Stated::of(&whole.table()))
@@ -2179,7 +2179,7 @@ mod tests {
 	}
 
 	/// A proof of `wholes` together, and the transcript as it leaves it.
-	fn prove_all(template: &Params, wholes: &[Whole]) -> (Proof, Transcript) {
+	pub(crate) fn prove_all(template: &Params, wholes: &[Whole]) -> (Proof, Transcript) {
 		let tables: Vec<Table> = wholes.iter().map(Whole::table).collect();
 		let stated = stated_of(wholes);
 		let programs = programs(template, wholes);
@@ -2202,7 +2202,7 @@ mod tests {
 	}
 
 	/// Whether `proof` is taken for `wholes` together.
-	fn takes_all(template: &Params, wholes: &[Whole], proof: &Proof) -> bool {
+	pub(crate) fn takes_all(template: &Params, wholes: &[Whole], proof: &Proof) -> bool {
 		check_all(template, wholes, proof).0
 	}
 
@@ -2295,7 +2295,7 @@ mod tests {
 	/// under its program's first word, and receives the row before's under
 	/// the public value. So what's sent is what's received when every
 	/// program's first word is the public value.
-	fn mixed_table(rows: usize, tags: &[u32]) -> Whole {
+	pub(crate) fn mixed_table(rows: usize, tags: &[u32]) -> Whole {
 		let mut symbolic = Symbolic::new();
 		let element = mixed_row(&mut symbolic);
 		let at = symbolic.place(&element[0]);
@@ -3496,7 +3496,7 @@ mod tests {
 	}
 
 	/// The sets of tables proofs of which are altered.
-	fn sets() -> Vec<Vec<Whole>> {
+	pub(crate) fn sets() -> Vec<Vec<Whole>> {
 		let [sender, receiver] = passed();
 		vec![
 			vec![mixed_table(4, &[9])],

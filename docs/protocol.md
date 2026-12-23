@@ -11,7 +11,8 @@ Each decision is marked:
 
 ## Goals and constraints
 
-- **Peer-to-peer node** for a blockchain. Blocks are about 2 MB at most and
+- **Peer-to-peer node** for a blockchain. Blocks are about 2 MB at most
+  (1,575,000 bytes of inputs and outputs, the header and the proof besides) and
   carry no transaction data (transactions are validated by provers via
   zk-STARKs). The mempool takes in roughly 75–150 MB of transactions per
   block interval, assumed to be 10 minutes. Most transactions are small; some
@@ -147,7 +148,7 @@ any state:
 
 | Type | Maximum size | Maximum `count` |
 |---|---|---|
-| Block | about 2 MB (**Open**: exact value) | ⌈max / 1,378⌉, e.g. **1,522** for 2 MiB |
+| Block | 2,015,987 B (`block_bytes::MOST`): the header 236, the counts of inputs (3) and outputs (2), inputs and outputs 1,575,000, the proof 440,746 | ⌈max / 1,378⌉: **1,463** for 2,015,987 |
 | Transaction | **Open** | ⌈max / 1,378⌉ |
 | Single-packet messages | 1,378 B | 1 |
 
@@ -1487,7 +1488,8 @@ files in `<data dir>/state/`:
   height and then hash. Any number of branches fit. Blocks are fetched only
   for a branch with more work than ours. As a height passes the horizon, its
   header moves to `headers.dat`, and every block and other header at that
-  height goes. A block is at most 2 MB, its proof (about 400 KB) included.
+  height goes. A block is at most about 2 MB, its proof (about 419 KB, at
+  most 440,746 bytes) included.
 - **`state_tree.dat`**: the unspent outputs, 56 bytes each (address 32,
   value 8, memo 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
@@ -1791,7 +1793,8 @@ and correctness comes from always being able to recover from that.
 | `machine`, `hashes` and `recursion` modules: a proof checked by two tables, the machine's operations and the hash table's compressions, laid out once from the proof's shape and then made of each proof with no allocation | done, not used yet |
 | `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | done: wrap, step and join fit nodes of 2^19 and 2^16 rows; tested |
 | `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
-| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the names built in, the proof's bytes and less memory to come |
+| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out; the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
+| `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][proof]`, with a count of the inputs in 3 bytes and of the outputs in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,987 bytes; tested |
 | `worked` module: a header's work as the proof's tables (the text and the cache read as memories, the items, their steps, the mixing), the reference's | done, not used yet |
 | `header`, `target` and `work` modules: a block's header (the reference's, 236 bytes) and the checks of one that follows another; targets by `aserti3-2d`; the memory-hard work, from the text in `resources/` and a 16 MB cache, items of 256 steps | done, not used yet |
 | `items` module: the proof's tables of a block's items, heads, signers, inputs and outputs, a row an item: the logic's registers a thread through them, each row held to its rule; each hash asked of the compression table, each signer of the signature table, each input's and output's change of the change table | done, not used yet |

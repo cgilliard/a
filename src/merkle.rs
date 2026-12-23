@@ -46,6 +46,21 @@ pub const LEAF_MOST: usize = 1024 / F::BYTES;
 /// some tens of products.
 const HASHES: usize = 256;
 
+/// The most hashes a path of up to `leaves` leaves of a tree `height` levels
+/// high may be ([`Tree::open`]), however they fall. At each level, one for
+/// each known there with nothing known beside it: twice as many as are known
+/// at the level above, but those known at its own. So of the levels between
+/// the leaves and the root, as many as may be known at each, with the root's
+/// two, and but the leaves. That's most of as many leaves as may be, up to
+/// half of them: of more, more are beside each other.
+pub fn most_path(height: usize, leaves: usize) -> usize {
+	if height == 0 || leaves == 0 {
+		return 0;
+	}
+	let n = leaves.min(1 << (height - 1));
+	2 + (1..height).map(|k| n.min(1 << k)).sum::<usize>() - n
+}
+
 /// The hash of the leaf whose entries are `entries`.
 pub fn leaf(entries: &[F]) -> Hash {
 	assert!(entries.len() <= LEAF_MOST, "no leaf of that length");
@@ -330,6 +345,34 @@ mod tests {
 	use crate::blake3;
 	use crate::field::some_elements;
 	use crate::test_support::allocations_during;
+
+	#[test]
+	fn the_most_a_path_may_be() {
+		// Of every set of leaves of trees up to four levels high: no path
+		// of up to so many leaves is longer, and one of them is as long.
+		for height in 0..=4usize {
+			let mut tree = Tree::with_room(height);
+			tree.build(&some_elements(height as u64, 1 << height), 1);
+			let mut most = vec![0; (1 << height) + 1];
+			let (mut scratch, mut path) = (vec![0; 1 << height], Vec::new());
+			for set in 1..1u32 << (1 << height) {
+				let places: Vec<usize> =
+					(0..1 << height).filter(|&at| set >> at & 1 == 1).collect();
+				path.clear();
+				tree.open(&places, &mut scratch, &mut path);
+				let n = places.len();
+				most[n] = most[n].max(path.len());
+			}
+			for leaves in 1..=1 << height {
+				let longest = most[1..=leaves].iter().max().unwrap();
+				assert_eq!(most_path(height, leaves), *longest, "{height} {leaves}");
+			}
+			assert_eq!(most_path(height, 0), 0);
+		}
+		// As many as a tree has: the most of half of them.
+		assert_eq!(most_path(4, 1000), most_path(4, 8));
+		assert_eq!(most_path(22, 155), 2271);
+	}
 
 	#[test]
 	fn each_leafs_own_way() {

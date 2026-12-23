@@ -266,4 +266,7 @@ signature, and about 549 compressions to check one, where NIST's 128s takes 2,42
    anyone without asking, so also with dust, and each output stays in the state
    until it's spent.
 3. **What else a transaction can do.** The prototype also had names, and
-   policies (covenants and channels). This design has payments only.
+   policies (covenants and channels). This design has payments only. Of
+   names, if they come: commits and reveals have limits of their own a
+   block (one and five, in the prototype); updates and sweeps are what
+   count in the limit of a block's bytes, with its inputs and outputs.

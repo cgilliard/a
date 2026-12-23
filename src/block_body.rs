@@ -9,7 +9,7 @@
 
 use crate::coins::new_coins;
 use crate::error::{Code, Error};
-use crate::state::{MAX_BLOCK, MAX_CHANGES};
+use crate::state::{MAX_BODY, MAX_CHANGES};
 use crate::state_tree::{OUTPUT, Output};
 use crate::touch;
 use crate::transaction::{Signed, value};
@@ -38,7 +38,7 @@ impl BlockBody {
 	pub fn new() -> Self {
 		let mut spent = Vec::with_capacity(MAX_CHANGES);
 		touch::vec(&mut spent, 1);
-		let mut outputs = Vec::with_capacity(MAX_BLOCK / OUTPUT);
+		let mut outputs = Vec::with_capacity(MAX_BODY / OUTPUT);
 		touch::vec(&mut outputs, [1; OUTPUT]);
 		Self {
 			spent,
@@ -68,7 +68,7 @@ impl BlockBody {
 		let (spends, outputs) = (transaction.positions(), transaction.outputs());
 		let length = (self.spent.len() + spends.len()) * SPEND
 			+ (self.outputs.len() + outputs.len()) * OUTPUT;
-		if length > MAX_BLOCK {
+		if length > MAX_BODY {
 			return Err(Error::new(Code::BlockTooLong));
 		}
 		let mut value_in = 0;
@@ -283,11 +283,11 @@ mod tests {
 		let spends = spend(&there, A, &(0..100).collect::<Vec<_>>(), &[]);
 		let makes = Draft::new(&[], &[paid(&A, 1); 1000]).unwrap();
 		let allocations = allocations_during(|| {
-			for _ in 0..35 {
+			for _ in 0..28 {
 				add(&mut body, &there, &makes).unwrap();
 			}
-			// 40,000 bytes are left: 66 times 600.
-			for _ in 0..66 {
+			// 7,000 bytes are left: 11 times 600, and 400.
+			for _ in 0..11 {
 				add(&mut body, &there, &spends).unwrap();
 			}
 		});
@@ -295,7 +295,7 @@ mod tests {
 		// Outside what's counted: an error allocates for its backtrace, with
 		// RUST_BACKTRACE set.
 		assert_eq!(error(add(&mut body, &there, &spends)), Code::BlockTooLong);
-		assert_eq!((body.spent.len(), body.outputs.len()), (6600, 35_000));
+		assert_eq!((body.spent.len(), body.outputs.len()), (1100, 28_000));
 		// Nearly all spends: these are there already.
 		body.clear();
 		assert_eq!(body.left_over(0).unwrap(), 0);
@@ -304,6 +304,13 @@ mod tests {
 		assert_eq!(allocations, 0);
 		assert_eq!(body.spent.len(), MAX_CHANGES - 33);
 		assert_eq!(error(add(&mut body, &there, &spends)), Code::BlockTooLong);
+		// Exactly as many bytes as a block's inputs and outputs may be.
+		body.clear();
+		body.spent.resize(MAX_CHANGES - 100, 0);
+		add(&mut body, &there, &spends).unwrap();
+		assert_eq!(body.spent.len() * SPEND, MAX_BODY);
+		let one = spend(&there, A, &[0], &[]);
+		assert_eq!(error(add(&mut body, &there, &one)), Code::BlockTooLong);
 	}
 
 	/// Blocks of random payments on the real state, some undone again. The

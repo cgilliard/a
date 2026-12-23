@@ -20,7 +20,8 @@ below are from its own records, on 12 threads. They haven't been measured again.
 - **It's a reference implementation.** Its prover is for small blocks, which is what
   the network has when it starts. It should be simple, and use as little memory as
   it can for them.
-- **The rules allow far larger blocks,** up to 2 MB. This software checks them like
+- **The rules allow far larger blocks,** of up to 1,575,000 bytes of inputs and
+  outputs, about 2 MB with the header and the proof. This software checks them like
   any other, but isn't meant to prove them. That's for mining pools, with other
   software and more hardware: a separate project.
 - **Checking costs the same for every block,** whatever is in it.
@@ -187,7 +188,7 @@ memory. **[measure]**
 | Block with 2 inputs | 32 s | about the same at first |
 | Most memory while proving | 4.9 GB, and 1 GB for the miner's table | **less**: 4.7 GB so far, every step kept laid out (step 8) |
 | Checking a block's proof | 9 to 20 ms | 4.7 to 5.2 ms |
-| The proof, as sent | 406 to 419 KB | 416 to 424 KB, as counted (its bytes are to come) |
+| The proof, as sent | 406 to 419 KB | 417 to 424 KB as written, with its name; at most 630 KB |
 
 **Memory comes first.** Nearly all of it is the encoded data, four times the size of
 the data itself, and its hash tree. What we can do **[measure]**:
@@ -328,7 +329,7 @@ What each hash takes in is in [the protocol](protocol.md#signatures).
 - **Large blocks are tested for parallel proving.** A test proves a block in several
   parts, joins them in a tree, and has a normal node accept it, at small sizes so
   that it's quick. Another counts the proofs that must be made one after another
-  for a full 2 MB block, and fails if that grows with the number of parts rather
+  for a full block, and fails if that grows with the number of parts rather
   than with the rounds of joining.
 - **Slow tests,** with full-size proofs, get a CI job of their own.
 
@@ -726,8 +727,10 @@ error type, our tests.
    proven in 8.6 to 9.0 s, at most 4.56 GB: the most memory of the two,
    whatever the block's room.*
 
-   *Decided: a block's only limit is its bytes (outputs × 56 + inputs × 6
-   + the header + the proof, at most 2,000,000), and a transaction may be
+   *Decided: a block's only limit is its bytes (outputs × 56 + inputs × 6,
+   at most 1,575,000, `state::MAX_BODY`; the header, 236, and the proof
+   are besides, the proof never more than its shape lets it be, 440,746
+   bytes, `chained::PROOF_MOST`), and a transaction may be
    of any shape. Most blocks are proven in one leaf, the root's, of 16
    transactions, 8 signers, 16 inputs and 32 outputs. A block of more is
    proven in parts, cut wherever a leaf is full, within a transaction too:
@@ -786,11 +789,60 @@ error type, our tests.
    GB: no codeword is kept whole, nor the tree over a program's (each is
    made again as a proof is opened); and a wrap is laid out only as a
    chain begins, and let go after, so only the steps are kept laid out.
-   To come: the names built in, so that whoever only checks lays out
-   nothing; the proof's bytes; and the memory brought down further.
    Mutation checks of the chain, the rooms and the node's room: 20, two of
    them of checks that did nothing and are gone, the rest caught, two by
-   tests added for it.*
+   tests added for it; of the memory brought down, 13, every one caught.*
+
+   *The names built in (`chained::MAIN`): whoever only checks a chain's
+   proof has the set's five names, and room for checking a node's proof
+   (`chained::Checking`), made in 1 ms at the main network's level: no
+   node is laid out. A slow test lays the main network's nodes out (6 s,
+   at most 1 GB) and holds the names to what that makes, so a change to a
+   circuit or a node fails it until the names are changed too. Tested
+   besides: a chain's proofs, taken by whoever only checks as by the
+   prover, with nothing allocated; and the names in another order are
+   another set, whose proofs aren't taken.*
+
+   *The proof's bytes (`proven`): as the reference writes a proof, each
+   thing after another, a number its lowest byte first, a count in four
+   bytes before each run and a byte for whether an optional part is
+   there; a chain's proof is its name and then the proof. It's read into
+   room for a proof of its shape, which never grows: bytes that say a
+   part is there where the shape has none, or a run longer than the room
+   has, are no proof, so nothing allocates as one is written or read;
+   that every run is as long as it should be is the verifier's to find,
+   as of any proof. Whoever only checks reads a chain's proof received
+   into room of their own (`chained::Checking::received`), and a step may
+   be taken from it. Tested: proofs of every shape here read as they were
+   written; bytes cut short anywhere or with one more, a count of other
+   parts or more than the room has, a part the shape doesn't have, and a
+   room of another shape, all refused; nothing allocated; and a great
+   many bytes nearly a proof's, which bring neither the reader nor the
+   verifier to a stop and of which none but the very bytes made is taken
+   (and a fuzz job of more). At the main network's level: 416,666 to
+   424,458 bytes, of at most 630,426 a room may be; read and checked in
+   3.8 to 4.3 ms. The room is as long as the longest proof may be,
+   however the queries fall, and no longer (`merkle::most_path`, held to
+   every set of leaves of small trees): 440,746 bytes at the main
+   network's level (`chained::PROOF_MOST`), where a proof is 418,707 on
+   average of 60,000 sets of queries drawn at random (2,936 the standard
+   deviation, the largest 429,674). Decided with it: no limit on the
+   proof of its own, but its shape; 1,575,000 bytes for a block's inputs
+   and outputs.*
+
+   *The block's bytes (`block_bytes`): the header, how many positions it
+   spends in three bytes and each in six, how many outputs it makes in
+   two and each in 56, and the chain's proof, all the rest. Nothing else
+   says where a part begins, and a count is in as few bytes as hold the
+   most a block may have (262,500 positions, 28,125 outputs): five bytes,
+   so a block is at most 2,015,987. The header's body is the hash of what
+   it spends and makes, each a hash of one thing after another, as the
+   reference has it; a block's bytes are held to it as they're read, and
+   are no block if it isn't theirs, if the positions don't rise, or if
+   they're cut short, of more than a body or a proof may be. Tested:
+   blocks read as they were written; every way of being no block, the
+   most a body may hold and one more; nothing allocated; and bytes nearly
+   a block's, none of which brings the reader to a stop.*
 9. **Into the node:** mining beside proving, checking blocks, then sync.
 
 ## Settled before launch

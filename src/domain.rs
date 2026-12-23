@@ -73,6 +73,13 @@ pub enum Domain {
 	/// logic's registers, the height, how many changes the state has had,
 	/// its root and the id of the header before the block's.
 	Within = 24,
+	/// What a block spends ([`crate::block_bytes`]): the hash so far, and a
+	/// position spent, in six bytes.
+	Spends = 25,
+	/// What a block makes: the hash so far, and an output.
+	Makes = 26,
+	/// What a header says its block does: what it spends, and makes.
+	Body = 27,
 }
 
 impl Domain {

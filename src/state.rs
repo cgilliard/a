@@ -48,10 +48,13 @@ const MAGIC: &[u8; 8] = b"TABSTATE";
 
 /// How many blocks can be undone: the horizon, a week.
 pub const WINDOW: usize = 1008;
-/// A block is at most this many bytes.
-pub const MAX_BLOCK: usize = 2_000_000;
+/// The most bytes a block's inputs and outputs are: what it spends, and the
+/// outputs it makes. Its header and its proof are besides: the proof is as
+/// long as it is, and never longer than its shape lets it be
+/// ([`crate::chained::PROOF_MOST`]).
+pub const MAX_BODY: usize = 1_575_000;
 /// The most outputs a block can spend or add: a spend takes 6 bytes.
-pub const MAX_CHANGES: usize = MAX_BLOCK / 6;
+pub const MAX_CHANGES: usize = MAX_BODY / 6;
 
 /// How many threads read pages ahead. More are no faster on an SSD, and on a
 /// hard disk it's the order that matters.

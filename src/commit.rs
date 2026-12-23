@@ -327,17 +327,24 @@ impl Opening {
 		opening
 	}
 
-	/// Room for an opening made with `params`, which then never grows.
+	/// Room for an opening made with `params`, which then never grows: as
+	/// much as the most an opening may be, however the queries fall.
 	/// Allocates: made once.
 	pub fn with_room(params: &Params) -> Self {
 		params.check();
 		let trees = params.trees();
 		let queries = params.queries;
+		// The most leaves of tree `t` the queries may come to: each its own.
+		let places = |t: usize| queries.min(1 << params.height(t));
+		let path = |t: usize| merkle::most_path(params.height(t), places(t));
+		// A leaf of a tree after the first has an entry, at the least, that
+		// a leaf of the tree before folds to, which isn't sent.
+		let leaves = |t: usize| match t {
+			0 => places(0) << params.leaf_log(0),
+			_ => places(t) * ((1 << params.leaf_log(t)) - 1),
+		};
 		let (joined, joined_path) = match params.joined() {
-			Some((join, tree)) => (
-				queries << (params.end(tree) - join),
-				queries * params.height(tree),
-			),
+			Some((join, tree)) => (places(tree) << (params.end(tree) - join), path(tree)),
 			None => (0, 0),
 		};
 		Self {
@@ -345,12 +352,8 @@ impl Opening {
 			nonces: Vec::with_capacity(params.rounds() + 2),
 			roots: Vec::with_capacity(trees - 1),
 			last: Vec::with_capacity(1 << (params.variables - params.rounds())),
-			leaves: (0..trees)
-				.map(|t| Vec::with_capacity(queries << params.leaf_log(t)))
-				.collect(),
-			paths: (0..trees)
-				.map(|t| Vec::with_capacity(queries * params.height(t)))
-				.collect(),
+			leaves: (0..trees).map(|t| Vec::with_capacity(leaves(t))).collect(),
+			paths: (0..trees).map(|t| Vec::with_capacity(path(t))).collect(),
 			joined: Vec::with_capacity(joined),
 			joined_path: Vec::with_capacity(joined_path),
 		}
