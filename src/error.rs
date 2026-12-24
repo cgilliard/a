@@ -170,6 +170,10 @@ pub enum Code {
 	InvalidSeed,
 	InvalidEnoughPeers,
 	InvalidRequestLogQueue,
+	InvalidFetchRooms,
+	InvalidFetchPeers,
+	/// `--fetch-peers` is more than `--max-peers`.
+	FetchPeersOverMaxPeers,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
 	/// This option expects a duration, like `1h`.
@@ -312,7 +316,7 @@ impl fmt::Display for Code {
 				f.write_str("permission denied binding the listener address")
 			}
 			Code::InvalidPeerAddress => {
-				f.write_str("--peer expects an address like 203.0.113.5:3737")
+				f.write_str("--peer expects host:port, like 203.0.113.5:3737 or node.example:3737")
 			}
 			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
 			Code::InvalidExternalAddress => {
@@ -343,6 +347,13 @@ impl fmt::Display for Code {
 			}
 			Code::InvalidRequestLogQueue => {
 				f.write_str("--request-log-queue expects a number from 1 to 1048576")
+			}
+			Code::InvalidFetchRooms => f.write_str("--fetch-rooms expects a number from 1 to 64"),
+			Code::InvalidFetchPeers => {
+				f.write_str("--fetch-peers expects a number from 1 to 65535")
+			}
+			Code::FetchPeersOverMaxPeers => {
+				f.write_str("--fetch-peers can't be more than --max-peers")
 			}
 			Code::InvalidSize(option) => {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
@@ -584,7 +595,7 @@ mod tests {
 			),
 			(
 				Code::InvalidPeerAddress,
-				"--peer expects an address like 203.0.113.5:3737",
+				"--peer expects host:port, like 203.0.113.5:3737 or node.example:3737",
 			),
 			(
 				Code::PeerIsIpv6,
@@ -633,6 +644,18 @@ mod tests {
 			(
 				Code::InvalidRequestLogQueue,
 				"--request-log-queue expects a number from 1 to 1048576",
+			),
+			(
+				Code::InvalidFetchRooms,
+				"--fetch-rooms expects a number from 1 to 64",
+			),
+			(
+				Code::InvalidFetchPeers,
+				"--fetch-peers expects a number from 1 to 65535",
+			),
+			(
+				Code::FetchPeersOverMaxPeers,
+				"--fetch-peers can't be more than --max-peers",
 			),
 			(
 				Code::InvalidSize("--main-log-max-size"),
@@ -900,6 +923,9 @@ mod tests {
 				| Code::InvalidSeed
 				| Code::InvalidEnoughPeers
 				| Code::InvalidRequestLogQueue
+				| Code::InvalidFetchRooms
+				| Code::InvalidFetchPeers
+				| Code::FetchPeersOverMaxPeers
 				| Code::InvalidSize(_)
 				| Code::InvalidDuration(_)
 				| Code::DataDirUnknown

@@ -451,6 +451,19 @@ pub struct HelloOutcome {
 	pub event: HelloEvent,
 }
 
+/// A connected peer, as the chain thread knows it: its address; our
+/// challenge to it, which what it sends us carries; its challenge to us,
+/// which what we send it carries; whether we connected to it; and the
+/// least round trip measured, if any was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+	pub addr: SocketAddrV4,
+	pub ours: [u8; 16],
+	pub theirs: [u8; 16],
+	pub outbound: bool,
+	pub rtt: Option<Duration>,
+}
+
 /// What a HELLO did, for debug logging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelloEvent {
@@ -1055,6 +1068,22 @@ impl Peers {
 		Some(self.map.get(addr)?.round_trip?.get())
 	}
 
+	/// Into `out`, the connected peers, as many as it has room for: so the
+	/// chain thread has them with no lock held. Allocates nothing.
+	pub fn links_into(&self, out: &mut Vec<Link>) {
+		out.clear();
+		let connected = self.map.iter().filter(|(_, p)| p.state == State::Connected);
+		for (&addr, peer) in connected.take(out.capacity()) {
+			out.push(Link {
+				addr,
+				ours: peer.our_id,
+				theirs: peer.their_id,
+				outbound: peer.kind.outbound(),
+				rtt: peer.round_trip.map(|r| r.get().min),
+			});
+		}
+	}
+
 	/// The timer's work, once a second: adds to `out` the introductions,
 	/// `PING`s, `GET_PEERS` and advertisements of our address that are
 	/// due, drops connected peers not heard
@@ -1310,11 +1339,7 @@ impl Peers {
 	pub fn dial_seeds(&mut self, ids: &[[u8; 16]], now: Instant) -> usize {
 		let mut started = 0;
 		for (&addr, &our_id) in self.seeds.iter().zip(ids) {
-			let ourselves = self
-				.self_dialed
-				.iter()
-				.any(|&(a, t)| a == addr && too_soon(Some(t), now, SELF_DIAL_GAP));
-			if self.map.contains_key(&addr) || self.own.contains(&addr) || ourselves {
+			if !self.seed_dialable(&addr, now) {
 				continue;
 			}
 			if !self.room_to_dial() {
@@ -1328,14 +1353,62 @@ impl Peers {
 		started
 	}
 
+	/// Whether the seed at `addr` may be dialed: it isn't in the table
+	/// already, it isn't ours, and it hasn't lately turned out to be us.
+	fn seed_dialable(&self, addr: &SocketAddrV4, now: Instant) -> bool {
+		let ourselves = (self.self_dialed.iter())
+			.any(|&(a, t)| a == *addr && too_soon(Some(t), now, SELF_DIAL_GAP));
+		!self.map.contains_key(addr) && !self.own.contains(addr) && !ourselves
+	}
+
+	/// The timer's, now and then while there are enough other peers: a
+	/// check-in. If we advertise our address, starts introducing us to the
+	/// seed at the random position `pick` among those it may be sent to
+	/// (with challenge `our_id`), so it's told our address, and then let go
+	/// (see `drop_seeds`): a seed that lost its address book learns the
+	/// network again from the nodes that check in. Returns the seed, if
+	/// any, and how many addresses the book has tried, for when the next is
+	/// due.
+	pub fn check_in(
+		&mut self,
+		pick: u32,
+		our_id: [u8; 16],
+		now: Instant,
+	) -> (Option<SocketAddrV4>, usize) {
+		let tried = self.book.tried_count();
+		let Some(ours) = self.our_address.filter(|ours| ours.advertised) else {
+			return (None, tried);
+		};
+		if !self.room_to_dial() {
+			return (None, tried);
+		}
+		let told = |addr: &SocketAddrV4| !is_local(*ours.addr.ip()) || is_local(*addr.ip());
+		let can = |addr: &&SocketAddrV4| told(addr) && self.seed_dialable(addr, now);
+		let n = self.seeds.iter().filter(can).count();
+		let Some(&addr) = self.seeds.iter().filter(can).nth(pick as usize % n.max(1)) else {
+			return (None, tried);
+		};
+		let peer = Peer::new(State::Introducing, Kind::Seed, our_id, NO_ECHO, now);
+		self.map.insert(addr, peer);
+		self.stats.seed_dial_started();
+		(Some(addr), tried)
+	}
+
 	/// The timer's, once there are enough other peers: lets every seed go,
-	/// connected or being dialed. (A connected seed finds out when its next
-	/// `PING`, or probe, gets a `RESET`.) Returns how many there were.
-	pub fn drop_seeds(&mut self) -> usize {
+	/// connected or being dialed; but with `wait`, not a connected one that
+	/// has yet to be told our address (see `untold`). A seed is where a new
+	/// node is first heard of, and the one place every newcomer asks: let go
+	/// before it's told, it would know us only if gossip happened to reach
+	/// it. (A connected seed finds out when its next `PING`, or probe, gets a
+	/// `RESET`.) Returns how many were let go.
+	pub fn drop_seeds(&mut self, wait: bool) -> usize {
 		let mut dropped = 0;
 		for addr in &self.seeds {
 			match self.map.get(addr) {
 				Some(peer) if peer.kind == Kind::Seed => {
+					if wait && peer.state == State::Connected && self.untold(addr, peer) {
+						continue;
+					}
 					if peer.state == State::Connected {
 						self.stats.seed_disconnected();
 					} else {
@@ -1348,6 +1421,22 @@ impl Peers {
 			}
 		}
 		dropped
+	}
+
+	/// Whether the peer `peer`, at `to`, is yet to be told our address: we
+	/// don't know it yet, or we advertise it, `to` is one we tell it to (a
+	/// LAN address only to peers on the LAN), and it hasn't been told it
+	/// since it connected. (Told is queued: it's sent as the timer's pass
+	/// that queued it ends.)
+	fn untold(&self, to: &SocketAddrV4, peer: &Peer) -> bool {
+		match self.our_address {
+			None => true,
+			Some(ours) => {
+				ours.advertised
+					&& (!is_local(*ours.addr.ip()) || is_local(*to.ip()))
+					&& peer.advertised == 0
+			}
+		}
 	}
 
 	/// At startup, after loading the peers file: its anchors, to be dialed
@@ -3307,14 +3396,115 @@ mod tests {
 			a.dial_seeds(&[A_ID, [12; 16]], now);
 			handshake(&mut a, &mut b, now);
 			assert_eq!(a.stats.seeds_active(), 2);
-			assert_eq!(a.drop_seeds(), 2);
+			assert_eq!(a.drop_seeds(false), 2);
 			assert_eq!(a.state(&B), None);
 			assert_eq!(a.state(&seed(1)), None);
 			assert_eq!((a.stats.seeds_active(), a.stats.seeds_connected()), (0, 0));
 			let c = a.stats.connections();
 			assert_eq!((c.outbound, c.dialing), (0, 0));
 			// Nothing left to let go.
-			assert_eq!(a.drop_seeds(), 0);
+			assert_eq!(a.drop_seeds(false), 0);
+		}
+
+		#[test]
+		fn a_connected_seed_waits_to_be_told_our_address() {
+			// Unless told to let them all go, or there's nothing it would be
+			// told: our address isn't advertised, or is a LAN address and the
+			// seed isn't on the LAN. One being dialed is let go.
+			let now = Instant::now();
+			let public = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 3737);
+			let seeded = |ours: Option<OurAddress>, to: SocketAddrV4| {
+				let mut a = table(&[], now);
+				a.set_seeds(&[to, seed(1)]);
+				a.dial_seeds(&[A_ID, [12; 16]], now);
+				a.on_hello(to, B_ID, A_ID, NO_COOKIE, now);
+				a.settle(&to, now);
+				assert!(a.is_connected(&to));
+				a.our_address = ours;
+				a
+			};
+			let advertised = Some(OurAddress {
+				addr: public,
+				advertised: true,
+			});
+			let lan = Some(OurAddress {
+				addr: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 3737),
+				advertised: true,
+			});
+			let rewritten = Some(OurAddress {
+				addr: public,
+				advertised: false,
+			});
+			for (ours, seed, kept) in [
+				(None, B, 1),
+				(advertised, B, 1),
+				(lan, B, 1),
+				(lan, seed(2), 0),
+				(rewritten, B, 0),
+			] {
+				let mut a = seeded(ours, seed);
+				assert_eq!(a.drop_seeds(true), 2 - kept, "{ours:?} {seed}");
+				assert_eq!(a.stats.seeds_active(), kept);
+				assert_eq!(a.drop_seeds(false), kept);
+			}
+			// Told, it's let go (and the one being dialed with it).
+			let mut a = seeded(advertised, B);
+			let told = due(&mut a, now);
+			assert!(
+				told.iter()
+					.any(|d| matches!(d, Due::Advertise { to, .. } if *to == B))
+			);
+			assert_eq!(a.drop_seeds(true), 2);
+			assert_eq!(a.stats.seeds_active(), 0);
+		}
+
+		#[test]
+		fn a_check_in_dials_one_seed_it_would_tell_our_address() {
+			let now = Instant::now();
+			let ours_at = public(203, 0, 113, 5, 3737);
+			let ours = |addr, advertised| Some(OurAddress { addr, advertised });
+			let mut a = table(&[], now);
+			a.set_seeds(&[seed(1), B, seed(2)]);
+			a.address_book_mut()
+				.connected(public(203, 0, 113, 9, 3737), now);
+			// Not while we've no address we advertise.
+			assert_eq!(a.check_in(0, A_ID, now), (None, 1));
+			a.our_address = ours(ours_at, false);
+			assert_eq!(a.check_in(0, A_ID, now), (None, 1));
+			// One seed, at the position picked, among the three.
+			a.our_address = ours(ours_at, true);
+			assert_eq!(a.check_in(4, A_ID, now), (Some(B), 1));
+			assert_eq!(a.state(&B), Some(State::Introducing));
+			assert_eq!(a.stats.seeds_active(), 1);
+			assert_eq!(a.our_id(&B), Some(A_ID));
+			// One being dialed isn't again: the others are picked from.
+			assert_eq!(a.check_in(1, [3; 16], now), (Some(seed(2)), 1));
+			assert_eq!(a.check_in(1, [4; 16], now), (Some(seed(1)), 1));
+			assert_eq!(a.check_in(1, [5; 16], now), (None, 1));
+			// A LAN address only to a seed on the LAN.
+			let mut a = table(&[], now);
+			a.set_seeds(&[seed(1), B]);
+			a.our_address = ours(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 3737), true);
+			for pick in 0..4 {
+				assert_eq!(a.check_in(pick, A_ID, now).0, (pick == 0).then_some(B));
+			}
+			// Not with no room to dial.
+			let mut a = table(&[], now);
+			a.set_seeds(&[seed(1)]);
+			a.our_address = ours(ours_at, true);
+			for n in 0..LIMITS.max_outbound {
+				// Each in a /16 of its own: one outbound connection each.
+				a.address_book_mut()
+					.learned(public(20 + n as u8, 0, 113, 1, 3737), now);
+			}
+			let mut pick = 0;
+			while a.room_to_dial() {
+				a.dial(&[pick], [pick as u8; 16], now);
+				pick += 1;
+				assert!(pick < 100);
+			}
+			assert!(!a.room_to_dial());
+			assert_eq!(a.check_in(0, A_ID, now).0, None);
 		}
 
 		#[test]
@@ -5932,7 +6122,9 @@ mod tests {
 				17 => {
 					let ids: Vec<_> = (0..p.seed_count()).map(|_| any_id(r)).collect();
 					if r.one_in(4) {
-						p.drop_seeds();
+						p.drop_seeds(r.one_in(2));
+					} else if r.one_in(3) {
+						p.check_in(r.next() as u32, any_id(r), now);
 					} else {
 						p.dial_seeds(&ids, now);
 					}

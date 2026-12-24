@@ -35,6 +35,7 @@
 //! unit tests, it's soon after each test's server is dropped.
 
 use crate::address_book::BookFile;
+use crate::config::CheckIn;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::{self, MAX_ANNOUNCED, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
@@ -56,6 +57,44 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// With fewer than `--enough-peers` outbound connections (besides seeds)
 /// for this long, the seeds are dialed; and no more often than this.
 pub const SEED_DELAY: Duration = Duration::from_secs(60);
+
+/// With `--check-in auto`, each seed gets a check-in about this often,
+/// whatever the network's size: a node checks in once every
+/// `CHECK_IN_GAP` times its count of tried addresses (its guess at how
+/// many nodes can be reached), divided by its count of seeds, picking a
+/// seed at random. With `n` nodes checking in, `s` seeds share `n` check-ins
+/// every `n / s` gaps: one each, every gap. So a seed that lost its address
+/// book hears from a node within seconds, however big the network, and the
+/// load on it stays the same as the network grows. (About: the tried
+/// addresses are a guess, and count nodes gone a while too, which makes
+/// check-ins a little rarer.)
+pub const CHECK_IN_GAP: Duration = Duration::from_secs(10);
+
+/// The shortest and longest a node waits between check-ins with
+/// `--check-in auto`. A node only checks in once it has let the seeds go,
+/// with `--enough-peers` (8) others, so in a network of 9 nodes or more:
+/// from 12, with 2 seeds, `CHECK_IN_GAP` holds; below, a node waits a
+/// minute, and a seed gets one every 11 to 13 seconds. The longest, so a
+/// node in a big network still checks in now and then. A node's first
+/// check-in comes within `MIN_CHECK_IN` of its start (or within
+/// `--check-in`'s time, if that's shorter).
+pub const MIN_CHECK_IN: Duration = Duration::from_secs(60);
+pub const MAX_CHECK_IN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// With `--check-in auto`: how long, on average, between a node's
+/// check-ins, with `tried` addresses tried in its book, and `seeds` seed
+/// addresses.
+pub fn check_in_interval(tried: usize, seeds: usize) -> Duration {
+	let tried = u32::try_from(tried).unwrap_or(u32::MAX);
+	let seeds = u32::try_from(seeds.max(1)).unwrap_or(u32::MAX);
+	(CHECK_IN_GAP.saturating_mul(tried) / seeds).clamp(MIN_CHECK_IN, MAX_CHECK_IN)
+}
+
+/// A random time from half of `every` to half as much again, from `r`, a
+/// random number: on average, `every`.
+fn spread(every: Duration, r: u64) -> Duration {
+	every / 2 + every.mul_f64(r as f64 / 2f64.powi(64))
+}
 
 /// After finding nothing to dial, the dialer waits this long before looking
 /// again (rather than taking the lock every tick to find nothing).
@@ -136,6 +175,12 @@ pub struct Timer {
 	/// Since when we've been short of peers, if we are, and when the seeds
 	/// were last dialed.
 	short_since: Option<Instant>,
+	/// Since when we've had enough peers, if we have: the seeds yet to be
+	/// told our address wait for it until `SEED_DELAY` after.
+	enough_since: Option<Instant>,
+	/// `--check-in`, and when the next is due (`None`: not yet drawn).
+	check_in: CheckIn,
+	next_check_in: Option<Instant>,
 	last_seed_round: Option<Instant>,
 	/// Room for the seeds' challenges, drawn before locking.
 	seed_ids: [[u8; 16]; MAX_SEED_ADDRESSES],
@@ -188,12 +233,21 @@ impl Timer {
 			seed_count,
 			seed_at_once: book_empty,
 			short_since: None,
+			enough_since: None,
+			check_in: CheckIn::Auto,
+			next_check_in: None,
 			last_seed_round: None,
 			seed_ids: [[0; 16]; MAX_SEED_ADDRESSES],
 			last_announce: None,
 			announce_batch: Vec::with_capacity(MAX_ANNOUNCED),
 			announce_to: Vec::with_capacity(2),
 		}
+	}
+
+	/// With `--check-in` `check_in` (`CheckIn::Auto` otherwise).
+	pub fn with_check_in(mut self, check_in: CheckIn) -> Self {
+		self.check_in = check_in;
+		self
 	}
 
 	/// Starts the timer thread. It runs until the server that owns the peer
@@ -278,8 +332,11 @@ impl Timer {
 	/// (besides seeds) for `SEED_DELAY`, or at once if the address book was
 	/// empty at startup, every seed not already connected or being dialed is
 	/// dialed; no more than once per `SEED_DELAY`. With enough, they're let
-	/// go. The counts come from the stat counts, so this takes the lock only
-	/// to dial or let go.
+	/// go: each once it's been told our address, and all of them
+	/// `SEED_DELAY` after there were enough, or after they were last dialed
+	/// (see `Peers::drop_seeds`). With enough and no seed, now and then a
+	/// check-in (`check_in`). The counts come from the stat counts, so this
+	/// takes the lock only to dial or let go.
 	fn use_seeds(&mut self, peers: &Mutex<Peers>, now: Instant) {
 		if self.seed_count == 0 {
 			return;
@@ -290,16 +347,24 @@ impl Timer {
 		let active = self.stats.seeds_active();
 		if others >= self.limits.enough_peers {
 			self.short_since = None;
+			let enough = *self.enough_since.get_or_insert(now);
 			if active > 0 {
-				let dropped = peers.lock().unwrap().drop_seeds();
-				if self.debug {
+				let since = self
+					.last_seed_round
+					.map_or(enough, |dialed| dialed.max(enough));
+				let wait = now.saturating_duration_since(since) < SEED_DELAY;
+				let dropped = peers.lock().unwrap().drop_seeds(wait);
+				if self.debug && dropped > 0 {
 					self.logger.log_all(format_args!(
 						"let go of {dropped} seeds: {others} other outbound peers"
 					));
 				}
+			} else {
+				self.check_in(peers, now);
 			}
 			return;
 		}
+		self.enough_since = None;
 		let since = *self.short_since.get_or_insert(now);
 		let waited = |t: Instant| now.saturating_duration_since(t) >= SEED_DELAY;
 		let due = self.seed_at_once || (waited(since) && self.last_seed_round.is_none_or(waited));
@@ -393,6 +458,45 @@ impl Timer {
 		self.next_share = Some(now + SHARE_CHECK);
 		random_u32s(&mut self.rng, &mut self.share_picks);
 		peers.lock().unwrap().refresh_shared(&self.share_picks, now);
+	}
+
+	/// A check-in with a seed, when one is due (see `Peers::check_in`): the
+	/// first within `MIN_CHECK_IN` of the start, or within `--check-in`'s
+	/// time if that's shorter (so a test network sees one soon), each after
+	/// it a random time
+	/// around `--check-in`'s interval (`check_in_interval`, with `auto`).
+	/// One that can't be made (no address we advertise, a seed that doesn't
+	/// answer or has no room) isn't tried again before the next is due.
+	/// Until one is due, this takes no lock.
+	fn check_in(&mut self, peers: &Mutex<Peers>, now: Instant) {
+		if self.check_in == CheckIn::Never {
+			return;
+		}
+		let first = match self.check_in {
+			CheckIn::Every(every) => every.min(MIN_CHECK_IN),
+			_ => MIN_CHECK_IN,
+		};
+		let rng = &mut self.rng;
+		let due = *(self.next_check_in)
+			.get_or_insert_with(|| now + first.mul_f64(rng.u64() as f64 / 2f64.powi(64)));
+		if now < due {
+			return;
+		}
+		// Random numbers are drawn before locking.
+		let (pick, id, r) = (self.rng.u64() as u32, self.rng.bytes(), self.rng.u64());
+		let (to, tried) = peers.lock().unwrap().check_in(pick, id, now);
+		let every = match self.check_in {
+			CheckIn::Every(every) => every,
+			_ => check_in_interval(tried, self.seed_count),
+		};
+		self.next_check_in = Some(now + spread(every, r));
+		if let Some(to) = to {
+			self.last_seed_round = Some(now);
+			if self.debug {
+				self.logger
+					.log_all(format_args!("checking in with seed {to}"));
+			}
+		}
 	}
 
 	/// Introductions to resend, `PING`s to send (the pinger's on schedule,
@@ -1312,6 +1416,212 @@ mod tests {
 	}
 
 	#[test]
+	fn check_ins_keep_a_seed_at_one_every_ten_seconds() {
+		let secs = Duration::from_secs;
+		// n nodes, each every n gaps over s seeds: each seed, one a gap.
+		for (nodes, seeds) in [(12, 2), (256, 2), (10_000, 2), (10_000, 16), (30, 3)] {
+			let every = check_in_interval(nodes, seeds);
+			let each_seed = every * u32::try_from(seeds).unwrap() / u32::try_from(nodes).unwrap();
+			assert_eq!(each_seed, CHECK_IN_GAP, "{nodes} {seeds}");
+		}
+		// 256 nodes, 2 seeds: about every 21 minutes; 10,000, about 14 hours.
+		assert_eq!(check_in_interval(256, 2), secs(1280));
+		assert_eq!(check_in_interval(10_000, 2), secs(50_000));
+		// The first networks that check in, of 9 to 11: each a minute.
+		assert_eq!(check_in_interval(9, 2), MIN_CHECK_IN);
+		assert_eq!(check_in_interval(11, 2), MIN_CHECK_IN);
+		assert_eq!(check_in_interval(0, 2), MIN_CHECK_IN);
+		assert_eq!(check_in_interval(10, 0), secs(100));
+		assert_eq!(check_in_interval(1_000_000, 2), MAX_CHECK_IN);
+		assert_eq!(check_in_interval(usize::MAX, 16), MAX_CHECK_IN);
+		// On average, the interval: from half of it to half as much again.
+		let every = Duration::from_secs(1000);
+		assert_eq!(spread(every, 0), Duration::from_secs(500));
+		assert_eq!(spread(every, 1 << 63), every);
+		let most = spread(every, u64::MAX);
+		assert!(most > Duration::from_millis(1_499_999) && most <= Duration::from_secs(1500));
+	}
+
+	/// A timer with a seed, and a fixed peer that's enough: connected at
+	/// `now`; with our address `--external`, if `external`.
+	fn checking_in(
+		dir: &std::path::Path,
+		check_in: CheckIn,
+		external: bool,
+		now: Instant,
+	) -> (Timer, Arc<Mutex<Peers>>, UdpSocket, SocketAddrV4) {
+		let (seed_socket, seed) = socket();
+		let (_f, fixed) = socket();
+		let limits = Limits {
+			enough_peers: 1,
+			..LIMITS
+		};
+		let (timer, peers) = timer_with(dir, &[(fixed, [1; 16])], &[seed], &[], limits, true, now);
+		let timer = timer.with_check_in(check_in);
+		{
+			let mut peers = peers.lock().unwrap();
+			if external {
+				peers.set_external(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3737));
+			}
+			peers.on_hello(fixed, [0xDD; 16], [1; 16], Cookie::Echoed(false), now);
+			peers.settle(&fixed, now);
+		}
+		(timer, peers, seed_socket, seed)
+	}
+
+	fn kinds(timer: &Timer, socket: &UdpSocket) -> Vec<Type> {
+		let packets = sent(timer, socket);
+		packets
+			.iter()
+			.map(|p| Header::parse(p).unwrap().kind)
+			.collect()
+	}
+
+	#[test]
+	fn a_check_in_tells_a_seed_our_address_and_lets_it_go() {
+		let dir = temp_dir("timer_check_in");
+		let now = Instant::now();
+		let (mut timer, peers, seed_socket, seed) = checking_in(&dir, CheckIn::Auto, true, now);
+		let mut due = Vec::with_capacity(16);
+		// Enough peers: the first check-in is due within MIN_CHECK_IN.
+		timer.tick(&mut due, now);
+		assert!(timer.next_check_in.unwrap() <= now + MIN_CHECK_IN);
+		// Here, long after there were enough peers, so the seed waits to be
+		// told from when it's dialed.
+		let first = now + Duration::from_secs(5 * 60);
+		timer.next_check_in = Some(first);
+		timer.tick(&mut due, first - Duration::from_millis(1));
+		assert_eq!(timer.stats.seeds_active(), 0);
+		timer.tick(&mut due, first);
+		assert_eq!(timer.stats.seeds_active(), 1);
+		assert!(kinds(&timer, &seed_socket).contains(&Type::Hello));
+		let line = format!("checking in with seed {seed}");
+		assert!(logged(&dir).contains(&line), "{line}");
+		// The next a random time around the interval: as the book has
+		// tried next to nothing, MIN_CHECK_IN.
+		let next = timer.next_check_in.unwrap();
+		assert!(next >= first + MIN_CHECK_IN / 2 && next <= first + MIN_CHECK_IN * 3 / 2);
+		// The seed answers, and is told our address; then it's let go.
+		let id = peers.lock().unwrap().our_id(&seed).unwrap();
+		(peers.lock().unwrap()).on_hello(seed, [0xEE; 16], id, Cookie::Echoed(false), first);
+		timer.tick(&mut due, first + Duration::from_secs(1));
+		assert_eq!(timer.stats.seeds_active(), 1);
+		assert!(kinds(&timer, &seed_socket).contains(&Type::Announce));
+		timer.tick(&mut due, first + Duration::from_secs(2));
+		assert_eq!(timer.stats.seeds_active(), 0);
+		// Nothing more until the next is due.
+		timer.tick(&mut due, next - Duration::from_millis(1));
+		assert_eq!(timer.stats.seeds_active(), 0);
+		timer.tick(&mut due, next);
+		assert_eq!(timer.stats.seeds_active(), 1);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn check_ins_every_so_often_or_never() {
+		let dir = temp_dir("timer_check_in_never");
+		let now = Instant::now();
+		let (mut timer, _peers, seed_socket, _) = checking_in(&dir, CheckIn::Never, true, now);
+		let mut due = Vec::with_capacity(16);
+		// (Within DEAD_AFTER, before the fixed peer is dropped as silent.)
+		for minutes in [0, 5, 10, 15] {
+			timer.tick(&mut due, now + Duration::from_secs(minutes * 60));
+		}
+		assert_eq!(timer.stats.seeds_active(), 0);
+		assert!(!kinds(&timer, &seed_socket).contains(&Type::Hello));
+		let every = Duration::from_secs(3 * 60 * 60);
+		let (mut timer, _peers, _seed_socket, _) =
+			checking_in(&dir, CheckIn::Every(every), true, now);
+		timer.tick(&mut due, now);
+		let first = timer.next_check_in.unwrap();
+		assert!(first <= now + MIN_CHECK_IN);
+		// One shorter than MIN_CHECK_IN: the first within it, too. (Each a
+		// random time: of 20, all within half of MIN_CHECK_IN.)
+		let soon = MIN_CHECK_IN / 2;
+		for _ in 0..20 {
+			let (mut timer, _peers, _seed_socket, _) =
+				checking_in(&dir, CheckIn::Every(soon), true, now);
+			timer.tick(&mut due, now);
+			assert!(timer.next_check_in.unwrap() <= now + soon);
+		}
+		timer.tick(&mut due, first);
+		assert_eq!(timer.stats.seeds_active(), 1);
+		let next = timer.next_check_in.unwrap();
+		assert!(next >= first + every / 2 && next <= first + every * 3 / 2);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_more_tried_addresses_the_rarer_the_check_ins() {
+		let dir = temp_dir("timer_check_in_rarer");
+		let now = Instant::now();
+		let (mut timer, peers, _seed_socket, _) = checking_in(&dir, CheckIn::Auto, true, now);
+		for n in 0..200u16 {
+			let addr = SocketAddrV4::new(
+				Ipv4Addr::new(203, 0, (n / 100) as u8, (n % 100) as u8),
+				3737,
+			);
+			peers
+				.lock()
+				.unwrap()
+				.address_book_mut()
+				.connected(addr, now);
+		}
+		let tried = peers.lock().unwrap().address_book().tried_count();
+		assert!(tried >= 100, "{tried}");
+		timer.next_check_in = Some(now);
+		timer.check_in(&peers, now);
+		// 1 seed: on average 10 seconds times the tried addresses.
+		let every = check_in_interval(tried, 1);
+		assert_eq!(every, CHECK_IN_GAP * tried as u32);
+		assert!(every > MIN_CHECK_IN * 10);
+		let next = timer.next_check_in.unwrap();
+		assert!(next >= now + every / 2 && next <= now + every * 3 / 2);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn the_check_in_takes_no_lock_until_one_is_due() {
+		let dir = temp_dir("timer_check_in_lock");
+		let now = Instant::now();
+		let (mut timer, peers, _seed_socket, _) = checking_in(&dir, CheckIn::Auto, true, now);
+		timer.check_in(&peers, now);
+		let first = timer.next_check_in.unwrap();
+		poison(&peers);
+		if first > now {
+			timer.check_in(&peers, first - Duration::from_millis(1));
+		}
+		assert!(panics(|| timer.check_in(&peers, first)));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn seeds_wait_a_minute_from_each_time_there_are_enough() {
+		// Enough, then short a while, then enough again: the minute the
+		// seeds wait to be told our address starts over.
+		let dir = temp_dir("timer_seeds_again");
+		let now = Instant::now();
+		let (mut timer, peers, _seed_socket, seed) = checking_in(&dir, CheckIn::Never, false, now);
+		let mut due = Vec::with_capacity(16);
+		timer.limits.enough_peers = 2;
+		timer.tick(&mut due, now);
+		let id = peers.lock().unwrap().our_id(&seed).unwrap();
+		(peers.lock().unwrap()).on_hello(seed, [0xEE; 16], id, Cookie::Echoed(false), now);
+		timer.limits.enough_peers = 1;
+		timer.tick(&mut due, now + Duration::from_secs(1));
+		assert_eq!(timer.stats.seeds_connected(), 1);
+		timer.limits.enough_peers = 2;
+		timer.tick(&mut due, now + Duration::from_secs(10));
+		timer.limits.enough_peers = 1;
+		let again = now + Duration::from_secs(120);
+		timer.tick(&mut due, again);
+		assert_eq!(timer.stats.seeds_connected(), 1);
+		timer.tick(&mut due, again + SEED_DELAY);
+		assert_eq!(timer.stats.seeds_active(), 0);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn seeds_are_dialed_at_once_when_the_book_is_empty() {
 		let dir = temp_dir("timer_seeds_at_once");
 		let now = Instant::now();
@@ -1379,10 +1689,54 @@ mod tests {
 		timer.tick(&mut due, now + Duration::from_secs(2));
 		assert_eq!(timer.stats.seeds_active(), 1);
 		peers.lock().unwrap().settle(&fixed, now);
-		timer.tick(&mut due, now + Duration::from_secs(3));
+		// But we don't know our address yet, to tell the seed: it waits for
+		// it, a minute at most.
+		let enough = now + Duration::from_secs(3);
+		timer.tick(&mut due, enough);
+		timer.tick(&mut due, enough + SEED_DELAY - Duration::from_secs(1));
+		assert_eq!(timer.stats.seeds_active(), 1);
+		assert!(!logged(&dir).iter().any(|line| line.contains("let go of")));
+		timer.tick(&mut due, enough + SEED_DELAY);
 		assert_eq!(timer.stats.seeds_active(), 0);
 		assert!(peers.lock().unwrap().state(&seed).is_none());
 		assert!(logged(&dir).contains(&"let go of 1 seeds: 1 other outbound peers".to_string()));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_seed_is_let_go_once_it_is_told_our_address() {
+		let dir = temp_dir("timer_seeds_told");
+		let now = Instant::now();
+		let (seed_socket, seed) = socket();
+		let (_f, fixed) = socket();
+		let limits = Limits {
+			enough_peers: 1,
+			..LIMITS
+		};
+		let (mut timer, peers) =
+			timer_with(&dir, &[(fixed, [1; 16])], &[seed], &[], limits, true, now);
+		let external = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3737);
+		peers.lock().unwrap().set_external(external);
+		let mut due = Vec::with_capacity(16);
+		timer.tick(&mut due, now);
+		let seed_id = peers.lock().unwrap().our_id(&seed).unwrap();
+		let answered = |at| {
+			let mut peers = peers.lock().unwrap();
+			peers.on_hello(seed, [0xEE; 16], seed_id, Cookie::Echoed(false), at);
+			peers.on_hello(fixed, [0xDD; 16], [1; 16], Cookie::Echoed(false), at);
+			peers.settle(&fixed, at);
+		};
+		// Enough peers, and the seed told our address, in the same tick: it
+		// stays until the next, when it's been told.
+		answered(now);
+		timer.tick(&mut due, now + Duration::from_secs(1));
+		assert_eq!(timer.stats.seeds_active(), 1);
+		let told = sent(&timer, &seed_socket)
+			.iter()
+			.any(|packet| Header::parse(packet).unwrap().kind == Type::Announce);
+		assert!(told);
+		timer.tick(&mut due, now + Duration::from_secs(2));
+		assert_eq!(timer.stats.seeds_active(), 0);
 		let _ = fs::remove_dir_all(dir);
 	}
 

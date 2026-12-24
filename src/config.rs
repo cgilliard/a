@@ -36,6 +36,30 @@ impl Default for LogOptions {
 	}
 }
 
+/// `--check-in`: how often a node that has enough peers tells a seed its
+/// address, so a seed that lost its address book learns the network again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckIn {
+	/// As often as keeps each seed at about one check-in every
+	/// `timer::CHECK_IN_GAP`, whatever the network's size: from how many
+	/// addresses the node's book has tried (see `timer::check_in_interval`).
+	Auto,
+	/// Every this long, on average.
+	Every(Duration),
+	/// Never.
+	Never,
+}
+
+impl fmt::Display for CheckIn {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Auto => f.write_str("auto"),
+			Self::Every(every) => fmt::Display::fmt(&crate::units::Span(*every), f),
+			Self::Never => f.write_str("none"),
+		}
+	}
+}
+
 pub struct NodeConfig {
 	/// IPv4 only: the node never listens on or talks to IPv6.
 	pub listener: SocketAddrV4,
@@ -43,9 +67,11 @@ pub struct NodeConfig {
 	/// start, instead of the one our peers report (like Bitcoin's
 	/// `-externalip`).
 	pub external: Option<SocketAddrV4>,
-	/// Peers to connect to at startup (`-p, --peer`, repeatable). The node
-	/// keeps trying them until they answer, and reconnects if they drop.
-	pub peers: Vec<SocketAddrV4>,
+	/// Peers to connect to at startup (`-p, --peer`, repeatable), each
+	/// `host:port`, the host a name or an IPv4 address: a name is looked up
+	/// at startup, and each of its IPv4 addresses is a peer. The node keeps
+	/// trying them until they answer, and reconnects if they drop.
+	pub peers: Vec<String>,
 	/// Most peers to be connected to at once, inbound and outbound.
 	pub max_peers: usize,
 	/// `--max-outbound-peers`: room kept for the connections we start (to
@@ -65,6 +91,9 @@ pub struct NodeConfig {
 	/// `--enough-peers`: how many outbound connections, besides seeds, are
 	/// enough: below it the seeds are used, and at it they're let go.
 	pub enough_peers: usize,
+	/// `--check-in`: how often a node that has enough peers tells a seed
+	/// its address.
+	pub check_in: CheckIn,
 	pub debug: bool,
 	/// `--data-dir`: where the node keeps its data, and its logs unless
 	/// `--logs-dir` or a log's own path says otherwise. Created at startup if
@@ -97,6 +126,15 @@ pub struct NodeConfig {
 	/// `--mine`: the address blocks this node mines pay, if it mines. For
 	/// trying the node out: see `mining`.
 	pub mine: Option<Address>,
+	/// `--fetch-rooms`: blocks fetched at once, each a room of 2 MB, with
+	/// as many held as they come before the one they go on from.
+	pub fetch_rooms: usize,
+	/// `--fetch-peers`: the most peers a block is asked of at once. `None`
+	/// means the default: 8, or `max_peers` if that's smaller.
+	pub fetch_peers: Option<usize>,
+	/// `--serve-rate`: the most bytes a second sent of blocks and headers,
+	/// in all; `None` for no limit.
+	pub serve_rate: Option<u64>,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -117,6 +155,7 @@ impl Default for NodeConfig {
 			max_inbound_per_16: Self::DEFAULT_MAX_INBOUND_PER_16,
 			seeds: None,
 			enough_peers: Self::DEFAULT_ENOUGH_PEERS,
+			check_in: CheckIn::Auto,
 			debug: false,
 			data_dir: None,
 			logs_dir: None,
@@ -128,6 +167,9 @@ impl Default for NodeConfig {
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
 			peers_write_interval: Self::DEFAULT_PEERS_WRITE_INTERVAL,
 			mine: None,
+			fetch_rooms: Self::DEFAULT_FETCH_ROOMS,
+			fetch_peers: None,
+			serve_rate: None,
 			help: false,
 			version: false,
 			config_files: Vec::new(),
@@ -146,6 +188,7 @@ enum Opt {
 	Peer,
 	Seed,
 	EnoughPeers,
+	CheckIn,
 	MaxPeers,
 	MaxOutboundPeers,
 	MaxInboundPerIp,
@@ -158,6 +201,9 @@ enum Opt {
 	StatLogInterval,
 	PeersWriteInterval,
 	Mine,
+	FetchRooms,
+	FetchPeers,
+	ServeRate,
 }
 
 impl Opt {
@@ -180,7 +226,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 28] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 32] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -189,6 +235,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 28] = [
 	("--peer", Some("-p"), Opt::Peer),
 	("--seed", None, Opt::Seed),
 	("--enough-peers", None, Opt::EnoughPeers),
+	("--check-in", None, Opt::CheckIn),
 	("--max-peers", None, Opt::MaxPeers),
 	("--max-outbound-peers", None, Opt::MaxOutboundPeers),
 	("--max-inbound-per-ip", None, Opt::MaxInboundPerIp),
@@ -237,6 +284,9 @@ const OPTIONS: [(&str, Option<&str>, Opt); 28] = [
 	("--stat-log-interval", None, Opt::StatLogInterval),
 	("--peers-write-interval", None, Opt::PeersWriteInterval),
 	("--mine", None, Opt::Mine),
+	("--fetch-rooms", None, Opt::FetchRooms),
+	("--fetch-peers", None, Opt::FetchPeers),
+	("--serve-rate", None, Opt::ServeRate),
 ];
 
 const fn log(name: LogName, option: LogOption) -> Opt {
@@ -311,14 +361,20 @@ options:
       --external <ip:port>        this node's address as others can reach it, to
                                   advertise (default: the one peers report, if no
                                   NAT rewrote its port)
-  -p, --peer <ip:port>            IPv4 address of a peer to stay connected to
-                                  (repeatable)
+  -p, --peer <host:port>          a peer to stay connected to: a name or an IPv4
+                                  address, looked up at startup (repeatable)
       --seed <host:port>          a node to bootstrap from: a name or an IPv4
                                   address, looked up at startup (repeatable;
                                   replaces the built-in seeds; `none` for no seeds)
       --enough-peers <n>          outbound connections, besides seeds, that are
                                   enough: seeds are used below it, and let go at it
                                   (default 8)
+      --check-in <time>           how often, on average, to tell a seed this node's
+                                  address while it has enough peers, so a seed
+                                  that lost its address book learns the network
+                                  again; `auto` (the default) keeps each seed at
+                                  about one every 10s, whatever the network's
+                                  size; `none` for never
       --max-peers <n>             most peers to be connected to at once (default 256)
       --max-outbound-peers <n>    of those, room kept for the connections this node
                                   starts (default 16)
@@ -355,8 +411,14 @@ options:
                                   <data dir>/state/peers.dat, if it changed
                                   (default 1m)
       --mine <address>            mine blocks paying <address> (64 hex digits), for
-                                  trying the node out: on a chain of its own, kept
-                                  in <data dir>/state/ (needs some gigabytes)
+                                  trying the node out: after the tip of the chain
+                                  kept in <data dir>/state/ (needs some gigabytes)
+      --fetch-rooms <n>           blocks fetched at once, 4 MB each (1 to 64,
+                                  default 4)
+      --fetch-peers <n>           most peers a block is asked of at once, at most
+                                  --max-peers (default 8, or --max-peers if less)
+      --serve-rate <size>         most bytes a second sent of blocks and headers,
+                                  e.g. 512K or 10M (default: no limit)
   -h, --help                      print this help and exit
   -V, --version                   print the version and exit";
 
@@ -390,6 +452,14 @@ options:
 	/// The address book is written at most once a minute (Bitcoin writes
 	/// its peers.dat every 15 minutes), and only if it changed.
 	pub const DEFAULT_PEERS_WRITE_INTERVAL: Duration = Duration::from_secs(60);
+
+	/// Each room is 2 MB, and as many again are held: 16 MB.
+	pub const DEFAULT_FETCH_ROOMS: usize = 4;
+
+	/// The largest `--fetch-rooms`: 256 MB.
+	pub const MAX_FETCH_ROOMS: usize = 64;
+
+	pub const DEFAULT_FETCH_PEERS: usize = 8;
 
 	/// Name and version from Cargo.toml, e.g. "tabminer 0.1.0".
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
@@ -444,6 +514,9 @@ options:
 			.is_some_and(|n| n > config.max_peers)
 		{
 			return Err(Error::new(Code::MaxOutboundOverMaxPeers).into());
+		}
+		if config.fetch_peers.is_some_and(|n| n > config.max_peers) {
+			return Err(Error::new(Code::FetchPeersOverMaxPeers).into());
 		}
 		Ok(config)
 	}
@@ -556,10 +629,17 @@ options:
 				}
 			}
 			Opt::EnoughPeers => self.enough_peers = count(value, 0, Code::InvalidEnoughPeers)?,
+			Opt::CheckIn => {
+				self.check_in = match value {
+					"auto" => CheckIn::Auto,
+					"none" => CheckIn::Never,
+					value => CheckIn::Every(duration_value(value, flag)?),
+				};
+			}
 			Opt::Peer => {
-				let peer = ipv4_value(value, Code::InvalidPeerAddress, Code::PeerIsIpv6)?;
-				if !self.peers.contains(&peer) {
-					self.peers.push(peer);
+				let peer = peer_value(value)?;
+				if !self.peers.iter().any(|p| p == peer) {
+					self.peers.push(peer.to_string());
 				}
 			}
 			Opt::MaxPeers => self.max_peers = count(value, 1, Code::InvalidMaxPeers)?,
@@ -596,8 +676,24 @@ options:
 				self.peers_write_interval = duration_value(value, flag)?;
 			}
 			Opt::Mine => self.mine = Some(address_value(value)?),
+			Opt::FetchRooms => {
+				self.fetch_rooms = match value.parse::<usize>() {
+					Ok(n) if (1..=Self::MAX_FETCH_ROOMS).contains(&n) => n,
+					_ => return Err(Error::new(Code::InvalidFetchRooms)),
+				};
+			}
+			Opt::FetchPeers => self.fetch_peers = Some(count(value, 1, Code::InvalidFetchPeers)?),
+			Opt::ServeRate => {
+				let rate = parse_size(value).filter(|&rate| rate > 0);
+				self.serve_rate = Some(rate.ok_or_else(|| Error::new(Code::InvalidSize(flag)))?);
+			}
 		}
 		Ok(())
+	}
+
+	/// `--fetch-peers`, with its default applied.
+	pub fn fetch_peers(&self) -> usize {
+		(self.fetch_peers).unwrap_or(Self::DEFAULT_FETCH_PEERS.min(self.max_peers))
 	}
 
 	/// The connection limits for the peer table, with the outbound default
@@ -919,6 +1015,14 @@ fn address_value(value: &str) -> Result<Address, Error> {
 
 /// A `--seed` value: `host:port`, the host a name or an IPv4 address, the
 /// port not 0. Not looked up here: that's done once, at startup.
+/// A `--peer` value: `host:port`, as a seed's is; an IPv6 address says so.
+fn peer_value(value: &str) -> Result<&str, Error> {
+	if value.parse::<SocketAddrV6>().is_ok() {
+		return Err(Error::new(Code::PeerIsIpv6));
+	}
+	seed_value(value).map_err(|_| Error::new(Code::InvalidPeerAddress))
+}
+
 fn seed_value(value: &str) -> Result<&str, Error> {
 	match value.rsplit_once(':') {
 		Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p != 0) => {
@@ -1143,21 +1247,25 @@ mod tests {
 		])
 		.unwrap();
 		// The repeated address is listed once.
-		assert_eq!(
-			c.peers,
-			[
-				"203.0.113.5:3737".parse::<SocketAddrV4>().unwrap(),
-				"198.51.100.7:4000".parse().unwrap(),
-			]
-		);
+		assert_eq!(c.peers, ["203.0.113.5:3737", "198.51.100.7:4000"]);
 	}
 
 	#[test]
 	fn peer_errors() {
 		assert_eq!(parse_err(&["--peer"]), Code::MissingValue("--peer"));
-		assert_eq!(parse_err(&["-p", "nope"]), Code::InvalidPeerAddress);
-		assert_eq!(parse_err(&["-p", "203.0.113.5"]), Code::InvalidPeerAddress);
+		for bad in [
+			"nope",
+			"203.0.113.5",
+			":3737",
+			"node.example:0",
+			"node.example:x",
+		] {
+			assert_eq!(parse_err(&["-p", bad]), Code::InvalidPeerAddress, "{bad}");
+		}
 		assert_eq!(parse_err(&["--peer", "[::1]:3737"]), Code::PeerIsIpv6);
+		// A name, looked up at startup.
+		let c = parse(&["--peer", "node.example:3737"]).unwrap();
+		assert_eq!(c.peers, ["node.example:3737"]);
 	}
 
 	#[test]
@@ -1285,6 +1393,53 @@ mod tests {
 	}
 
 	#[test]
+	fn fetching_and_serving() {
+		let c = parse(&[]).unwrap();
+		assert_eq!((c.fetch_rooms, c.fetch_peers(), c.serve_rate), (4, 8, None));
+		let c = parse(&[
+			"--fetch-rooms",
+			"64",
+			"--fetch-peers",
+			"1",
+			"--serve-rate",
+			"10M",
+		])
+		.unwrap();
+		assert_eq!(
+			(c.fetch_rooms, c.fetch_peers(), c.serve_rate),
+			(64, 1, Some(10 << 20))
+		);
+		assert_eq!(
+			parse(&["--serve-rate", "512"]).unwrap().serve_rate,
+			Some(512)
+		);
+		for bad in ["0", "65", "-1", "x"] {
+			assert_eq!(parse_err(&["--fetch-rooms", bad]), Code::InvalidFetchRooms);
+		}
+		for bad in ["0", "65536", "x"] {
+			assert_eq!(parse_err(&["--fetch-peers", bad]), Code::InvalidFetchPeers);
+		}
+		for bad in ["0", "x", "-5"] {
+			assert_eq!(
+				parse_err(&["--serve-rate", bad]),
+				Code::InvalidSize("--serve-rate")
+			);
+		}
+		// No more of a crew than there can be peers: the default never is.
+		assert_eq!(
+			parse(&["--max-peers", "8", "--fetch-peers", "8"])
+				.unwrap()
+				.fetch_peers(),
+			8
+		);
+		assert_eq!(parse(&["--max-peers", "4"]).unwrap().fetch_peers(), 4);
+		assert_eq!(
+			parse_err(&["--max-peers", "4", "--fetch-peers", "5"]),
+			Code::FetchPeersOverMaxPeers
+		);
+	}
+
+	#[test]
 	fn every_option_needs_a_value() {
 		let options = [
 			"--listener",
@@ -1300,8 +1455,12 @@ mod tests {
 			"--peers-write-interval",
 			"--seed",
 			"--enough-peers",
+			"--check-in",
 			"--external",
 			"--mine",
+			"--fetch-rooms",
+			"--fetch-peers",
+			"--serve-rate",
 		];
 		let log_flags: Vec<&str> = OPTIONS
 			.iter()
@@ -1454,6 +1613,35 @@ mod tests {
 			"a.example:70000",
 		] {
 			assert_eq!(parse_err(&["--seed", bad]), Code::InvalidSeed, "{bad}");
+		}
+	}
+
+	#[test]
+	fn check_in() {
+		let check_in = |args: &[&str]| parse(args).unwrap().check_in;
+		assert_eq!(check_in(&[]), CheckIn::Auto);
+		assert_eq!(
+			check_in(&["--check-in", "none", "--check-in", "auto"]),
+			CheckIn::Auto
+		);
+		assert_eq!(
+			check_in(&["--check-in", "1h"]),
+			CheckIn::Every(Duration::from_secs(60 * 60))
+		);
+		assert_eq!(check_in(&["--check-in", "none"]), CheckIn::Never);
+		let shown = [
+			CheckIn::Auto,
+			CheckIn::Never,
+			CheckIn::Every(Duration::from_secs(60)),
+		];
+		let shown = shown.map(|check_in| check_in.to_string());
+		assert_eq!(shown, ["auto", "none", "1 min"]);
+		for bad in ["0s", "often", "10ms"] {
+			assert_eq!(
+				parse_err(&["--check-in", bad]),
+				Code::InvalidDuration("--check-in"),
+				"{bad:?}"
+			);
 		}
 	}
 
@@ -1886,7 +2074,7 @@ mod tests {
 			);
 			let c = parse(&[&file]).unwrap();
 			assert_eq!(c.listener, addr("127.0.0.1:9000"));
-			assert_eq!(c.peers, [addr("203.0.113.5:3737")]);
+			assert_eq!(c.peers, ["203.0.113.5:3737"]);
 			assert!(c.debug);
 			// The quotes come off, and a relative path stays as written:
 			// relative to the current directory, as on the command line.
@@ -1954,11 +2142,7 @@ mod tests {
 			// b's, then a's, then the command line's, each address once.
 			assert_eq!(
 				c.peers,
-				[
-					addr("203.0.113.2:3737"),
-					addr("203.0.113.1:3737"),
-					addr("203.0.113.3:3737"),
-				]
+				["203.0.113.2:3737", "203.0.113.1:3737", "203.0.113.3:3737"]
 			);
 			assert_eq!((c.max_peers, c.debug), (8, true));
 			assert_eq!(c.config_files, [dir.join("b.conf"), dir.join("a.conf")]);

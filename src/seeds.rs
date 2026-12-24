@@ -10,10 +10,16 @@
 //! in the address book, so the dialer doesn't make every node a permanent
 //! peer of the seeds, and they aren't announced.
 //!
+//! While it has enough peers, a node also checks in with a seed now and
+//! then (`--check-in`): it dials one, tells it its address, and lets it go.
+//! So a seed that lost its address book learns the network again from the
+//! nodes, not from what it kept.
+//!
 //! Seeds are given as `host:port`, the host a name or an IPv4 address. Names
 //! are looked up once, at startup, before the node is ready: a lookup blocks
 //! and allocates, which is fine then and not later. Every IPv4 address a name
-//! has is used.
+//! has is used. Fixed peers (`--peer`) are given and looked up the same way
+//! ([`resolve`]).
 
 use std::fmt;
 use std::io;
@@ -26,16 +32,20 @@ pub const DEFAULT_SEEDS: [&str; 2] = ["tabernacle1.root.sx:3737", "tabernacle2.r
 /// table keeps room for this many entries.
 pub const MAX_SEED_ADDRESSES: usize = 16;
 
-/// A seed that gave no address to use.
+/// The most addresses one `--peer` name gives: each is a fixed peer, with
+/// an outbound slot of its own.
+pub const MAX_PEER_ADDRESSES: usize = 16;
+
+/// A seed, or a fixed peer, whose name gave no address to use.
 #[derive(Debug)]
-pub enum SeedProblem {
+pub enum LookupProblem {
 	/// The lookup failed (no such name, no network, ...).
 	LookupFailed(io::Error),
 	/// It has addresses, but no IPv4 one.
 	NoIpv4,
 }
 
-impl fmt::Display for SeedProblem {
+impl fmt::Display for LookupProblem {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			// The OS's own words: whether the name doesn't exist, or there's
@@ -47,13 +57,14 @@ impl fmt::Display for SeedProblem {
 }
 
 /// Looks up each of `names` with `lookup`: every IPv4 address, once, up to
-/// `MAX_SEED_ADDRESSES` in all, taking one from each name in turn, so a name
-/// with many can't leave out the others. Returns the addresses, and each
-/// name that gave none, with why.
+/// `most` in all, taking one from each name in turn, so a name with many
+/// can't leave out the others. Returns the addresses, and each name that
+/// gave none, with why. (A name that's an address is that address.)
 pub fn resolve<'a>(
 	names: &[&'a str],
+	most: usize,
 	mut lookup: impl FnMut(&str) -> io::Result<Vec<SocketAddr>>,
-) -> (Vec<SocketAddrV4>, Vec<(&'a str, SeedProblem)>) {
+) -> (Vec<SocketAddrV4>, Vec<(&'a str, LookupProblem)>) {
 	let mut found: Vec<Vec<SocketAddrV4>> = Vec::new();
 	let mut problems = Vec::new();
 	for &name in names {
@@ -65,18 +76,18 @@ pub fn resolve<'a>(
 				});
 				let v4: Vec<_> = v4.collect();
 				if v4.is_empty() {
-					problems.push((name, SeedProblem::NoIpv4));
+					problems.push((name, LookupProblem::NoIpv4));
 				}
 				found.push(v4);
 			}
-			Err(e) => problems.push((name, SeedProblem::LookupFailed(e))),
+			Err(e) => problems.push((name, LookupProblem::LookupFailed(e))),
 		}
 	}
 	let mut addrs = Vec::new();
-	let most = found.iter().map(Vec::len).max().unwrap_or(0);
-	for i in 0..most {
+	let longest = found.iter().map(Vec::len).max().unwrap_or(0);
+	for i in 0..longest {
 		for &addr in found.iter().filter_map(|of_name| of_name.get(i)) {
-			if !addrs.contains(&addr) && addrs.len() < MAX_SEED_ADDRESSES {
+			if !addrs.contains(&addr) && addrs.len() < most {
 				addrs.push(addr);
 			}
 		}
@@ -136,29 +147,31 @@ mod tests {
 
 	#[test]
 	fn every_ipv4_address_of_every_name_once() {
-		let (found, problems) = resolve(&["one:3737", "two:3737", "same:3737"], fake);
+		let (found, problems) = resolve(&["one:3737", "two:3737", "same:3737"], 16, fake);
 		assert_eq!(found, addrs(&[1, 2, 3]));
 		assert!(problems.is_empty());
 	}
 
 	#[test]
 	fn names_that_give_nothing_say_why() {
-		let (found, problems) = resolve(&["missing:3737", "v6only:3737", "one:3737"], fake);
+		let (found, problems) = resolve(&["missing:3737", "v6only:3737", "one:3737"], 16, fake);
 		assert_eq!(found, addrs(&[1]));
 		assert!(matches!(
 			problems[..],
 			[
-				("missing:3737", SeedProblem::LookupFailed(_)),
-				("v6only:3737", SeedProblem::NoIpv4)
+				("missing:3737", LookupProblem::LookupFailed(_)),
+				("v6only:3737", LookupProblem::NoIpv4)
 			]
 		));
 	}
 
 	#[test]
-	fn at_most_16_addresses() {
-		let (found, _) = resolve(&["many:3737", "one:3737"], fake);
-		assert_eq!(found.len(), MAX_SEED_ADDRESSES);
-		assert_eq!(found[0], addrs(&[10])[0]);
+	fn at_most_as_many_addresses_as_asked() {
+		for most in [MAX_SEED_ADDRESSES, 3] {
+			let (found, _) = resolve(&["many:3737", "one:3737"], most, fake);
+			assert_eq!(found.len(), most);
+			assert_eq!(found[..2], addrs(&[10, 1]));
+		}
 	}
 
 	#[test]
@@ -178,7 +191,7 @@ mod tests {
 	/// See `peers::tests::audit`.
 	#[test]
 	fn audit_one_name_with_many_addresses_leaves_room_for_the_others() {
-		let (found, _) = resolve(&["many:3737", "one:3737"], fake);
+		let (found, _) = resolve(&["many:3737", "one:3737"], MAX_SEED_ADDRESSES, fake);
 		assert!(found.contains(&addrs(&[1])[0]), "{found:?}");
 	}
 }

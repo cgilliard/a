@@ -1,9 +1,12 @@
 use crate::address_book::{self, BookFile};
+use crate::chain::{ChainThread, Parts, Queue};
 use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::cookie::Cookies;
 use crate::error::{Code, Error};
+use crate::genesis::genesis;
+use crate::keeper::Sizes;
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
-use crate::mining::{Hex, Mining};
+use crate::mining::{Exchange, Hex, Mining};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
 #[cfg(not(test))]
 use crate::panic_log;
@@ -12,8 +15,10 @@ use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
 use crate::request_log::RequestLog;
-use crate::seeds::{self, SeedProblem};
+use crate::seeds::{self, LookupProblem, MAX_PEER_ADDRESSES, MAX_SEED_ADDRESSES};
 use crate::stats::{Counters, StatLog};
+use crate::store;
+use crate::sync_file;
 use crate::timer::Timer;
 use crate::units::{Addresses, Count, Size, Span};
 use std::fmt;
@@ -98,6 +103,11 @@ pub struct Server {
 	/// With `--mine`: everything the miner's thread needs, until `run`
 	/// starts it.
 	mining: Option<Mining>,
+	/// Everything the chain thread needs, until `run` starts it.
+	chain_thread: Option<ChainThread>,
+	/// The queue to the chain thread: the packets of blocks and headers go
+	/// there.
+	chain: Queue,
 	/// The queue to the request-log thread, which `bind` starts.
 	/// `None` with `--disable-request-log`.
 	requests: Option<RequestLog>,
@@ -167,7 +177,16 @@ impl Server {
 			// An IPv4 socket only has IPv4 addresses.
 			SocketAddr::V6(_) => unreachable!("IPv4 socket has an IPv6 address"),
 		};
-		let fixed_peers = config.peers.iter().map(|&addr| (addr, rng.bytes()));
+		// Names are looked up now, before the node is ready: a lookup blocks
+		// and allocates. Unit tests never look names up: no network.
+		#[cfg(not(test))]
+		let lookup = seeds::lookup;
+		#[cfg(test)]
+		let lookup = seeds::lookup_addresses_only;
+		let peer_names: Vec<&str> = config.peers.iter().map(String::as_str).collect();
+		let most = MAX_PEER_ADDRESSES * peer_names.len();
+		let (peer_addrs, peer_problems) = seeds::resolve(&peer_names, most, lookup);
+		let fixed_peers = peer_addrs.iter().map(|&addr| (addr, rng.bytes()));
 		let stats = Arc::new(Counters::default());
 		let mut table = Peers::new(config.peer_limits(), fixed_peers, Instant::now(), &stats);
 		// Not in unit tests: many start a server, and in a debug build this
@@ -182,15 +201,8 @@ impl Server {
 			table.set_external(external);
 		}
 		table.queue_anchors();
-		// Looked up now, before the node is ready: a lookup blocks and
-		// allocates.
 		let seed_names = config.seed_names();
-		// Unit tests never look names up: no network.
-		#[cfg(not(test))]
-		let lookup = seeds::lookup;
-		#[cfg(test)]
-		let lookup = seeds::lookup_addresses_only;
-		let (seed_addrs, seed_problems) = seeds::resolve(&seed_names, lookup);
+		let (seed_addrs, seed_problems) = seeds::resolve(&seed_names, MAX_SEED_ADDRESSES, lookup);
 		table.set_seeds(&seed_addrs);
 		#[cfg_attr(test, allow(unused_mut))] // As above.
 		let mut book_file = BookFile::new(
@@ -203,6 +215,7 @@ impl Server {
 		book_file.touch();
 		let peers = Arc::new(Mutex::new(table));
 		let cookies = Cookies::new(rng.bytes(), Instant::now());
+		let fetch_key = rng.bytes();
 		let timer = Timer::new(
 			socket.try_clone().map_err(|e| unknown_io_error(&e))?,
 			&peers,
@@ -211,23 +224,53 @@ impl Server {
 			rng,
 			Arc::clone(&stats),
 			book_file,
-		);
+		)
+		.with_check_in(config.check_in);
 		let stat_log = StatLog::new(
 			Logger::new(config.stat_log_config(&paths))?,
 			&stats,
 			config.stat_log_interval,
 		);
-		let mining = match config.mine {
-			Some(to) => {
+		// The chain is opened now: one that can't be is a node that can't
+		// start.
+		let genesis = genesis();
+		let rules = genesis.rules();
+		let chain_store = store::open(&paths.state_dir, &genesis.first(), &rules)?;
+		let sync = sync_file::open(&paths.state_dir)?;
+		let exchange = config.mine.map(|_| Arc::new(Exchange::new()));
+		// Unit tests start many servers: each with as little room as there
+		// can be.
+		let (rooms, serving) = match cfg!(test) {
+			true => (1, 1),
+			false => (config.fetch_rooms, 8),
+		};
+		let sizes = Sizes {
+			peers: config.max_peers + peer_addrs.len(),
+			rooms,
+			crew: config.fetch_peers(),
+			serving,
+			serve_rate: config.serve_rate,
+		};
+		let (chain_thread, chain) = ChainThread::new(Parts {
+			store: chain_store,
+			sync,
+			rules,
+			sizes,
+			key: fetch_key,
+			socket: socket.try_clone().map_err(|e| unknown_io_error(&e))?,
+			peers: Arc::downgrade(&peers),
+			logger: logger.try_clone()?,
+			debug: config.debug,
+			exchange: exchange.clone(),
+		});
+		let mining = match (config.mine, exchange) {
+			(Some(to), Some(exchange)) => {
 				let logger = logger.try_clone()?;
-				Some(Mining::new(
-					to,
-					paths.state_dir.clone(),
-					logger,
-					Rng::new()?,
-				))
+				let queue = chain.clone();
+				let handed_in = Box::new(move || queue.mined());
+				Some(Mining::new(to, logger, Rng::new()?, exchange, handed_in))
 			}
-			None => None,
+			_ => None,
 		};
 		let mut server = Self {
 			socket,
@@ -240,6 +283,8 @@ impl Server {
 			stats,
 			stat_log: Some(stat_log),
 			mining,
+			chain_thread: Some(chain_thread),
+			chain,
 			requests,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			recv_errors: Throttle::new(ERROR_INTERVAL),
@@ -251,6 +296,9 @@ impl Server {
 		let startup = Startup {
 			started_at,
 			addresses_loaded,
+			peer_names: &peer_names,
+			peer_addrs: &peer_addrs,
+			peer_problems: &peer_problems,
 			seed_names: &seed_names,
 			seed_addrs: &seed_addrs,
 			seed_problems: &seed_problems,
@@ -304,10 +352,12 @@ impl Server {
 			Some(external) => setting("external", &external),
 			None => setting("external", &"none"),
 		}
-		setting("peers", &List(&config.peers));
+		setting("peers", &Names(startup.peer_names));
+		setting("peer_addresses", &List(startup.peer_addrs));
 		setting("seeds", &Names(startup.seed_names));
 		setting("seed_addresses", &List(startup.seed_addrs));
 		setting("enough_peers", &Count(config.enough_peers as u64));
+		setting("check_in", &config.check_in);
 		let limits = config.peer_limits();
 		setting("max_peers", &Count(limits.max_peers as u64));
 		setting("max_outbound_peers", &Count(limits.max_outbound as u64));
@@ -326,6 +376,9 @@ impl Server {
 		setting("debug", &config.debug);
 		if config.debug {
 			log.log_all_warning("--debug set. Must not be set in prod environment.");
+		}
+		for (name, problem) in startup.peer_problems {
+			log.log_all_warning(format_args!("peer {name} not used: {problem}"));
 		}
 		for (name, problem) in startup.seed_problems {
 			log.log_all_warning(format_args!("seed {name} not used: {problem}"));
@@ -376,6 +429,9 @@ impl Server {
 		}
 		if let Some(stat_log) = self.stat_log.take() {
 			stat_log.spawn();
+		}
+		if let Some(chain) = self.chain_thread.take() {
+			chain.spawn();
 		}
 		if let Some(mining) = self.mining.take() {
 			mining.spawn();
@@ -430,7 +486,9 @@ impl Server {
 				return;
 			}
 		};
-		if self.debug {
+		// Not the parts of blocks and batches: a block is up to 1,463.
+		let part = matches!(request.header.kind, Type::BlockFragment | Type::Headers);
+		if self.debug && !part {
 			self.logger.log_all(format_args!(
 				"received {} ({} bytes) from {from}",
 				request.header.kind,
@@ -447,6 +505,12 @@ impl Server {
 			Type::GetPeers => self.on_get_peers(&mut request),
 			Type::Peers => self.on_peers(&request),
 			Type::Announce => self.on_announce(&request),
+			Type::Tip
+			| Type::GetBlock
+			| Type::GetHeaders
+			| Type::BlockFragment
+			| Type::Headers
+			| Type::NoBlock => self.on_chain_packet(&request),
 			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
 				Err(if connected {
@@ -661,6 +725,15 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
+	/// Of blocks and headers, from a connected peer: to the chain thread.
+	fn on_chain_packet(&mut self, request: &Request) -> Result<Handled, &'static str> {
+		if !self.peers.lock().unwrap().is_connected(&request.from) {
+			return Err("not connected");
+		}
+		self.chain.packet(request.packet, request.from)?;
+		Ok(Handled::Unlogged)
+	}
+
 	/// Sends `packet` back to the request's sender, and records it as the
 	/// request's response.
 	fn reply(&mut self, request: &mut Request, packet: &[u8], kind: Type) {
@@ -783,9 +856,12 @@ impl fmt::Display for OurAddressLine {
 struct Startup<'a> {
 	started_at: SystemTime,
 	addresses_loaded: usize,
+	peer_names: &'a [&'a str],
+	peer_addrs: &'a [SocketAddrV4],
+	peer_problems: &'a [(&'a str, LookupProblem)],
 	seed_names: &'a [&'a str],
 	seed_addrs: &'a [SocketAddrV4],
-	seed_problems: &'a [(&'a str, SeedProblem)],
+	seed_problems: &'a [(&'a str, LookupProblem)],
 }
 
 /// Names separated by commas, or `none`.
@@ -854,7 +930,7 @@ fn bind_error(e: &io::Error) -> Error {
 	})
 }
 
-fn unknown_io_error(e: &io::Error) -> Error {
+pub(crate) fn unknown_io_error(e: &io::Error) -> Error {
 	Error::new(Code::UnknownIOError {
 		kind: e.kind(),
 		errno: e.raw_os_error(),
@@ -1082,6 +1158,49 @@ mod tests {
 		let me = address_of(client);
 		wait_until("connected", || server.is_connected(me));
 		server_id
+	}
+
+	#[test]
+	fn blocks_and_headers_are_asked_of_the_chain_thread() {
+		// A connected peer's ask for a block the node hasn't is answered
+		// NO_BLOCK, by the chain thread, through its own copy of the
+		// socket; a stranger's isn't answered.
+		let dir = temp_dir("chain-thread");
+		let server = spawn(bind(&dir, false));
+		let (peer, stranger) = (client(), client());
+		let server_id = connect(&peer, &server);
+		let mut ask = packet::GetBlock {
+			asked: packet::Asked::Block,
+			challenge: server_id,
+			block: [5; 32],
+			height: 1,
+			rate: 1_000_000,
+			burst: 4,
+			runs: [packet::Run::default(); packet::MAX_RUNS],
+			len: 1,
+		};
+		ask.runs[0] = packet::Run { first: 0, count: 1 };
+		let mut out = [0; MAX_PACKET_SIZE];
+		let len = packet::get_block([3; 16], &ask, &mut out);
+		stranger.send_to(&out[..len], server.addr).unwrap();
+		peer.send_to(&out[..len], server.addr).unwrap();
+		// Past the PINGs a connected peer gets.
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let answer = loop {
+			assert!(Instant::now() < deadline, "no answer");
+			let (answer, from) = next_packet(&peer);
+			assert_eq!(from, SocketAddr::V4(server.addr));
+			if Header::parse(&answer).unwrap().kind == Type::NoBlock {
+				break answer;
+			}
+		};
+		assert_eq!(answer, packet::no_block([3; 16]));
+		stranger.set_nonblocking(true).unwrap();
+		let mut buf = [0; MAX_PACKET_SIZE];
+		let unanswered = stranger.recv_from(&mut buf).unwrap_err();
+		assert_eq!(unanswered.kind(), io::ErrorKind::WouldBlock);
+		server.stop();
+		let _ = fs::remove_dir_all(dir);
 	}
 
 	#[test]
@@ -1327,9 +1446,11 @@ mod tests {
 	fn startup_logs_the_configuration() {
 		let dir = temp_dir("startup_log");
 		let mut config = test_config(&dir, true);
+		// Addresses, and a name (which unit tests don't look up).
 		config.peers = vec![
-			"203.0.113.5:3737".parse().unwrap(),
-			"198.51.100.7:4000".parse().unwrap(),
+			"203.0.113.5:3737".into(),
+			"node.example:3737".into(),
+			"198.51.100.7:4000".into(),
 		];
 		config.main_log.max_size = 10 << 20;
 		config.stat_log.max_age = Duration::from_secs(30 * 60);
@@ -1386,10 +1507,18 @@ mod tests {
 				setting("addresses_loaded", "0".into()),
 				setting("listener", addr.to_string()),
 				setting("external", "203.0.113.77:3737".into()),
-				setting("peers", "203.0.113.5:3737, 198.51.100.7:4000".into()),
+				setting(
+					"peers",
+					"203.0.113.5:3737, node.example:3737, 198.51.100.7:4000".into(),
+				),
+				setting(
+					"peer_addresses",
+					"203.0.113.5:3737, 198.51.100.7:4000".into(),
+				),
 				setting("seeds", "203.0.113.9:3737, seed.example:3737".into()),
 				setting("seed_addresses", "203.0.113.9:3737".into()),
 				setting("enough_peers", "8".into()),
+				setting("check_in", "auto".into()),
 				setting("max_peers", "256".into()),
 				setting("max_outbound_peers", "16".into()),
 				setting("max_inbound_per_ip", "2".into()),
@@ -1397,6 +1526,7 @@ mod tests {
 				setting("mine", "no".into()),
 				setting("debug", "true".into()),
 				"WARNING: --debug set. Must not be set in prod environment.".into(),
+				"WARNING: peer node.example:3737 not used: lookup failed: unit tests don't look names up".into(),
 				"WARNING: seed seed.example:3737 not used: lookup failed: unit tests don't look names up".into(),
 				SEPARATOR.to_string(),
 			]
@@ -1557,7 +1687,7 @@ mod tests {
 		let now = Instant::now();
 		// Not --debug: this is logged regardless.
 		let config = NodeConfig {
-			peers: fixed.to_vec(),
+			peers: fixed.iter().map(ToString::to_string).collect(),
 			..test_config(&dir, false)
 		};
 		let mut server = Server::bind(&config).unwrap();
@@ -1911,7 +2041,7 @@ mod tests {
 	fn server_with_fixed_peer(dir: &Path, peer: &UdpSocket, now: Instant) -> Server {
 		let peer_addr = address_of(peer);
 		let config = NodeConfig {
-			peers: vec![peer_addr],
+			peers: vec![peer_addr.to_string()],
 			..test_config(dir, true)
 		};
 		let mut server = Server::bind(&config).unwrap();
@@ -2046,7 +2176,7 @@ mod tests {
 		let (dir_a, dir_b) = (temp_dir("node_a"), temp_dir("node_b"));
 		let b = spawn(bind(&dir_b, false));
 		let mut config = test_config(&dir_a, false);
-		config.peers = vec![b.addr];
+		config.peers = vec![b.addr.to_string()];
 		let a = spawn(Server::bind(&config).unwrap());
 		// A's timer introduces A to B at once; the reader threads do the rest.
 		wait_until("both connected", || {

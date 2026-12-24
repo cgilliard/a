@@ -85,9 +85,10 @@ pub const MAX_SECTIONS: usize = MAX_BLOCK_FRAGMENTS.div_ceil(SECTION_PARTS) as u
 /// The least a block is: more than its header.
 const BLOCK_LEAST: usize = header::BYTES + 1;
 
-/// A `TIP` before its hashes: the header, the tip's header, and its block's
-/// length.
-const TIP_HEAD: usize = HEADER_SIZE + header::BYTES + 4;
+/// A `TIP` before its hashes: the header, the tip's header, its block's
+/// length, the position the next output takes after it, and the chain's
+/// work, rounded ([`crate::target::Work::rounded`]).
+const TIP_HEAD: usize = HEADER_SIZE + header::BYTES + 4 + 8 + 8;
 
 /// The most a `TIP` is: with a hash for each of `MAX_SECTIONS` sections.
 pub const TIP_MOST: usize = TIP_HEAD + MAX_SECTIONS * SECTION_HASH;
@@ -113,6 +114,21 @@ const RUN_SIZE: usize = 4;
 
 /// The most a `GET_BLOCK` is: with `MAX_RUNS` runs.
 pub const GET_BLOCK_MOST: usize = GET_BLOCK_HEAD + MAX_RUNS * RUN_SIZE;
+
+/// The headers of a batch, as `GET_HEADERS` asks for them: those of the
+/// heights from a multiple of this, up to the next or the tip's.
+pub const BATCH: u32 = 2048;
+
+/// Whole headers in a part of a batch: every part's but the last, which may
+/// have fewer. So each part can be checked by itself.
+pub const HEADERS_A_PART: usize = 5;
+
+/// The bytes of a part of a batch.
+pub const HEADERS_PART_SIZE: usize = HEADERS_A_PART * header::BYTES;
+const _: () = assert!(HEADERS_PART_SIZE <= MAX_PAYLOAD_SIZE);
+
+/// The most parts a batch is in (410).
+pub const BATCH_PARTS: u16 = (BATCH as usize).div_ceil(HEADERS_A_PART) as u16;
 
 /// Every `NO_BLOCK` is the header alone: never bigger than the `GET_BLOCK`
 /// it answers.
@@ -143,8 +159,14 @@ pub enum Type {
 	Tip = 10,
 	/// Asks for runs of parts of a block, at a pace.
 	GetBlock = 11,
-	/// "I don't have that block", repeating the `GET_BLOCK`'s ID.
+	/// "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not
+	/// on that chain", repeating the `GET_HEADERS`'.
 	NoBlock = 12,
+	/// Asks for runs of parts of a batch of headers ([`BATCH`]) of the chain
+	/// to a tip, at a pace: laid out as `GET_BLOCK` is.
+	GetHeaders = 13,
+	/// A part of a batch of headers: [`HEADERS_A_PART`] of them.
+	Headers = 14,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -166,6 +188,8 @@ impl Type {
 			10 => Type::Tip,
 			11 => Type::GetBlock,
 			12 => Type::NoBlock,
+			13 => Type::GetHeaders,
+			14 => Type::Headers,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -178,6 +202,7 @@ impl Type {
 	pub fn max_count(self) -> u16 {
 		match self {
 			Type::BlockFragment => MAX_BLOCK_FRAGMENTS,
+			Type::Headers => BATCH_PARTS,
 			Type::TxFragment => u16::MAX,
 			_ => 1,
 		}
@@ -200,6 +225,8 @@ impl fmt::Display for Type {
 			Type::Tip => "TIP",
 			Type::GetBlock => "GET_BLOCK",
 			Type::NoBlock => "NO_BLOCK",
+			Type::GetHeaders => "GET_HEADERS",
+			Type::Headers => "HEADERS",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -477,18 +504,24 @@ pub fn section_hashes<'a>(
 	&out[..count]
 }
 
-/// What a `TIP` says: the tip's header, how many bytes its block is, and the
-/// hashes of the block's sections.
+/// What a `TIP` says: the tip's header, how many bytes its block is, the
+/// position the next output takes after it (so what the header states can
+/// be held to the header before, which the chain's proof is of), the
+/// chain's work, and the hashes of the block's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tip<'a> {
 	pub header: BlockHeader,
 	pub len: usize,
+	pub next: u64,
+	/// Rounded ([`crate::target::Work::rounded`]): what it's held to.
+	pub work: u64,
 	pub hashes: &'a [SectionHash],
 }
 
 /// A `TIP` to a connected peer, with its challenge `id`, into `out`: the
-/// header, then our tip's header, its block's length and the hashes of the
-/// block's sections ([`section_hashes`]). Returns its length. A length a
+/// header, then our tip's header, its block's length, the next position,
+/// the chain's work, and the hashes of the block's sections
+/// ([`section_hashes`]). Returns its length. A length a
 /// block can't be, or hashes that aren't one a section, are a mistake of
 /// the caller's.
 pub fn tip(id: [u8; 16], tip: &Tip, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
@@ -498,8 +531,16 @@ pub fn tip(id: [u8; 16], tip: &Tip, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
 	);
 	assert_eq!(tip.hashes.len(), sections_of(tip.len), "a hash a section");
 	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Tip, id).to_bytes());
-	out[HEADER_SIZE..TIP_HEAD - 4].copy_from_slice(&tip.header.to_bytes());
-	out[TIP_HEAD - 4..TIP_HEAD].copy_from_slice(&(tip.len as u32).to_be_bytes());
+	let mut at = HEADER_SIZE;
+	for bytes in [
+		&tip.header.to_bytes()[..],
+		&(tip.len as u32).to_be_bytes(),
+		&tip.next.to_be_bytes(),
+		&tip.work.to_be_bytes(),
+	] {
+		out[at..at + bytes.len()].copy_from_slice(bytes);
+		at += bytes.len();
+	}
 	let hashes = tip.hashes.as_flattened();
 	out[TIP_HEAD..TIP_HEAD + hashes.len()].copy_from_slice(hashes);
 	TIP_HEAD + hashes.len()
@@ -511,8 +552,15 @@ pub fn tip(id: [u8; 16], tip: &Tip, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
 /// packet's header first.
 pub fn read_tip(packet: &[u8]) -> Option<Tip<'_>> {
 	let (head, hashes) = packet.split_at_checked(TIP_HEAD)?;
-	let header = BlockHeader::from_bytes(&array(&head[HEADER_SIZE..TIP_HEAD - 4]));
-	let len = u32::from_be_bytes(array(&head[TIP_HEAD - 4..])) as usize;
+	let mut at = HEADER_SIZE;
+	let mut take = |n: usize| {
+		at += n;
+		&head[at - n..at]
+	};
+	let header = BlockHeader::from_bytes(&array(take(header::BYTES)));
+	let len = u32::from_be_bytes(array(take(4))) as usize;
+	let next = u64::from_be_bytes(array(take(8)));
+	let work = u64::from_be_bytes(array(take(8)));
 	if !(BLOCK_LEAST..=block_bytes::MOST).contains(&len) {
 		return None;
 	}
@@ -520,6 +568,8 @@ pub fn read_tip(packet: &[u8]) -> Option<Tip<'_>> {
 	(rest.is_empty() && hashes.len() == sections_of(len)).then_some(Tip {
 		header,
 		len,
+		next,
+		work,
 		hashes,
 	})
 }
@@ -532,12 +582,51 @@ pub struct Run {
 	pub count: u16,
 }
 
-/// What a `GET_BLOCK` asks for, besides its ID (the request's).
+/// What's asked for: parts of a block, or of a batch of headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+	/// `GET_BLOCK`: of the block whose id and height are asked.
+	Block,
+	/// `GET_HEADERS`: of the batch of the headers of the chain to the tip
+	/// whose id is asked, from the height asked.
+	Headers,
+}
+
+impl Asked {
+	/// The type of the ask.
+	pub fn kind(self) -> Type {
+		match self {
+			Asked::Block => Type::GetBlock,
+			Asked::Headers => Type::GetHeaders,
+		}
+	}
+
+	/// The type of the parts that answer it.
+	pub fn parts(self) -> Type {
+		match self {
+			Asked::Block => Type::BlockFragment,
+			Asked::Headers => Type::Headers,
+		}
+	}
+
+	/// How many bytes each part has, but the last.
+	pub fn part_size(self) -> usize {
+		match self {
+			Asked::Block => PART_SIZE,
+			Asked::Headers => HEADERS_PART_SIZE,
+		}
+	}
+}
+
+/// What a `GET_BLOCK` or `GET_HEADERS` asks for, besides its ID (the
+/// request's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GetBlock {
+	pub asked: Asked,
 	/// The responder's challenge.
 	pub challenge: [u8; ECHO_SIZE],
-	/// The block's id, its header's, and its height.
+	/// The block's id, its header's, and its height; or the tip's id, and
+	/// the height of the batch's first header (a multiple of [`BATCH`]).
 	pub block: Hash,
 	pub height: u32,
 	/// How fast to send: bytes a second, and the most packets back to back.
@@ -555,9 +644,10 @@ impl GetBlock {
 	}
 
 	/// Whether it's one to send: 1 to `MAX_RUNS` runs, each of a part at the
-	/// least, rising and none touching the next, of parts a block may have,
-	/// no more than `MAX_ASKED` parts in all; a rate, and a burst of a packet
-	/// at the least.
+	/// least, rising and none touching the next, of parts a block (or a
+	/// batch) may have, no more than `MAX_ASKED` parts in all; a rate, and a
+	/// burst of a packet at the least; and of headers, from the first of a
+	/// batch.
 	pub fn holds(&self) -> bool {
 		if usize::from(self.len) > MAX_RUNS {
 			return false;
@@ -576,21 +666,27 @@ impl GetBlock {
 		let end = runs
 			.last()
 			.map_or(0, |run| u32::from(run.first) + u32::from(run.count));
+		let (most, from) = match self.asked {
+			Asked::Block => (MAX_BLOCK_FRAGMENTS, true),
+			Asked::Headers => (BATCH_PARTS, self.height.is_multiple_of(BATCH)),
+		};
 		!runs.is_empty()
-			&& end <= u32::from(MAX_BLOCK_FRAGMENTS)
+			&& from
+			&& end <= u32::from(most)
 			&& asked <= u32::from(MAX_ASKED)
 			&& self.rate > 0
 			&& self.burst > 0
 	}
 }
 
-/// A `GET_BLOCK`, into `out`, with the request's ID `id`: the header, the
-/// responder's challenge, the block's id and height, the rate and the
-/// burst, then the runs. Returns its length. A request that isn't one to
-/// send ([`GetBlock::holds`]) is a mistake of the caller's.
+/// A `GET_BLOCK` or `GET_HEADERS`, into `out`, with the request's ID `id`:
+/// the header, the responder's challenge, the block's (or tip's) id and
+/// height, the rate and the burst, then the runs. Returns its length. A
+/// request that isn't one to send ([`GetBlock::holds`]) is a mistake of the
+/// caller's.
 pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
 	assert!(ask.holds(), "a GET_BLOCK that isn't one");
-	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::GetBlock, id).to_bytes());
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(ask.asked.kind(), id).to_bytes());
 	let mut at = HEADER_SIZE;
 	let mut put = |bytes: &[u8]| {
 		out[at..at + bytes.len()].copy_from_slice(bytes);
@@ -609,11 +705,16 @@ pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) 
 	at
 }
 
-/// What a `GET_BLOCK` asks for, or `None` if it isn't one: its length
-/// isn't that of its runs, or they or the pace aren't ones to send
-/// ([`GetBlock::holds`]). Check the header first.
+/// What a `GET_BLOCK` or `GET_HEADERS` asks for, or `None` if it isn't
+/// one: its length isn't that of its runs, or they or the pace aren't ones
+/// to send ([`GetBlock::holds`]). Check the header first.
 pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 	let head = packet.get(..GET_BLOCK_HEAD)?;
+	let asked = match Type::from_u8(head[1])? {
+		Type::GetBlock => Asked::Block,
+		Type::GetHeaders => Asked::Headers,
+		_ => return None,
+	};
 	let len = head[GET_BLOCK_HEAD - 1];
 	if usize::from(len) > MAX_RUNS || packet.len() != GET_BLOCK_HEAD + usize::from(len) * RUN_SIZE {
 		return None;
@@ -635,6 +736,7 @@ pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 		run.count = u16::from_be_bytes([entry[2], entry[3]]);
 	}
 	let ask = GetBlock {
+		asked,
 		challenge,
 		block,
 		height,
@@ -652,6 +754,23 @@ pub fn parts_of(len: usize) -> u16 {
 	len.div_ceil(PART_SIZE).max(1) as u16
 }
 
+/// How many headers the batch from `first` of the chain to a tip at
+/// `tip` has: [`BATCH`], or fewer, up to the tip's height (the tip itself
+/// isn't in one). `first` must be a batch's, below the tip.
+pub fn batch_of(tip: u32, first: u32) -> u32 {
+	assert!(
+		first.is_multiple_of(BATCH) && first < tip,
+		"a batch the tip hasn't"
+	);
+	(tip - first).min(BATCH)
+}
+
+/// How many parts a batch of `headers` headers is in: at least one.
+pub fn headers_parts_of(headers: usize) -> u16 {
+	assert!(headers <= BATCH as usize, "more than a batch");
+	headers.div_ceil(HEADERS_A_PART).max(1) as u16
+}
+
 /// The part `seq` of the block `block`, as a `BLOCK_FRAGMENT` answering the
 /// request `id`, into `out`: the header, with the block's count of parts,
 /// then the part's bytes. Returns its length.
@@ -663,10 +782,45 @@ pub fn block_fragment(
 ) -> usize {
 	let count = parts_of(block.len());
 	assert!(seq < count, "a part the block hasn't");
-	let from = usize::from(seq) * PART_SIZE;
-	let bytes = &block[from..block.len().min(from + PART_SIZE)];
+	fragment(Type::BlockFragment, PART_SIZE, (id, seq, count), block, out)
+}
+
+/// The part `seq` of the batch `headers` (its headers' bytes, in order,
+/// the lowest first), as `HEADERS` answering the request `id`, into `out`:
+/// the header, with the batch's count of parts, then the part's headers.
+/// Returns its length.
+pub fn headers_fragment(
+	id: [u8; 16],
+	headers: &[u8],
+	seq: u16,
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	assert!(
+		!headers.is_empty() && headers.len().is_multiple_of(header::BYTES),
+		"whole headers"
+	);
+	let count = headers_parts_of(headers.len() / header::BYTES);
+	assert!(seq < count, "a part the batch hasn't");
+	fragment(
+		Type::Headers,
+		HEADERS_PART_SIZE,
+		(id, seq, count),
+		headers,
+		out,
+	)
+}
+
+fn fragment(
+	kind: Type,
+	size: usize,
+	(id, seq, count): ([u8; 16], u16, u16),
+	whole: &[u8],
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	let from = usize::from(seq) * size;
+	let bytes = &whole[from..whole.len().min(from + size)];
 	let header = Header {
-		kind: Type::BlockFragment,
+		kind,
 		id,
 		seq,
 		count,
@@ -676,16 +830,21 @@ pub fn block_fragment(
 	HEADER_SIZE + bytes.len()
 }
 
-/// The bytes of the part a `BLOCK_FRAGMENT` with the header `header` holds,
-/// or `None` if they aren't a part's: `PART_SIZE` of them, but for the last
-/// part, which has 1 to `PART_SIZE`. The header is to be the packet's,
-/// checked ([`Header::parse`]).
+/// The bytes of the part a `BLOCK_FRAGMENT` or `HEADERS` with the header
+/// `header` holds, or `None` if they aren't a part's: `PART_SIZE` of them
+/// (or `HEADERS_PART_SIZE`), but for the last part, which has 1 to that (of
+/// whole headers). The header is to be the packet's, checked
+/// ([`Header::parse`]), and of one of those types.
 pub fn fragment_bytes<'a>(header: &Header, packet: &'a [u8]) -> Option<&'a [u8]> {
 	let bytes = packet.get(HEADER_SIZE..)?;
+	let (size, whole) = match header.kind {
+		Type::Headers => (HEADERS_PART_SIZE, header::BYTES),
+		_ => (PART_SIZE, 1),
+	};
 	let last = header.seq + 1 == header.count;
 	let fits = match last {
-		true => (1..=PART_SIZE).contains(&bytes.len()),
-		false => bytes.len() == PART_SIZE,
+		true => (1..=size).contains(&bytes.len()) && bytes.len().is_multiple_of(whole),
+		false => bytes.len() == size,
 	};
 	fits.then_some(bytes)
 }
@@ -762,6 +921,8 @@ mod tests {
 			(Type::Tip, 10),
 			(Type::GetBlock, 11),
 			(Type::NoBlock, 12),
+			(Type::GetHeaders, 13),
+			(Type::Headers, 14),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -790,7 +951,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 13, 200] {
+		for unknown in [0, 15, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -821,6 +982,7 @@ mod tests {
 			Type::Tip,
 			Type::GetBlock,
 			Type::NoBlock,
+			Type::GetHeaders,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -862,6 +1024,8 @@ mod tests {
 			Type::Tip,
 			Type::GetBlock,
 			Type::NoBlock,
+			Type::GetHeaders,
+			Type::Headers,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -878,6 +1042,8 @@ mod tests {
 				"TIP",
 				"GET_BLOCK",
 				"NO_BLOCK",
+				"GET_HEADERS",
+				"HEADERS",
 				"TEST_STOP"
 			]
 		);
@@ -1017,7 +1183,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_tip_is_the_header_then_the_block_s_length_and_sections() {
+	fn a_tip_is_the_header_then_the_block_s_length_next_work_and_sections() {
 		let header = BlockHeader {
 			height: 7,
 			time: 1_700_000_000,
@@ -1042,11 +1208,13 @@ mod tests {
 		let said = Tip {
 			header,
 			len: block.len(),
+			next: 0x0102_0304_0506_0708,
+			work: 0x1112_1314_1516_1718,
 			hashes,
 		};
 		let mut out = [0u8; MAX_PACKET_SIZE];
 		let len = tip(ID, &said, &mut out);
-		assert_eq!(len, 22 + 236 + 4 + 3 * 24);
+		assert_eq!(len, 22 + 236 + 4 + 8 + 8 + 3 * 24);
 		let packet = &out[..len];
 		assert_eq!(
 			Header::parse(packet).unwrap(),
@@ -1054,7 +1222,12 @@ mod tests {
 		);
 		assert_eq!(packet[HEADER_SIZE..HEADER_SIZE + 236], header.to_bytes());
 		assert_eq!(packet[258..262], (block.len() as u32).to_be_bytes());
-		assert_eq!(packet[262..], *hashes.as_flattened());
+		assert_eq!(packet[262..270], [1, 2, 3, 4, 5, 6, 7, 8]);
+		assert_eq!(
+			packet[270..278],
+			[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+		);
+		assert_eq!(packet[278..], *hashes.as_flattened());
 		assert_eq!(read_tip(packet), Some(said));
 		// A hash short, or one too many, or a byte over.
 		assert_eq!(read_tip(&packet[..len - 24]), None);
@@ -1078,6 +1251,8 @@ mod tests {
 			header,
 			len: header::BYTES + 1,
 			hashes: &list[..1],
+			next: 0x0102_0304_0506_0708,
+			work: 0x1112_1314_1516_1718,
 		};
 		let len = tip(ID, &least, &mut out);
 		assert_eq!(read_tip(&out[..len]), Some(least));
@@ -1085,9 +1260,11 @@ mod tests {
 			header,
 			len: block_bytes::MOST,
 			hashes: &list,
+			next: 0x0102_0304_0506_0708,
+			work: 0x1112_1314_1516_1718,
 		};
 		let len = tip(ID, &most, &mut out);
-		assert_eq!((len, TIP_MOST, MAX_SECTIONS), (1_366, 1_366, 46));
+		assert_eq!((len, TIP_MOST, MAX_SECTIONS), (1_382, 1_382, 46));
 		assert_eq!(read_tip(&out[..len]), Some(most));
 	}
 
@@ -1112,6 +1289,8 @@ mod tests {
 		let tip_of = Tip {
 			header: BlockHeader::default(),
 			len: SECTION_SIZE + 1,
+			next: 0,
+			work: 0,
 			hashes: &[[0; SECTION_HASH]],
 		};
 		tip(ID, &tip_of, &mut [0; MAX_PACKET_SIZE]);
@@ -1123,6 +1302,8 @@ mod tests {
 		let tip_of = Tip {
 			header: BlockHeader::default(),
 			len: header::BYTES,
+			next: 0,
+			work: 0,
 			hashes: &[[0; SECTION_HASH]],
 		};
 		tip(ID, &tip_of, &mut [0; MAX_PACKET_SIZE]);
@@ -1130,6 +1311,7 @@ mod tests {
 
 	fn asking(runs: &[(u16, u16)]) -> GetBlock {
 		let mut ask = GetBlock {
+			asked: Asked::Block,
 			challenge: [0xC1; ECHO_SIZE],
 			block: [0xB1; 32],
 			height: 0x0102_0304,
@@ -1238,6 +1420,146 @@ mod tests {
 			let len = get_block(ID, &ask, &mut out);
 			assert_eq!(read_get_block(&out[..len]), Some(ask));
 		}
+	}
+
+	#[test]
+	fn a_get_headers_is_a_get_block_of_a_batch() {
+		let ask = GetBlock {
+			asked: Asked::Headers,
+			height: 3 * BATCH,
+			..asking(&[(0, 2), (300, 1)])
+		};
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let len = get_block(ID, &ask, &mut out);
+		let packet = &out[..len];
+		assert_eq!(
+			Header::parse(packet).unwrap(),
+			Header::single(Type::GetHeaders, ID)
+		);
+		let mut blocks = [0; MAX_PACKET_SIZE];
+		let block_len = get_block(
+			ID,
+			&GetBlock {
+				asked: Asked::Block,
+				..ask
+			},
+			&mut blocks,
+		);
+		// Laid out as a GET_BLOCK is, but for its type.
+		assert_eq!(packet[2..], blocks[2..block_len]);
+		assert_eq!(read_get_block(packet), Some(ask));
+		// Of a batch's first height; of a batch's parts.
+		for bad in [
+			GetBlock {
+				height: 3 * BATCH + 1,
+				..ask
+			},
+			GetBlock {
+				runs: asking(&[(BATCH_PARTS - 1, 2)]).runs,
+				len: 1,
+				..ask
+			},
+		] {
+			assert!(!bad.holds(), "{bad:?}");
+			let mut packet = packet[..GET_BLOCK_HEAD].to_vec();
+			packet[70..74].copy_from_slice(&bad.height.to_be_bytes());
+			packet[GET_BLOCK_HEAD - 1] = bad.len;
+			for run in bad.runs() {
+				packet.extend(run.first.to_be_bytes());
+				packet.extend(run.count.to_be_bytes());
+			}
+			assert_eq!(read_get_block(&packet), None, "{bad:?}");
+		}
+		let last = GetBlock {
+			runs: asking(&[(BATCH_PARTS - 2, 2)]).runs,
+			len: 1,
+			height: 0,
+			..ask
+		};
+		assert!(last.holds());
+		// A packet of another type isn't one.
+		let mut other = packet.to_vec();
+		other[1] = Type::Tip as u8;
+		assert_eq!(read_get_block(&other), None);
+		other[1] = 99;
+		assert_eq!(read_get_block(&other), None);
+	}
+
+	#[test]
+	fn a_batch_in_parts_of_whole_headers() {
+		assert_eq!((BATCH, HEADERS_A_PART, HEADERS_PART_SIZE), (2048, 5, 1_180));
+		assert_eq!((BATCH_PARTS, Type::Headers.max_count()), (410, 410));
+		assert_eq!(batch_of(10, 0), 10);
+		assert_eq!(batch_of(BATCH, 0), BATCH);
+		assert_eq!(batch_of(5 * BATCH + 7, 5 * BATCH), 7);
+		assert_eq!(batch_of(9 * BATCH, 2 * BATCH), BATCH);
+		assert_eq!((headers_parts_of(1), headers_parts_of(5)), (1, 1));
+		assert_eq!((headers_parts_of(6), headers_parts_of(2048)), (2, 410));
+		// 12 headers: two parts of five, and one of two.
+		let headers: Vec<u8> = (0..12 * header::BYTES).map(|at| at as u8).collect();
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let mut whole = Vec::new();
+		for seq in 0..3 {
+			let len = headers_fragment(ID, &headers, seq, &mut out);
+			let packet = &out[..len];
+			let header = Header::parse(packet).unwrap();
+			assert_eq!(
+				(header.kind, header.id, header.seq, header.count),
+				(Type::Headers, ID, seq, 3)
+			);
+			let bytes = fragment_bytes(&header, packet).unwrap();
+			let n = if seq == 2 { 2 } else { 5 };
+			assert_eq!(bytes.len(), n * header::BYTES);
+			whole.extend_from_slice(bytes);
+		}
+		assert_eq!(whole, headers);
+		// A part not of whole headers, or short, isn't one.
+		let len = headers_fragment(ID, &headers, 2, &mut out);
+		let last = Header::parse(&out[..len]).unwrap();
+		assert_eq!(fragment_bytes(&last, &out[..len - 1]), None);
+		assert!(fragment_bytes(&last, &out[..HEADER_SIZE + header::BYTES]).is_some());
+		assert_eq!(fragment_bytes(&last, &out[..HEADER_SIZE + 1]), None);
+		assert_eq!(fragment_bytes(&last, &out[..HEADER_SIZE]), None);
+		let len = headers_fragment(ID, &headers, 0, &mut out);
+		let first = Header::parse(&out[..len]).unwrap();
+		assert_eq!(fragment_bytes(&first, &out[..len - header::BYTES]), None);
+		let mut six = out[..len].to_vec();
+		six.extend([0; header::BYTES]);
+		assert_eq!(fragment_bytes(&first, &six), None);
+		// A whole batch's last part is a part of three.
+		let batch = vec![1; BATCH as usize * header::BYTES];
+		let len = headers_fragment(ID, &batch, BATCH_PARTS - 1, &mut out);
+		assert_eq!(len - HEADER_SIZE, 3 * header::BYTES);
+	}
+
+	#[test]
+	#[should_panic(expected = "a batch the tip hasn't")]
+	fn a_batch_begins_at_a_batch() {
+		batch_of(BATCH + 5, 1);
+	}
+
+	#[test]
+	#[should_panic(expected = "a batch the tip hasn't")]
+	fn a_batch_is_below_the_tip() {
+		batch_of(BATCH, BATCH);
+	}
+
+	#[test]
+	#[should_panic(expected = "whole headers")]
+	fn a_batch_is_of_whole_headers() {
+		headers_fragment(ID, &[0; 300], 0, &mut [0; MAX_PACKET_SIZE]);
+	}
+
+	#[test]
+	#[should_panic(expected = "a part the batch hasn't")]
+	fn only_a_part_the_batch_has() {
+		headers_fragment(ID, &[0; 6 * header::BYTES], 2, &mut [0; MAX_PACKET_SIZE]);
+	}
+
+	#[test]
+	#[should_panic(expected = "more than a batch")]
+	fn no_more_than_a_batch() {
+		headers_parts_of(BATCH as usize + 1);
 	}
 
 	#[test]

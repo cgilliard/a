@@ -23,7 +23,8 @@ Each decision is marked:
 - **Precise errors**: every failure maps to a specific `Code`, with
   `UnknownIOError` (keeping the OS error number) as the catch-all.
 - **Platforms**: Linux x86-64, arm64 and riscv64 (public nodes), plus macOS
-  and Windows in CI. All OS-specific code lives in `src/platform.rs`, and
+  and Windows in CI (macOS nightly, as its runners are often not to be
+  had). All OS-specific code lives in `src/platform.rs`, and
   its functions give the same results on every platform: where an OS reports
   something differently (an error kind, a status code), it's translated there
   into one platform-independent outcome. The translations are plain
@@ -167,9 +168,11 @@ any state:
 | 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
 | 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` from an address we have no entry for (or to the final HELLO of a stranger we have no room for), header only (22 bytes), repeating the `PING`'s ID; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
-| 10 | `TIP` | 1, 286 to 1,366 bytes | Sent to each connected peer | The sender's last header, its block's length and the hashes of its sections, carrying the receiver's challenge. *(Decided.)* |
+| 10 | `TIP` | 1, 302 to 1,382 bytes | Sent to each connected peer | The sender's last header, its block's length, the next output's position after it, its chain's work (rounded) and the hashes of the block's sections, carrying the receiver's challenge. *(Decided.)* |
 | 11 | `GET_BLOCK` | 1, 85 to 145 bytes | The asker sends; the responder sends the parts | Asks for runs of parts of a block, carrying the responder's challenge and the pace to send at. *(Decided.)* |
-| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID. *(Decided.)* |
+| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not on that chain", repeating the `GET_HEADERS`'. *(Decided.)* |
+| 13 | `GET_HEADERS` | 1, 85 to 145 bytes | The asker sends; the responder sends `HEADERS` | Asks for runs of parts of a batch of 2,048 headers of the chain to a tip, laid out as `GET_BLOCK` is; see [Header sync](#header-sync). *(Decided.)* |
+| 14 | `HEADERS` | 1..410 | The asker | A part of a batch: 5 whole headers (the last part fewer), answering a `GET_HEADERS`. *(Decided.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
 Blocks: see [Blocks between nodes](#blocks-between-nodes). **Open**:
@@ -258,11 +261,18 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   - Anything else is dropped.
 - **Who to connect to** (**Decided, implemented**): three kinds of outbound
   connection.
-  - **Fixed peers**, from a repeatable `-p, --peer <ip:port>` option (IPv4
-    only, like `--listener`), for peers the operator wants always connected
-    (like Bitcoin's `-addnode`). The timer thread introduces the node to
-    each one when it starts, keeps retrying until they answer, and
-    reconnects whenever they drop. Fixed peers are never forgotten.
+  - **Fixed peers**, from a repeatable `-p, --peer <host:port>` option, for
+    peers the operator wants always connected (like Bitcoin's
+    `-addnode`). The host is a name or an IPv4 address, as a seed's is: a
+    name is looked up once, at startup, and each of its IPv4 addresses (up
+    to 16) is a fixed peer; one that gives none gets a warning in the
+    startup log, and the node carries on without it. The timer thread
+    introduces the node to each one when it starts, keeps retrying until
+    they answer, and reconnects whenever they drop. Fixed peers are never
+    forgotten. A seed given as a `--peer` is only a fixed peer, never let
+    go: nodes that matter to the network (pools, exchanges) keep the seeds
+    so, and a seed that lost its address book hears from them within a
+    minute.
   - **The [dialer](#dialer)** fills the rest of the outbound slots from the
     address book.
   - **[Seeds](#seeds)** bootstrap a node that's short of peers.
@@ -749,6 +759,16 @@ find its addresses dead.
   go**: its entry goes, and the seed finds out when its next `PING` or
   probe gets a `RESET`. In a small network, with fewer than
   `--enough-peers` others, the seeds stay as peers.
+- **Told our address first:** a connected seed is let go only once it's
+  been sent our address ([Our address](#our-address)), or there's nothing
+  to send it (a NAT rewrote our port, or ours is a LAN address and the
+  seed isn't on the LAN). Until then it's kept, even while we don't know
+  our address yet; but a minute (`SEED_DELAY`) after there were enough
+  others, every seed is let go anyway. A seed is the one place every
+  newcomer asks: let go before it's told, it would know of us only if
+  gossip happened to reach it. (The timer lets seeds go before it sends
+  what's due, so without this, enough peers and our address arriving in
+  the same second let the seeds go untold.)
 - **Never in the address book:** a seed's address isn't added when it
   connects (either way), and is left out of `PEERS` and `ANNOUNCE`s; any
   already in the book is forgotten at startup. Otherwise the dialer would
@@ -760,6 +780,44 @@ find its addresses dead.
 - **Seed nodes themselves** are ordinary nodes: their books fill from every
   handshake, which makes them the best address source. Their operators
   raise `--max-peers`.
+- **Check-ins** (`--check-in`; `Peers::check_in`, the timer's
+  `check_in`): so the network doesn't depend on what's in a seed's
+  `peers.dat`. Nodes that have enough peers let the seeds go and don't
+  come back, so a seed wiped (its data directory, `peers.dat` in it), or
+  every seed wiped at once, would otherwise hear only from newcomers, who
+  know nothing. So now and then, while it has enough peers, a node that
+  advertises its address dials one seed at random, as when short of
+  peers: it's told our address, and so holds it tried and shares it, and
+  is then let go (see above). A wiped seed's book fills again from the
+  nodes that check in, and from their `PEERS`.
+  - **How often,** with `auto` (the default): every 10 seconds
+    (`CHECK_IN_GAP`) times the addresses the node's book has tried (its
+    guess at how many nodes can be reached), divided by its seed
+    addresses, on average, from a minute to 30 days. With `n` nodes
+    checking in, the seeds share `n` check-ins in that time, so each seed
+    gets about one every 10 seconds, whatever the network's size: a wiped
+    seed hears from a node within seconds, and the load on the seeds
+    doesn't grow with the network. (About: the tried addresses count nodes
+    gone a while too, which makes check-ins a little rarer.) A node only
+    checks in once it has let the seeds go, with `--enough-peers` others,
+    so in a network of 9 nodes or more; with 2 seeds, below 12 a node
+    waits the minute, and a seed gets one every 11 to 13 seconds. With 256
+    nodes and 2 seeds, a node checks in about every 21 minutes; with
+    10,000, about every 14 hours. A node's book
+    can't easily be made to guess high (it holds at most 2 addresses per
+    IP and 32 per /16), and guessing high only makes check-ins rarer.
+    `--check-in <time>` is a fixed average instead, and `--check-in none`
+    turns them off.
+  - **When:** the first a random time within a minute of the start (or
+    within `--check-in`'s time, if that's shorter), each
+    after it a random time from half the interval to half as much again;
+    one that can't be made (a seed that doesn't answer, or has no room)
+    isn't tried again before the next is due. Until one is due, the timer
+    takes no lock for it.
+  - **Known cost:** a check-in holds one of the seed's inbound slots until
+    the seed's probe finds us gone, up to `PROBE_AFTER` (40 seconds): about
+    4 slots, at one check-in every 10 seconds. A goodbye packet would free
+    it at once.
 - **Later:** separate built-in seeds per network, once there are test
   networks.
 
@@ -977,11 +1035,12 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
 
 ## Blocks between nodes
 
-**Decided, not implemented yet.** How a block gets from the node that has
-it to the nodes that don't. Blocks only, for now: a short chain can be
-followed with blocks alone, by walking back from a tip through each block's
-`before`. Asking for runs of headers (`GET_HEADERS`) is part of sync, which
-is a later step.
+**Decided, implemented** (the chain thread, see [Chain
+thread](#chain-thread)). How a block gets from the node that has it to the
+nodes that don't. A node that's behind gets the headers first
+(see [Sync](#sync)); then the blocks. How the blocks are fetched in block
+sync and once synced, and so whether the `TIP` keeps its section hashes, is
+**Open** again: see [Sync](#sync).
 
 Two principles shape it:
 
@@ -1009,10 +1068,20 @@ for `BLOCK_FRAGMENT`). Numbers are big-endian, like the header.
 | 0 | 22 | header: `id` the receiver's challenge, as `ANNOUNCE`'s is |
 | 22 | 236 | the tip's header |
 | 258 | 4 | its block's length in bytes: more than a header, at most `block_bytes::MOST` |
-| 262 | 24 each | the hash of each section of the block, in order |
+| 262 | 8 | the position the next output takes after the block: what the header states is the hash of it, the height, the state and the header before |
+| 270 | 8 | the chain's work to the tip, rounded down to 56 bits: the top byte how far they're moved up (`target::Work::rounded`) |
+| 278 | 24 each | the hash of each section of the block, in order |
+
+The next position is what lets a node that has none of the chain hold the
+tip's `statement` to its `before` (`Reach`, `src/reach.rs`), and so know
+the chain's proof in the block is of the headers below it. A false one
+doesn't hash to the `statement`. The work is a claim, for choosing which
+chain to sync: it's held to the headers' when they've come, and a peer that
+claimed more is banned. Rounded, so the `TIP` fits a packet; a claim is
+never more than the work it's rounded from.
 
 A block's **sections** are runs of 32 parts (44,096 bytes), the last
-shorter: 10 for a 420 KB block, at most 46, so a `TIP` is 286 to 1,366
+shorter: 10 for a 420 KB block, at most 46, so a `TIP` is 302 to 1,382
 bytes. A section's hash is BLAKE3 under its own domain
 (`Domain::Section`), cut to 24 bytes: 192 bits, so making a section that
 matches another's hash takes about 2^96 tries, too many even for the
@@ -1030,8 +1099,13 @@ and every 30 seconds besides. The receiver checks, cheapest first:
    hashing;
 2. whether it knows the header already: then it only notes that this peer
    has that block;
-3. whether the result the header claims meets its target: two hashes;
-4. the work itself: about 3 ms, once per new header.
+3. the header after our tip: whether it follows it (its time, and the
+   result it claims against its target: two hashes) and its work, about
+   3 ms; then it's our chain's next header;
+4. another, of a chain of more work claimed than ours: whether what it
+   states is how far the chain has come, by the next position it says (one
+   hash), and its work, about 3 ms, once per new tip. Then it's a chain to
+   sync (see [Header sync](#header-sync)).
 
 The work proves the header is real; the challenge proves who sent it. Both
 are needed: without the challenge, anyone could make us do 3 ms of work per
@@ -1075,25 +1149,23 @@ window, or never had). The asker stops asking that peer for that block for
 a while and asks the others, without waiting for a timeout. It's no mark
 against the peer: having another chain isn't misbehaving.
 
-### Following a chain with blocks alone
+### Following a chain
 
-A `TIP` whose header goes on from ours: its block is fetched. One that
-doesn't: its block is fetched anyway, and the `before` of the header in it
-is fetched next, and so on back to a block the node has, at most
-[`MAX_REORG`](#chain-storage) (1,008) back. Blocks fetched this way are kept
-in `blocks.dat` as a branch (it holds up to 64 a height in its window), each
-header's work checked first. When a branch reaches a block the node has, and
-ends in more work than the node's chain, the node goes over to it: it undoes
-its blocks back to where the two part (`Store::undo`), then takes each of
-the branch's in turn, every one checked as any block is
-(`block_check`, its proof and its work).
+A `TIP` of the header after our tip: its block is fetched, and taken. One
+of a chain of more work that doesn't go on from our tip: its headers are
+synced first ([Header sync](#header-sync)), then its blocks are fetched,
+forward from where the chains part. A chain that parts from ours more than
+[`MAX_REORG`](#chain-storage) (1,008) back can't be gone over to by
+undoing blocks; it needs the state synced at a point of it (**Open**, see
+[Sync](#sync)).
 
 ### Fetching
 
 - **Rooms:** each block being fetched has a room of `block_bytes::MOST`
   bytes, a bitmap of the parts that have come (183 bytes), and who sent
-  each part. `--fetch-rooms` of them (**Decided**, default 4, at least 1,
-  about 8 MB), made once. Parts go straight to their place. When every room
+  each part. `--fetch-rooms` of them (**implemented**, default 4, 1 to 64,
+  about 8 MB, and as much again for the blocks held as they come before the
+  one they go on from), made once. Parts go straight to their place. When every room
   is taken, the block that the chain of most work needs next goes first.
 - **Lists:** peers that sent the same block's `TIP` with the same section
   hashes back that list. Honest peers all send the block's own. The lists
@@ -1104,8 +1176,8 @@ the branch's in turn, every one checked as any block is
   false one. Which list holds is never decided by its backers, only by the
   block's check: a list that waits is fetched once a room's block fails.
 - **The crew:** a room's block is asked of up to `--fetch-peers` peers
-  that back its list (**Decided**, default 8, at least 1, at most
-  `--max-peers`), outbound first.
+  that back its list (**implemented**, default 8 or `--max-peers` if
+  that's less; at least 1, at most `--max-peers`), outbound first.
 - **The first asks** share what nobody has been asked for out evenly, a
   run of whole sections to each peer where it fits, at most 256 parts (8
   sections) to an ask. So a 420 KB block of 10 sections, from a crew of 3,
@@ -1143,7 +1215,9 @@ the branch's in turn, every one checked as any block is
   there's no block to it), and it's no more asked for.
 - **Blocks without a `TIP`**, a branch's earlier blocks fetched back through
   `before`, have no list: each is asked of one peer, and one that doesn't
-  hold bans that peer for a while and is asked of another.
+  hold bans that peer for a while and is asked of another. The peer is the
+  least busy one (fewest asks out, and not one gone quiet), so with several
+  rooms, as in sync, the blocks come from several peers at once.
 - **What has come is kept.** A timeout, a peer that went quiet, or another
   peer taking over, all leave the room as it is: only the parts missing
   are asked for again. A part is thrown away only with its section, when it
@@ -1186,15 +1260,53 @@ what's lost (as BBR does it):
   are lost whatever the rate, and falling back for each would leave a way
   that has room standing idle.
 
-No fixed rate caps the whole node; each host has a fair share of what we
-send, so many asking at once share our upload, and don't multiply it.
+No fixed rate caps the whole node unless its operator sets one
+(`--serve-rate`, bytes a second, off by default); each host has a fair
+share of what we send, so many asking at once share our upload, and don't
+multiply it.
+
+### Serving
+
+**Decided, implemented** (`src/serve.rs`, in the chain thread; as the
+reference's `serve.rs`, but with the pace the asker sets, and jobs that are
+only what was asked). Each `GET_BLOCK` or `GET_HEADERS` is a job, which
+waits in a line for its host (an address; on the machine itself, the
+address and port, as every node there is at one address). What isn't there
+is answered `NO_BLOCK` at once.
+
+- **A few hosts at once** (8), in the order they began to ask; each until
+  it has had a share (a block's parts, 1,463) while others wait, and then
+  it goes to the back; or until it has nothing more, and a second after, as
+  it may ask for what follows. So where many ask for the same new block, a
+  few have it soon and can send it on, where all would else have it late
+  and together.
+- **At the pace asked:** a host served sends its first job's parts at the
+  job's rate, a burst at a time. Sending that falls behind (a thread woken
+  late) catches up 50 ms at the most, so it never bursts into a way after
+  a pause. With `--serve-rate`, what's sent in all is held to it too, the
+  hosts served sending in turn.
+- **Bounded:** 32 jobs a host; an ask past that isn't answered, and is
+  asked again as lost parts are. No place is kept by coming first: an ask
+  of a node that has fewer waiting than another of its host, by more than
+  one, takes the place of that one's newest.
+- **Memory:** a job is the ask, about 100 bytes; the parts are cut as
+  they're sent, from the blocks and batches being served, read whole: one
+  for each host served at once, 2 MB each, 16 MB in all, used at startup.
+  Nearly everyone asks for the same block, so it's read once.
+- **From the store:** blocks of any branch it keeps; batches of the chain
+  to one of its last 1,009 headers (`Store::batch`). A tip it's moved on
+  from, or a block it doesn't have, is `NO_BLOCK`.
+
+Tested on its own (the pace, the turns, the shares, full lines, the rate
+in all, catching up, a peer gone, nothing allocated), and as every peer of
+the simulator: the fetch and header sync tests are served by it.
 
 **Request IDs** are the ask's slot (2 bytes) and 14 bytes of a keyed hash of
 the slot and how many times it was used, under a key only the node knows: a
 part is matched to its ask in one look, and nobody else can make an ID that
 matches.
 
-**Proving it** (**implemented**, `src/fetch.rs`, not yet used by the node): a
+**Proving it** (**implemented**, `src/fetch.rs`, in the chain thread): a
 simulator in the unit tests of ways between nodes, each way how fast, how
 long, how much it holds before it loses (about 50 ms of it), how many it
 loses at random, and when it's down; and peers that send what they're asked
@@ -1221,12 +1333,122 @@ is kept for the next.
 
 1. The four messages (`src/packet.rs`).
 2. Fetching and how fast, with no clock and no sockets, and the simulator.
-3. Serving blocks from `blocks.dat`, paced.
-4. A chain thread that owns the `Store`: taking blocks, branches, going over
-   to a branch of more work, `--fetch-peers` and `--fetch-rooms`. For now it mines too
-   (with `--mine`): a block that comes while it proves waits for the proof
-   (about 20 s), and the block made is dropped if the tip moved.
-5. Two nodes on 127.0.0.1: one mines, the other follows.
+3. Header sync (see [Sync](#sync)): `GET_HEADERS` and `HEADERS`, and the
+   two fields `TIP` gained for it.
+4. Serving blocks and headers from the store, paced (`src/serve.rs`).
+5. A chain thread that owns the `Store`, `Fetch` and header sync, and
+   serves: taking blocks, going over to a chain of more work,
+   `--fetch-peers` and `--fetch-rooms`. The miner thread keeps only the
+   provers: it's given what a block's proof needs, and sends the block back
+   to be checked and taken as any is. *(Done: [Chain
+   thread](#chain-thread).)*
+6. Two nodes on 127.0.0.1: one mines, the other follows. *(Done: the
+   follower takes each block about 0.1 s after it's mined, the first in
+   0.85 s while each way is found; stopped for two blocks and started
+   again, it synced their headers and took them within 1.3 s.)*
+
+## Sync
+
+A node that's behind, or new, has four things to do, in this order
+(**Decided**):
+
+1. **Header sync:** every header, from genesis to the tip of the chain of
+   most work. A year of them is about 12.4 MB.
+2. **The state** at the sync point, 144 blocks (a day) below the best
+   header, checked against the state root in its header. Only if the node
+   is 288 (two days) or more behind the best header: a new node with a
+   chain that long, or one that's been away. Closer than that, the blocks
+   are fetched, from genesis for a new node of a short chain. Twice 144, so
+   a node that has just taken the state, 144 behind, isn't far enough
+   behind to take it again. **Open:** how.
+3. **Block sync:** the blocks after the sync point, or after our tip:
+   fewer than 288, 60 MB to 576 MB. Each is checked and taken in turn.
+   **Open:** how they're fetched (see below).
+4. **Once synced:** a block every 10 minutes, 420 KB to 2 MB.
+
+Until state download is built, every block is fetched from genesis.
+
+**Where it's kept.** The headers synced go to `sync.dat` (see [Chain
+storage](#chain-storage)): the chain to the tip, above where it parts from
+ours. While
+it's there it's the chain header sync goes by, and a `TIP` of the header
+after its last is taken onto it. The blocks are fetched along it. From a
+state download the store is made anew: the headers below the horizon to
+`headers.dat`, the rest to `blocks.dat` (with no blocks below the sync
+point, so no reorg goes below it until 1,008 blocks are taken), the state
+last. Then `sync.dat` goes. A sync that's cut short begins again: the
+headers are cheap.
+
+**Open: fetching blocks.** A block is split over the crew now, with each
+section checked against hashes the `TIP` lists. Whether that stays, or the
+header commits to the section hashes, or a block is split with no hashes and
+checked whole (who sent a part that differs from a copy that holds is then
+known, and banned), is to be decided with block sync.
+
+### Header sync
+
+**Decided, implemented** (`src/header_sync.rs`, through `src/fetch.rs`;
+in the chain thread). Down from the tip, never up from genesis.
+Going up, the headers can't be held to the tip until they reach it: a liar
+can send a branch that looks right header by header and never gets there.
+(Bitcoin goes up, holding each header to its work, and still had to add a
+pass that only counts the work before it keeps any.) Going down from a tip
+that's proven, every header is held to the one above it as it comes.
+
+1. **The tip.** A `TIP` of a chain claiming more work than ours: its work
+   (about 3 ms), and that what its header states is how far the chain has
+   come with it, by the next position the `TIP` says, so the chain's proof is
+   of the header before it. The tip claimed to have the most work is synced;
+   up to four are kept to sync after. A peer backs one tip at a time: its
+   last `TIP`'s.
+2. **Its block,** for the chain's proof in it (about 4 ms): the work of
+   every header below the tip was done. The proof doesn't hold them to their
+   targets or times; that's left to the headers.
+3. **Batches of 2,048 headers**, from the top down: the batch with the tip's
+   `before` first, the heights from a multiple of 2,048 up to the next or
+   the tip. Each is fetched as a block is (`fetch.rs`): from every connected
+   peer that hasn't said it's not on that chain, split among them, paced, and
+   taken over from a slow one. Batches above our tip are fetched up to four
+   at a time; below it, one at a time, as ours is likely soon met.
+4. **Each header is checked as it's linked**, from the top of a batch down.
+   It's the one whose id the header above names, or it's false: its part's
+   sender is banned, and what that peer sent and wasn't checked is dropped,
+   in every batch, and asked of others. A batch below one not yet linked
+   waits for it. As a header is linked, the one 11 above it is held to its
+   rules: its height, its target (from the header below it), what it claims
+   its work comes to against that, and its time against the 11 below. Its
+   work is added up.
+5. **Done** at the first header that's ours, at its height (genesis at the
+   least): the chains are the same below it. The headers above it not yet
+   held to their rules are, with ours below. The chain's work is ours to
+   there and what was added up. Whoever claimed more is banned. If it's more
+   than ours, the headers kept are the chain (`Chain::synced`); if not,
+   they're dropped.
+
+A header that breaks its rules, a linked header whose height isn't its
+place, or a chain that doesn't begin with our genesis, isn't a chain: all
+that told of it are banned, and what was kept of it goes.
+
+**`GET_HEADERS` (13)** is laid out as `GET_BLOCK` is: the block's id is the
+tip's, and the height the batch's first, a multiple of 2,048. Its parts are
+`HEADERS` (14): 5 whole headers each (1,180 bytes), the last part fewer, so
+each can be checked by itself; 410 parts at most. A peer not on the chain
+to that tip answers `NO_BLOCK`.
+
+**Kept:** in `sync.dat` (see [Sync](#sync)), each batch at its place.
+
+**Measured** in the simulator (`fetch::tests`), 10,000 headers (2.4 MB),
+from genesis, at 10 Mbit/s and 50 ms to each peer:
+
+| Peers | Took |
+|---|---|
+| 4 | 1.0 s |
+| 3 | 1.3 s |
+| 2 | 1.5 s |
+| 3, and one at 1 Mbit/s, 300 ms, 1% lost | 1.7 s |
+| 3, and one that sends every part false | 1.2 s, the liar banned |
+| 2, the liar and the slow one | 2.1 s |
+| 1,000 headers, one peer at 56 kbit/s, 2 s, 10% lost, down for five minutes | under 7 minutes |
 
 ## Configuration
 
@@ -1443,8 +1665,13 @@ socket      │   HELLO, PING, PONG: handled here              │◄──►�
    replies: any thread calls send_to on its own copy of the socket
 ```
 
-With `--mine`, a **miner thread** too, and the prover's threads it works on
-(see [Mining, for trying the node out](#mining-for-trying-the-node-out)).
+Today, beside the reader, the timer, the stat and the request-log
+threads: a **chain thread**, which owns the chain ([Chain
+thread](#chain-thread)); and with `--mine`, a **miner thread**, and the
+prover's threads it works on (see [Mining, for trying the node
+out](#mining-for-trying-the-node-out)). The workers and the state thread
+drawn above are the plan; the chain thread is the state thread's first
+part.
 
 ### Mining, for trying the node out
 
@@ -1458,13 +1685,63 @@ applied to the state. Each is logged to the main log. Measured on 12
 threads: a block every 20 s or so (proven in 19 to 20 s, its work 60 to
 240 ms), 417 to 419 KB each.
 
-Until there's sync, the chain is the node's own, from the network's
-beginning (`genesis`), and its blocks are sent to no one. It's kept in the
-store (`<data dir>/state/`, see [Chain storage](#chain-storage)): when the
-node starts again, mining goes on from the tip, its chain's proof read back
-from the tip's block as another node's would be. A block this node made
-that isn't one is a bug: it's logged, and mining stops. So is a tip whose
-block isn't one.
+The miner has no store: the [chain thread](#chain-thread) hands it a
+**job** each time the tip moves (`mining::Job`): the tip's header and the
+times before it, what a block of no transactions reads of the state (its
+hash, the next position, and the path there, where the reward goes:
+`mine::AtTip`), and the chain's proof in the tip's block, which it goes on
+from as it was received, as another node's would be. The block it makes it
+hands back (`mining::Exchange`, behind a lock taken a few times a block),
+to be checked and taken as any block is, and told of to peers. A job that
+comes while the nonce is searched for ends the search; one that comes
+while a block is proven is taken after, and the block, which is of an old
+tip, is let go. While a chain is synced there's no job, and no mining.
+
+A block this node made that isn't one is a bug: it's logged, and mining
+stops. So does a tip whose block's proof isn't one.
+
+### Chain thread
+
+**Decided, implemented** (`src/chain.rs`, with the logic in
+`src/keeper.rs`). One thread owns the chain: the store, `sync.dat`, header
+sync, fetching and serving. The reader hands it the six messages of blocks
+and headers (`TIP`, `GET_BLOCK`, `GET_HEADERS`, `BLOCK_FRAGMENT`, `HEADERS`,
+`NO_BLOCK`) from connected peers, by a queue of 2,048 packets (about 3 MB,
+made once; what doesn't fit is dropped, and asked for again). It sends
+through its own copy of the socket.
+
+- **Peers:** the peer table's connected ones, copied under its lock every
+  250 ms, and when a packet comes from an address it has no slot for (no
+  more often than every 50 ms). A peer whose challenges changed (it
+  restarted) is a new one. A `TIP` must carry our challenge to the sender,
+  and a `GET_BLOCK` or `GET_HEADERS` ours as the responder's.
+- **The chain it goes by** is the store's, and above where `sync.dat`
+  begins, `sync.dat`'s: header sync keeps there a chain of more work, or
+  the headers after the store's tip, told of in `TIP`s.
+- **Blocks along it** are fetched in turn, from the first that isn't the
+  store's: as many at once as there are rooms (`--fetch-rooms`), and as
+  many again held as they come before the one they go on from. Each is held
+  to its header, and its chain's proof checked, as it comes; the one after
+  the store's tip is then taken (`block_check`, and applied), and those held
+  after it. Where the chain parts from the store's, the store's blocks are
+  undone back to there once the first of the other's has come, never more
+  than `MAX_REORG`. With the last block, `sync.dat` goes.
+- **A block mined here** is taken as any is, if it's after the tip and
+  nothing is synced.
+- **`TIP`s:** of the store's tip, to each peer as it connects, to all when
+  the tip moves, and to all every 30 seconds. None of the first header,
+  which has no block.
+- **Its wait** is on the queue, for as long as nothing is due, at most
+  250 ms.
+- A read or write of the chain's files that fails stops it, as it can't go
+  on: it's logged, and the node goes on without a chain.
+
+Its memory, made at startup: the rooms and the blocks held, 4 MB a room
+(16 MB by default); serving, 16 MB; and a block's room besides. Following a
+chain allocates nothing, from the headers synced to the blocks taken
+(tested). Logged to the main log: each block taken, each mined, blocks
+undone. With `--debug`, the parts of blocks and of batches aren't logged as
+they come, as other packets are: a block is up to 1,463 of them.
 
 ### Reader
 
@@ -1773,7 +2050,7 @@ A node that has been away for longer than that, and finds the network's
 chain forks below its horizon, has to sync the state again.
 
 **Implemented** (`src/store.rs` ties them together), but for sync. Three
-files in `<data dir>/state/`:
+files in `<data dir>/state/`, and a fourth while syncing:
 
 - **`headers.dat`**: the header of every block from genesis up to the
   horizon (1,008 blocks, a week, below the tip: the undo records' window),
@@ -1807,8 +2084,11 @@ files in `<data dir>/state/`:
   proof that a miner goes on from. A block is at most about 2 MB, its proof
   (about 419 KB, at most 440,746 bytes) included.
 - **In memory:** the best chain's headers from the horizon to the tip, 1,009
-  of them (238 KB, fixed), so a reorg is worked out without reading the
-  disk; rebuilt from `blocks.dat` at startup, walking back from the tip,
+  of them (238 KB, fixed), with their ids and the chain's work to each, so
+  a reorg is worked out without reading the disk; the work to the horizon
+  is added up from `headers.dat` as the store opens (a read of the file,
+  12.4 MB for a year of the chain), and below it a header's work is added
+  up again when it's asked for, which only the end of a header sync does; rebuilt from `blocks.dat` at startup, walking back from the tip,
   whose id is in `state.dat`'s root record, with the tip before each block
   in its undo record. Nothing in memory grows with the chain's age.
 - **`state.dat`**: the unspent outputs, 56 bytes each (address 32,
@@ -1819,6 +2099,23 @@ files in `<data dir>/state/`:
   what it spends was in the state before it. A spent output is deleted from
   the tree at once and kept whole in the undo log, with what else it takes
   to serve the state as of any block in the window.
+
+- **`sync.dat`** (`src/sync_file.rs`; **implemented**): while a node syncs, the headers of the chain it's syncing to,
+  above where it parts from ours (see [Sync](#sync)). A 64-byte head (magic
+  `TABSYNCH`, format version 1, the lowest height `from`, the tip's height,
+  the chain's work to the tip, the first 8 bytes of the BLAKE3 hash of
+  those, zeros), then header N at 64 + (N − `from`) × 236. As they come,
+  from the tip down, the headers are kept in `sync.new`, the highest first.
+  When they're the chain's, `sync.tmp` is written with them in order, the
+  head, and below them those of the `sync.dat` before that are ours; synced;
+  and renamed over `sync.dat`. So `sync.dat` is always a whole chain, and a
+  reorg near its tip writes only the headers above where it parts. A header
+  after its tip is appended and synced, then the head written and synced:
+  a head half written isn't its hash, and the file is let go, as a sync
+  cut short is (`sync.new` and `sync.tmp` go when it's opened). The headers
+  are cheap to sync again. It goes once the store's tip is its tip, or
+  isn't on it. A file of that name that isn't one isn't let go: it's an
+  error, as for the others.
 
 The order for a block: write it and its header to `blocks.dat`, and sync;
 then the new tree and its undo record, and sync; then the state's root
@@ -2068,7 +2365,7 @@ and correctness comes from always being able to recover from that.
 | `GET_PEERS` / `PEERS`: asked per outbound connection, again every 5 seconds while unanswered (3 times at most), padded to 1,400 bytes; answered up to 3 times per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
 | Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to outbound peers once connected, to all daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
 | `ANNOUNCE`: our address (see above); addresses new from an `ANNOUNCE` passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
-| Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough; never in the address book | done |
+| Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough, each once told our address (a minute at most); never in the address book; check-ins (`--check-in`, `auto`: each seed about one every 10 seconds, whatever the network's size); `--peer` takes names too | done |
 | `--peer` entries renamed fixed peers (were "seeds") | done |
 | Outbound peers count, and are tried, only once they show they took us; a node with no room answers with a `RESET` | done |
 | At most one outbound connection per /16 (fixed peers and seeds exempt); at most 2 vouched addresses per IP, 32 per /16 | done |
@@ -2125,11 +2422,11 @@ and correctness comes from always being able to recover from that.
 | `machine`, `hashes` and `recursion` modules: a proof checked by two tables, the machine's operations and the hash table's compressions, laid out once from the proof's shape and then made of each proof with no allocation | done, not used yet |
 | `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | done: wrap, step and join fit nodes of 2^19 and 2^16 rows; tested |
 | `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
-| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out; the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
+| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (6 zero bits), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
-| `--mine <address>` and the `mining` module: a miner thread that makes blocks from the network's beginning, each taken as any block is and applied, and logged; for trying the node out, on a chain of its own, kept in the store and gone on with at each start | done: tested, and run (a block every 20 s, 4.9 GB; stopped and started again) |
+| `--mine <address>` and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
-| `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; not used by the node yet |
+| `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |
 | `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][proof]`, with a count of the inputs in 3 bytes and of the outputs in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,987 bytes; tested |
 | `worked` module: a header's work as the proof's tables (the text and the cache read as memories, the items, their steps, the mixing), the reference's | done, not used yet |
 | `header`, `target` and `work` modules: a block's header (the reference's, 236 bytes) and the checks of one that follows another; targets by `aserti3-2d`; the memory-hard work, from the text in `resources/` and a 16 MB cache, items of 256 steps | done, not used yet |
@@ -2141,7 +2438,8 @@ and correctness comes from always being able to recover from that.
 | `wots` module: the proof's table of WOTS+ keys, each from a signature of a message, at a layer: 273 rows of chain steps and the ends' one hash, every hash asked of the compression table, the key said on the bus; held row by row, with no program; no allocation after setup | done, not used yet |
 | `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; keyed hashes of any length gathered as BLAKE3 does them, a compression a block or parent; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
-| Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | in progress: the messages (`packet`) and fetching (`fetch`, with a simulator) done, not used yet; serving and the chain thread next |
+| Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the chain thread (`chain`, `keeper`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
+| Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the chain thread; state download next |
 | Workers, routing | later |
 | Flood counters, budgets, bans, retransmission | later |
 | Per-chunk checks, streaming to disk | deferred |

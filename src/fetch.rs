@@ -1,5 +1,6 @@
-//! Fetching blocks from peers: which parts to ask for, of whom, how fast,
-//! and when to ask again. See `docs/protocol.md`, "Blocks between nodes".
+//! Fetching blocks, and batches of headers, from peers: which parts to ask
+//! for, of whom, how fast, and when to ask again. See `docs/protocol.md`,
+//! "Blocks between nodes" and "Header sync".
 //!
 //! Only the logic: no sockets and no clock. It's told what comes (`TIP`s,
 //! parts, `NO_BLOCK`s) and when, and through [`Net`] it sends `GET_BLOCK`s,
@@ -27,13 +28,19 @@
 //!   quarter more one ask in eight and a quarter less the next, to find
 //!   more room and empty what that queued. A lost part is only asked for
 //!   again.
+//! - A batch of headers ([`packet::BATCH`]) is fetched as a block with no
+//!   list is, but of a crew as a listed block is: every connected peer that
+//!   hasn't said it isn't on the tip's chain. It's checked whole, through
+//!   [`Net::batch`], which may say to wait (for the batch above it), or
+//!   which header is false: its part's sender is banned, and the part
+//!   asked for again.
 
 use crate::blake3;
 use crate::block_bytes;
 use crate::domain::Hash;
 use crate::packet::{
-	self, GetBlock, Header, MAX_ASKED, MAX_BLOCK_FRAGMENTS, MAX_PACKET_SIZE, MAX_RUNS,
-	MAX_SECTIONS, PART_SIZE, Run, SECTION_PARTS, SECTION_SIZE, SectionHash, Tip,
+	self, Asked, GetBlock, HEADERS_A_PART, Header, MAX_ASKED, MAX_BLOCK_FRAGMENTS, MAX_PACKET_SIZE,
+	MAX_RUNS, MAX_SECTIONS, PART_SIZE, Run, SECTION_PARTS, SECTION_SIZE, SectionHash, Tip,
 };
 use crate::touch;
 use std::ops::Range;
@@ -115,6 +122,21 @@ pub trait Net {
 	fn whole(&mut self, id: &Hash, block: &[u8]) -> bool;
 	/// No list of the block `id` held: there's no block to it.
 	fn bad(&mut self, id: &Hash);
+	/// The batch of the headers from `first` of the chain to the tip `tip`
+	/// is whole: `headers`, the lowest first. Whether they're the chain's.
+	fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch;
+}
+
+/// What a batch of headers that came whole is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Batch {
+	/// The chain's, and the caller's to keep: it's no longer wanted.
+	Held,
+	/// Not to be told yet: it's kept, and asked again later.
+	Wait,
+	/// Its header `at` (from the lowest) isn't the chain's: whoever sent it
+	/// is banned, and it's asked for again.
+	False(usize),
 }
 
 /// Who sent a part: the peer's slot, and which of its connections, so a
@@ -445,12 +467,17 @@ impl List {
 	}
 }
 
-/// A block wanted.
+/// A block wanted, or a batch of headers.
 #[derive(Clone, Copy)]
 struct Want {
 	live: bool,
+	asked: Asked,
+	/// The block's id and height; or the tip's id, and the batch's first
+	/// height.
 	id: Hash,
 	height: u32,
+	/// How many bytes it is, if that's known: a batch's.
+	len: usize,
 	order: u64,
 	lists: [List; LISTS],
 	lists_len: u8,
@@ -459,8 +486,10 @@ struct Want {
 impl Want {
 	const NONE: Self = Self {
 		live: false,
+		asked: Asked::Block,
 		id: [0; 32],
 		height: 0,
+		len: 0,
 		order: 0,
 		lists: [List::NONE; LISTS],
 		lists_len: 0,
@@ -483,6 +512,8 @@ struct Room {
 	/// The list it's fetched against, or `NO_LIST`.
 	list: u8,
 	bytes: Vec<u8>,
+	/// The bytes of each part but the last.
+	size: usize,
 	/// Its length and parts: 0 until known, for a block with no list.
 	len: usize,
 	count: u16,
@@ -495,10 +526,8 @@ struct Room {
 	verified: u64,
 	whole_from_one: u64,
 	doubt: Doubt,
-	/// For a block with no list: the peer it's asked of, and how many have
-	/// been tried.
+	/// For a block with no list: the peer it's asked of.
 	solo: u16,
-	tried: usize,
 }
 
 impl Room {
@@ -515,6 +544,7 @@ impl Room {
 			want: 0,
 			list: NO_LIST,
 			bytes,
+			size: PART_SIZE,
 			len: 0,
 			count: 0,
 			got: Bits::NONE,
@@ -529,22 +559,22 @@ impl Room {
 				from: [Who::NOBODY; SPAN],
 			},
 			solo: NOBODY,
-			tried: 0,
 		}
 	}
 
-	/// Empty, for the block `want`, of the list `list` of `len` bytes (0 if
-	/// not known).
-	fn begin(&mut self, want: u16, list: u8, len: usize) {
+	/// Empty, for the want `want`, of the list `list` of `len` bytes (0 if
+	/// not known), in parts of `size`.
+	fn begin(&mut self, want: u16, list: u8, len: usize, size: usize) {
 		self.live = true;
 		self.want = want;
 		self.list = list;
+		self.size = size;
 		self.clear(len);
 	}
 
 	fn clear(&mut self, len: usize) {
 		self.len = len;
-		self.count = if len == 0 { 0 } else { packet::parts_of(len) };
+		self.count = len.div_ceil(self.size) as u16;
 		self.got = Bits::NONE;
 		self.asked.fill(0);
 		self.from.fill(Who::NOBODY);
@@ -563,7 +593,7 @@ impl Room {
 	}
 
 	fn bytes_of_part(&self, part: usize) -> Range<usize> {
-		part * PART_SIZE..((part + 1) * PART_SIZE).min(self.len)
+		part * self.size..((part + 1) * self.size).min(self.len)
 	}
 
 	fn sections(&self) -> usize {
@@ -701,7 +731,7 @@ impl Fetch {
 		if !self.peers[peer].on {
 			return false;
 		}
-		let Some(w) = self.want_of(&tip.header.id(), tip.header.height) else {
+		let Some(w) = self.want_of(Asked::Block, &tip.header.id(), tip.header.height, 0) else {
 			return false;
 		};
 		let want = &mut self.wants[w];
@@ -735,24 +765,51 @@ impl Fetch {
 	/// branch needs. It's asked of the connected peers one at a time.
 	/// False if there's no room for it.
 	pub fn want(&mut self, id: &Hash, height: u32) -> bool {
-		self.want_of(id, height).is_some()
+		self.want_of(Asked::Block, id, height, 0).is_some()
+	}
+
+	/// The batch of headers from `first` of the chain to the tip `tip`, of
+	/// `headers` headers ([`packet::batch_of`]), is wanted. False if there's
+	/// no room for it.
+	pub fn want_headers(&mut self, tip: &Hash, first: u32, headers: u32) -> bool {
+		let len = headers as usize * crate::header::BYTES;
+		assert!(
+			first.is_multiple_of(packet::BATCH) && (1..=packet::BATCH).contains(&headers),
+			"a batch"
+		);
+		self.want_of(Asked::Headers, tip, first, len).is_some()
 	}
 
 	/// The block `id` isn't wanted any more.
 	pub fn forget(&mut self, id: &Hash) {
-		if let Some(w) = self.find_want(id) {
+		if let Some(w) = self.find_want(Asked::Block, id, 0) {
 			self.drop_want(w);
+		}
+	}
+
+	/// No batch of the chain to the tip `tip` is wanted any more.
+	pub fn forget_headers(&mut self, tip: &Hash) {
+		for w in 0..self.wants.len() {
+			let want = &self.wants[w];
+			if want.live && want.asked == Asked::Headers && want.id == *tip {
+				self.drop_want(w);
+			}
 		}
 	}
 
 	/// Whether the block `id` is wanted.
 	pub fn wanted(&self, id: &Hash) -> bool {
-		self.find_want(id).is_some()
+		self.find_want(Asked::Block, id, 0).is_some()
 	}
 
-	/// A `BLOCK_FRAGMENT` from `peer`, its header `header` parsed. Returns
-	/// whether to [`poll`](Self::poll) soon: an ask is over, or a section or
-	/// block was checked.
+	/// Whether the batch from `first` of the chain to `tip` is wanted.
+	pub fn wanted_headers(&self, tip: &Hash, first: u32) -> bool {
+		self.find_want(Asked::Headers, tip, first).is_some()
+	}
+
+	/// A `BLOCK_FRAGMENT` or `HEADERS` from `peer`, its header `header`
+	/// parsed. Returns whether to [`poll`](Self::poll) soon: an ask is over,
+	/// or a section, block or batch was checked.
 	pub fn fragment(
 		&mut self,
 		peer: usize,
@@ -771,6 +828,10 @@ impl Fetch {
 			return false;
 		}
 		let r = usize::from(self.asks[a].room);
+		let asked = self.wants[usize::from(self.rooms[r].want)].asked;
+		if header.kind != asked.parts() {
+			return false;
+		}
 		let seq = usize::from(header.seq);
 		let room = &mut self.rooms[r];
 		if room.count == 0 {
@@ -780,7 +841,7 @@ impl Fetch {
 			return false;
 		}
 		if header.seq + 1 == header.count {
-			let len = seq * PART_SIZE + bytes.len();
+			let len = seq * room.size + bytes.len();
 			if len > block_bytes::MOST || (room.len != 0 && len != room.len) {
 				return false;
 			}
@@ -793,7 +854,7 @@ impl Fetch {
 		if room.got.get(seq) {
 			return changed;
 		}
-		let at = seq * PART_SIZE;
+		let at = seq * room.size;
 		room.bytes[at..at + bytes.len()].copy_from_slice(bytes);
 		room.got.set(seq);
 		room.from[seq] = self.peers[peer].who(peer);
@@ -870,7 +931,6 @@ impl Fetch {
 		let room = &mut self.rooms[r];
 		if room.solo == peer as u16 {
 			room.solo = NOBODY;
-			room.tried += 1;
 		}
 		true
 	}
@@ -894,6 +954,8 @@ impl Fetch {
 		}
 		self.give_rooms();
 		for r in 0..self.rooms.len() {
+			// A batch told to wait is told again.
+			self.check_whole(r, net);
 			if self.rooms[r].live {
 				self.ask_for(r, now, net, &mut wake);
 			}
@@ -927,23 +989,30 @@ impl Fetch {
 		}
 	}
 
-	fn find_want(&self, id: &Hash) -> Option<usize> {
-		self.wants
-			.iter()
-			.position(|want| want.live && want.id == *id)
+	/// The want of the block `id`; or of the batch from `height` of the
+	/// chain to `id`.
+	fn find_want(&self, asked: Asked, id: &Hash, height: u32) -> Option<usize> {
+		self.wants.iter().position(|want| {
+			want.live
+				&& want.asked == asked
+				&& want.id == *id
+				&& (asked == Asked::Block || want.height == height)
+		})
 	}
 
-	/// The block `id`'s slot, made if it isn't wanted yet.
-	fn want_of(&mut self, id: &Hash, height: u32) -> Option<usize> {
-		if let Some(w) = self.find_want(id) {
+	/// The want's slot, made if it isn't wanted yet.
+	fn want_of(&mut self, asked: Asked, id: &Hash, height: u32, len: usize) -> Option<usize> {
+		if let Some(w) = self.find_want(asked, id, height) {
 			return Some(w);
 		}
 		let w = self.wants.iter().position(|want| !want.live)?;
 		self.order += 1;
 		self.wants[w] = Want {
 			live: true,
+			asked,
 			id: *id,
 			height,
+			len,
 			order: self.order,
 			..Want::NONE
 		};
@@ -1044,7 +1113,6 @@ impl Fetch {
 			let room = &mut self.rooms[r];
 			if room.solo == ask.peer {
 				room.solo = NOBODY;
-				room.tried += 1;
 			}
 			return;
 		}
@@ -1114,11 +1182,13 @@ impl Fetch {
 				let Some(r) = self.rooms.iter().position(|room| !room.live) else {
 					return;
 				};
+				let want = &self.wants[w];
 				let len = match target {
-					NO_LIST => 0,
-					l => self.wants[w].lists[usize::from(l)].len,
+					NO_LIST => want.len,
+					l => want.lists[usize::from(l)].len,
 				};
-				self.rooms[r].begin(w as u16, target, len);
+				let size = want.asked.part_size();
+				self.rooms[r].begin(w as u16, target, len, size);
 				taken[has] = target;
 				has += 1;
 			}
@@ -1237,11 +1307,35 @@ impl Fetch {
 		to.whole_from_one &= !(1 << section);
 	}
 
-	/// Hands over room `r`'s block if it's whole. Returns whether it was.
+	/// Hands over room `r`'s block or batch if it's whole. Returns whether
+	/// it was.
 	fn check_whole(&mut self, r: usize, net: &mut impl Net) -> bool {
 		let room = &self.rooms[r];
 		if !room.live || room.count == 0 || room.len == 0 {
 			return false;
+		}
+		let w = usize::from(room.want);
+		let (asked, id, height) = {
+			let want = &self.wants[w];
+			(want.asked, want.id, want.height)
+		};
+		if asked == Asked::Headers {
+			if !room.got.all(0..usize::from(room.count)) {
+				return false;
+			}
+			match net.batch(&id, height, &room.bytes[..room.len]) {
+				Batch::Held => self.drop_want(w),
+				Batch::Wait => return false,
+				Batch::False(at) => {
+					let part = at / HEADERS_A_PART;
+					let room = &mut self.rooms[r];
+					let who = room.from[part];
+					room.got.unset(part);
+					room.from[part] = Who::NOBODY;
+					self.ban(who, net);
+				}
+			}
+			return true;
 		}
 		let whole = match room.list {
 			NO_LIST => room.got.all(0..usize::from(room.count)),
@@ -1250,8 +1344,6 @@ impl Fetch {
 		if !whole {
 			return false;
 		}
-		let w = usize::from(room.want);
-		let id = self.wants[w].id;
 		if net.whole(&id, &room.bytes[..room.len]) {
 			let list = room.list;
 			self.held(w, list, net);
@@ -1302,7 +1394,6 @@ impl Fetch {
 			}
 			let room = &mut self.rooms[r];
 			room.clear(0);
-			room.tried += 1;
 			return;
 		}
 		self.wants[w].lists[usize::from(list)].failed = true;
@@ -1324,14 +1415,26 @@ impl Fetch {
 		}
 	}
 
+	/// Bans whoever `who` is, if they're still connected: and what they sent
+	/// that wasn't checked is dropped, in every room, to be asked of others.
 	fn ban(&mut self, who: Who, net: &mut impl Net) {
 		let peer = who.peer();
 		let Some(p) = self.peers.get(peer) else {
 			return;
 		};
-		if p.on && p.epoch == who.epoch() {
-			net.ban(peer);
-			self.disconnect(peer);
+		if !(p.on && p.epoch == who.epoch()) {
+			return;
+		}
+		net.ban(peer);
+		self.disconnect(peer);
+		for room in self.rooms.iter_mut().filter(|room| room.live) {
+			for part in 0..usize::from(room.count) {
+				let checked = room.list != NO_LIST && room.verified >> (part / SPAN) & 1 == 1;
+				if room.from[part] == who && !checked {
+					room.got.unset(part);
+					room.from[part] = Who::NOBODY;
+				}
+			}
 		}
 	}
 
@@ -1371,40 +1474,53 @@ impl Fetch {
 	}
 
 	/// The crew of room `r`, into `self.crew`.
-	fn gather_crew(&mut self, r: usize) {
+	fn gather_crew(&mut self, r: usize, now: Micros) {
 		self.crew.clear();
 		let room = &self.rooms[r];
 		let w = usize::from(room.want);
-		if room.list == NO_LIST {
+		if self.wants[w].asked == Asked::Headers {
+			// A batch: of every peer that hasn't said it isn't on the chain.
+			for peer in 0..self.peers.len() {
+				if self.peers[peer].on && !self.refused(w, peer) {
+					self.crew.push(peer as u16);
+				}
+			}
+		} else if room.list == NO_LIST {
 			let solo = usize::from(room.solo);
 			if room.solo != NOBODY && self.peers[solo].on && !self.refused(w, solo) {
 				self.crew.push(room.solo);
 				return;
 			}
-			// Asked of each peer in turn: outbound first.
-			let tried = room.tried;
+			// Asked of the least busy peer, so the blocks are spread over
+			// them all; of one gone quiet last.
 			for peer in 0..self.peers.len() {
 				if self.peers[peer].on && !self.refused(w, peer) {
 					self.crew.push(peer as u16);
 				}
 			}
 			let peers = &self.peers;
-			self.crew
-				.sort_unstable_by_key(|&p| (!peers[usize::from(p)].outbound, p));
-			if self.crew.is_empty() {
-				return;
-			}
-			let pick = self.crew[tried % self.crew.len()];
+			let pick = self.crew.iter().copied().min_by_key(|&p| {
+				let p = &peers[usize::from(p)];
+				(
+					now < p.quiet_until,
+					p.asks_out() == ASKS,
+					p.asks_out(),
+					!p.outbound,
+				)
+			});
 			self.crew.clear();
-			self.crew.push(pick);
-			self.rooms[r].solo = pick;
+			if let Some(pick) = pick {
+				self.crew.push(pick);
+				self.rooms[r].solo = pick;
+			}
 			return;
-		}
-		let list = room.list;
-		for peer in 0..self.peers.len() {
-			let p = &self.peers[peer];
-			if p.on && p.backs == Some((w as u16, list)) && !self.refused(w, peer) {
-				self.crew.push(peer as u16);
+		} else {
+			let list = room.list;
+			for peer in 0..self.peers.len() {
+				let p = &self.peers[peer];
+				if p.on && p.backs == Some((w as u16, list)) && !self.refused(w, peer) {
+					self.crew.push(peer as u16);
+				}
 			}
 		}
 		let peers = &self.peers;
@@ -1426,7 +1542,7 @@ impl Fetch {
 	}
 
 	fn ask_for(&mut self, r: usize, now: Micros, net: &mut impl Net, wake: &mut Micros) {
-		self.gather_crew(r);
+		self.gather_crew(r, now);
 		let mut ready = 0;
 		for at in 0..self.crew.len() {
 			let peer = usize::from(self.crew[at]);
@@ -1615,6 +1731,7 @@ impl Fetch {
 		};
 		let want = &self.wants[usize::from(self.rooms[r].want)];
 		let get = GetBlock {
+			asked: want.asked,
 			challenge: p.challenge,
 			block: want.id,
 			height: want.height,
@@ -1638,10 +1755,13 @@ impl Fetch {
 mod tests {
 	use super::*;
 	use crate::header::Header as BlockHeader;
+	use crate::header_sync::tests::{self as header_sync, TestChain};
+	use crate::header_sync::{HeaderSync, Told};
 	use crate::packet::{MAX_SECTIONS, SECTION_HASH, Type};
+	use crate::serve::{self, Serve};
 	use crate::test_support::{FuzzRng, allocations_during};
 	use std::cmp::Reverse;
-	use std::collections::{BinaryHeap, VecDeque};
+	use std::collections::BinaryHeap;
 
 	/// A way packets go one way: how fast, how long they take, how much
 	/// waits in it before more are lost, how many are lost at random (in a
@@ -1692,6 +1812,8 @@ mod tests {
 		None,
 		/// Sends a false part `seq`, under the true list.
 		Part(u16),
+		/// Sends every part false.
+		Every,
 	}
 
 	/// A peer: its ways, the block it serves, what it's sending.
@@ -1700,21 +1822,89 @@ mod tests {
 		from: Way,
 		challenge: [u8; 16],
 		outbound: bool,
-		/// The block it has, if any, and the list it says.
+		/// The block it tells of, if any, and blocks it has besides.
 		block: Option<Vec<u8>>,
+		more: Vec<Vec<u8>>,
+		/// Batches of headers it has: the tip's id, the first height, and
+		/// the headers.
+		batches: Vec<(Hash, u32, Vec<u8>)>,
 		lie: Lie,
-		jobs: VecDeque<(GetBlockJob, usize)>,
-		sending: bool,
+		/// What it serves, as a node does, and when it's to be woken for it.
+		serve: Serve,
+		waking: Option<Micros>,
 		/// Parts it sent.
 		parts_sent: usize,
 	}
 
-	struct GetBlockJob {
-		id: [u8; 16],
-		parts: Vec<u16>,
-		rate: u64,
-		burst: u16,
+	/// A peer's blocks and batches, as what it serves.
+	struct Shelf<'a> {
+		block: &'a Option<Vec<u8>>,
+		more: &'a [Vec<u8>],
+		batches: &'a [(Hash, u32, Vec<u8>)],
 	}
+
+	impl Shelf<'_> {
+		fn find(&self, what: &serve::What) -> Option<&[u8]> {
+			match what.asked {
+				packet::Asked::Block => (self.block.iter().chain(self.more))
+					.find(|block| id_of(block) == what.id)
+					.map(Vec::as_slice),
+				packet::Asked::Headers => (self.batches.iter())
+					.find(|(tip, first, _)| *tip == what.id && *first == what.height)
+					.map(|(_, _, headers)| headers.as_slice()),
+			}
+		}
+	}
+
+	impl serve::Source for Shelf<'_> {
+		fn has(&mut self, what: &serve::What) -> Result<bool, crate::error::Error> {
+			Ok(self.find(what).is_some())
+		}
+
+		fn read(
+			&mut self,
+			what: &serve::What,
+			buf: &mut [u8],
+		) -> Result<Option<usize>, crate::error::Error> {
+			Ok(self.find(what).map(|bytes| {
+				buf[..bytes.len()].copy_from_slice(bytes);
+				bytes.len()
+			}))
+		}
+	}
+
+	/// What a peer sends us, on its way: parts false if it lies.
+	struct Carry<'a> {
+		from: &'a mut Way,
+		rng: &'a mut FuzzRng,
+		now: Micros,
+		lie: Lie,
+		parts_sent: &'a mut usize,
+		arrivals: &'a mut Vec<(Micros, Vec<u8>)>,
+	}
+
+	impl serve::Out for Carry<'_> {
+		fn send(&mut self, _: usize, packet: &[u8]) {
+			let mut packet = packet.to_vec();
+			let header = Header::parse(&packet).unwrap();
+			if matches!(header.kind, Type::BlockFragment | Type::Headers) {
+				*self.parts_sent += 1;
+				if self.lie == Lie::Part(header.seq) || self.lie == Lie::Every {
+					*packet.last_mut().unwrap() ^= 0xFF;
+				}
+			}
+			if let Some(at) = self.from.carry(self.now, packet.len(), self.rng) {
+				self.arrivals.push((at, packet));
+			}
+		}
+	}
+
+	/// How much a peer serves: us alone.
+	const SERVE: serve::Sizes = serve::Sizes {
+		hosts: 1,
+		jobs_each: 16,
+		at_once: 1,
+	};
 
 	enum What {
 		ToPeer(usize, Vec<u8>),
@@ -1757,6 +1947,13 @@ mod tests {
 		/// Blocks that didn't.
 		failed: usize,
 		truth: Vec<(Hash, Vec<u8>)>,
+		/// The true batches, which held and when, and until when they're
+		/// told to wait.
+		true_batches: Vec<(Hash, u32, Vec<u8>)>,
+		batches_held: Vec<(Hash, u32, Micros)>,
+		wait_until: Micros,
+		/// Header sync, when it's what's fetched for, and its chain.
+		sync: Option<(HeaderSync, TestChain)>,
 		now: Micros,
 	}
 
@@ -1769,6 +1966,10 @@ mod tests {
 				held: Vec::with_capacity(8),
 				failed: 0,
 				truth: Vec::new(),
+				true_batches: Vec::new(),
+				batches_held: Vec::with_capacity(8),
+				wait_until: 0,
+				sync: None,
 				now: 0,
 			}
 		}
@@ -1783,9 +1984,21 @@ mod tests {
 
 		fn ban(&mut self, peer: usize) {
 			self.banned.push(peer);
+			if let Some((sync, _)) = &mut self.sync {
+				sync.disconnect(peer);
+			}
 		}
 
 		fn whole(&mut self, id: &Hash, block: &[u8]) -> bool {
+			if let Some((sync, chain)) = &mut self.sync
+				&& let Some(holds) = sync.block(id, block, chain)
+			{
+				match holds {
+					true => self.held.push((*id, self.now)),
+					false => self.failed += 1,
+				}
+				return holds;
+			}
 			let holds = self
 				.truth
 				.iter()
@@ -1800,6 +2013,32 @@ mod tests {
 
 		fn bad(&mut self, id: &Hash) {
 			self.bad.push(*id);
+		}
+
+		/// As header sync checks one: from the top down, the first header
+		/// that isn't the true one is false.
+		fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch {
+			if let Some((sync, chain)) = &mut self.sync {
+				return sync.batch(tip, first, headers, chain);
+			}
+			if self.now < self.wait_until {
+				return Batch::Wait;
+			}
+			let (_, _, truth) = self
+				.true_batches
+				.iter()
+				.find(|(at, from, _)| at == tip && *from == first)
+				.expect("a true batch");
+			let size = crate::header::BYTES;
+			assert_eq!(truth.len(), headers.len());
+			for at in (0..headers.len() / size).rev() {
+				let range = at * size..(at + 1) * size;
+				if truth[range.clone()] != headers[range] {
+					return Batch::False(at);
+				}
+			}
+			self.batches_held.push((*tip, first, self.now));
+			Batch::Held
 		}
 	}
 
@@ -1869,9 +2108,11 @@ mod tests {
 				challenge,
 				outbound: peer.is_multiple_of(2),
 				block: block.map(<[u8]>::to_vec),
+				more: Vec::new(),
+				batches: Vec::new(),
 				lie: Lie::None,
-				jobs: VecDeque::new(),
-				sending: false,
+				serve: Serve::new(SERVE, None),
+				waking: None,
 				parts_sent: 0,
 			});
 			let rtt = self.nodes[peer].to.delay + self.nodes[peer].from.delay;
@@ -1895,6 +2136,8 @@ mod tests {
 					let tip = Tip {
 						header: header_of(block),
 						len: block.len(),
+						next: 0,
+						work: 0,
 						hashes: packet::section_hashes(block, &mut list),
 					};
 					assert!(self.fetch.offer(peer, &tip));
@@ -1914,6 +2157,14 @@ mod tests {
 		fn poll(&mut self) {
 			let now = self.now;
 			let (fetch, world) = (&mut self.fetch, &mut self.world);
+			if let Some((sync, chain)) = &mut world.sync {
+				self.allocations +=
+					allocations_during(|| sync.poll(header_sync::NOW, fetch, chain));
+				for peer in sync.bans() {
+					world.banned.push(peer);
+					fetch.disconnect(peer);
+				}
+			}
 			let mut wake = 0;
 			self.allocations += allocations_during(|| wake = fetch.poll(now, world));
 			if wake < self.wake_at || self.wake_at <= now {
@@ -1938,6 +2189,21 @@ mod tests {
 		/// Runs until the blocks `ids` are held, or until `limit`: when they
 		/// were.
 		fn run(&mut self, ids: &[Hash], limit: Micros) -> Option<Micros> {
+			let done = |world: &World| {
+				let all = ids
+					.iter()
+					.all(|id| world.held.iter().any(|(at, _)| at == id));
+				all.then(|| world.held.iter().map(|&(_, at)| at).max().unwrap_or(0))
+			};
+			self.run_until(limit, done)
+		}
+
+		/// Runs until `done` says when it was, or until `limit`.
+		fn run_until(
+			&mut self,
+			limit: Micros,
+			done: impl Fn(&World) -> Option<Micros>,
+		) -> Option<Micros> {
 			self.poll();
 			while let Some(Reverse(event)) = self.events.peek() {
 				if event.at > limit {
@@ -1953,7 +2219,10 @@ mod tests {
 						false
 					}
 					What::Send(peer) => {
-						self.send(peer);
+						if self.nodes[peer].waking == Some(event.at) {
+							self.nodes[peer].waking = None;
+							self.send(peer);
+						}
 						false
 					}
 					What::ToUs(peer, packet) => self.receive(peer, &packet),
@@ -1962,11 +2231,8 @@ mod tests {
 					self.poll();
 				}
 				self.carry_sent();
-				let done = ids
-					.iter()
-					.all(|id| self.world.held.iter().any(|(at, _)| at == id));
-				if done {
-					return self.world.held.iter().map(|&(_, at)| at).max();
+				if let Some(at) = done(&self.world) {
+					return Some(at);
 				}
 			}
 			None
@@ -1979,7 +2245,9 @@ mod tests {
 			let mut poll = false;
 			self.allocations += allocations_during(|| {
 				poll = match header.kind {
-					Type::BlockFragment => fetch.fragment(peer, &header, packet, now, world),
+					Type::BlockFragment | Type::Headers => {
+						fetch.fragment(peer, &header, packet, now, world)
+					}
 					Type::NoBlock => fetch.no_block(peer, &header.id, now),
 					_ => false,
 				};
@@ -1987,82 +2255,62 @@ mod tests {
 			poll
 		}
 
-		/// A peer gets a `GET_BLOCK`.
+		/// A peer gets a `GET_BLOCK` or `GET_HEADERS`.
 		fn serve(&mut self, peer: usize, packet: &[u8]) {
 			let header = Header::parse(packet).unwrap();
-			assert_eq!(header.kind, Type::GetBlock);
+			assert!(matches!(header.kind, Type::GetBlock | Type::GetHeaders));
 			let ask = packet::read_get_block(packet).unwrap();
-			let node = &mut self.nodes[peer];
-			assert_eq!(ask.challenge, node.challenge);
-			let has = node
-				.block
-				.as_ref()
-				.is_some_and(|block| id_of(block) == ask.block);
-			if !has {
-				let reply = packet::no_block(header.id);
-				if let Some(at) = node.from.carry(self.now, reply.len(), &mut self.rng) {
-					self.at(at, What::ToUs(peer, reply.to_vec()));
-				}
-				return;
-			}
-			let count = packet::parts_of(node.block.as_ref().unwrap().len());
-			let parts = ask
-				.runs()
-				.iter()
-				.flat_map(|run| run.first..run.first + run.count)
-				.filter(|&part| part < count)
-				.collect();
-			let job = GetBlockJob {
-				id: header.id,
-				parts,
-				rate: u64::from(ask.rate),
-				burst: ask.burst,
-			};
-			node.jobs.push_back((job, 0));
-			if !node.sending {
-				node.sending = true;
-				let now = self.now;
-				self.at(now, What::Send(peer));
-			}
+			assert_eq!(ask.challenge, self.nodes[peer].challenge);
+			let us = (std::net::IpAddr::from([10, 0, 0, 1]), 0);
+			self.served(peer, |serve, shelf, carry, now| {
+				serve.ask((0, us), header.id, &ask, now, shelf, carry)
+			});
 		}
 
-		/// A peer sends a burst of what it was asked for, at the pace asked.
+		/// A peer sends what's due of what it was asked for.
 		fn send(&mut self, peer: usize) {
-			let node = &mut self.nodes[peer];
-			let Some((job, next)) = node.jobs.front_mut() else {
-				node.sending = false;
-				return;
-			};
-			let block = node.block.as_ref().unwrap();
-			let mut out = [0; MAX_PACKET_SIZE];
-			let mut bytes = 0;
-			let burst = usize::from(job.burst);
-			let rate = job.rate;
+			self.served(peer, |serve, shelf, carry, now| {
+				serve.poll(now, shelf, carry)
+			});
+		}
+
+		/// `peer`'s `Serve` does `what`; what it sends is carried to us; and
+		/// it's woken when it's next due.
+		fn served(
+			&mut self,
+			peer: usize,
+			what: impl FnOnce(
+				&mut Serve,
+				&mut Shelf,
+				&mut Carry,
+				Micros,
+			) -> Result<(), crate::error::Error>,
+		) {
+			let now = self.now;
 			let mut arrivals = Vec::new();
-			for _ in 0..burst {
-				let Some(&seq) = job.parts.get(*next) else {
-					break;
-				};
-				*next += 1;
-				node.parts_sent += 1;
-				let len = packet::block_fragment(job.id, block, seq, &mut out);
-				if node.lie == Lie::Part(seq) {
-					out[len - 1] ^= 0xFF;
-				}
-				bytes += len;
-				if let Some(at) = node.from.carry(self.now, len, &mut self.rng) {
-					arrivals.push((at, out[..len].to_vec()));
-				}
-			}
-			if *next >= job.parts.len() {
-				node.jobs.pop_front();
+			let node = &mut self.nodes[peer];
+			let mut shelf = Shelf {
+				block: &node.block,
+				more: &node.more,
+				batches: &node.batches,
+			};
+			let mut carry = Carry {
+				from: &mut node.from,
+				rng: &mut self.rng,
+				now,
+				lie: node.lie,
+				parts_sent: &mut node.parts_sent,
+				arrivals: &mut arrivals,
+			};
+			what(&mut node.serve, &mut shelf, &mut carry, now).unwrap();
+			let wake = node.serve.wake().map(|at| at.max(now));
+			if let Some(at) = wake.filter(|&at| node.waking.is_none_or(|was| at < was)) {
+				node.waking = Some(at);
+				self.at(at, What::Send(peer));
 			}
 			for (at, packet) in arrivals {
 				self.at(at, What::ToUs(peer, packet));
 			}
-			let pause = (bytes as u64 * SECOND / rate).max(1);
-			let at = self.now + pause;
-			self.at(at, What::Send(peer));
 		}
 	}
 
@@ -2170,6 +2418,38 @@ mod tests {
 	}
 
 	#[test]
+	fn a_way_slower_after_a_while_is_followed() {
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		let mut sim = Sim::new(SIZES);
+		let (first, second) = (block(420_000, 1), block(420_000, 2));
+		for block in [&first, &second] {
+			sim.world.truth.push((id_of(block), block.clone()));
+		}
+		sim.peers(1, &way, &first);
+		sim.tips();
+		sim.run(&[id_of(&first)], 10 * SECOND).unwrap();
+		// Ten minutes on, the way is a tenth as fast.
+		let start = sim.now + 600 * SECOND;
+		sim.now = start;
+		let slow = Way::new(mbit(1), 20 * MILLI, 0);
+		sim.nodes[0].to = slow.clone();
+		sim.nodes[0].from = slow;
+		sim.nodes[0].block = Some(second.clone());
+		sim.nodes[0].parts_sent = 0;
+		sim.tips();
+		let at = sim.run(&[id_of(&second)], start + 60 * SECOND).unwrap();
+		// 420 KB at 1 Mbit/s is 3.4 s. Asked at the old pace at first, more
+		// is sent than comes, until what comes says how fast the way is now.
+		assert!(at - start < 4 * SECOND, "{}", at - start);
+		let parts = usize::from(packet::parts_of(second.len()));
+		assert!(
+			sim.nodes[0].parts_sent < parts * 3 / 2,
+			"{}",
+			sim.nodes[0].parts_sent
+		);
+	}
+
+	#[test]
 	fn a_slow_peer_doesnt_hold_the_block_up() {
 		let mut sim = Sim::new(SIZES);
 		let truth = block(420_000, 1);
@@ -2258,11 +2538,12 @@ mod tests {
 		let id = id_of(&truth);
 		sim.world.truth.push((id, truth.clone()));
 		let way = Way::new(mbit(10), 20 * MILLI, 0);
-		// One without it says so; one sends a false block; one has it.
+		// One without it says so; then the outbound one, which sends a false
+		// block; then the inbound one, which has it.
 		sim.peer(way.clone(), way.clone(), None);
-		let liar = sim.peer(way.clone(), way.clone(), Some(&truth));
+		sim.peer(way.clone(), way.clone(), Some(&truth));
+		let liar = sim.peer(way.clone(), way, Some(&truth));
 		sim.nodes[liar].lie = Lie::Part(3);
-		sim.peer(way.clone(), way, Some(&truth));
 		assert!(sim.fetch.want(&id, 9));
 		let at = sim.run(&[id], 30 * SECOND);
 		assert!(at.is_some());
@@ -2396,6 +2677,8 @@ mod tests {
 		let tip = Tip {
 			header,
 			len,
+			next: 0,
+			work: 0,
 			hashes: &list[..hashes],
 		};
 		assert!(!fetch.offer(0, &tip));
@@ -2408,6 +2691,8 @@ mod tests {
 			let tip = Tip {
 				header,
 				len,
+				next: 0,
+				work: 0,
 				hashes: &list[..hashes],
 			};
 			assert!(fetch.offer(peer, &tip));
@@ -2416,6 +2701,8 @@ mod tests {
 		let fifth = Tip {
 			header,
 			len,
+			next: 0,
+			work: 0,
 			hashes: &list[..hashes],
 		};
 		assert!(!fetch.offer(4, &fifth));
@@ -2424,6 +2711,8 @@ mod tests {
 		let tip = Tip {
 			header,
 			len,
+			next: 0,
+			work: 0,
 			hashes: &list[..hashes],
 		};
 		assert!(fetch.offer(0, &tip));
@@ -2437,6 +2726,8 @@ mod tests {
 		let tip = Tip {
 			header: other,
 			len,
+			next: 0,
+			work: 0,
 			hashes: &list[..hashes],
 		};
 		assert!(!fetch.offer(5, &tip));
@@ -2513,6 +2804,8 @@ mod tests {
 		let tip = Tip {
 			header: header_of(&truth),
 			len: truth.len(),
+			next: 0,
+			work: 0,
 			hashes: packet::section_hashes(&truth, &mut list),
 		};
 		for peer in 0..3 {
@@ -2600,6 +2893,8 @@ mod tests {
 		let tip = Tip {
 			header: header_of(&truth),
 			len: truth.len(),
+			next: 0,
+			work: 0,
 			hashes: packet::section_hashes(&truth, &mut list),
 		};
 		// Outbound first, then the rest.
@@ -2611,6 +2906,316 @@ mod tests {
 		let mut asked: Vec<usize> = world.sent.iter().map(|&(peer, _, _)| peer).collect();
 		asked.dedup();
 		assert_eq!(asked, [3, 0]);
+	}
+
+	#[test]
+	fn blocks_with_no_list_are_spread_over_the_peers() {
+		// As in sync: blocks fetched back, a room each, from peers that
+		// have them all.
+		let mut sim = Sim::new(SIZES);
+		let blocks: Vec<Vec<u8>> = (1..=4).map(|seed| block(420_000, seed)).collect();
+		for block in &blocks {
+			sim.world.truth.push((id_of(block), block.clone()));
+		}
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		for _ in 0..4 {
+			let peer = sim.peer(way.clone(), way.clone(), None);
+			sim.nodes[peer].more = blocks.clone();
+		}
+		let ids: Vec<Hash> = blocks.iter().map(|block| id_of(block)).collect();
+		for id in &ids {
+			assert!(sim.fetch.want(id, 9));
+		}
+		let at = sim.run(&ids, 30 * SECOND).unwrap();
+		// Each from its own peer, at once: about as long as one alone takes,
+		// not four times as long.
+		assert!(at < 600 * MILLI, "{at}");
+		let sent: Vec<usize> = sim.nodes.iter().map(|node| node.parts_sent).collect();
+		assert!(sent.iter().all(|&parts| parts >= 305), "{sent:?}");
+	}
+
+	/// The headers of a batch: `count` of them, made from `seed`.
+	fn batch(count: u32, seed: u8) -> Vec<u8> {
+		(0..count)
+			.flat_map(|height| {
+				BlockHeader {
+					height,
+					nonce: [seed; 32],
+					..BlockHeader::default()
+				}
+				.to_bytes()
+			})
+			.collect()
+	}
+
+	/// The batch `(tip, first)` was held: when.
+	fn held_batch(world: &World, tip: &Hash, first: u32) -> Option<Micros> {
+		world
+			.batches_held
+			.iter()
+			.find(|(at, from, _)| at == tip && *from == first)
+			.map(|&(_, _, at)| at)
+	}
+
+	#[test]
+	fn a_batch_of_headers_from_every_peer_on_the_chain() {
+		let mut sim = Sim::new(SIZES);
+		let tip = [7; 32];
+		let headers = batch(packet::BATCH, 1);
+		sim.world.true_batches.push((tip, 0, headers.clone()));
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		for peer in 0..4 {
+			sim.peer(way.clone(), way.clone(), None);
+			// One isn't on the chain: it says so, and isn't asked again.
+			if peer != 2 {
+				sim.nodes[peer].batches.push((tip, 0, headers.clone()));
+			}
+		}
+		assert!(sim.fetch.want_headers(&tip, 0, packet::BATCH));
+		assert!(sim.fetch.wanted_headers(&tip, 0));
+		assert!(!sim.fetch.wanted_headers(&tip, packet::BATCH));
+		assert!(!sim.fetch.wanted(&tip));
+		let at = sim.run_until(10 * SECOND, |world| held_batch(world, &tip, 0));
+		// 483 KB from three peers at 10 Mbit/s: about 0.13 s, after the
+		// first asks.
+		let at = at.expect("the batch came");
+		assert!(at < 400 * MILLI, "{at}");
+		assert!(!sim.fetch.wanted_headers(&tip, 0));
+		let sent: Vec<usize> = sim.nodes.iter().map(|node| node.parts_sent).collect();
+		assert_eq!(sent[2], 0, "{sent:?}");
+		assert!(
+			sent.iter().filter(|&&parts| parts > 50).count() == 3,
+			"{sent:?}"
+		);
+		assert!(sim.world.banned.is_empty());
+		assert_eq!(sim.allocations, 0, "fetching allocated");
+	}
+
+	#[test]
+	fn a_false_header_bans_its_sender_and_is_asked_again() {
+		let mut sim = Sim::new(SIZES);
+		let tip = [7; 32];
+		// The top batch: fewer than a batch, up to the tip.
+		let headers = batch(1_000, 1);
+		sim.world
+			.true_batches
+			.push((tip, 2 * packet::BATCH, headers.clone()));
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		for _ in 0..3 {
+			let peer = sim.peer(way.clone(), way.clone(), None);
+			sim.nodes[peer]
+				.batches
+				.push((tip, 2 * packet::BATCH, headers.clone()));
+		}
+		sim.nodes[1].lie = Lie::Every;
+		assert!(sim.fetch.want_headers(&tip, 2 * packet::BATCH, 1_000));
+		let at = sim.run_until(10 * SECOND, |world| {
+			held_batch(world, &tip, 2 * packet::BATCH)
+		});
+		assert!(at.is_some());
+		assert_eq!(sim.world.banned, [1]);
+		assert_eq!(sim.allocations, 0, "fetching allocated");
+	}
+
+	#[test]
+	fn a_batch_told_to_wait_is_kept_and_told_again() {
+		let mut sim = Sim::new(SIZES);
+		let tip = [7; 32];
+		let headers = batch(300, 1);
+		sim.world.true_batches.push((tip, 0, headers.clone()));
+		sim.world.wait_until = 5 * SECOND;
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		let peer = sim.peer(way.clone(), way, None);
+		sim.nodes[peer].batches.push((tip, 0, headers.clone()));
+		assert!(sim.fetch.want_headers(&tip, 0, 300));
+		let at = sim.run_until(30 * SECOND, |world| held_batch(world, &tip, 0));
+		// Held at a poll after the wait, and not fetched again for it.
+		let at = at.unwrap();
+		assert!((5 * SECOND..7 * SECOND).contains(&at), "{at}");
+		assert_eq!(sim.nodes[0].parts_sent, 60);
+		// Batches of the tip are forgotten all at once.
+		assert!(sim.fetch.want_headers(&tip, 0, 300));
+		assert!(sim.fetch.want_headers(&tip, packet::BATCH, 10));
+		assert!(sim.fetch.want_headers(&[8; 32], 0, 10));
+		sim.fetch.forget_headers(&tip);
+		assert!(!sim.fetch.wanted_headers(&tip, 0));
+		assert!(!sim.fetch.wanted_headers(&tip, packet::BATCH));
+		assert!(sim.fetch.wanted_headers(&[8; 32], 0));
+	}
+
+	#[test]
+	fn a_part_of_a_block_isnt_one_of_a_batch() {
+		let mut sim = Sim::new(SIZES);
+		let tip = [7; 32];
+		let headers = batch(10, 1);
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		sim.peer(way.clone(), way, None);
+		assert!(sim.fetch.want_headers(&tip, 0, 10));
+		sim.fetch.poll(0, &mut sim.world);
+		let (peer, len, bytes) = sim.world.sent[0];
+		let ask = packet::read_get_block(&bytes[..len]).unwrap();
+		assert_eq!(
+			(peer, ask.asked, ask.block, ask.height),
+			(0, packet::Asked::Headers, tip, 0)
+		);
+		let id = Header::parse(&bytes[..len]).unwrap().id;
+		let mut out = [0; MAX_PACKET_SIZE];
+		// A block's part with the ask's ID isn't taken.
+		let len = packet::block_fragment(id, &headers, 0, &mut out);
+		let header = Header::parse(&out[..len]).unwrap();
+		assert!(
+			!sim.fetch
+				.fragment(0, &header, &out[..len], 0, &mut sim.world)
+		);
+		assert!(!sim.fetch.rooms[0].got.get(0));
+		// Its own is.
+		let len = packet::headers_fragment(id, &headers, 0, &mut out);
+		let header = Header::parse(&out[..len]).unwrap();
+		assert!(
+			!sim.fetch
+				.fragment(0, &header, &out[..len], 0, &mut sim.world)
+		);
+		assert!(sim.fetch.rooms[0].got.get(0));
+	}
+
+	#[test]
+	fn a_false_part_from_a_peer_gone_is_asked_again() {
+		let mut sim = Sim::new(SIZES);
+		let tip = [7; 32];
+		let headers = batch(10, 1);
+		sim.world.true_batches.push((tip, 0, headers.clone()));
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		sim.peer(way.clone(), way, None);
+		assert!(sim.fetch.want_headers(&tip, 0, 10));
+		let mut out = [0; MAX_PACKET_SIZE];
+		// Asks to `peer` answered, as `send` has them.
+		let mut answer = |sim: &mut Sim, now: Micros, peer: usize, false_: bool| {
+			sim.world.sent.clear();
+			sim.fetch.poll(now, &mut sim.world);
+			let (to, len, bytes) = sim.world.sent[0];
+			assert_eq!(to, peer);
+			let ask = packet::read_get_block(&bytes[..len]).unwrap();
+			let id = Header::parse(&bytes[..len]).unwrap().id;
+			for seq in ask
+				.runs()
+				.iter()
+				.flat_map(|run| run.first..run.first + run.count)
+			{
+				let len = packet::headers_fragment(id, &headers, seq, &mut out);
+				if false_ {
+					out[len - 1] ^= 1;
+				}
+				let header = Header::parse(&out[..len]).unwrap();
+				sim.fetch
+					.fragment(peer, &header, &out[..len], now, &mut sim.world);
+				if false_ {
+					// It goes before the batch is whole.
+					sim.fetch.disconnect(peer);
+					return;
+				}
+			}
+		};
+		answer(&mut sim, 0, 0, true);
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		sim.peer(way.clone(), way, None);
+		answer(&mut sim, MILLI, 1, false);
+		// Its part was false, and the one who sent it gone: it's asked again.
+		assert!(!sim.fetch.rooms[0].got.get(0));
+		assert!(sim.world.banned.is_empty());
+		answer(&mut sim, 2 * MILLI, 1, false);
+		assert!(held_batch(&sim.world, &tip, 0).is_some());
+	}
+
+	#[test]
+	#[should_panic(expected = "a batch")]
+	fn a_batch_is_wanted_from_a_batch_s_first_height() {
+		Fetch::new(SIZES, [0; 32]).want_headers(&[1; 32], 3, 10);
+	}
+
+	#[test]
+	#[should_panic(expected = "a batch")]
+	fn a_batch_is_no_more_than_a_batch() {
+		Fetch::new(SIZES, [0; 32]).want_headers(&[1; 32], 0, packet::BATCH + 1);
+	}
+
+	/// Syncs the headers of a chain of `height` from genesis, of peers over
+	/// `ways`, peer `liar` sending every part false: when it was done.
+	fn sync_headers(height: u32, ways: &[Way], liar: Option<usize>) -> (Sim, Option<Micros>) {
+		let rules = header_sync::easy();
+		let theirs = header_sync::chain_of(height, 1, &rules);
+		let tip = *theirs.last().unwrap();
+		let mut chain = TestChain::new(&[header_sync::genesis()], rules);
+		chain.proven.push(tip.statement);
+		let mut sim = Sim::new(SIZES);
+		sim.world.sync = Some((HeaderSync::new(SIZES.peers, rules, 4), chain));
+		let block = header_sync::block_of(&tip, header_sync::GOOD);
+		for way in ways {
+			let peer = sim.peer(way.clone(), way.clone(), Some(&block));
+			for first in (0..height).step_by(packet::BATCH as usize) {
+				let bytes = header_sync::batch_bytes(&theirs, height, first);
+				sim.nodes[peer].batches.push((tip.id(), first, bytes));
+			}
+		}
+		if let Some(liar) = liar {
+			sim.nodes[liar].lie = Lie::Every;
+		}
+		let work = header_sync::work_of(&theirs, height, &rules);
+		let told = header_sync::tip_of(&theirs, height, work);
+		for peer in 0..ways.len() {
+			let (sync, chain) = sim.world.sync.as_mut().unwrap();
+			assert_eq!(sync.tip(peer, &told, header_sync::NOW, chain), Told::Synced);
+		}
+		let at = sim.run_until(600 * SECOND, |world| {
+			let (_, chain) = world.sync.as_ref().unwrap();
+			(!chain.synced.is_empty()).then_some(world.now)
+		});
+		let (_, chain) = sim.world.sync.as_ref().unwrap();
+		if at.is_some() {
+			assert_eq!(chain.ours, theirs);
+		}
+		(sim, at)
+	}
+
+	#[test]
+	fn the_headers_of_a_chain_from_several_peers() {
+		// About 19 weeks of headers, 2.4 MB, from four peers at 10 Mbit/s.
+		let way = Way::new(mbit(10), 50 * MILLI, 0);
+		let (sim, at) = sync_headers(10_000, &[way.clone(), way.clone(), way.clone(), way], None);
+		// 2.4 MB at 40 Mbit/s is 0.47 s, after the block and the first asks.
+		let at = at.expect("synced");
+		assert!(at < 1_500 * MILLI, "{at}");
+		assert!(sim.world.banned.is_empty());
+		assert!(sim.nodes.iter().all(|node| node.parts_sent > 300));
+		assert_eq!(sim.allocations, 0, "syncing allocated");
+	}
+
+	#[test]
+	fn headers_with_a_liar_and_a_slow_peer() {
+		let (fast, slow) = (
+			Way::new(mbit(10), 50 * MILLI, 0),
+			Way::new(mbit(1), 300 * MILLI, 10_000),
+		);
+		let ways = [fast.clone(), slow, fast.clone(), fast];
+		let (sim, at) = sync_headers(10_000, &ways, Some(2));
+		// The liar banned on its first false header; the slow peer taken
+		// over from: about as fast as two fast peers alone.
+		let at = at.expect("synced");
+		assert!(at < 2_500 * MILLI, "{at}");
+		assert_eq!(sim.world.banned, [2]);
+		assert_eq!(sim.allocations, 0, "syncing allocated");
+	}
+
+	#[test]
+	fn headers_on_a_slow_way_that_goes_down() {
+		// 56 kbit/s, 2 s, 10% lost, and down for five minutes: slow, but it
+		// gets there.
+		let mut way = Way::new(56_000, 2 * SECOND, 100_000);
+		way.down.push(20 * SECOND..320 * SECOND);
+		let (sim, at) = sync_headers(1_000, &[way], None);
+		// 236 KB at 7 KB/s is 34 s, and the five minutes.
+		let at = at.expect("synced");
+		assert!((300 * SECOND..420 * SECOND).contains(&at), "{at}");
+		assert!(sim.world.banned.is_empty());
 	}
 
 	#[test]

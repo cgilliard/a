@@ -38,8 +38,8 @@ jobs:
             os: ubuntu-latest
           - name: linux-arm64
             os: ubuntu-26.04-arm # no -latest label for Linux arm64
-          - name: macos-arm64
-            os: macos-latest
+          # macOS is tested nightly instead (macos.yml): its runners are
+          # often not to be had, and a push's run then fails for nothing.
           - name: windows-x64
             os: windows-latest
           - name: windows-arm64

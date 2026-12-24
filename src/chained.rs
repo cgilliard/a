@@ -25,9 +25,12 @@
 //! # Memory
 //!
 //! What a chain's proof is made with is made once: the kinds of leaves and
-//! the nodes ([`Chain`]); each kind of node laid out with its name, and
-//! room for proving every leaf and every node in, as much as the largest
-//! wants ([`Chaining`]). After that, nothing allocates.
+//! the nodes ([`Chain`]), and room for proving every leaf and every node
+//! in, as much as the largest wants ([`Chaining`]). A step is laid out the
+//! first time a leaf of its kind is taken, as laying one out takes a
+//! couple of seconds and most kinds may never be, and kept: after that,
+//! nothing allocates. The set's names are had, not made: a node laid out
+//! is held to its name.
 //!
 //! # Checking
 //!
@@ -305,8 +308,9 @@ impl<'n> Checking<'n> {
 	}
 }
 
-/// What makes and checks a chain's proofs: each kind of step laid out, the
-/// set of their names, and room for proving. Made once.
+/// What makes and checks a chain's proofs: the set of their names, each
+/// kind of step laid out as it's first taken, and room for proving. Made
+/// once.
 pub struct Chaining<'p> {
 	nodes: &'p Nodes,
 	shapes: &'p [Shape<'p>],
@@ -314,7 +318,10 @@ pub struct Chaining<'p> {
 	kinds: Vec<Leaf<'p>>,
 	/// The name of each kind's wrap, if a chain begins with it.
 	begins: Vec<Option<Hash>>,
-	steps: Vec<Node<'p>>,
+	/// The name of the step by each kind.
+	named: Vec<Hash>,
+	/// The step by each kind, once one's been taken.
+	steps: Vec<Option<Node<'p>>>,
 	checking: Checking<'p>,
 	proving: node::Proving<'p>,
 	/// Room for the proof of a leaf of each kind.
@@ -322,32 +329,31 @@ pub struct Chaining<'p> {
 }
 
 impl<'p> Chaining<'p> {
-	/// The chain `chain`'s nodes laid out, and named: a wrap of each kind
-	/// of leaf a chain begins with, and a step by each kind. Only the steps
-	/// are kept laid out, as a chain is begun once: a wrap is laid out again
-	/// then, and let go after ([`Chaining::take`]). Allocates: made once, and takes some
-	/// time, as every node is laid out.
-	pub fn new(chain: &'p Chain<'p>) -> Self {
+	/// Room for making the chain `chain`'s proofs, whose set's names are
+	/// `names`, in the order [`Chain::names`] makes them (the main
+	/// network's are [`MAIN`]): nothing is laid out. Allocates: made once.
+	pub fn new(chain: &'p Chain<'p>, names: &[Hash]) -> Self {
 		let nodes = &chain.nodes;
 		let template = nodes.template();
 		let shapes = &chain.shapes[..];
-		let kinds = chain.kinds();
-		let wrap =
-			|(shape, kind): (&Shape, &Leaf<'p>)| shape.begins.then(|| nodes.wrap(*kind).name());
-		let begins: Vec<Option<Hash>> = shapes.iter().zip(&kinds).map(wrap).collect();
-		let steps: Vec<Node> = kinds.iter().map(|kind| nodes.step(*kind, nodes)).collect();
-		// Each kind's wrap, if it has one, and its step.
-		let names = (begins.iter().zip(&steps))
-			.flat_map(|(wrap, step)| wrap.iter().copied().chain([step.name()]));
-		let names: Vec<Hash> = names.collect();
+		let wraps = shapes.iter().filter(|shape| shape.begins).count();
+		assert_eq!(names.len(), wraps + shapes.len(), "names of another chain");
+		let mut names_of = names.iter().copied();
+		let mut begins = Vec::with_capacity(shapes.len());
+		let mut named = Vec::with_capacity(shapes.len());
+		for shape in shapes {
+			begins.push(shape.begins.then(|| names_of.next().unwrap()));
+			named.push(names_of.next().unwrap());
+		}
 		let others: Vec<&[Stated]> = shapes.iter().map(|shape| &shape.stated[..]).collect();
 		Self {
 			nodes,
 			shapes,
-			kinds,
+			kinds: chain.kinds(),
 			begins,
-			steps,
-			checking: Checking::new(nodes, &names),
+			named,
+			steps: shapes.iter().map(|_| None).collect(),
+			checking: Checking::new(nodes, names),
 			proving: node::Proving::with_room(nodes, &others),
 			leaves: (shapes.iter())
 				.map(|shape| Proof::shaped(template, &shape.stated))
@@ -363,7 +369,7 @@ impl<'p> Chaining<'p> {
 	/// The name of the wrap of a leaf of the kind `kind` (in the order the
 	/// chain has them), and of the step by one.
 	pub fn names(&self, kind: usize) -> (Option<Hash>, Hash) {
-		(self.begins[kind], self.steps[kind].name())
+		(self.begins[kind], self.named[kind])
 	}
 
 	/// Room for a chain's proof, of no leaf yet: one that begins a chain.
@@ -381,8 +387,10 @@ impl<'p> Chaining<'p> {
 	/// chain doesn't begin with a leaf of that kind, or a proof is seen not
 	/// to be one as the node's check runs: what isn't as it should be, and
 	/// isn't seen not to be, leaves a proof that isn't taken. Nothing
-	/// allocates, but as a chain is begun: its wrap is laid out then, and
-	/// let go after.
+	/// allocates, but as a chain is begun, when its wrap is laid out, and
+	/// let go after; and the first time a step by a leaf of its kind is
+	/// taken, when the step is laid out, and kept. A node laid out is held
+	/// to its name: one of other names is a mistake of the caller's.
 	pub fn take(&mut self, tables: &[Table], chained: &mut Chained) -> Option<()> {
 		let kind = self.shapes.iter().position(|shape| shape.fits(tables));
 		let kind = kind.expect("a leaf of no kind the chain has");
@@ -402,6 +410,7 @@ impl<'p> Chaining<'p> {
 			None => {
 				let named = self.begins[kind]?;
 				let wrap = laid.insert(self.nodes.wrap(self.kinds[kind]));
+				assert!(wrap.name() == named, "a wrap not of its name");
 				let checked = wrap.wrapped(stated, proof, &set);
 				(wrap, named, digest(&public[..WORDS / 2]), checked)
 			}
@@ -412,9 +421,9 @@ impl<'p> Chaining<'p> {
 					begin: chained.said.begin,
 					end: chained.said.end,
 				};
-				let step = &mut self.steps[kind];
+				let named = self.named[kind];
+				let step = step_of(self.nodes, &mut self.steps[kind], self.kinds[kind], named);
 				let checked = step.stepped(&self.checking.set, &child, stated, proof);
-				let named = step.name();
 				(step, named, chained.said.begin, checked)
 			}
 		};
@@ -436,6 +445,34 @@ impl<'p> Chaining<'p> {
 	pub fn received(&mut self, bytes: &[u8], begin: &Hash, end: &Hash, into: &mut Chained) -> bool {
 		self.checking.received(bytes, begin, end, into)
 	}
+
+	/// Every step laid out now, as if a leaf of each kind had been taken.
+	#[cfg(test)]
+	pub(crate) fn lay_out(&mut self) {
+		for kind in 0..self.steps.len() {
+			step_of(
+				self.nodes,
+				&mut self.steps[kind],
+				self.kinds[kind],
+				self.named[kind],
+			);
+		}
+	}
+}
+
+/// The step by a leaf of the kind `kind`, laid out into `step` if it isn't
+/// yet, and held to its name `named`.
+fn step_of<'p, 's>(
+	nodes: &'p Nodes,
+	step: &'s mut Option<Node<'p>>,
+	kind: Leaf<'p>,
+	named: Hash,
+) -> &'s mut Node<'p> {
+	step.get_or_insert_with(|| {
+		let step = nodes.step(kind, nodes);
+		assert!(step.name() == named, "a step not of its name");
+		step
+	})
 }
 
 #[cfg(test)]
@@ -655,15 +692,16 @@ pub(crate) mod tests {
 		let circuit = circuit();
 		let shapes = vec![shape(&circuit, 2, true), shape(&circuit, 3, false)];
 		let chain = Chain::new(Nodes::new(small(), 17, 11, SET), shapes);
-		let mut chaining = Chaining::new(&chain);
+		let names = chain.names();
+		let mut chaining = Chaining::new(&chain, &names);
 		let (begins, first) = chaining.names(0);
 		let (none, second) = chaining.names(1);
 		let begins = begins.unwrap();
 		assert_eq!(none, None);
-		let names = [begins, first, second];
+		assert_eq!(names, [begins, first, second]);
 		assert!(names.iter().all(|name| chaining.set().has(name)));
 		assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
-		let leaves = [(2, 1, 2), (3, 2, 3), (2, 3, 4)]
+		let leaves = [(2, 1, 2), (3, 2, 3), (2, 3, 4), (3, 4, 5)]
 			.map(|(rows, begin, end)| leaf(&circuit, rows, begin, end));
 		let tables = leaves.each_ref().map(|(words, public)| Table {
 			circuit: &circuit,
@@ -687,51 +725,53 @@ pub(crate) mod tests {
 		assert_eq!((chained.name, chained.said), (Some(begins), said(2)));
 		assert!(chaining.verify(&chained, &at(1), &at(2)));
 		assert!(!chaining.verify(&chained, &at(1), &at(3)));
-		// A step by a leaf of the second kind, and by one of the first, with
-		// nothing allocated.
+		// A step by a leaf of the second kind, and by one of the first: each
+		// laid out as it's first taken. After that, nothing is allocated.
 		chaining.take(&[tables[1]], &mut chained).unwrap();
 		assert_eq!((chained.name, chained.said), (Some(second), said(3)));
 		let n = allocations_during(|| chaining.take(&[tables[2]], &mut chained).unwrap());
-		assert_eq!(n, 0);
+		assert!(n > 0);
 		assert_eq!((chained.name, chained.said), (Some(first), said(4)));
 		assert!(chaining.verify(&chained, &at(1), &at(4)));
-		assert!(!chaining.verify(&chained, &at(2), &at(4)));
-		// Whoever only checks has the names, and lays nothing out: the names
-		// are those laying the nodes out makes, and the same is taken.
-		assert_eq!(chain.names(), names);
+		let n = allocations_during(|| chaining.take(&[tables[3]], &mut chained).unwrap());
+		assert_eq!(n, 0);
+		assert_eq!((chained.name, chained.said), (Some(second), said(5)));
+		assert!(chaining.verify(&chained, &at(1), &at(5)));
+		assert!(!chaining.verify(&chained, &at(2), &at(5)));
+		// Whoever only checks has the names, and lays nothing out.
 		let mut checking = Checking::new(&chain.nodes, &names);
 		assert_eq!(checking.set().root(), set);
-		assert!(checking.verify(&chained, &at(1), &at(4)));
-		assert!(!checking.verify(&chained, &at(2), &at(4)));
-		let n = allocations_during(|| assert!(checking.verify(&chained, &at(1), &at(4))));
+		assert!(checking.verify(&chained, &at(1), &at(5)));
+		assert!(!checking.verify(&chained, &at(2), &at(5)));
+		let n = allocations_during(|| assert!(checking.verify(&chained, &at(1), &at(5))));
 		assert_eq!(n, 0);
 		// With the names in another order, it's another set.
 		let mut other = Checking::new(&chain.nodes, &[first, begins, second]);
-		assert!(!other.verify(&chained, &at(1), &at(4)));
+		assert!(!other.verify(&chained, &at(1), &at(5)));
 		// As it's sent: the name and the proof, read by whoever only checks
 		// into room of their own, with nothing allocated.
 		let mut bytes = Vec::with_capacity(chained.most());
 		chained.write(&mut bytes);
 		assert_eq!(bytes.len(), chained.bytes());
 		let mut received = chaining.chained();
-		let taken = || assert!(checking.received(&bytes, &at(1), &at(4), &mut received));
+		let taken = || assert!(checking.received(&bytes, &at(1), &at(5), &mut received));
 		assert_eq!(allocations_during(taken), 0);
 		assert_eq!((received.name, received.said), (chained.name, chained.said));
 		assert!(received.proof == chained.proof);
 		// Not of a chain from elsewhere, nor cut short, nor of another name:
 		// and then of no leaf.
-		assert!(!checking.received(&bytes, &at(2), &at(4), &mut received));
+		assert!(!checking.received(&bytes, &at(2), &at(5), &mut received));
 		assert_eq!((received.name, received.said), (None, Said::default()));
 		for len in [0, 31, 32, bytes.len() - 1] {
-			assert!(!checking.received(&bytes[..len], &at(1), &at(4), &mut received));
+			assert!(!checking.received(&bytes[..len], &at(1), &at(5), &mut received));
 		}
 		let mut renamed = bytes.clone();
 		renamed[0] ^= 1;
-		assert!(!checking.received(&renamed, &at(1), &at(4), &mut received));
+		assert!(!checking.received(&renamed, &at(1), &at(5), &mut received));
 		assert_eq!(received.name, None);
 		// And a step taken from one received, by the prover.
-		assert!(chaining.received(&bytes, &at(1), &at(4), &mut received));
-		let (words, public) = leaf(&circuit, 2, 4, 5);
+		assert!(chaining.received(&bytes, &at(1), &at(5), &mut received));
+		let (words, public) = leaf(&circuit, 2, 5, 6);
 		let table = Table {
 			circuit: &circuit,
 			words: &words,
@@ -740,7 +780,7 @@ pub(crate) mod tests {
 		};
 		chaining.take(&[table], &mut received).unwrap();
 		assert_eq!(received.name, Some(first));
-		assert!(chaining.verify(&received, &at(1), &at(5)));
+		assert!(chaining.verify(&received, &at(1), &at(6)));
 		// Of a name not in the set: not taken.
 		let unnamed = Chained {
 			name: Some([7; 32]),
@@ -759,7 +799,7 @@ pub(crate) mod tests {
 		};
 		assert!(!chaining.verify(&forged, &at(1), &at(4)));
 		let mut chained = unnamed;
-		chained.name = Some(first);
+		chained.name = Some(second);
 		// A leaf that doesn't begin where the chain ends: the proof made
 		// isn't taken.
 		let (words, public) = leaf(&circuit, 2, 6, 7);
@@ -821,7 +861,11 @@ pub(crate) mod tests {
 		let circuits = circuits();
 		let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS);
 		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
-		let mut chaining = Chaining::new(&chain);
+		let names = chain.names();
+		let mut chaining = Chaining::new(&chain, &names);
+		// Every step laid out, as after a leaf of each kind: so a block after
+		// the first, which wraps, allocates nothing.
+		chaining.lay_out();
 		let mut chained = chaining.chained();
 		let mut state = State::of(&unspent);
 		// The leaves of each block, in room made for them.
@@ -865,6 +909,57 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	#[should_panic(expected = "names of another chain")]
+	fn names_of_another_chain() {
+		// A wrap's and a step's for a kind a chain begins with, a step's for
+		// any other: three here.
+		let circuit = circuit();
+		let shapes = vec![shape(&circuit, 2, true), shape(&circuit, 3, false)];
+		let chain = Chain::new(Nodes::new(small(), 17, 11, SET), shapes);
+		let _ = Chaining::new(&chain, &[[1; 32], [2; 32]]);
+	}
+
+	/// The tests' chain of a kind a chain begins with, whose set's names are
+	/// its own but for `wrong`, and its first leaf, and its second.
+	fn misnamed(wrong: usize) {
+		let circuit = circuit();
+		let chain = Chain::new(
+			Nodes::new(small(), 17, 11, SET),
+			vec![shape(&circuit, 2, true)],
+		);
+		let mut names = chain.names();
+		names[wrong][0] ^= 1;
+		let mut chaining = Chaining::new(&chain, &names);
+		let mut chained = chaining.chained();
+		for (begin, end) in [(1, 2), (2, 3)] {
+			let (words, public) = leaf(&circuit, 2, begin, end);
+			let table = Table {
+				circuit: &circuit,
+				words: &words,
+				program: &[],
+				public: &public,
+			};
+			chaining.take(&[table], &mut chained).unwrap();
+		}
+	}
+
+	#[test]
+	#[should_panic(expected = "a wrap not of its name")]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_a_wrap_not_of_its_name() {
+		misnamed(0);
+	}
+
+	#[test]
+	#[should_panic(expected = "a step not of its name")]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_a_step_not_of_its_name() {
+		misnamed(1);
+	}
+
+	#[test]
 	#[should_panic(expected = "a leaf of no kind the chain has")]
 	#[ignore = "slow: has its own CI job"]
 	#[cfg(not(coverage))]
@@ -874,7 +969,7 @@ pub(crate) mod tests {
 			Nodes::new(small(), 17, 11, SET),
 			vec![shape(&circuit, 2, true)],
 		);
-		let mut chaining = Chaining::new(&chain);
+		let mut chaining = Chaining::new(&chain, &[[1; 32], [2; 32]]);
 		let (words, public) = leaf(&circuit, 3, 1, 2);
 		let table = Table {
 			circuit: &circuit,

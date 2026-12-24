@@ -151,6 +151,27 @@ impl<D: Disk> Headers<D> {
 		Ok(Some(header))
 	}
 
+	/// The headers from the height `first` into `out`, a whole number of
+	/// them, in one read: they must be there. One whose height isn't its
+	/// place is a bad file, as for [`Headers::get`].
+	pub fn read_run(&self, first: u32, out: &mut [u8]) -> Result<(), Error> {
+		let (lines, rest) = out.as_chunks_mut::<{ header::BYTES }>();
+		assert!(rest.is_empty(), "whole headers");
+		assert!(
+			u64::from(first) + lines.len() as u64 <= self.len,
+			"headers that are there"
+		);
+		let offset = HEAD + u64::from(first) * BYTES;
+		(self.disk.read_at(out, offset)).map_err(|e| io_error(&self.path, &e))?;
+		for (at, line) in out.as_chunks::<{ header::BYTES }>().0.iter().enumerate() {
+			if Header::from_bytes(line).height != first + at as u32 {
+				let offset = offset + at as u64 * BYTES;
+				return Err(problem(&self.path, StoreFileProblem::BadPage(offset)));
+			}
+		}
+		Ok(())
+	}
+
 	/// Appends `header`, the next one, and syncs: it's there for good when
 	/// this returns. Its height must be [`Headers::len`].
 	pub fn append(&mut self, header: &Header) -> Result<(), Error> {
@@ -254,6 +275,17 @@ pub(crate) mod tests {
 		}
 		assert_eq!(headers.get(5).unwrap(), None);
 		assert_eq!(headers.get(u32::MAX).unwrap(), None);
+		// A run of them in one read.
+		let mut run = [0; 3 * header::BYTES];
+		headers.read_run(2, &mut run).unwrap();
+		assert_eq!(
+			run[..],
+			chain[2..]
+				.iter()
+				.flat_map(Header::to_bytes)
+				.collect::<Vec<_>>()
+		);
+		headers.read_run(5, &mut []).unwrap();
 		// No temporary file is left.
 		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 		fs::remove_dir_all(&dir).unwrap();
@@ -307,6 +339,26 @@ pub(crate) mod tests {
 			problem_of(headers.get(1)),
 			StoreFileProblem::BadPage(offset)
 		);
+		let mut run = [0; 3 * header::BYTES];
+		assert_eq!(
+			problem_of(headers.read_run(0, &mut run)),
+			StoreFileProblem::BadPage(offset)
+		);
+		headers.read_run(2, &mut run[..header::BYTES]).unwrap();
+	}
+
+	#[test]
+	#[should_panic(expected = "headers that are there")]
+	fn a_run_past_the_last_header() {
+		let mut headers = on(empty_disk());
+		headers.append(&chain(1)[0]).unwrap();
+		headers.read_run(0, &mut [0; 2 * header::BYTES]).unwrap();
+	}
+
+	#[test]
+	#[should_panic(expected = "whole headers")]
+	fn a_run_of_part_of_a_header() {
+		on(empty_disk()).read_run(0, &mut [0; 10]).unwrap();
 	}
 
 	#[test]

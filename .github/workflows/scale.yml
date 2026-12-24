@@ -6,8 +6,9 @@ name: Scale
 # much. There's no riscv64 runner, and times under QEMU would say nothing.
 on:
   schedule:
-    # Not on the hour, when GitHub is busiest and may skip runs. UTC.
-    - cron: "23 7 * * *"
+    # Not on the hour, when GitHub is busiest and may skip runs. UTC: 00:23
+    # in California (01:23 in summer). macos.yml runs two hours later.
+    - cron: "23 8 * * *"
   workflow_dispatch:
     inputs:
       bench_outputs:

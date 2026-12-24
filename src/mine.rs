@@ -33,7 +33,7 @@ use crate::network::Network;
 use crate::page_file::Disk;
 use crate::reach::Reach;
 use crate::state::State;
-use crate::state_tree::OUTPUT;
+use crate::state_tree::{OUTPUT, Output};
 use crate::target::Target;
 use crate::touch;
 use crate::transaction::{Address, Input, Memo, Signed, Transaction, output};
@@ -41,6 +41,85 @@ use crate::work::{self, Params};
 
 /// The hashes beside the way up from a place, the lowest first.
 pub type Path = [Hash; LEVELS];
+
+/// What making a block reads of the state as it is at the tip: the state
+/// itself, or what of it a block of no transactions reads ([`AtTip`]).
+pub trait Reads {
+	/// The state's hash.
+	fn hash(&self) -> Hash;
+	/// The position the next output takes.
+	fn next_position(&self) -> u64;
+	/// The output at `position`, if there's one that isn't spent.
+	fn get(&self, position: u64) -> Result<Option<Output>, Error>;
+	/// The hashes beside the way up from `position`.
+	fn path(&self, position: u64) -> Result<Path, Error>;
+}
+
+impl<D: Disk> Reads for State<D> {
+	fn hash(&self) -> Hash {
+		State::hash(self)
+	}
+
+	fn next_position(&self) -> u64 {
+		State::next_position(self)
+	}
+
+	fn get(&self, position: u64) -> Result<Option<Output>, Error> {
+		State::get(self, position)
+	}
+
+	fn path(&self, position: u64) -> Result<Path, Error> {
+		State::path(self, position)
+	}
+}
+
+/// What a block of no transactions reads of the state at the tip: its
+/// hash, and the next position, with the path there, where the reward
+/// goes. So a miner can be handed it, and needn't have the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtTip {
+	pub hash: Hash,
+	pub next: u64,
+	pub path: Path,
+}
+
+impl AtTip {
+	/// Of nothing yet: room.
+	pub const NONE: Self = Self {
+		hash: [0; 32],
+		next: 0,
+		path: [[0; 32]; LEVELS],
+	};
+
+	/// Of `state`, as it is.
+	pub fn of(state: &impl Reads) -> Result<Self, Error> {
+		let next = state.next_position();
+		Ok(Self {
+			hash: state.hash(),
+			next,
+			path: state.path(next)?,
+		})
+	}
+}
+
+impl Reads for AtTip {
+	fn hash(&self) -> Hash {
+		self.hash
+	}
+
+	fn next_position(&self) -> u64 {
+		self.next
+	}
+
+	fn get(&self, _: u64) -> Result<Option<Output>, Error> {
+		unreachable!("a block of no transactions spends nothing")
+	}
+
+	fn path(&self, position: u64) -> Result<Path, Error> {
+		assert_eq!(position, self.next, "the reward's place");
+		Ok(self.path)
+	}
+}
 
 /// The paths of a block's changes, in their order, as the state is when
 /// each is made.
@@ -60,9 +139,9 @@ impl Paths {
 
 	/// Reads the paths of changes at `positions`, in the order they're to be
 	/// made, from `state`: as it is before the first. Allocates nothing.
-	pub fn read<D: Disk>(
+	pub fn read(
 		&mut self,
-		state: &State<D>,
+		state: &impl Reads,
 		mut positions: impl Iterator<Item = u64>,
 	) -> Result<(), Error> {
 		self.paths.clear();
@@ -73,9 +152,9 @@ impl Paths {
 	/// The same, of the changes `transactions` make, in the order a block's
 	/// proof makes them: of each transaction, each signer's inputs, and
 	/// then its outputs, which take the positions from `next` on.
-	fn read_made<'a, D: Disk>(
+	fn read_made<'a>(
 		&mut self,
-		state: &State<D>,
+		state: &impl Reads,
 		transactions: impl Iterator<Item = &'a Signed<'a>>,
 		mut next: u64,
 	) -> Result<(), Error> {
@@ -96,7 +175,7 @@ impl Paths {
 		Ok(())
 	}
 
-	fn push<D: Disk>(&mut self, state: &State<D>, position: u64) -> Result<(), Error> {
+	fn push(&mut self, state: &impl Reads, position: u64) -> Result<(), Error> {
 		let room = self.paths.len() < self.paths.capacity();
 		assert!(room, "more changes than there's room for");
 		self.paths.push((position, state.path(position)?));
@@ -197,10 +276,10 @@ impl Miner {
 	/// nonce and mix, which its work is to give ([`search`]). Nothing is
 	/// proven. Fails if the transactions don't keep the rules together.
 	/// Allocates nothing, but to build an error.
-	pub fn header<D: Disk>(
+	pub fn header(
 		&mut self,
 		tip: &Tip,
-		state: &State<D>,
+		state: &impl Reads,
 		transactions: &[Signed],
 		making: &Making,
 	) -> Result<Header, Error> {
@@ -268,9 +347,9 @@ impl Miner {
 	/// the chain's proof to the block. Fails only if the prover refuses
 	/// what the rules let in, which is a bug. Allocates nothing, but to
 	/// build an error, and as a chain is begun.
-	pub fn prove<D: Disk>(
+	pub fn prove(
 		&mut self,
-		(tip, state): (&Tip, &State<D>),
+		(tip, state): (&Tip, &impl Reads),
 		transactions: &[Signed],
 		provers: Provers,
 		chained: &mut Chained,
@@ -643,6 +722,36 @@ mod tests {
 	}
 
 	#[test]
+	fn what_a_block_of_the_reward_alone_reads_of_the_state() {
+		// Made from it, the same as from the state: so a miner needs no
+		// more than it.
+		let model: Model = [(3, paid(&A, 100))].into();
+		let stored = stored("mine_at_tip", &model, 4);
+		let times = [NOW - 100; MEDIAN];
+		let tip = tip(&stored, &times);
+		let at = AtTip::of(&stored.state).unwrap();
+		assert_eq!((at.hash, at.next), (stored.state.hash(), 4));
+		assert_eq!(at.path, stored.state.path(4).unwrap());
+		let mut miner = Miner::new(DEV, 64);
+		let header = miner.header(&tip, &stored.state, &[], &making()).unwrap();
+		assert_eq!(miner.header(&tip, &at, &[], &making()).unwrap(), header);
+		assert_eq!(Reads::path(&at, 4).unwrap(), at.path);
+	}
+
+	#[test]
+	#[should_panic(expected = "the reward's place")]
+	fn what_a_block_of_the_reward_alone_doesnt_read() {
+		let at = AtTip::NONE;
+		let _ = Reads::path(&at, 1);
+	}
+
+	#[test]
+	#[should_panic(expected = "spends nothing")]
+	fn a_block_of_the_reward_alone_spends_nothing() {
+		let _ = Reads::get(&AtTip::NONE, 0);
+	}
+
+	#[test]
 	fn making_a_header_allocates_nothing() {
 		let model: Model = [(3, paid(&A, 100))].into();
 		let stored = stored("mine_allocates", &model, 4);
@@ -730,7 +839,8 @@ mod tests {
 			let circuits = circuits();
 			let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS);
 			let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
-			let mut chaining = Chaining::new(&chain);
+			let names = chain.names();
+			let mut chaining = Chaining::new(&chain, &names);
 			let mut chained = chaining.chained();
 			let mut received = chaining.chained();
 			let dir = temp_dir("mine_slow");

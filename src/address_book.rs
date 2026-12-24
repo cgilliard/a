@@ -245,6 +245,11 @@ impl AddressBook {
 		self.slots.is_empty()
 	}
 
+	/// How many of its addresses are tried: connected to, or vouched for.
+	pub fn tried_count(&self) -> usize {
+		self.tried
+	}
+
 	pub fn get(&self, addr: &SocketAddrV4) -> Option<&Entry> {
 		let &i = self.index.get(addr)?;
 		Some(&self.slots[i as usize].1)

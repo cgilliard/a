@@ -167,6 +167,18 @@ fn more(a: &Wide, b: &Wide) -> Option<Wide> {
 	(!carry).then_some(sum)
 }
 
+/// `a - b`, if `b` is no more than `a`.
+fn less(a: &Wide, b: &Wide) -> Option<Wide> {
+	let mut difference = [0; 4];
+	let mut borrow = false;
+	for at in 0..4 {
+		let (first, under) = a[at].overflowing_sub(b[at]);
+		let (second, again) = first.overflowing_sub(u64::from(borrow));
+		(difference[at], borrow) = (second, under || again);
+	}
+	(!borrow).then_some(difference)
+}
+
 /// `a / b`, what is left over lost: `b` is not nothing.
 fn divided(a: &Wide, b: &Wide) -> Wide {
 	// A bit of the quotient at a time, from the highest: what is left
@@ -197,6 +209,11 @@ impl Work {
 		Work(more(&self.0, &other.0).unwrap_or([u64::MAX; 4]))
 	}
 
+	/// This work but `other`, which must be in it.
+	pub fn without(&self, other: &Work) -> Work {
+		Work(less(&self.0, &other.0).expect("work that's in it"))
+	}
+
 	/// The work as bytes, the first the least.
 	pub fn to_bytes(&self) -> [u8; 32] {
 		bytes(&self.0)
@@ -206,7 +223,31 @@ impl Work {
 	pub fn from_bytes(bytes: &[u8; 32]) -> Self {
 		Self(wide(bytes))
 	}
+
+	/// The work rounded down to [`ROUNDED_BITS`] bits, in eight bytes: how
+	/// far the bits are moved up, in the top byte, and the bits below it.
+	/// As a `TIP` says a chain's work: [`Work::of_rounded`] of it is never
+	/// more than the work.
+	pub fn rounded(&self) -> u64 {
+		let by = bits(&self.0).saturating_sub(ROUNDED_BITS);
+		let kept = down(&self.0, by)[0];
+		u64::from(by) << ROUNDED_BITS | kept
+	}
+
+	/// The work that `rounded` stands for ([`Work::rounded`]), or `None`
+	/// if it's more than a work can be.
+	pub fn of_rounded(rounded: u64) -> Option<Self> {
+		let by = (rounded >> ROUNDED_BITS) as u32;
+		let kept = rounded & ((1 << ROUNDED_BITS) - 1);
+		if by + bits(&[kept]) > 256 {
+			return None;
+		}
+		Some(Self(up(&[kept, 0, 0, 0], by)))
+	}
 }
+
+/// The bits [`Work::rounded`] keeps.
+pub const ROUNDED_BITS: u32 = 56;
 
 impl PartialOrd for Work {
 	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -295,7 +336,7 @@ impl Schedule {
 
 #[cfg(test)]
 mod tests {
-	use super::{Schedule, Target, Work, bits, bytes, divided, down, more, up, wide};
+	use super::{ROUNDED_BITS, Schedule, Target, Work, bits, bytes, divided, down, more, up, wide};
 
 	/// The number that the hex digits `hex` are, the highest first.
 	fn number(hex: &str) -> [u64; 4] {
@@ -488,6 +529,62 @@ mod tests {
 				later
 			);
 		}
+	}
+
+	#[test]
+	fn work_without_work_in_it() {
+		let a = Work([5, u64::MAX, 7, 1]);
+		let b = Work([6, 2, 0, 0]);
+		assert_eq!(a.with(&b).without(&b), a);
+		assert_eq!(a.without(&a), Work::default());
+		assert_eq!(a.without(&b), Work([u64::MAX, u64::MAX - 3, 7, 1]));
+	}
+
+	#[test]
+	#[should_panic(expected = "work that's in it")]
+	fn work_without_more_than_it() {
+		Work([5, 0, 0, 0]).without(&Work([0, 1, 0, 0]));
+	}
+
+	#[test]
+	fn work_rounded() {
+		// Small work is kept whole.
+		for words in [[0, 0, 0, 0], [1, 0, 0, 0], [(1 << 56) - 1, 0, 0, 0]] {
+			let work = Work(words);
+			assert_eq!(work.rounded(), words[0]);
+			assert_eq!(Work::of_rounded(work.rounded()), Some(work));
+		}
+		// More is cut to its top 56 bits: never more than it was, and less
+		// by less than a bit of them.
+		let mut rng = 0x1234_5678_9abc_def0u64;
+		let mut next = || {
+			rng ^= rng << 13;
+			rng ^= rng >> 7;
+			rng ^= rng << 17;
+			rng
+		};
+		for _ in 0..1000 {
+			let size = next() % 257;
+			let words = down(&[next(), next(), next(), next()], 256 - size as u32);
+			let work = Work(words);
+			let back = Work::of_rounded(work.rounded()).unwrap();
+			assert!(back <= work, "{work:?}");
+			let by = bits(&words).saturating_sub(ROUNDED_BITS);
+			let step = Work(up(&[1, 0, 0, 0], by));
+			assert!(work < back.with(&step) || back.with(&step) == Work([u64::MAX; 4]));
+		}
+		let most = Work([u64::MAX; 4]);
+		assert_eq!(most.rounded(), 200 << 56 | ((1 << 56) - 1));
+		assert_eq!(
+			Work::of_rounded(most.rounded()),
+			Some(Work(up(&[(1 << 56) - 1, 0, 0, 0], 200)))
+		);
+		// Rounded, the more work stays no less.
+		assert!(Work([0, 0, 1, 0]).rounded() > Work([u64::MAX, u64::MAX, 0, 0]).rounded());
+		// Moved past the top isn't a work.
+		assert_eq!(Work::of_rounded(201 << 56 | ((1 << 55) + 1)), None);
+		assert!(Work::of_rounded(201 << 56 | ((1 << 55) - 1)).is_some());
+		assert_eq!(Work::of_rounded(u64::MAX), None);
 	}
 
 	#[test]
