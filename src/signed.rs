@@ -877,7 +877,7 @@ mod tests {
 		let word = table.at(row);
 		let circuit = table.circuit;
 		let all = circuit.sends.iter().chain(&circuit.receives);
-		all.map(|list| list.iter().map(|sum| sum.value(&word)).collect())
+		all.map(|list| list.iter().map(|sum| sum.value(word)).collect())
 			.collect()
 	}
 

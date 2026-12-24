@@ -1076,7 +1076,7 @@ fn prove_checks(
 				let word = table.at(from / each + row);
 				for (k, three) in words.iter_mut().enumerate() {
 					*three = match circuit.constraints.get(k) {
-						Some(constraint) => SIDES.map(|side| side(constraint).value(&word)),
+						Some(constraint) => SIDES.map(|side| side(constraint).value(word)),
 						None => [0; 3],
 					};
 				}
@@ -1113,7 +1113,7 @@ fn prove_checks(
 				(*a, *b, *c) = match circuit.muls.get(k) {
 					Some(mul) => {
 						let word = table.at(row);
-						(mul.x.value(&word), mul.y.value(&word), mul.z.value(&word))
+						(mul.x.value(word), mul.y.value(word), mul.z.value(word))
 					}
 					None => (F::ZERO, F::ZERO, F::ZERO),
 				};
@@ -1183,7 +1183,7 @@ fn prove_bus(
 				let word = table.at(from / each + row);
 				for (k, place) in own.iter_mut().enumerate() {
 					*place = match lists.get(k) {
-						Some(list) => fingerprint(list, gamma, alpha, &word),
+						Some(list) => fingerprint(list, gamma, alpha, word),
 						None => gamma,
 					};
 				}

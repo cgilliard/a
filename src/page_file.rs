@@ -963,6 +963,8 @@ pub(crate) mod tests {
 		PowerCut(usize),
 		/// This one fails, and the ones after work.
 		Fails(usize),
+		/// This read fails, and the others work. Reads are counted apart.
+		ReadFails(usize),
 	}
 
 	pub(crate) fn open_disk(disk: SimDisk) -> Result<PageFile<SimDisk>, Error> {
@@ -982,6 +984,8 @@ pub(crate) mod tests {
 		fault: Option<Fault>,
 		/// Writes and syncs so far.
 		operations: usize,
+		/// Reads so far.
+		reads: std::cell::Cell<usize>,
 		/// The size of each write.
 		writes: Vec<usize>,
 		/// Where, and how much.
@@ -1000,6 +1004,13 @@ pub(crate) mod tests {
 		pub(crate) fn with(mut self, fault: Fault) -> Self {
 			self.fault = Some(fault);
 			self.operations = 0;
+			self.reads.set(0);
+			self
+		}
+
+		/// The same disk, that does nothing wrong from now on.
+		pub(crate) fn healed(mut self) -> Self {
+			self.fault = None;
 			self
 		}
 
@@ -1057,6 +1068,10 @@ pub(crate) mod tests {
 
 	impl Disk for SimDisk {
 		fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+			let n = self.reads.replace(self.reads.get() + 1);
+			if self.fault == Some(Fault::ReadFails(n)) {
+				return Err(io::ErrorKind::Other.into());
+			}
 			let from = (offset as usize).min(self.now.len());
 			let there = self.now[from..].get(..buf.len());
 			buf.copy_from_slice(there.ok_or(io::ErrorKind::UnexpectedEof)?);

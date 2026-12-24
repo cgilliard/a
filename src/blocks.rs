@@ -123,7 +123,7 @@ fn ref_bytes(page: Option<PageRef>) -> [u8; PageRef::SIZE] {
 }
 
 impl<D: Disk> Blocks<D> {
-	fn load(file: PageFile<D>) -> Result<Self, Error> {
+	pub(crate) fn load(file: PageFile<D>) -> Result<Self, Error> {
 		let wrong = || file.problem(StoreFileProblem::WrongKind);
 		let (low, heights, list_page) = match file.root() {
 			[] => (0, 0, None),
@@ -792,11 +792,11 @@ pub(crate) mod tests {
 		assert!(!bad(&root).contains("this kind"));
 	}
 
-	/// The power is cut at every write and sync of each kind of change: the
-	/// file is as before or as after, and goes on from there.
-	#[test]
-	fn a_power_cut_leaves_it_whole() {
-		let mut rng = FuzzRng::new(11);
+	type Change = fn(&mut Blocks<SimDisk>, &[u8]) -> Result<(), Error>;
+
+	/// Three headers at height 2, on a disk; a large block; each kind of
+	/// change, and what it makes of them.
+	fn three_changes() -> (SimDisk, Model, Vec<u8>, [(Change, Model); 3]) {
 		let mut blocks = load(SimDisk::new());
 		let mut model = Model::default();
 		for n in 0..3 {
@@ -804,7 +804,6 @@ pub(crate) mod tests {
 			model.put(header);
 			blocks.put(&header).unwrap();
 		}
-		let disk = blocks.into_disk();
 		let big: Vec<u8> = (0..70_000).map(|i| i as u8).collect();
 		let mut with_block = model.clone();
 		with_block.at.get_mut(&2).unwrap()[1].1 = Some(big.clone());
@@ -812,22 +811,39 @@ pub(crate) mod tests {
 		added.put(header(2, 7));
 		let mut pruned = model.clone();
 		pruned.prune(3);
-		type Change = fn(&mut Blocks<SimDisk>, &[u8]) -> Result<(), Error>;
-		let changes: [(Change, &Model); 3] = [
+		let changes: [(Change, Model); 3] = [
 			(
 				|b, _| b.put(&header(2, 7)).map(|put| assert_eq!(put, Put::Added)),
-				&added,
+				added,
 			),
 			(
 				|b, big| {
 					b.put_block(2, &header(2, 1).id(), big)
 						.map(|new| assert!(new))
 				},
-				&with_block,
+				with_block,
 			),
-			(|b, _| b.prune(3), &pruned),
+			(|b, _| b.prune(3), pruned),
 		];
-		for (change, after) in changes {
+		(blocks.into_disk(), model, big, changes)
+	}
+
+	/// Whether `blocks`, which was `before`, has had the change.
+	fn changed(blocks: &mut Blocks<SimDisk>, before: &Model) -> bool {
+		let mut now = blocks.low();
+		blocks.at(2, |_| now += 1).unwrap();
+		let mut buf = vec![0; 80_000];
+		let block = blocks.block(2, &header(2, 1).id(), &mut buf).unwrap();
+		blocks.low() != before.low || now != 3 || block.is_some()
+	}
+
+	/// The power is cut at every write and sync of each kind of change: the
+	/// file is as before it or as after, and goes on from there.
+	#[test]
+	fn a_power_cut_leaves_it_whole() {
+		let mut rng = FuzzRng::new(11);
+		let (disk, model, big, changes) = three_changes();
+		for (change, after) in &changes {
 			let mut outcomes = [0, 0];
 			for at in 0.. {
 				let mut blocks = load(disk.clone().with(Fault::PowerCut(at)));
@@ -838,19 +854,44 @@ pub(crate) mod tests {
 				let cut = blocks.into_disk();
 				for (odds, torn) in [(0, false), (2, true), (4, false)] {
 					let mut blocks = load(cut.after_power_cut(&mut rng, odds, torn));
-					let mut now = blocks.low();
-					blocks.at(2, |_| now += 1).unwrap();
-					let mut buf = vec![0; 80_000];
-					let has = blocks
-						.block(2, &header(2, 1).id(), &mut buf)
-						.unwrap()
-						.is_some();
-					let is_after = blocks.low() != model.low || now != 3 || has;
+					let is_after = changed(&mut blocks, &model);
 					outcomes[usize::from(is_after)] += 1;
 					assert_is(&mut blocks, if is_after { after } else { &model });
 				}
 			}
 			assert!(outcomes[0] > 2 && outcomes[1] > 0, "{outcomes:?}");
+		}
+	}
+
+	/// A write or a sync that fails, or a read, at each moment of opening
+	/// and of each kind of change: an error, and the file as before or as
+	/// after when it's opened again.
+	#[test]
+	fn a_failure_at_any_moment_is_the_change_or_none() {
+		let (disk, model, big, changes) = three_changes();
+		let faults: [fn(usize) -> Fault; 2] = [Fault::Fails, Fault::ReadFails];
+		for fault in faults {
+			for (change, after) in &changes {
+				let mut failed = 0;
+				for at in 0.. {
+					let faulty = disk.clone().with(fault(at));
+					let opened = open_disk(faulty).and_then(Blocks::load);
+					let Ok(mut blocks) = opened else {
+						failed += 1;
+						continue;
+					};
+					let done = change(&mut blocks, &big).is_ok();
+					let mut blocks = load(blocks.into_disk().healed());
+					if done {
+						assert_is(&mut blocks, after);
+						break;
+					}
+					failed += 1;
+					let is_after = changed(&mut blocks, &model);
+					assert_is(&mut blocks, if is_after { after } else { &model });
+				}
+				assert!(failed > 1, "{failed}");
+			}
 		}
 	}
 

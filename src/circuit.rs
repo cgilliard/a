@@ -159,6 +159,7 @@ impl Expr {
 	}
 
 	/// What this is, when `word` gives each word that it names.
+	#[inline]
 	pub fn value(&self, word: impl Fn(Source, usize) -> u32) -> u32 {
 		let of = |term: &Term| {
 			let word = word(term.source, term.word);
@@ -615,35 +616,44 @@ impl Table<'_> {
 		rows
 	}
 
-	/// The word `word` of `source`, as the row `row` has it.
-	fn word(&self, rows: usize, row: usize, source: Source, word: usize) -> u32 {
+	/// What gives each word that the row `row` of the `rows` can name:
+	/// the row's words, the row before's and its program's, found once.
+	fn words_of(&self, rows: usize, row: usize) -> impl Fn(Source, usize) -> u32 + Copy + '_ {
 		let cols = 1 << self.circuit.log_cols;
-		match source {
-			Source::Row => self.words[row * cols + word],
-			Source::Before => self.words[(row + rows - 1) % rows * cols + word],
-			Source::Program => self.program[row * self.circuit.program_cols + word],
-			Source::Public => self.public[word],
+		let program_cols = self.circuit.program_cols;
+		let here = &self.words[row * cols..][..cols];
+		let before = &self.words[(row + rows - 1) % rows * cols..][..cols];
+		let program = &self.program[row * program_cols..][..program_cols];
+		let public = self.public;
+		move |source, word| match source {
+			Source::Row => here[word],
+			Source::Before => before[word],
+			Source::Program => program[word],
+			Source::Public => public[word],
 		}
 	}
 
 	/// What gives each word that the row `row` can name.
-	pub fn at(&self, row: usize) -> impl Fn(Source, usize) -> u32 + '_ {
-		let rows = self.rows();
-		move |source, word| self.word(rows, row, source, word)
+	pub fn at(&self, row: usize) -> impl Fn(Source, usize) -> u32 + Copy + '_ {
+		self.words_of(self.rows(), row)
 	}
 
 	/// The first thing that the circuit says of a row and that is not
 	/// so, if there is one: of all but the bus, which is not one
 	/// table's to satisfy.
 	pub fn broken(&self) -> Option<Broken> {
-		(0..self.rows()).find_map(|row| self.broken_at(row))
+		let rows = self.rows();
+		(0..rows).find_map(|row| self.broken_in(rows, row))
 	}
 
 	/// The same, of the row `row` alone: what the circuit says of it,
 	/// which may be by what the row before holds.
 	pub fn broken_at(&self, row: usize) -> Option<Broken> {
-		let rows = self.rows();
-		let word = |source, word| self.word(rows, row, source, word);
+		self.broken_in(self.rows(), row)
+	}
+
+	fn broken_in(&self, rows: usize, row: usize) -> Option<Broken> {
+		let word = self.words_of(rows, row);
 		for (at, constraint) in self.circuit.constraints.iter().enumerate() {
 			let (a, b, c) = (
 				constraint.a.value(word),
@@ -667,27 +677,45 @@ impl Table<'_> {
 	/// table itself sends is there once. Allocates: for tests.
 	#[cfg(test)]
 	pub fn traffic(&self) -> (Vec<Vec<F>>, Vec<Vec<F>>) {
+		let (mut sent, mut received) = (Vec::new(), Vec::new());
+		self.each_list(
+			|list| sent.push(list.to_vec()),
+			|list| received.push(list.to_vec()),
+		);
+		(sent, received)
+	}
+
+	/// The same, each list to `sent` or `received` as it's found, in the
+	/// same order.
+	#[cfg(test)]
+	fn each_list(&self, mut sent: impl FnMut(&[F]), mut received: impl FnMut(&[F])) {
 		let rows = self.rows();
-		let all = |lists: &[Vec<Sum>]| {
-			let mut said = Vec::new();
+		let mut list = Vec::new();
+		let mut said =
+			|sums: &[Sum], word: &dyn Fn(Source, usize) -> u32, to: &mut dyn FnMut(&[F])| {
+				list.clear();
+				list.extend(sums.iter().map(|sum| sum.value(word)));
+				if list.iter().any(|e| *e != F::ZERO) {
+					to(&list);
+				}
+			};
+		for (lists, to) in [
+			(&self.circuit.sends, &mut sent as &mut dyn FnMut(&[F])),
+			(&self.circuit.receives, &mut received),
+		] {
 			for row in 0..rows {
-				let word = |source, word| self.word(rows, row, source, word);
-				let values = lists
-					.iter()
-					.map(|list| list.iter().map(|sum| sum.value(word)).collect());
-				said.extend(values.filter(|list: &Vec<F>| list.iter().any(|e| *e != F::ZERO)));
+				let word = self.words_of(rows, row);
+				for sums in lists {
+					said(sums, &word, to);
+				}
 			}
-			said
-		};
-		let mut sent = all(&self.circuit.sends);
-		let word = |_, word: usize| self.public[word];
-		for list in &self.circuit.public_sends {
-			let list: Vec<F> = list.iter().map(|sum| sum.value(word)).collect();
-			if list.iter().any(|e| *e != F::ZERO) {
-				sent.push(list);
+			if std::ptr::eq(lists, &self.circuit.sends) {
+				let word = |_, word: usize| self.public[word];
+				for sums in &self.circuit.public_sends {
+					said(sums, &word, to);
+				}
 			}
 		}
-		(sent, all(&self.circuit.receives))
 	}
 }
 
@@ -695,21 +723,32 @@ impl Table<'_> {
 /// received, each list as often. Allocates: for tests.
 #[cfg(test)]
 pub fn balanced(tables: &[Table]) -> bool {
-	let (mut sent, mut received) = (Vec::new(), Vec::new());
-	for table in tables {
-		let (sends, receives) = table.traffic();
-		sent.extend(sends);
-		received.extend(receives);
+	// Each list as numbers, which have an order, all of them side by side:
+	// where each is, and then the lists in order.
+	#[derive(Default)]
+	struct Lists {
+		numbers: Vec<u128>,
+		spans: Vec<std::ops::Range<usize>>,
 	}
-	// Each list as numbers, which have an order: made once, and not
-	// again for each two that are held against each other.
-	let ordered = |lists: Vec<Vec<F>>| {
-		let numbers = |list: Vec<F>| list.into_iter().map(|e| e.0).collect::<Vec<u128>>();
-		let mut lists: Vec<Vec<u128>> = lists.into_iter().map(numbers).collect();
-		lists.sort_unstable();
-		lists
-	};
-	ordered(sent) == ordered(received)
+	impl Lists {
+		fn add(&mut self, list: &[F]) {
+			let start = self.numbers.len();
+			self.numbers.extend(list.iter().map(|e| e.0));
+			self.spans.push(start..self.numbers.len());
+		}
+		fn ordered(&self) -> Vec<&[u128]> {
+			let mut lists: Vec<&[u128]> = (self.spans.iter())
+				.map(|span| &self.numbers[span.clone()])
+				.collect();
+			lists.sort_unstable();
+			lists
+		}
+	}
+	let (mut sent, mut received) = (Lists::default(), Lists::default());
+	for table in tables {
+		table.each_list(|list| sent.add(list), |list| received.add(list));
+	}
+	sent.ordered() == received.ordered()
 }
 
 /// The quarter round of BLAKE3: mixes two words of the message into
@@ -936,12 +975,12 @@ mod tests {
 		// What the expressions come to, on the row, is what the words
 		// came to.
 		for (row, out) in outs.iter().enumerate() {
-			let word = |source, word| table.word(2, row, source, word);
+			let word = table.at(row);
 			let values: Vec<u32> = exprs.iter().map(|expr| expr.value(word)).collect();
 			assert_eq!(&values, out);
 			// And they are what they are meant to be.
 			let (a, b) = (free[row][0], free[row][1]);
-			let before = table.word(2, row, Source::Before, 1);
+			let before = word(Source::Before, 1);
 			let sum = a.wrapping_add(b);
 			let kept = (sum ^ program[row]).rotate_right(5);
 			let more = kept.wrapping_add(7);

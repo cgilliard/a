@@ -182,10 +182,11 @@ impl Cache {
 	/// for the main network's, one after another.
 	pub fn new(log: u32) -> Self {
 		let text = blake3::keyed_hash(&Domain::WorkCache.key(), TEXT);
-		let keys = [text, domain::hash(Domain::WorkCache, &[&text])];
-		// 16 words of 64 bytes: a hash under each key.
-		let hashed = |block: &[u8; 64]| -> [u32; ENTRY] {
-			let [low, high] = keys.map(|key| words::<8>(&blake3::keyed_hash(&key, block)));
+		let keys = [text, domain::hash(Domain::WorkCache, &[&text])].map(|key| words::<8>(&key));
+		// 16 words of 64 bytes: a hash under each key. (The block is taken
+		// as words: the bytes are the words', little endian.)
+		let hashed = |block: &[u32; ENTRY]| -> [u32; ENTRY] {
+			let [low, high] = keys.map(|key| blake3::keyed_hash_block(&key, block));
 			std::array::from_fn(|at| if at < 8 { low[at] } else { high[at - 8] })
 		};
 		let count = 1usize << log;
@@ -193,9 +194,9 @@ impl Cache {
 		let mut twice = [0; 64];
 		twice[..32].copy_from_slice(&text);
 		twice[32..].copy_from_slice(&text);
-		entries.push(hashed(&twice));
+		entries.push(hashed(&words(&twice)));
 		for at in 1..count {
-			entries.push(hashed(&bytes(&entries[at - 1])));
+			entries.push(hashed(&entries[at - 1]));
 		}
 		for _ in 0..ROUNDS {
 			for at in 0..count {
@@ -204,7 +205,7 @@ impl Cache {
 				for (word, other) in mixed.iter_mut().zip(entries[picked]) {
 					*word ^= other;
 				}
-				entries[at] = hashed(&bytes::<64>(&mixed));
+				entries[at] = hashed(&mixed);
 			}
 		}
 		Self { log, entries }

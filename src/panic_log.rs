@@ -46,3 +46,47 @@ fn log(path: &Path, info: &PanicHookInfo<'_>) {
 		let _ = file.write_all(line.as_bytes());
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::test_support::temp_dir;
+	use std::fs;
+
+	#[test]
+	fn a_panic_is_logged_with_its_thread() {
+		// The hook is the whole process's: it's put back as it was, and a
+		// panic in another test meanwhile only adds a line here.
+		let dir = temp_dir("panic-log");
+		let path = dir.join("main.log");
+		let usual = panic::take_hook();
+		install(path.clone());
+		let ended = named_thread("panicker", || panic!("on purpose,\nin two lines")).join();
+		let named = thread::Builder::new()
+			.spawn(|| panic!("of no name"))
+			.unwrap()
+			.join();
+		drop(panic::take_hook());
+		panic::set_hook(usual);
+		assert!(ended.is_err() && named.is_err());
+		let log = fs::read_to_string(&path).unwrap();
+		let lines: Vec<&str> = log.lines().collect();
+		let ours = |thread: &str, message: &str| {
+			let line = format!("PANIC in thread '{thread}': ");
+			lines
+				.iter()
+				.any(|l| l.contains(&line) && l.contains(message) && l.starts_with('['))
+		};
+		assert!(ours("panicker", "on purpose, in two lines"), "{log}");
+		assert!(ours("unnamed", "of no name"), "{log}");
+		// A log that can't be opened: nothing written, and no harm.
+		let usual = panic::take_hook();
+		install(dir.join("no such dir").join("main.log"));
+		let ended = named_thread("panicker", || panic!("unlogged")).join();
+		drop(panic::take_hook());
+		panic::set_hook(usual);
+		assert!(ended.is_err());
+		assert!(!dir.join("no such dir").exists());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+}

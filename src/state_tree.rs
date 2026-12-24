@@ -1134,12 +1134,45 @@ pub(crate) mod tests {
 
 	/// The path of `position` from the definition: at each height, the
 	/// hash of the part beside.
-	fn simple_path(model: &Model, position: u64) -> Vec<Hash> {
-		let empty = empty_hashes();
+	fn simple_path(simple: &mut Simple, position: u64) -> Vec<Hash> {
 		let beside = |height: u32| ((position >> height) ^ 1) << height;
-		(0..HEIGHT)
-			.map(|h| simple_hash(beside(h), h, model, &empty))
-			.collect()
+		(0..HEIGHT).map(|h| simple.hash(beside(h), h)).collect()
+	}
+
+	/// The hashes of the parts of a model, as [`simple_hash`] has them: each
+	/// kept once it's found, for the paths of many places.
+	struct Simple<'a> {
+		model: &'a Model,
+		empty: Vec<Hash>,
+		known: std::collections::HashMap<(u64, u32), Hash>,
+	}
+
+	impl<'a> Simple<'a> {
+		fn new(model: &'a Model) -> Self {
+			Self {
+				model,
+				empty: empty_hashes(),
+				known: std::collections::HashMap::new(),
+			}
+		}
+
+		fn hash(&mut self, base: u64, height: u32) -> Hash {
+			if let Some(hash) = self.known.get(&(base, height)) {
+				return *hash;
+			}
+			let mut there = self.model.range(base..end(base, height));
+			let hash = match there.next() {
+				None => self.empty[height as usize],
+				Some((_, output)) if height == 0 => domain::hash(Domain::Output, &[output]),
+				Some(_) => {
+					let left = self.hash(base, height - 1);
+					let right = self.hash(end(base, height - 1), height - 1);
+					domain::hash(Domain::StateNode, &[&left, &right])
+				}
+			};
+			self.known.insert((base, height), hash);
+			hash
+		}
 	}
 
 	/// The way up from a place, by its path, to the root.
@@ -1169,13 +1202,10 @@ pub(crate) mod tests {
 			places
 		};
 		let check = |store: &Store, places: Vec<u64>| {
+			let simple = &mut Simple::new(&store.model);
 			for position in places {
 				let path = store.tree.path(&store.file, &store.root, position).unwrap();
-				assert_eq!(
-					path.to_vec(),
-					simple_path(&store.model, position),
-					"{position}"
-				);
+				assert_eq!(path.to_vec(), simple_path(simple, position), "{position}");
 				let at = store.model.get(&position);
 				let at = at.map_or(NOTHING, |output| domain::hash(Domain::Output, &[output]));
 				assert_eq!(climbed(position, at, &path), store.tree.hash(&store.root));
@@ -1470,13 +1500,10 @@ pub(crate) mod tests {
 		let mut places: Vec<u64> = (0..4).map(|_| rng.next() % next.max(1)).collect();
 		places.extend((0..4).filter_map(|_| there.get(rng.below(there.len().max(1)))));
 		places.extend(places.clone().iter().map(|at| at ^ 1));
+		let simple = &mut Simple::new(&store.model);
 		for position in places {
 			let path = store.tree.path(&store.file, &store.root, position).unwrap();
-			assert_eq!(
-				path.to_vec(),
-				simple_path(&store.model, position),
-				"{position}"
-			);
+			assert_eq!(path.to_vec(), simple_path(simple, position), "{position}");
 			let at = store.model.get(&position);
 			let at = at.map_or(NOTHING, |output| domain::hash(Domain::Output, &[output]));
 			assert_eq!(climbed(position, at, &path), store.tree.hash(&store.root));

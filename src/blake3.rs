@@ -37,6 +37,14 @@ pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
 	Hasher::new().update(input).finalize()
 }
 
+/// The keyed hash of one block of 64 bytes, as words, under a key as
+/// words: what [`keyed_hash`] comes to for the block's bytes (all little
+/// endian), as the one compression it is, with no hasher made.
+pub fn keyed_hash_block(key: &[u32; 8], block: &[u32; 16]) -> [u32; 8] {
+	let flags = KEYED_HASH | CHUNK_START | CHUNK_END | ROOT;
+	first_8_words(compress(key, block, 0, BLOCK_LEN as u32, flags))
+}
+
 /// Hashes `input` with a secret `key`: a MAC or PRF.
 pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> [u8; OUT_LEN] {
 	Hasher::new_keyed(key).update(input).finalize()
@@ -710,6 +718,17 @@ mod tests {
 				hasher.update(&input).finalize_xof(&mut expected[..out_len]);
 				assert_eq!(got, expected, "{len} bytes, {out_len} out");
 			}
+		}
+	}
+
+	#[test]
+	fn a_keyed_block_is_the_same_as_the_hasher() {
+		let input = input(64 * 20);
+		let key: &[u8; 32] = KEY;
+		for block in input.as_chunks::<64>().0 {
+			let got = keyed_hash_block(&words(key), &words(block));
+			let expected = keyed_hash(key, block);
+			assert_eq!(got, words::<8, 32>(&expected));
 		}
 	}
 

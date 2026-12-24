@@ -29,11 +29,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tabminer::page_file::Disk;
-use tabminer::state::{self, READERS, State, StateChange, Verified};
+use tabminer::state::{self, MAX_BODY, READERS, State, StateChange, Verified};
 use tabminer::state_tree::{OUTPUT, Output};
 
-/// What a block has room for besides its proof, in bytes.
-const BLOCK: usize = 1_600_000;
+/// What a block has room for besides its proof, in bytes: the most a body
+/// may be, so the most changes a block may have.
+const BLOCK: usize = MAX_BODY;
 const INPUT: usize = 6;
 /// How many outputs there have been for each that's unspent.
 const EVER: u64 = 18;

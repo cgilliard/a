@@ -252,7 +252,7 @@ fn room<T: Clone>(len: usize, filler: T) -> Vec<T> {
 }
 
 impl<D: Disk> State<D> {
-	fn load(file: PageFile<D>, window: usize) -> Result<Self, Error> {
+	pub(crate) fn load(file: PageFile<D>, window: usize) -> Result<Self, Error> {
 		assert!(window > 0);
 		let now = match file.root() {
 			// Just created.
@@ -801,6 +801,63 @@ pub(crate) mod tests {
 				}
 			}
 			assert!(outcomes[0] > 10 && outcomes[1] > 0, "{outcomes:?}");
+		}
+	}
+
+	/// A write or a sync that fails, or a read, at each moment of opening
+	/// and of applying and undoing a block: an error, and the state before
+	/// or after when it's opened again, and going on from there.
+	#[test]
+	fn a_failure_at_any_moment_is_the_block_or_none() {
+		let mut rng = FuzzRng::new(4);
+		let mut state = load(SimDisk::new(), 3);
+		let mut history = vec![Expected::default()];
+		while history.len() <= 4 {
+			let (block, after) = history.last().unwrap().block(&mut rng);
+			if after.model.len() < 5 * history.len() {
+				continue;
+			}
+			state.apply(block.verified()).unwrap();
+			history.push(after);
+		}
+		let disk = state.file.into_disk();
+		let now = history[4].clone();
+		let (block, after) = loop {
+			let (block, after) = now.block(&mut rng);
+			// A record of several pages.
+			if block.spent.len() > 2 * UNDO_OUTPUTS && !block.outputs.is_empty() {
+				break (block, after);
+			}
+		};
+		let faults: [fn(usize) -> Fault; 2] = [Fault::Fails, Fault::ReadFails];
+		for fault in faults {
+			for (undo, after, blocks) in [(false, &after, 5), (true, &history[3], 3)] {
+				let mut failed = 0;
+				for at in 0.. {
+					let opened = open_disk(disk.clone().with(fault(at)));
+					let Ok(mut state) = opened.and_then(|file| State::load(file, 3)) else {
+						failed += 1;
+						continue;
+					};
+					let result = if undo {
+						state.undo()
+					} else {
+						state.apply(block.verified())
+					};
+					let mut state = load(state.file.into_disk().healed(), 3);
+					if result.is_ok() {
+						assert_is(&mut state, after, blocks);
+						break;
+					}
+					failed += 1;
+					let done = state.blocks() == blocks;
+					let (expected, n) = if done { (after, blocks) } else { (&now, 4) };
+					assert_is(&mut state, expected, n);
+					state.undo().unwrap();
+					assert_is(&mut state, &history[n as usize - 1], n - 1);
+				}
+				assert!(failed > 5, "{failed}");
+			}
 		}
 	}
 

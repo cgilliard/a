@@ -339,7 +339,7 @@ impl<D: Disk> Store<D> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::page_file::tests::{Fault, SimDisk};
+	use crate::page_file::tests::{Fault, SimDisk, open_disk};
 	use crate::state::StateChange;
 	use crate::state_tree::Output;
 	use crate::state_tree::tests::{Model, hash_of, output};
@@ -369,8 +369,8 @@ mod tests {
 
 	fn on((headers, blocks, state): Disks) -> Result<Store<SimDisk>, Error> {
 		let headers = headers::open_on(headers, Path::new("headers"))?;
-		let blocks = crate::blocks::tests::load(blocks);
-		let state = state::tests::load(state, REORG);
+		let blocks = Blocks::load(open_disk(blocks)?)?;
+		let state = State::load(open_disk(state)?, REORG)?;
 		Store::new((headers, blocks, state), &first(), REORG, Path::new("dir"))
 	}
 
@@ -590,6 +590,53 @@ mod tests {
 			}
 		}
 		assert!(outcomes[0] > 10 && outcomes[1] > 10, "{outcomes:?}");
+	}
+
+	/// A write or a sync that fails, or a read, at each moment of opening
+	/// and of adding a block, of each file: an error, and the chain as
+	/// before or after when it's opened again, and going on from there.
+	#[test]
+	fn a_failure_at_any_moment_is_the_block_or_none() {
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..6 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let disks = store.into_disks();
+		let after = chain.after(0);
+		let faults: [fn(usize) -> Fault; 2] = [Fault::Fails, Fault::ReadFails];
+		let mut outcomes = [0, 0];
+		for fault in faults {
+			for file in 0..3 {
+				for at in 0.. {
+					let mut faulty = disks.clone();
+					let disk = match file {
+						0 => &mut faulty.0,
+						1 => &mut faulty.1,
+						_ => &mut faulty.2,
+					};
+					*disk = disk.clone().with(fault(at));
+					let Ok(mut store) = on(faulty) else {
+						outcomes[0] += 1;
+						continue;
+					};
+					let done = chain.clone().extend(&mut store, 0).is_ok();
+					let (a, b, c) = store.into_disks();
+					let mut store = on((a.healed(), b.healed(), c.healed())).unwrap();
+					if done {
+						assert_is(&mut store, &after);
+						break;
+					}
+					let done = store.tip().height == 7;
+					outcomes[usize::from(done)] += 1;
+					let mut expected = if done { after.clone() } else { chain.clone() };
+					assert_is(&mut store, &expected);
+					expected.extend(&mut store, 0).unwrap();
+					assert_is(&mut store, &expected);
+				}
+			}
+		}
+		assert!(outcomes[0] > 10, "{outcomes:?}");
 	}
 
 	#[test]
