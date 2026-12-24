@@ -38,7 +38,7 @@ Each decision is marked:
 | Protocol | UDP | **Decided** |
 | Address family | IPv4 only. `NodeConfig::listener` is a `SocketAddrV4`; IPv6 addresses are rejected when parsing arguments (`ListenerIsIpv6`), and an IPv4 socket can't receive IPv6 traffic. | **Decided**, implemented |
 | Packet size | At most 1,400 bytes of UDP payload. Larger packets are dropped (and logged with `--debug`). | **Decided**, implemented |
-| Delivery | Not guaranteed. Lost fragments are recovered by the protocol itself (a "mini-TCP": a window of fragments in flight plus requests for missing ones). | **Decided** in principle; details **Open** |
+| Delivery | Not guaranteed. The receiver asks for what it wants, in parts, and asks again for what didn't come; see [Blocks between nodes](#blocks-between-nodes). | **Decided** |
 | Socket receive buffer | OS defaults; no `setsockopt`. Revisit only if load tests show drops. | **Decided** |
 
 ### Why OS default buffers, for now
@@ -163,15 +163,17 @@ any state:
 | 3 | `HELLO` | 1, exactly 38 bytes | Reader answers; timer thread sends introductions | Introduce yourself and prove your address is real; see [Connecting](#connecting-hello). *(Implemented.)* |
 | 4 | `GET_PEERS` | 1, exactly 1,400 bytes (padded) | Timer thread sends; reader replies with `PEERS` | Ask a connected peer for addresses of other peers, carrying its challenge: per outbound connection, sent again every 5 seconds while no `PEERS` comes, 3 times at most; answered up to 3 times per connection. See [Peer exchange](#peer-exchange-get_peers--peers). *(Implemented.)* |
 | 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 228 addresses, answering a `GET_PEERS` and repeating its ID, and the address the `GET_PEERS` came from. *(Implemented.)* |
-| 6 | `BLOCK_FRAGMENT` | 1..max | Workers | Part of a block |
+| 6 | `BLOCK_FRAGMENT` | 1..1,463 | The asker | A part of a block, answering a `GET_BLOCK`; see [Blocks between nodes](#blocks-between-nodes). *(Decided.)* |
 | 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
 | 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` from an address we have no entry for (or to the final HELLO of a stranger we have no room for), header only (22 bytes), repeating the `PING`'s ID; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
+| 10 | `TIP` | 1, 286 to 1,366 bytes | Sent to each connected peer | The sender's last header, its block's length and the hashes of its sections, carrying the receiver's challenge. *(Decided.)* |
+| 11 | `GET_BLOCK` | 1, 85 to 145 bytes | The asker sends; the responder sends the parts | Asks for runs of parts of a block, carrying the responder's challenge and the pace to send at. *(Decided.)* |
+| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID. *(Decided.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
-**Open**: announcing blocks and transactions, requesting them, and reporting
-missing fragments and acknowledging, including their payload formats and
-which thread handles each.
+Blocks: see [Blocks between nodes](#blocks-between-nodes). **Open**:
+announcing and asking for transactions.
 
 ### Connecting (HELLO)
 
@@ -973,6 +975,259 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
   peer in the same second, its last address is over the allowance and
   dropped.
 
+## Blocks between nodes
+
+**Decided, not implemented yet.** How a block gets from the node that has
+it to the nodes that don't. Blocks only, for now: a short chain can be
+followed with blocks alone, by walking back from a tip through each block's
+`before`. Asking for runs of headers (`GET_HEADERS`) is part of sync, which
+is a later step.
+
+Two principles shape it:
+
+- **It works on any connection,** including very slow ones that come and
+  go, and it never gives up: what has come is kept, and a block that's
+  wanted is asked for again, however long that takes.
+- **It's fast on fast networks** at the same time: how much is sent, and how
+  fast, follows what the way to each peer is seen to bear, from blocks of
+  about 420 KB (early blocks) to 2 MB (`block_bytes::MOST`).
+
+The receiver sets the pace (a pull, as in the reference): it asks for parts
+of a block, and the sender sends what it's asked for and keeps nothing of
+who asked. Lost parts are asked for again. Nothing is sent that wasn't asked
+for.
+
+### The messages
+
+Each fits in one packet, with the usual header (`seq` 0 and `count` 1 but
+for `BLOCK_FRAGMENT`). Numbers are big-endian, like the header.
+
+**`TIP` (10): "my chain ends here."**
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 22 | header: `id` the receiver's challenge, as `ANNOUNCE`'s is |
+| 22 | 236 | the tip's header |
+| 258 | 4 | its block's length in bytes: more than a header, at most `block_bytes::MOST` |
+| 262 | 24 each | the hash of each section of the block, in order |
+
+A block's **sections** are runs of 32 parts (44,096 bytes), the last
+shorter: 10 for a 420 KB block, at most 46, so a `TIP` is 286 to 1,366
+bytes. A section's hash is BLAKE3 under its own domain
+(`Domain::Section`), cut to 24 bytes: 192 bits, so making a section that
+matches another's hash takes about 2^96 tries, too many even for the
+block's miner. The hashes aren't in the header, so the chain doesn't vouch
+for them; the sender does. They let the receiver check each section as it
+comes, and know who sent one that isn't what the sender said.
+
+Sent to every connected peer when the tip changes (only after the block was
+checked and applied, so a node never passes on a block it hasn't checked,
+and an honest node's list is always the block's own), when a peer connects,
+and every 30 seconds besides. The receiver checks, cheapest first:
+
+1. the challenge, and that the length is a block's with a hash for each of
+   its sections: a compare, which drops forged source addresses before any
+   hashing;
+2. whether it knows the header already: then it only notes that this peer
+   has that block;
+3. whether the result the header claims meets its target: two hashes;
+4. the work itself: about 3 ms, once per new header.
+
+The work proves the header is real; the challenge proves who sent it. Both
+are needed: without the challenge, anyone could make us do 3 ms of work per
+forged packet, and fill our record of who has which block with headers
+replayed under another peer's address.
+
+**`GET_BLOCK` (11): "send me these parts of this block."**
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 22 | header: `id` a new random request ID, chosen by the asker |
+| 22 | 16 | the responder's challenge |
+| 38 | 32 | the block's id (its header's) |
+| 70 | 4 | its height |
+| 74 | 4 | the rate to send at, in bytes a second |
+| 78 | 2 | the most packets to send back to back |
+| 80 | 1 | how many runs follow: 1 to 16 |
+| 81 | 4 each | a run: its first part (2), and how many parts (2) |
+
+At most 256 parts in all (about 350 KB). The challenge keeps a forged source
+address from aiming our upload at someone else; the cap keeps one small
+packet from calling up a whole block. Answered only for connected peers.
+The responder sends the parts it holds at the rate asked, or slower if its
+share for that host is less; it doesn't answer at all if it's too busy, and
+the asker asks again.
+
+**`BLOCK_FRAGMENT` (6): a part of a block.** The header's `id` is the
+`GET_BLOCK`'s request ID, `seq` the part's index in the whole block, and
+`count` how many parts the block has (306 for 420 KB, at most 1,463). The
+payload is the block's bytes from `seq × 1,378`: 1,378 of them, but for the
+last part, which may be shorter. So a part's place follows from `seq`
+alone, and a part from any peer, of any request, in any order, goes
+straight to its place. The receiver drops a part whose request ID it doesn't
+know (a flood of made-up IDs costs a lookup, and makes no state), and one
+whose `count` isn't the block's other parts'.
+
+**`NO_BLOCK` (12): "I don't have that block."** The header alone (22
+bytes), its `id` the `GET_BLOCK`'s request ID: never bigger than what it
+answers. Sent for a block the responder doesn't hold (pruned below its
+window, or never had). The asker stops asking that peer for that block for
+a while and asks the others, without waiting for a timeout. It's no mark
+against the peer: having another chain isn't misbehaving.
+
+### Following a chain with blocks alone
+
+A `TIP` whose header goes on from ours: its block is fetched. One that
+doesn't: its block is fetched anyway, and the `before` of the header in it
+is fetched next, and so on back to a block the node has, at most
+[`MAX_REORG`](#chain-storage) (1,008) back. Blocks fetched this way are kept
+in `blocks.dat` as a branch (it holds up to 64 a height in its window), each
+header's work checked first. When a branch reaches a block the node has, and
+ends in more work than the node's chain, the node goes over to it: it undoes
+its blocks back to where the two part (`Store::undo`), then takes each of
+the branch's in turn, every one checked as any block is
+(`block_check`, its proof and its work).
+
+### Fetching
+
+- **Rooms:** each block being fetched has a room of `block_bytes::MOST`
+  bytes, a bitmap of the parts that have come (183 bytes), and who sent
+  each part. `--fetch-rooms` of them (**Decided**, default 4, at least 1,
+  about 8 MB), made once. Parts go straight to their place. When every room
+  is taken, the block that the chain of most work needs next goes first.
+- **Lists:** peers that sent the same block's `TIP` with the same section
+  hashes back that list. Honest peers all send the block's own. The lists
+  for a block are ranked by how many peers back them, then by whether
+  outbound peers do (we chose those, and strangers can't fill them), then
+  by which came first. The top two get a room each; the rest wait. More
+  than one list for a block is rare, and ends in bans for whoever sent a
+  false one. Which list holds is never decided by its backers, only by the
+  block's check: a list that waits is fetched once a room's block fails.
+- **The crew:** a room's block is asked of up to `--fetch-peers` peers
+  that back its list (**Decided**, default 8, at least 1, at most
+  `--max-peers`), outbound first.
+- **The first asks** share what nobody has been asked for out evenly, a
+  run of whole sections to each peer where it fits, at most 256 parts (8
+  sections) to an ask. So a 420 KB block of 10 sections, from a crew of 3,
+  is about 4, 3 and 3 sections. An ask is also no longer than what the peer
+  sends in about two round trips at its rate (and while a peer's way is
+  being found, 16 parts, doubled for each ask that came), so its rate is
+  seen again soon; the rest is asked in the next asks.
+- **Up to three asks are out to a peer:** the next goes out while what's
+  still to come from it would take two round trips, one for the ask to get
+  there and one in case an ask is lost, so a way doesn't stand idle
+  between asks, nor when an ask is lost.
+- **A peer that's done takes over:** a peer with room for an ask, and
+  nothing left that nobody has been asked for, asks for the second half of
+  what's missing of the slowest ask (by how fast its parts are coming), if
+  it would have it sooner. At most two asks are out for a part, and the
+  first copy to come wins. So a block never waits for a slow peer: it waits
+  only while no one has sent.
+- **Each section is checked as it comes:** when all its parts have come,
+  its hash is held against the room's list. A section that doesn't match,
+  all of it from one peer, means that peer sent other than it said: a
+  [temporary ban](#bans), and the section is asked of another peer. One
+  of parts from two peers is asked again whole from one, and whoever's
+  parts differ from that copy, once it matches, is banned for a while. A
+  bad part costs a section (44 KB), not a block.
+- **Two rooms for one block share what they agree on:** a section whose
+  hash is the same in both lists is fetched once, and copied to the other
+  room once it matches.
+- **When a room's block is whole,** it's checked as any block is
+  (`block_check`). The first to hold wins: the block is kept, the other
+  room is let go, and every peer that sent a list other than the block's
+  is banned for a while. A block that doesn't hold, every section matching
+  its list, means its list is false: the peers that back it are banned for
+  a while, its room goes to the next list waiting. When every list has
+  failed, the block's id is kept as bad (its header's work is real, but
+  there's no block to it), and it's no more asked for.
+- **Blocks without a `TIP`**, a branch's earlier blocks fetched back through
+  `before`, have no list: each is asked of one peer, and one that doesn't
+  hold bans that peer for a while and is asked of another.
+- **What has come is kept.** A timeout, a peer that went quiet, or another
+  peer taking over, all leave the room as it is: only the parts missing
+  are asked for again. A part is thrown away only with its section, when it
+  doesn't match, or with its block, when the block is no longer wanted
+  (the chain went on another way, say).
+- **When an ask is over:** when its last part has come (what's missing
+  before it was lost), or a part of a later ask to the same peer (a peer
+  sends its asks in turn), or when nothing has come for twice the round
+  trip and a few parts' time (between 100 ms and 10 s). An ask behind
+  another to the same peer isn't judged until it's at the front. What's
+  missing goes back to be asked for; a part that comes late for an ask
+  that's over is still taken, while its room holds that block.
+- **Never giving up.** A peer that sends nothing, and hasn't been heard
+  from lately, is asked again after longer each time (half a second,
+  doubled, up to a minute), while the others are asked meanwhile.
+  A peer is let go from the crew only for one that answers; one that is
+  the only one stays. A temporary ban on the only peer delays the block,
+  but it isn't given up. None is banned for being slow, only for what it
+  sends.
+
+### How fast
+
+Kept for each peer, from one block to the next, by what comes and not by
+what's lost (as BBR does it):
+
+- **Delivered:** for each ask, the bytes after its first part over the time
+  from its first part to its last. The best of the last 10 asks is what the
+  way delivers: what's lost at random lowers an ask's, but not the best.
+- **Beginning:** the rate asked for is twice the best, until the best stops
+  growing by a quarter for three asks. It starts at 2 Mbit/s.
+- **Then:** a quarter under the best for one ask, to empty what the doubling
+  queued on the way; the best for six; a quarter over for one, to find more
+  room; and round again.
+- **The round trip:** from an ask sent with no other out to its first part:
+  the last, and the least of the last 10 s. It sizes asks and the waits.
+- **Each `GET_BLOCK` says the rate, and the burst** (4 ms at the rate, 1 to
+  128 packets), so the sender spaces its packets out to it: it never bursts
+  into a slow way, and at 1 Gbit/s its timer needn't tick for each packet.
+- **A lost part** is only asked for again: on Wi-Fi or a cellular way, parts
+  are lost whatever the rate, and falling back for each would leave a way
+  that has room standing idle.
+
+No fixed rate caps the whole node; each host has a fair share of what we
+send, so many asking at once share our upload, and don't multiply it.
+
+**Request IDs** are the ask's slot (2 bytes) and 14 bytes of a keyed hash of
+the slot and how many times it was used, under a key only the node knows: a
+part is matched to its ask in one look, and nobody else can make an ID that
+matches.
+
+**Proving it** (**implemented**, `src/fetch.rs`, not yet used by the node): a
+simulator in the unit tests of ways between nodes, each way how fast, how
+long, how much it holds before it loses (about 50 ms of it), how many it
+loses at random, and when it's down; and peers that send what they're asked
+at the pace asked, some lying. With no clock and no sockets, every run the
+same. What it shows:
+
+| Way | Block | Comes in | At most the way allows |
+|---|---|---|---|
+| 10 Mbit/s, 20 ms, 1 peer | 420 KB | 0.48 s | 0.34 s |
+| 10 Mbit/s, 50 ms, 1 peer | 2 MB | 2.0 s | 1.6 s |
+| 10 Mbit/s, 50 ms, 8 peers | 2 MB | 0.63 s | 0.2 s; most of it finding each way |
+| 1 Gbit/s, 1 ms, 8 peers | 2 MB | 0.16 s, then 9 ms | about 3 ms |
+| 56 kbit/s, 2 s, 10% lost | 2 MB | 353 s | 320 s |
+| 56 kbit/s, 2 s, 10% lost, down for 5 minutes | 420 KB | 410 s | 360 s |
+| 20 Mbit/s, 600 ms (satellite), 1% lost, 3 peers | 2 MB | 3.4 s | |
+| 50 Mbit/s, 5 ms (Wi-Fi), 3% lost, 4 peers | 2 MB | 0.27 s | 0.08 s |
+| 2 peers at 10 Mbit/s and 1 at 256 kbit/s | 420 KB | 0.36 s | the slow one alone, 13 s |
+
+Fetching allocates nothing in any of them. The first block from new peers
+is slower than the way allows, while each way is found; what's known of it
+is kept for the next.
+
+### The order of the work
+
+1. The four messages (`src/packet.rs`).
+2. Fetching and how fast, with no clock and no sockets, and the simulator.
+3. Serving blocks from `blocks.dat`, paced.
+4. A chain thread that owns the `Store`: taking blocks, branches, going over
+   to a branch of more work, `--fetch-peers` and `--fetch-rooms`. For now it mines too
+   (with `--mine`): a block that comes while it proves waits for the proof
+   (about 20 s), and the block made is dropped if the tip moved.
+5. Two nodes on 127.0.0.1: one mines, the other follows.
+
 ## Configuration
 
 **Decided, implemented** (`src/config.rs`). Every option is a command-line
@@ -1373,6 +1628,9 @@ hash is fetched again from a different peer.
 Note: 1,378-byte fragments don't line up with Blake3's 1,024-byte chunks, so a
 chunk can only be checked once both fragments it spans have arrived (**Open**:
 whether to align them).
+
+For blocks, the section hashes a `TIP` carries do this without a change to
+the header: see [Fetching](#fetching).
 
 ### Per-transfer budgets
 
@@ -1883,7 +2141,8 @@ and correctness comes from always being able to recover from that.
 | `wots` module: the proof's table of WOTS+ keys, each from a signature of a message, at a layer: 273 rows of chain steps and the ends' one hash, every hash asked of the compression table, the key said on the bus; held row by row, with no program; no allocation after setup | done, not used yet |
 | `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; keyed hashes of any length gathered as BLAKE3 does them, a compression a block or parent; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
-| Workers, routing | next |
+| Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | in progress: the messages (`packet`) and fetching (`fetch`, with a simulator) done, not used yet; serving and the chain thread next |
+| Workers, routing | later |
 | Flood counters, budgets, bans, retransmission | later |
 | Per-chunk checks, streaming to disk | deferred |
 
@@ -1892,9 +2151,9 @@ and correctness comes from always being able to recover from that.
 1. **Maximum block size and maximum transaction size**, which set the `count`
    limits.
 2. **Byte order.** Proposed: big-endian, which the header code already uses.
-3. **Message types and payload formats**: announcing and requesting blocks
-   and transactions, reporting missing fragments and acknowledging, and what
-   `HELLO` carries besides its echo (e.g. the sender's chain tip).
+3. **Message types and payload formats**: announcing and requesting
+   transactions (blocks are [decided](#blocks-between-nodes)), runs of
+   headers for sync, and what `HELLO` carries besides its echo.
 4. **Connections**: a peer that forgets us now tells us with a `RESET`,
    prompted by our `PING` or, if we're the ponger, our probe (decided,
    implemented). Still open: the details of

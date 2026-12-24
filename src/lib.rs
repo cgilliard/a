@@ -25,6 +25,7 @@ pub mod config;
 pub mod cookie;
 pub mod domain;
 pub mod error;
+pub mod fetch;
 pub mod field;
 pub mod genesis;
 pub mod hashes;

@@ -80,6 +80,10 @@ pub enum Domain {
 	Makes = 26,
 	/// What a header says its block does: what it spends, and makes.
 	Body = 27,
+	/// Not the chain's: a section of a block's bytes, as a `TIP` lists them
+	/// ([`crate::packet::section_hash`]), so a section can be checked as it
+	/// comes.
+	Section = 28,
 }
 
 impl Domain {
