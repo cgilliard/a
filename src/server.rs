@@ -3,6 +3,7 @@ use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::cookie::Cookies;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
+use crate::mining::{Hex, Mining};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
 #[cfg(not(test))]
 use crate::panic_log;
@@ -94,6 +95,9 @@ pub struct Server {
 	stats: Arc<Counters>,
 	/// Everything the stat thread needs, until `run` starts it.
 	stat_log: Option<StatLog>,
+	/// With `--mine`: everything the miner's thread needs, until `run`
+	/// starts it.
+	mining: Option<Mining>,
 	/// The queue to the request-log thread, which `bind` starts.
 	/// `None` with `--disable-request-log`.
 	requests: Option<RequestLog>,
@@ -213,6 +217,18 @@ impl Server {
 			&stats,
 			config.stat_log_interval,
 		);
+		let mining = match config.mine {
+			Some(to) => {
+				let logger = logger.try_clone()?;
+				Some(Mining::new(
+					to,
+					paths.state_dir.clone(),
+					logger,
+					Rng::new()?,
+				))
+			}
+			None => None,
+		};
 		let mut server = Self {
 			socket,
 			local_addr,
@@ -223,6 +239,7 @@ impl Server {
 			timer: Some(timer),
 			stats,
 			stat_log: Some(stat_log),
+			mining,
 			requests,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			recv_errors: Throttle::new(ERROR_INTERVAL),
@@ -302,6 +319,10 @@ impl Server {
 			"max_inbound_per_16",
 			&Count(limits.max_inbound_per_16 as u64),
 		);
+		match &config.mine {
+			Some(address) => setting("mine", &Hex(address)),
+			None => setting("mine", &"no"),
+		}
 		setting("debug", &config.debug);
 		if config.debug {
 			log.log_all_warning("--debug set. Must not be set in prod environment.");
@@ -355,6 +376,9 @@ impl Server {
 		}
 		if let Some(stat_log) = self.stat_log.take() {
 			stat_log.spawn();
+		}
+		if let Some(mining) = self.mining.take() {
+			mining.spawn();
 		}
 		let mut buf = [0u8; RECV_BUFFER_SIZE];
 		loop {
@@ -889,6 +913,23 @@ mod tests {
 		Server::bind(&test_config(dir, debug)).unwrap()
 	}
 
+	#[test]
+	fn mining_is_in_the_startup_log() {
+		// With --mine, its address: bound, and not run, so nothing is mined.
+		let dir = temp_dir("server-mine");
+		let config = NodeConfig {
+			mine: Some([0xab; 32]),
+			..test_config(&dir, false)
+		};
+		let server = Server::bind(&config).unwrap();
+		assert!(server.mining.is_some());
+		drop(server);
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		let line = format!("mine:{:20}{}", "", "ab".repeat(32));
+		assert!(log.lines().any(|l| l.ends_with(&line)), "{log}");
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
 	fn bind_err(config: &NodeConfig) -> Code {
 		match Server::bind(config) {
 			Ok(_) => panic!("binding should fail"),
@@ -1353,6 +1394,7 @@ mod tests {
 				setting("max_outbound_peers", "16".into()),
 				setting("max_inbound_per_ip", "2".into()),
 				setting("max_inbound_per_16", "8".into()),
+				setting("mine", "no".into()),
 				setting("debug", "true".into()),
 				"WARNING: --debug set. Must not be set in prod environment.".into(),
 				"WARNING: seed seed.example:3737 not used: lookup failed: unit tests don't look names up".into(),

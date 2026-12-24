@@ -90,6 +90,11 @@ pub enum StoreFileProblem {
 	/// An earlier write failed, so nothing more is written until the file is
 	/// opened again.
 	EarlierFailure,
+	/// The chain in it begins at another network's beginning.
+	OtherNetwork,
+	/// It isn't in step with the chain's other files: what they need of it
+	/// isn't there.
+	NotInStep,
 }
 
 impl fmt::Display for StoreFileProblem {
@@ -110,6 +115,8 @@ impl fmt::Display for StoreFileProblem {
 			Self::PermissionDenied => f.write_str("permission denied"),
 			Self::DiskFull => f.write_str("the disk is full"),
 			Self::EarlierFailure => f.write_str("an earlier write failed"),
+			Self::OtherNetwork => f.write_str("its chain is another network's"),
+			Self::NotInStep => f.write_str("it isn't in step with the chain's other files"),
 		}
 	}
 }
@@ -150,6 +157,8 @@ pub enum Code {
 	InvalidPeerAddress,
 	PeerIsIpv6,
 	InvalidExternalAddress,
+	/// `--mine`'s value isn't an address.
+	InvalidMineAddress,
 	ExternalIsIpv6,
 	InvalidMaxPeers,
 	InvalidMaxOutboundPeers,
@@ -226,6 +235,11 @@ pub enum Code {
 	BlockUnbalanced,
 	/// There are no blocks at this height: the chain has ended.
 	PastLastBlock(u32),
+	/// The proof of a block this node made couldn't be: its prover refused
+	/// what its own rules let in, which only a bug does.
+	BlockNotProven,
+	/// A header wasn't kept: `blocks::AT_HEIGHT` are, at its height.
+	HeightFull,
 	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
 	/// created.
 	LogsDirNotFound,
@@ -303,6 +317,9 @@ impl fmt::Display for Code {
 			Code::PeerIsIpv6 => f.write_str("--peer must be IPv4; IPv6 isn't supported"),
 			Code::InvalidExternalAddress => {
 				f.write_str("--external expects an address like 203.0.113.5:3737")
+			}
+			Code::InvalidMineAddress => {
+				f.write_str("--mine expects an address: 64 digits of base sixteen")
 			}
 			Code::ExternalIsIpv6 => f.write_str("--external must be IPv4; IPv6 isn't supported"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
@@ -384,6 +401,10 @@ impl fmt::Display for Code {
 				f.write_str("the block's outputs don't match its inputs and new coins")
 			}
 			Code::PastLastBlock(n) => write!(f, "no block can be at height {n}"),
+			Code::BlockNotProven => f.write_str("the block's proof couldn't be made"),
+			Code::HeightFull => {
+				f.write_str("as many headers as are kept at that height are already")
+			}
 			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
 			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
 			Code::LoggerNotSync => f.write_str(
@@ -574,6 +595,10 @@ mod tests {
 				"--external expects an address like 203.0.113.5:3737",
 			),
 			(
+				Code::InvalidMineAddress,
+				"--mine expects an address: 64 digits of base sixteen",
+			),
+			(
 				Code::ExternalIsIpv6,
 				"--external must be IPv4; IPv6 isn't supported",
 			),
@@ -695,6 +720,7 @@ mod tests {
 				"the block's outputs don't match its inputs and new coins",
 			),
 			(Code::PastLastBlock(7), "no block can be at height 7"),
+			(Code::BlockNotProven, "the block's proof couldn't be made"),
 			(
 				Code::StoreFile {
 					path: Path::new("a.dat").into(),
@@ -772,6 +798,24 @@ mod tests {
 				},
 				"state file 'a.dat': an earlier write failed",
 			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::OtherNetwork,
+				},
+				"state file 'a.dat': its chain is another network's",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::NotInStep,
+				},
+				"state file 'a.dat': it isn't in step with the chain's other files",
+			),
+			(
+				Code::HeightFull,
+				"as many headers as are kept at that height are already",
+			),
 			(Code::LogsDirNotFound, "--logs-dir directory does not exist"),
 			(
 				Code::LogsDirNotADirectory,
@@ -846,6 +890,7 @@ mod tests {
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
 				| Code::InvalidExternalAddress
+				| Code::InvalidMineAddress
 				| Code::ExternalIsIpv6
 				| Code::InvalidMaxPeers
 				| Code::InvalidMaxOutboundPeers
@@ -880,6 +925,8 @@ mod tests {
 				| Code::BlockTooLong
 				| Code::BlockUnbalanced
 				| Code::PastLastBlock(_)
+				| Code::BlockNotProven
+				| Code::HeightFull
 				| Code::StoreFile { .. }
 				| Code::LogsDirNotFound
 				| Code::LogsDirNotADirectory

@@ -51,8 +51,8 @@ Measured on the dev machine (Linux x86-64, loopback):
 - A reader that never pauses keeps up with about **330,000 packets/s**.
   Drops happen only when the reader stops reading while packets keep arriving.
 - Expected load: transactions average 125–250 KB/s (under about 7,000
-  packets/s even if every transaction arrives from 8 peers). Blocks are about
-  1,522 fragments each. If sent unpaced at 1 Gbps, a block arrives in about
+  packets/s even if every transaction arrives from 8 peers). Blocks are at
+  most 1,463 fragments each. If sent unpaced at 1 Gbps, a block arrives in about
   16 ms and the buffer covers only about 1 ms of reader stall. **Paced** with
   a window of, say, 64 fragments, at most about 64 packets wait per transfer,
   well within the default buffer.
@@ -1053,8 +1053,8 @@ named on the command line with `@<file>`:
     file stays.
   - `state/`: one file per kind of state, so each can be laid out for its
     own access pattern: `peers.dat` (the [address
-    book](#address-book-peersdat)) now; `headers.dat`, `blocks.dat` and
-    `state_tree.dat` later.
+    book](#address-book-peersdat)), and the chain's `headers.dat`,
+    `blocks.dat` and `state.dat` (see [Chain storage](#chain-storage)).
   - `wallet.dat` (later): apart from the state, so it's easy to back up.
   - The logs, unless `--logs-dir` or a log's own path puts them elsewhere.
 - **What goes where:** debug messages go to the main log and stderr
@@ -1077,7 +1077,8 @@ named on the command line with `@<file>`:
   gets error lines (a failed send or receive), each kind at most once a
   minute, with a count of the ones held back, and a line when our address
   becomes known or changes (which takes two of the peers we chose
-  agreeing). Deleting old archives is left
+  agreeing); and with `--mine`, mining's lines (ready, a line a block, and
+  why it stopped, if it does): a block every 20 s or so. Deleting old archives is left
   to the operator (e.g. a cron job): archive names sort by time, and the
   write rate is bounded.
 - **`--disable-request-log`** turns the request log off: no file, no queue
@@ -1187,6 +1188,29 @@ socket      │   HELLO, PING, PONG: handled here              │◄──►�
    replies: any thread calls send_to on its own copy of the socket
 ```
 
+With `--mine`, a **miner thread** too, and the prover's threads it works on
+(see [Mining, for trying the node out](#mining-for-trying-the-node-out)).
+
+### Mining, for trying the node out
+
+`--mine <address>` (64 hex digits, until the wallet gives one) starts a
+miner thread as the node starts. It starts the prover's threads (one fewer
+than the machine has, beside its own), makes the provers once (some 8 s,
+and about 4.9 GB at the most), and then makes blocks one after another:
+each with the reward to the address, proven, its nonce found, written, and
+then checked as any block is (`block_check`, the proof with it) before it's
+applied to the state. Each is logged to the main log. Measured on 12
+threads: a block every 20 s or so (proven in 19 to 20 s, its work 60 to
+240 ms), 417 to 419 KB each.
+
+Until there's sync, the chain is the node's own, from the network's
+beginning (`genesis`), and its blocks are sent to no one. It's kept in the
+store (`<data dir>/state/`, see [Chain storage](#chain-storage)): when the
+node starts again, mining goes on from the tip, its chain's proof read back
+from the tip's block as another node's would be. A block this node made
+that isn't one is a bug: it's logged, and mining stops. So is a tip whose
+block isn't one.
+
 ### Reader
 
 **Decided.** One thread, kept simple: its work per packet is small and fixed,
@@ -1274,8 +1298,8 @@ of drops.
 Each worker owns all state for the messages routed to it, so it needs no
 locks:
 
-- tracking which fragments have arrived (a bitmap: about 190 bytes for a
-  2 MiB block);
+- tracking which fragments have arrived (a bitmap: 183 bytes for the
+  largest block);
 - asking for missing fragments, retrying, and expiring abandoned messages,
   using its own timers (the worker waits on its queue with a timeout);
 - per-transfer budgets and checks (see [Security](#security-model));
@@ -1475,22 +1499,61 @@ peers we choose ourselves are at most one per /16 (fixed peers are exempt).
 
 ## Chain storage
 
-**Design decided; the page file and the state are implemented, the rest is
-later.** Three
+**The deepest reorg is 1,008 blocks, a week** (`state::MAX_REORG`). It's one
+number for three things that must agree:
+
+- **How many blocks the state can undo:** each of the last 1,008 has an undo
+  record. So a branch that forks deeper than that below our tip is refused:
+  our state can't go back to where it began, whatever its work.
+- **The horizon:** a header 1,008 blocks below the tip is final. No reorg
+  can reach it, so it can be appended to `headers.dat` for good, and every
+  other block and header at its height can go.
+- **What a node keeps of the recent chain:** the blocks and headers of every
+  branch above the horizon, and nothing older.
+
+A node that has been away for longer than that, and finds the network's
+chain forks below its horizon, has to sync the state again.
+
+**Implemented** (`src/store.rs` ties them together), but for sync. Three
 files in `<data dir>/state/`:
 
 - **`headers.dat`**: the header of every block from genesis up to the
-  horizon (1,008 blocks, a week, below the tip), which no reorg changes.
-  Header N is at a fixed place, and the file is only ever appended to. If a
-  chain that forks below the horizon wins, the state has to be synced again
-  anyway, and the file is replaced whole, like `peers.dat`.
-- **`blocks.dat`**: recent headers from every branch, and their blocks, by
-  height and then hash. Any number of branches fit. Blocks are fetched only
-  for a branch with more work than ours. As a height passes the horizon, its
-  header moves to `headers.dat`, and every block and other header at that
-  height goes. A block is at most about 2 MB, its proof (about 419 KB, at
-  most 440,746 bytes) included.
-- **`state_tree.dat`**: the unspent outputs, 56 bytes each (address 32,
+  horizon (1,008 blocks, a week, below the tip: the undo records' window),
+  which no reorg can reach, so the file is only ever appended to. After a
+  16-byte head (magic `TABHEADS`, format version 1, zeros), header N is at
+  16 + N × 236 (`src/headers.rs`). As a block is applied, the header that
+  has just passed the horizon is appended and synced; only then does the
+  height below it go from `blocks.dat` (the last final height stays there:
+  see below). After a crash between the two, the file's length shows what's
+  missing, and opening appends it from `blocks.dat`; a last header that
+  isn't the one in `blocks.dat` was cut short, and is written again.
+  Orphans below the horizon aren't kept: nothing can need them. If
+  a chain that forks below the horizon wins, the state has to be synced
+  again anyway, and the file is replaced whole, like `peers.dat`.
+- **`blocks.dat`** (`src/blocks.rs`): recent headers from every branch, and
+  their blocks, by height and id, on a page file. The heights kept are a
+  window of 2,016 from the lowest (down to the horizon, and as far again
+  above the tip, for a node catching up), with at most 64 headers at a
+  height, of all branches; a header past that isn't kept. So its memory is
+  fixed, about 50 KB, however long the chain or many its branches. The root
+  record has the lowest height, and a list page with each height's page;
+  a height's page has its headers, each with a reference to its block's
+  list of pages, or zeros until the block has come. A block is one page
+  (pages are at most 8 MiB; the list lets the unit tests' small pages hold
+  one too). Each change is one commit. Blocks are fetched only for a branch
+  with more work than ours. A reorg writes nothing to `headers.dat`: the
+  new branch is here, and its tip is committed with the state. As a height
+  passes the horizon, every block and header at the height below it goes
+  from here. The last final height stays: a reorg can go back to it (no
+  further: the store's undo stops there), and its block has the chain's
+  proof that a miner goes on from. A block is at most about 2 MB, its proof
+  (about 419 KB, at most 440,746 bytes) included.
+- **In memory:** the best chain's headers from the horizon to the tip, 1,009
+  of them (238 KB, fixed), so a reorg is worked out without reading the
+  disk; rebuilt from `blocks.dat` at startup, walking back from the tip,
+  whose id is in `state.dat`'s root record, with the tip before each block
+  in its undo record. Nothing in memory grows with the chain's age.
+- **`state.dat`**: the unspent outputs, 56 bytes each (address 32,
   value 8, memo 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
   used again. An output's height isn't stored: no rule needs it. That a
@@ -1499,14 +1562,21 @@ files in `<data dir>/state/`:
   the tree at once and kept whole in the undo log, with what else it takes
   to serve the state as of any block in the window.
 
-The order for a block: write it and its header, and sync; then the new tree
-and its undo record, and sync; then the state's root record, and sync. That
-last one is the commit. After a power cut before it, the block is there but
-not applied, and is applied again.
+The order for a block: write it and its header to `blocks.dat`, and sync;
+then the new tree and its undo record, and sync; then the state's root
+record, with the new tip, and sync. That last one is the commit. After a
+power cut before it, the block is in `blocks.dat` but not the chain's: a
+branch's block, as any other. Then the header that passed the horizon is
+appended to `headers.dat` and synced, and last the height below it is
+pruned from `blocks.dat`. Opening checks the files agree: the tip is in
+`blocks.dat`, each header names the one below, the first is this network's
+(`StoreFileProblem::OtherNetwork` otherwise), and a missing or cut-short
+final header is put right. Tested with the power cut at every write and
+sync of each file as a block is added at the horizon, torn writes too.
 
 ### Page file
 
-`src/page_file.rs`; `blocks.dat` and `state_tree.dat` are each built on one.
+`src/page_file.rs`; `blocks.dat` and `state.dat` are each built on one.
 It holds pages of 1 byte to 8 MiB that are never changed once written, and
 two root records that take turns; the newer valid one is the state. A change
 writes new pages and what changed of the free-space map, syncs, writes the
@@ -1561,7 +1631,7 @@ of BLAKE3 of its contents.
 
 ### State tree
 
-`src/state_tree.rs`, on the page file `state_tree.dat`.
+`src/state_tree.rs`, on the page file `state.dat`.
 
 **The hash of the state** is part of the protocol: headers commit to it, and a
 block's proof shows how it changed. It's the root of a binary tree with 2^41
@@ -1585,7 +1655,7 @@ written once, and nothing is allocated.
 
 ### Applying and undoing blocks
 
-`src/state.rs`. Each is one transaction on `state_tree.dat`, so a power cut
+`src/state.rs`. Each is one transaction on `state.dat`, so a power cut
 leaves the state before or after it.
 
 - **Applying** takes the positions a block spends (in order), its outputs, and
@@ -1771,10 +1841,14 @@ and correctness comes from always being able to recover from that.
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
 | State tree (`state_tree`): the state's hash, and changing it; tested against the definition, and with a fuzz test in the fuzz job | done, not used yet |
 | Applying and undoing blocks (`state`), tested with a power cut at every write and sync, and with a fuzz test in the fuzz job | done, not used yet |
-| Block store, headers file, sync | after the proof system |
+| `headers.dat` (`headers`): the final headers at fixed places, appended and synced; only whole headers count, and the store drops a last one that's wrong after a power cut (tested at every write and sync, torn or not); nothing allocated after opening | done: tested |
+| `blocks.dat` (`blocks`): recent headers of every branch and their blocks, by height and id; a window of 2,016 heights, 64 headers at a height; each change one commit; pruned below a height, its space freed (tested against a model, by fuzzing, at a power cut at every write and sync of each change, and with damaged pages); nothing allocated after opening | done: tested |
+| `store`: `headers.dat`, `blocks.dat` and `state.dat` kept in step, in that order; the tip in `state.dat`, and the tip before each block in its undo record; put right when opened; undo to the last final header and no further; the miner's chain kept and gone on with at each start | done: tested (power cuts at every write and sync of each file), and run (mined, stopped, started again) |
+| Sync | next |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |
 | `count` limits: single-packet types must have `count = 1` | done |
-| `count` limits for block and transaction fragments | after the maximum sizes are decided |
+| `count` limits for block fragments: at most 1,463 (`packet::MAX_BLOCK_FRAGMENTS`, from `block_bytes::MOST`) | done |
+| `count` limits for transaction fragments | after the maximum size is decided |
 | `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
 | `field` module: GF(2^128) for the proofs; the carry-less product by `PCLMULQDQ` or `PMULL` where the processor has it, tested bit for bit against the portable one | done, not used yet |
 | `multilinear` module: polynomials by their values on the cube; `eq` and its table, folding a variable, the value at a point; no allocation | done, not used yet |
@@ -1794,6 +1868,10 @@ and correctness comes from always being able to recover from that.
 | `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | done: wrap, step and join fit nodes of 2^19 and 2^16 rows; tested |
 | `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
 | `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out; the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
+| `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (6 zero bits), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
+| `--mine <address>` and the `mining` module: a miner thread that makes blocks from the network's beginning, each taken as any block is and applied, and logged; for trying the node out, on a chain of its own, kept in the store and gone on with at each start | done: tested, and run (a block every 20 s, 4.9 GB; stopped and started again) |
+| `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
+| `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; not used by the node yet |
 | `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][proof]`, with a count of the inputs in 3 bytes and of the outputs in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,987 bytes; tested |
 | `worked` module: a header's work as the proof's tables (the text and the cache read as memories, the items, their steps, the mixing), the reference's | done, not used yet |
 | `header`, `target` and `work` modules: a block's header (the reference's, 236 bytes) and the checks of one that follows another; targets by `aserti3-2d`; the memory-hard work, from the text in `resources/` and a 16 MB cache, items of 256 steps | done, not used yet |

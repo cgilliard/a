@@ -8,10 +8,11 @@ pub struct Network {
 	pub nonce: [u8; 32],
 }
 
-/// The main network. Its nonce will be the hash of a Bitcoin block that is new
-/// when the network starts, which shows that none of its blocks was made
-/// before. Until then, zeros.
-pub const MAIN: Network = Network { nonce: [0; 32] };
+/// The main network: the one the node is of, which [`crate::genesis`] says.
+/// Its nonce is the first header's ([`crate::genesis::NONCE`]).
+pub const MAIN: Network = Network {
+	nonce: crate::genesis::NONCE,
+};
 
 /// For development, on one's own machines.
 pub const DEV: Network = Network {

@@ -100,6 +100,15 @@ impl BlockBody {
 			.ok_or_else(|| Error::new(Code::BlockUnbalanced))
 	}
 
+	/// What the block does, as [`BlockBody::finish`] last gave it: not
+	/// checked again.
+	pub fn changes(&self) -> Changes<'_> {
+		Changes {
+			spent: &self.spent,
+			outputs: &self.outputs,
+		}
+	}
+
 	/// What the block at `height` does, if it keeps the rules.
 	pub fn finish(&mut self, height: u32) -> Result<Changes<'_>, Error> {
 		if self.left_over(height)? != 0 {
@@ -356,6 +365,7 @@ mod tests {
 				spent: changes.spent,
 				outputs: changes.outputs,
 				hash: hash_of(&unspent),
+				tip: [0; 32],
 			};
 			state.apply(Verified::without_checking(change)).unwrap();
 			let all: u64 = unspent.values().map(value).sum();

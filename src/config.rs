@@ -3,6 +3,7 @@ use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
 use crate::platform;
 use crate::seeds::DEFAULT_SEEDS;
+use crate::transaction::Address;
 use crate::units::{parse_duration, parse_size};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -93,6 +94,9 @@ pub struct NodeConfig {
 	/// `--peers-write-interval`: how often the address book is written to
 	/// the peers file, if it changed.
 	pub peers_write_interval: Duration,
+	/// `--mine`: the address blocks this node mines pay, if it mines. For
+	/// trying the node out: see `mining`.
+	pub mine: Option<Address>,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -123,6 +127,7 @@ impl Default for NodeConfig {
 			stat_log: LogOptions::default(),
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
 			peers_write_interval: Self::DEFAULT_PEERS_WRITE_INTERVAL,
+			mine: None,
 			help: false,
 			version: false,
 			config_files: Vec::new(),
@@ -152,6 +157,7 @@ enum Opt {
 	DisableRequestLog,
 	StatLogInterval,
 	PeersWriteInterval,
+	Mine,
 }
 
 impl Opt {
@@ -174,7 +180,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 27] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 28] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -230,6 +236,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 27] = [
 	),
 	("--stat-log-interval", None, Opt::StatLogInterval),
 	("--peers-write-interval", None, Opt::PeersWriteInterval),
+	("--mine", None, Opt::Mine),
 ];
 
 const fn log(name: LogName, option: LogOption) -> Opt {
@@ -347,6 +354,9 @@ options:
                                   how often the address book is saved to
                                   <data dir>/state/peers.dat, if it changed
                                   (default 1m)
+      --mine <address>            mine blocks paying <address> (64 hex digits), for
+                                  trying the node out: on a chain of its own, kept
+                                  in <data dir>/state/ (needs some gigabytes)
   -h, --help                      print this help and exit
   -V, --version                   print the version and exit";
 
@@ -585,6 +595,7 @@ options:
 			Opt::PeersWriteInterval => {
 				self.peers_write_interval = duration_value(value, flag)?;
 			}
+			Opt::Mine => self.mine = Some(address_value(value)?),
 		}
 		Ok(())
 	}
@@ -890,6 +901,22 @@ fn ipv4_value(value: &str, invalid: Code, ipv6: Code) -> Result<SocketAddrV4, Er
 	})
 }
 
+/// A `--mine` value: an address, as 64 digits of base sixteen, the first
+/// two the first byte.
+fn address_value(value: &str) -> Result<Address, Error> {
+	let invalid = || Error::new(Code::InvalidMineAddress);
+	let digits = value.as_bytes();
+	if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+		return Err(invalid());
+	}
+	let mut address = [0; 32];
+	for (byte, pair) in address.iter_mut().zip(digits.as_chunks::<2>().0) {
+		let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
+		*byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
+	}
+	Ok(address)
+}
+
 /// A `--seed` value: `host:port`, the host a name or an IPv4 address, the
 /// port not 0. Not looked up here: that's done once, at startup.
 fn seed_value(value: &str) -> Result<&str, Error> {
@@ -1152,6 +1179,33 @@ mod tests {
 	}
 
 	#[test]
+	fn mine() {
+		// An address as 64 digits of base sixteen, the first two the first
+		// byte, in either case; anything else isn't one.
+		assert_eq!(parse(&[]).unwrap().mine, None);
+		let digits = format!("00ff{}A1", "7".repeat(58));
+		let mut address = [0x77; 32];
+		(address[0], address[1], address[31]) = (0, 0xff, 0xa1);
+		assert_eq!(parse(&["--mine", &digits]).unwrap().mine, Some(address));
+		assert_eq!(parse_err(&["--mine"]), Code::MissingValue("--mine"));
+		let wrong = [
+			"7".repeat(63),
+			"7".repeat(65),
+			format!("{}g", "7".repeat(63)),
+			format!("+{}", "7".repeat(63)),
+			format!("{}é", "7".repeat(62)),
+			String::new(),
+		];
+		for value in wrong {
+			assert_eq!(
+				parse_err(&["--mine", &value]),
+				Code::InvalidMineAddress,
+				"{value}"
+			);
+		}
+	}
+
+	#[test]
 	fn max_peers() {
 		assert_eq!(parse(&["--max-peers", "8"]).unwrap().max_peers, 8);
 		assert_eq!(parse(&["--max-peers", "65535"]).unwrap().max_peers, 65535);
@@ -1247,6 +1301,7 @@ mod tests {
 			"--seed",
 			"--enough-peers",
 			"--external",
+			"--mine",
 		];
 		let log_flags: Vec<&str> = OPTIONS
 			.iter()

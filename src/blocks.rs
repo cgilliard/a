@@ -1,0 +1,881 @@
+//! `blocks.dat`: the recent headers of every branch and their blocks, by
+//! height and id, on a page file (see `page_file`). The final headers are
+//! in `headers.dat` (see `headers`); what's here goes as its height passes
+//! the horizon ([`Blocks::prune`]).
+//!
+//! ```text
+//! root record's payload, or nothing when just created:
+//!    0..4   the lowest height kept
+//!    4..8   how many heights the list has
+//!    8..24  reference to the list page, or zeros
+//! list page: a reference to each height's page, from the lowest, or zeros
+//! height page: its headers, each followed by a reference to its block's
+//!              list, or zeros before the block has come:
+//!              header (236) | block (16)
+//! block list: a reference to each of the block's pages, in order
+//! block page: the block's bytes, as sent (see `block_bytes`), or a part
+//! ```
+//!
+//! A block is one page: a page is at most 8 MiB (`page_file::MAX_PAGE`),
+//! and a block at most about 2 MB. Its list lets it be more, as it is in the
+//! unit tests, whose pages are small.
+//!
+//! Each change is one commit, so after a power cut the file is as before it
+//! or after it. The kept heights are a window of [`HEIGHTS`] from the
+//! lowest, and a height has at most [`AT_HEIGHT`] headers: so all this takes
+//! of memory is the list and a height's page (about 50 KB), taken when the
+//! file is opened, however long the chain or many its branches.
+
+use crate::block_bytes;
+use crate::domain::Hash;
+use crate::error::{Error, StoreFileProblem};
+use crate::header::{self, Header};
+use crate::page_file::{self, Disk, PageFile, PageRef};
+use crate::state::MAX_REORG;
+use crate::state_tree::Pages;
+use crate::touch;
+use std::fs::File;
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"TABBLOCK";
+/// How many heights are kept: those down to the horizon below the tip, and
+/// as many above it, for a node catching up.
+pub const HEIGHTS: usize = 2 * MAX_REORG;
+/// The most headers at one height, of all branches.
+pub const AT_HEIGHT: usize = 64;
+const ENTRY: usize = header::BYTES + PageRef::SIZE;
+/// The most pages a block is.
+const PARTS: usize = block_bytes::MOST.div_ceil(page_file::MAX_PAGE);
+const ROOT: usize = 24;
+const NONE: [u8; PageRef::SIZE] = [0; PageRef::SIZE];
+// A block is one page, and a height's page and the list fit in one. (The
+// unit tests' pages are smaller.)
+#[cfg(not(test))]
+const _: () = assert!(PARTS == 1);
+const _: () = assert!(AT_HEIGHT * ENTRY <= page_file::MAX_PAGE);
+const _: () = assert!(HEIGHTS * PageRef::SIZE <= page_file::MAX_PAGE);
+
+/// Creates an empty `blocks.dat` at `path`, where there's no file yet.
+pub fn create(path: &Path) -> Result<(), Error> {
+	page_file::create(path, MAGIC)
+}
+
+/// Opens `blocks.dat` at `path`.
+pub fn open(path: &Path) -> Result<Blocks<File>, Error> {
+	Blocks::load(page_file::open(path, MAGIC)?)
+}
+
+/// Opens it on `disk`, the file at `path`.
+pub fn open_on<D: Disk>(disk: D, path: &Path) -> Result<Blocks<D>, Error> {
+	Blocks::load(page_file::open_on(disk, path, MAGIC)?)
+}
+
+/// What putting a header did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+	Added,
+	/// It was there already.
+	There,
+	/// Its height has [`AT_HEIGHT`] headers already: it isn't kept.
+	Full,
+}
+
+/// A header kept, and whether its block is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept {
+	pub header: Header,
+	pub block: bool,
+}
+
+pub struct Blocks<D: Disk> {
+	file: PageFile<D>,
+	/// The lowest height kept.
+	low: u32,
+	/// The page of each height from `low`, or `None`.
+	list: Vec<Option<PageRef>>,
+	/// The list's own page.
+	list_page: Option<PageRef>,
+	/// Room for the list a change makes, which becomes `list` once it's
+	/// committed.
+	spare: Vec<Option<PageRef>>,
+	/// Room for a height's page, or the list's.
+	page: Vec<u8>,
+	/// Room for a height's new page.
+	new: Vec<u8>,
+	/// Room for a block's list.
+	parts: Vec<u8>,
+}
+
+/// Room for `len`, in memory that's really there.
+fn room<T: Clone>(len: usize, filler: T) -> Vec<T> {
+	let mut list = Vec::with_capacity(len);
+	touch::vec(&mut list, filler);
+	list
+}
+
+fn page_ref(bytes: &[u8]) -> Option<PageRef> {
+	let bytes: &[u8; PageRef::SIZE] = bytes.try_into().expect("a reference");
+	(*bytes != NONE).then(|| PageRef::from_bytes(bytes))
+}
+
+fn ref_bytes(page: Option<PageRef>) -> [u8; PageRef::SIZE] {
+	page.map_or(NONE, |p| p.to_bytes())
+}
+
+impl<D: Disk> Blocks<D> {
+	fn load(file: PageFile<D>) -> Result<Self, Error> {
+		let wrong = || file.problem(StoreFileProblem::WrongKind);
+		let (low, heights, list_page) = match file.root() {
+			[] => (0, 0, None),
+			root => {
+				let root: &[u8; ROOT] = root.try_into().map_err(|_| wrong())?;
+				let low = u32::from_le_bytes(root[..4].try_into().expect("4 bytes"));
+				let heights = u32::from_le_bytes(root[4..8].try_into().expect("4 bytes"));
+				(low, heights as usize, page_ref(&root[8..]))
+			}
+		};
+		let page_room = (AT_HEIGHT * ENTRY).max(HEIGHTS * PageRef::SIZE);
+		let mut blocks = Self {
+			file,
+			low,
+			list: room(HEIGHTS, None),
+			list_page,
+			spare: room(HEIGHTS, None),
+			page: room(page_room, 0),
+			new: room(AT_HEIGHT * ENTRY, 0),
+			parts: room(PARTS * PageRef::SIZE, 0),
+		};
+		blocks.parts.resize(PARTS * PageRef::SIZE, 0);
+		blocks.page.resize(page_room, 0);
+		match list_page {
+			None if heights == 0 => {}
+			Some(list) if heights <= HEIGHTS && list.len() == heights * PageRef::SIZE => {
+				let bytes = blocks.file.read(list, &mut blocks.page)?;
+				let refs = bytes.as_chunks::<{ PageRef::SIZE }>().0;
+				blocks.list.extend(refs.iter().map(|r| page_ref(r)));
+			}
+			Some(list) => return Err(blocks.file.bad_page(list)),
+			None => return Err(blocks.file.problem(StoreFileProblem::WrongKind)),
+		}
+		Ok(blocks)
+	}
+
+	/// The lowest height kept.
+	pub fn low(&self) -> u32 {
+		self.low
+	}
+
+	/// The heights that can be kept now: from [`Blocks::low`], [`HEIGHTS`]
+	/// of them.
+	pub fn holds(&self, height: u32) -> bool {
+		height
+			.checked_sub(self.low)
+			.is_some_and(|above| (above as usize) < HEIGHTS)
+	}
+
+	/// The page of the headers at `height`, if there's one.
+	fn height_page(&self, height: u32) -> Option<PageRef> {
+		let at = height.checked_sub(self.low)? as usize;
+		*self.list.get(at)?
+	}
+
+	/// Reads the page of `height`'s headers into `self.page`: how many
+	/// there are.
+	fn read_height(&mut self, height: u32) -> Result<usize, Error> {
+		let Some(page) = self.height_page(height) else {
+			return Ok(0);
+		};
+		if page.len() > AT_HEIGHT * ENTRY || !page.len().is_multiple_of(ENTRY) {
+			return Err(self.file.bad_page(page));
+		}
+		let bytes = self.file.read(page, &mut self.page)?;
+		let (entries, _) = bytes.as_chunks::<ENTRY>();
+		if entries.iter().any(|e| entry(e).0.height != height) {
+			return Err(self.file.bad_page(page));
+		}
+		Ok(entries.len())
+	}
+
+	fn entries(&self, n: usize) -> &[[u8; ENTRY]] {
+		self.page[..n * ENTRY].as_chunks::<ENTRY>().0
+	}
+
+	/// The headers kept at `height`, in the order they came.
+	pub fn at(&mut self, height: u32, mut each: impl FnMut(Kept)) -> Result<(), Error> {
+		let n = self.read_height(height)?;
+		for e in self.entries(n) {
+			let (header, block) = entry(e);
+			each(Kept {
+				header,
+				block: block.is_some(),
+			});
+		}
+		Ok(())
+	}
+
+	/// The header at `height` whose id is `id`, if it's kept.
+	pub fn get(&mut self, height: u32, id: &Hash) -> Result<Option<Kept>, Error> {
+		let n = self.read_height(height)?;
+		Ok(self.find(n, id).map(|at| {
+			let (header, block) = entry(&self.entries(n)[at]);
+			Kept {
+				header,
+				block: block.is_some(),
+			}
+		}))
+	}
+
+	fn find(&self, n: usize, id: &Hash) -> Option<usize> {
+		self.entries(n).iter().position(|e| entry(e).0.id() == *id)
+	}
+
+	/// The block of the header at `height` whose id is `id`, read into the
+	/// front of `buf` (room for `block_bytes::MOST`), if it's kept.
+	pub fn block<'b>(
+		&mut self,
+		height: u32,
+		id: &Hash,
+		buf: &'b mut [u8],
+	) -> Result<Option<&'b [u8]>, Error> {
+		let n = self.read_height(height)?;
+		let Some(list) = self
+			.find(n, id)
+			.and_then(|at| entry(&self.entries(n)[at]).1)
+		else {
+			return Ok(None);
+		};
+		let parts = read_parts(&self.file, list, &mut self.parts)?;
+		let len: usize = parts.iter().map(|p| PageRef::from_bytes(p).len()).sum();
+		if len > block_bytes::MOST {
+			return Err(self.file.bad_page(list));
+		}
+		assert!(buf.len() >= len, "room for the block");
+		let mut at = 0;
+		for part in parts {
+			let part = PageRef::from_bytes(part);
+			self.file.read(part, &mut buf[at..])?;
+			at += part.len();
+		}
+		Ok(Some(&buf[..len]))
+	}
+
+	/// Keeps `header`, at its height, which must be one that's held
+	/// ([`Blocks::holds`]). It's there for good when this returns
+	/// [`Put::Added`].
+	pub fn put(&mut self, header: &Header) -> Result<Put, Error> {
+		assert!(self.holds(header.height), "a height that's held");
+		let n = self.read_height(header.height)?;
+		if self.find(n, &header.id()).is_some() {
+			return Ok(Put::There);
+		}
+		if n == AT_HEIGHT {
+			return Ok(Put::Full);
+		}
+		self.new.clear();
+		self.new.extend_from_slice(&self.page[..n * ENTRY]);
+		self.new.extend_from_slice(&header.to_bytes());
+		self.new.extend_from_slice(&NONE);
+		self.write_height(header.height, None)?;
+		Ok(Put::Added)
+	}
+
+	/// Keeps `bytes` (at most `block_bytes::MOST`) as the block of the header
+	/// at `height` whose id is `id`, which must be kept. False if its block was already. It's there
+	/// for good when this returns.
+	pub fn put_block(&mut self, height: u32, id: &Hash, bytes: &[u8]) -> Result<bool, Error> {
+		assert!(bytes.len() <= block_bytes::MOST, "a block");
+		let n = self.read_height(height)?;
+		let at = self.find(n, id).expect("a header that's kept");
+		if entry(&self.entries(n)[at]).1.is_some() {
+			return Ok(false);
+		}
+		self.new.clear();
+		self.new.extend_from_slice(&self.page[..n * ENTRY]);
+		self.write_height(height, Some((at, bytes)))?;
+		Ok(true)
+	}
+
+	/// Writes `self.new` as `height`'s page, with the block, if any, of the
+	/// entry it's for; the list; and commits.
+	fn write_height(&mut self, height: u32, block: Option<(usize, &[u8])>) -> Result<(), Error> {
+		let at = (height - self.low) as usize;
+		let old = self.height_page(height);
+		let old_list = self.list_page;
+		let mut txn = self.file.begin()?;
+		if let Some((entry_at, bytes)) = block {
+			self.parts.clear();
+			for part in bytes.chunks(page_file::MAX_PAGE) {
+				self.parts.extend_from_slice(&txn.write(part)?.to_bytes());
+			}
+			let list = txn.write_index(&self.parts);
+			self.parts.resize(PARTS * PageRef::SIZE, 0);
+			let to = &mut self.new[entry_at * ENTRY + header::BYTES..][..PageRef::SIZE];
+			to.copy_from_slice(&list?.to_bytes());
+		}
+		let page = txn.write_index(&self.new)?;
+		if let Some(old) = old {
+			txn.free(old)?;
+		}
+		let list = &mut self.spare;
+		list.clear();
+		list.extend_from_slice(&self.list);
+		if list.len() <= at {
+			list.resize(at + 1, None);
+		}
+		list[at] = Some(page);
+		let list_page = write_list(&mut txn, list, &mut self.page)?;
+		if let Some(old) = old_list {
+			txn.free(old)?;
+		}
+		txn.commit(&root(self.low, list.len(), list_page))?;
+		std::mem::swap(&mut self.list, &mut self.spare);
+		self.list_page = list_page;
+		Ok(())
+	}
+
+	/// Lets go of every height below `below`, with their headers and
+	/// blocks: for heights that have passed the horizon, once their final
+	/// header is in `headers.dat`. Nothing, if `below` isn't above the
+	/// lowest kept.
+	pub fn prune(&mut self, below: u32) -> Result<(), Error> {
+		if below <= self.low {
+			return Ok(());
+		}
+		let gone = ((below - self.low) as usize).min(self.list.len());
+		let old_list = self.list_page;
+		let mut txn = self.file.begin()?;
+		for page in self.list[..gone].iter().flatten() {
+			if page.len() > AT_HEIGHT * ENTRY || !page.len().is_multiple_of(ENTRY) {
+				return Err(txn.bad_page(*page));
+			}
+			let bytes = txn.read(*page, &mut self.page)?;
+			for e in bytes.as_chunks::<ENTRY>().0 {
+				if let Some(list) = entry(e).1 {
+					for part in read_parts(&txn, list, &mut self.parts)? {
+						txn.free(PageRef::from_bytes(part))?;
+					}
+					txn.free(list)?;
+				}
+			}
+			txn.free(*page)?;
+		}
+		let list = &mut self.spare;
+		list.clear();
+		list.extend_from_slice(&self.list[gone..]);
+		let list_page = write_list(&mut txn, list, &mut self.page)?;
+		if let Some(old) = old_list {
+			txn.free(old)?;
+		}
+		txn.commit(&root(below, list.len(), list_page))?;
+		self.low = below;
+		std::mem::swap(&mut self.list, &mut self.spare);
+		self.list_page = list_page;
+		Ok(())
+	}
+
+	/// Compares the free-space map with the pages kept: they must be the
+	/// same.
+	pub fn check(&mut self) -> Result<(), Error> {
+		let mut check = self.file.check()?;
+		if let Some(list) = self.list_page {
+			check.mark(list)?;
+		}
+		for page in self.list.iter().flatten() {
+			check.mark(*page)?;
+			let bytes = self.file.read(*page, &mut self.page)?;
+			for e in bytes.as_chunks::<ENTRY>().0 {
+				if let Some(list) = entry(e).1 {
+					check.mark(list)?;
+					for part in read_parts(&self.file, list, &mut self.parts)? {
+						check.mark(PageRef::from_bytes(part))?;
+					}
+				}
+			}
+		}
+		check.finish()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn into_disk(self) -> D {
+		self.file.into_disk()
+	}
+}
+
+/// The references in a block's list, read into `room`.
+fn read_parts<'b>(
+	pages: &impl Pages,
+	list: PageRef,
+	room: &'b mut [u8],
+) -> Result<&'b [[u8; PageRef::SIZE]], Error> {
+	let len = list.len();
+	if len > PARTS * PageRef::SIZE || !len.is_multiple_of(PageRef::SIZE) {
+		return Err(pages.bad_page(list));
+	}
+	Ok(pages.read(list, room)?.as_chunks().0)
+}
+
+/// A header, and its block's list if it has come.
+fn entry(e: &[u8; ENTRY]) -> (Header, Option<PageRef>) {
+	let (header, block) = e.split_at(header::BYTES);
+	(
+		Header::from_bytes(header.try_into().expect("a header")),
+		page_ref(block),
+	)
+}
+
+fn root(low: u32, heights: usize, list: Option<PageRef>) -> [u8; ROOT] {
+	let mut root = [0; ROOT];
+	root[..4].copy_from_slice(&low.to_le_bytes());
+	root[4..8].copy_from_slice(&(heights as u32).to_le_bytes());
+	root[8..].copy_from_slice(&ref_bytes(list));
+	root
+}
+
+/// Writes the list's page, with `room` to build it in: `None` for an empty
+/// list.
+fn write_list<D: Disk>(
+	txn: &mut page_file::Transaction<'_, D>,
+	list: &[Option<PageRef>],
+	room: &mut Vec<u8>,
+) -> Result<Option<PageRef>, Error> {
+	if list.is_empty() {
+		return Ok(None);
+	}
+	room.clear();
+	for page in list {
+		room.extend_from_slice(&ref_bytes(*page));
+	}
+	let page = txn.write_index(room);
+	// Back to its whole room, for a height's page.
+	room.resize(room.capacity(), 0);
+	page.map(Some)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+	use super::*;
+	use crate::page_file::tests::{Fault, SimDisk, open_disk};
+	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
+	use std::collections::BTreeMap;
+	use std::fs;
+
+	pub(crate) fn load(disk: SimDisk) -> Blocks<SimDisk> {
+		Blocks::load(open_disk(disk).unwrap()).unwrap()
+	}
+
+	fn header(height: u32, n: u8) -> Header {
+		Header {
+			height,
+			nonce: [n; 32],
+			..Header::default()
+		}
+	}
+
+	/// What should be kept: the lowest height, and each height's headers in
+	/// the order they came, with their blocks.
+	#[derive(Clone, Debug, Default, PartialEq)]
+	struct Model {
+		low: u32,
+		at: BTreeMap<u32, Vec<Entry>>,
+	}
+
+	/// A header, and its block if it's come.
+	type Entry = (Header, Option<Vec<u8>>);
+
+	impl Model {
+		fn put(&mut self, header: Header) -> Put {
+			let here = self.at.entry(header.height).or_default();
+			if here.iter().any(|(h, _)| *h == header) {
+				Put::There
+			} else if here.len() == AT_HEIGHT {
+				Put::Full
+			} else {
+				here.push((header, None));
+				Put::Added
+			}
+		}
+
+		fn prune(&mut self, below: u32) {
+			self.low = self.low.max(below);
+			self.at.retain(|&height, _| height >= below);
+		}
+
+		/// A change, made to the model and to `blocks`.
+		fn change(&mut self, rng: &mut FuzzRng, blocks: &mut Blocks<SimDisk>) {
+			let height = self.low + rng.below(6) as u32;
+			match rng.below(10) {
+				0..5 => {
+					let header = header(height, rng.below(4) as u8);
+					assert_eq!(blocks.put(&header).unwrap(), self.put(header));
+				}
+				5..9 => {
+					let waiting: Vec<(u32, usize)> = (self.at.iter())
+						.flat_map(|(&h, here)| {
+							let none = here.iter().enumerate().filter(|(_, e)| e.1.is_none());
+							none.map(move |(at, _)| (h, at))
+						})
+						.collect();
+					if waiting.is_empty() {
+						return;
+					}
+					let (h, at) = waiting[rng.below(waiting.len())];
+					let bytes = block(rng);
+					let entry = &mut self.at.get_mut(&h).unwrap()[at];
+					assert!(blocks.put_block(h, &entry.0.id(), &bytes).unwrap());
+					assert!(!blocks.put_block(h, &entry.0.id(), &[1]).unwrap());
+					entry.1 = Some(bytes);
+				}
+				_ => {
+					let below = self.low + rng.below(3) as u32;
+					blocks.prune(below).unwrap();
+					self.prune(below);
+				}
+			}
+		}
+	}
+
+	/// Up to 80 KB: some past the write buffers, and more than a page, which
+	/// in the unit tests is 32 KB.
+	fn block(rng: &mut FuzzRng) -> Vec<u8> {
+		let len = if rng.one_in(4) {
+			20_000 + rng.below(60_000)
+		} else {
+			1 + rng.below(3000)
+		};
+		(0..len).map(|_| rng.below(256) as u8).collect()
+	}
+
+	fn assert_is(blocks: &mut Blocks<SimDisk>, model: &Model) {
+		assert_eq!(blocks.low(), model.low);
+		let mut buf = vec![0; 80_000];
+		for height in model.low..model.low + 12 {
+			let mut kept = Vec::new();
+			blocks.at(height, |k| kept.push(k)).unwrap();
+			let here = model.at.get(&height).map_or(&[][..], |h| &h[..]);
+			let expected: Vec<Kept> = here
+				.iter()
+				.map(|(header, block)| Kept {
+					header: *header,
+					block: block.is_some(),
+				})
+				.collect();
+			assert_eq!(kept, expected, "at {height}");
+			for (header, bytes) in here {
+				let id = header.id();
+				let got = blocks.get(height, &id).unwrap().unwrap();
+				assert_eq!(got.header, *header);
+				let block = blocks.block(height, &id, &mut buf).unwrap();
+				assert_eq!(block, bytes.as_deref());
+			}
+			assert_eq!(blocks.get(height, &[9; 32]).unwrap(), None);
+			assert_eq!(blocks.block(height, &[9; 32], &mut buf).unwrap(), None);
+		}
+		blocks.check().unwrap();
+	}
+
+	fn round(seed: u64) {
+		let mut rng = FuzzRng::new(seed);
+		let mut blocks = load(SimDisk::new());
+		let mut model = Model::default();
+		for _ in 0..60 {
+			model.change(&mut rng, &mut blocks);
+			if rng.one_in(8) {
+				blocks = load(blocks.into_disk());
+			}
+			assert_is(&mut blocks, &model);
+		}
+	}
+
+	#[test]
+	fn changes_kept_and_read_back() {
+		for seed in 0..4 {
+			round(seed);
+		}
+	}
+
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
+	fn fuzz_blocks_file() {
+		fuzz("blocks_file", round);
+	}
+
+	#[test]
+	fn in_a_file() {
+		let dir = temp_dir("blocks-file");
+		let path = dir.join("blocks.dat");
+		create(&path).unwrap();
+		let mut blocks = open(&path).unwrap();
+		assert_eq!(blocks.low(), 0);
+		let (first, second) = (header(0, 1), header(1, 2));
+		assert_eq!(blocks.put(&first).unwrap(), Put::Added);
+		assert_eq!(blocks.put(&second).unwrap(), Put::Added);
+		assert!(blocks.put_block(1, &second.id(), b"the block").unwrap());
+		blocks.prune(1).unwrap();
+		drop(blocks);
+		let mut blocks = open(&path).unwrap();
+		assert_eq!(blocks.low(), 1);
+		let kept = blocks.get(1, &second.id()).unwrap();
+		assert_eq!(
+			kept,
+			Some(Kept {
+				header: second,
+				block: true
+			})
+		);
+		let mut buf = [0; 100];
+		let block = blocks.block(1, &second.id(), &mut buf).unwrap();
+		assert_eq!(block, Some(&b"the block"[..]));
+		assert_eq!(blocks.get(0, &first.id()).unwrap(), None);
+		blocks.check().unwrap();
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_height_holds_so_many() {
+		let mut blocks = load(SimDisk::new());
+		for n in 0..AT_HEIGHT {
+			assert_eq!(blocks.put(&header(3, n as u8)).unwrap(), Put::Added);
+		}
+		assert_eq!(blocks.put(&header(3, 200)).unwrap(), Put::Full);
+		assert_eq!(blocks.put(&header(3, 0)).unwrap(), Put::There);
+		assert_eq!(blocks.put(&header(4, 200)).unwrap(), Put::Added);
+		let mut n = 0;
+		blocks.at(3, |_| n += 1).unwrap();
+		assert_eq!(n, AT_HEIGHT);
+	}
+
+	#[test]
+	fn the_heights_held() {
+		let mut blocks = load(SimDisk::new());
+		let last = HEIGHTS as u32 - 1;
+		assert!(blocks.holds(0) && blocks.holds(last) && !blocks.holds(last + 1));
+		assert_eq!(blocks.put(&header(last, 1)).unwrap(), Put::Added);
+		blocks.prune(10).unwrap();
+		assert!(!blocks.holds(9) && blocks.holds(10) && blocks.holds(last + 10));
+		assert!(!blocks.holds(last + 11));
+		// Pruned past all that's kept, and back: nothing below changes.
+		blocks.prune(last + 5).unwrap();
+		let commits = blocks.file.sequence();
+		blocks.prune(3).unwrap();
+		blocks.prune(last + 5).unwrap();
+		assert_eq!(blocks.file.sequence(), commits);
+		assert_eq!(blocks.low(), last + 5);
+		let mut blocks = load(blocks.into_disk());
+		assert_eq!(blocks.low(), last + 5);
+		assert_eq!(blocks.get(last, &header(last, 1).id()).unwrap(), None);
+		blocks.check().unwrap();
+	}
+
+	#[test]
+	#[should_panic(expected = "a height that's held")]
+	fn only_heights_held_are_put() {
+		let mut blocks = load(SimDisk::new());
+		blocks.prune(5).unwrap();
+		let _ = blocks.put(&header(4, 1));
+	}
+
+	#[test]
+	#[should_panic(expected = "a header that's kept")]
+	fn only_the_blocks_of_headers_kept_are_put() {
+		let _ = load(SimDisk::new()).put_block(0, &[1; 32], b"block");
+	}
+
+	#[test]
+	fn pruning_gives_the_space_back() {
+		let mut blocks = load(SimDisk::new());
+		let mut rng = FuzzRng::new(5);
+		// Committed once, with nothing kept: the page file's own pages.
+		blocks.put(&header(0, 0)).unwrap();
+		blocks.prune(1).unwrap();
+		let empty = blocks.file.space().0;
+		for height in 1..9 {
+			for n in 0..3 {
+				let header = header(height, n);
+				blocks.put(&header).unwrap();
+				blocks
+					.put_block(height, &header.id(), &block(&mut rng))
+					.unwrap();
+			}
+		}
+		assert!(blocks.file.space().0 > empty + 24 * 1000);
+		blocks.prune(5).unwrap();
+		blocks.check().unwrap();
+		blocks.prune(9).unwrap();
+		blocks.check().unwrap();
+		assert_eq!(blocks.file.space().0, empty);
+	}
+
+	/// Blocks whose height 5 has the page `bytes`.
+	fn with_height_page(bytes: &[u8]) -> Blocks<SimDisk> {
+		with_pages(bytes, None)
+	}
+
+	/// The same, with the list `list` for the block of its first header.
+	fn with_pages(bytes: &[u8], list: Option<&[u8]>) -> Blocks<SimDisk> {
+		let mut file = open_disk(SimDisk::new()).unwrap();
+		let mut txn = file.begin().unwrap();
+		let mut bytes = bytes.to_vec();
+		if let Some(list) = list {
+			let list = txn.write_index(list).unwrap();
+			bytes[header::BYTES..ENTRY].copy_from_slice(&list.to_bytes());
+		}
+		let page = txn.write_index(&bytes).unwrap();
+		let heights = txn.write_index(&page.to_bytes()).unwrap();
+		txn.commit(&root(5, 1, Some(heights))).unwrap();
+		Blocks::load(open_disk(file.into_disk()).unwrap()).unwrap()
+	}
+
+	#[test]
+	fn a_damaged_height_is_a_bad_page() {
+		let is_bad = |result: Result<Option<Kept>, Error>| {
+			let e = result.unwrap_err();
+			assert!(format!("{e}").contains("bad page at byte"), "{e}");
+		};
+		let mut good = [0; ENTRY];
+		good[..header::BYTES].copy_from_slice(&header(5, 1).to_bytes());
+		let id = header(5, 1).id();
+		assert!(with_height_page(&good).get(5, &id).unwrap().is_some());
+		// Not whole entries; a header of another height.
+		is_bad(with_height_page(&good[..ENTRY - 1]).get(5, &id));
+		let mut other = good;
+		other[..header::BYTES].copy_from_slice(&header(6, 1).to_bytes());
+		is_bad(with_height_page(&other).get(5, &id));
+		// Its block longer than a block can be, by what its list says, or
+		// its list longer than a block's.
+		let mut part = [0; PageRef::SIZE];
+		part[0] = 40;
+		let too_long = (block_bytes::MOST + 1) as u32;
+		part[5..8].copy_from_slice(&too_long.to_le_bytes()[..3]);
+		let mut blocks = with_pages(&good, Some(&part));
+		// Room for the most a block can be: a list of more is wrong.
+		let mut buf = vec![0; block_bytes::MOST];
+		let e = blocks.block(5, &id, &mut buf).unwrap_err();
+		assert!(format!("{e}").contains("bad page at byte"), "{e}");
+		part[5..8].copy_from_slice(&[9, 0, 0]);
+		let long_list = vec![0; (PARTS + 1) * PageRef::SIZE];
+		for list in [&part[..], &part[..15], &long_list] {
+			let e = with_pages(&good, Some(list))
+				.block(5, &id, &mut buf)
+				.unwrap_err();
+			assert!(format!("{e}").contains("bad page at byte"), "{e}");
+		}
+	}
+
+	#[test]
+	#[should_panic(expected = "room for the block")]
+	fn a_block_is_read_into_room_for_it() {
+		let mut blocks = load(SimDisk::new());
+		let header = header(0, 0);
+		blocks.put(&header).unwrap();
+		blocks.put_block(0, &header.id(), &[1; 10]).unwrap();
+		let _ = blocks.block(0, &header.id(), &mut [0; 9]);
+	}
+
+	#[test]
+	fn a_file_that_isnt_this_kind() {
+		// A root of the wrong length, and a list that isn't the one said.
+		let bad = |root: &[u8]| {
+			let mut file = open_disk(SimDisk::new()).unwrap();
+			let txn = file.begin().unwrap();
+			txn.commit(root).unwrap();
+			match Blocks::load(open_disk(file.into_disk()).unwrap()) {
+				Err(e) => format!("{e}"),
+				Ok(_) => panic!("opened"),
+			}
+		};
+		assert!(bad(&[0; 23]).contains("not a tabminer file of this kind"));
+		let mut root = [0; ROOT];
+		root[4] = 1;
+		assert!(bad(&root).contains("not a tabminer file of this kind"));
+		root[8..].copy_from_slice(&[1; 16]);
+		assert!(!bad(&root).contains("this kind"));
+	}
+
+	/// The power is cut at every write and sync of each kind of change: the
+	/// file is as before or as after, and goes on from there.
+	#[test]
+	fn a_power_cut_leaves_it_whole() {
+		let mut rng = FuzzRng::new(11);
+		let mut blocks = load(SimDisk::new());
+		let mut model = Model::default();
+		for n in 0..3 {
+			let header = header(2, n);
+			model.put(header);
+			blocks.put(&header).unwrap();
+		}
+		let disk = blocks.into_disk();
+		let big: Vec<u8> = (0..70_000).map(|i| i as u8).collect();
+		let mut with_block = model.clone();
+		with_block.at.get_mut(&2).unwrap()[1].1 = Some(big.clone());
+		let mut added = model.clone();
+		added.put(header(2, 7));
+		let mut pruned = model.clone();
+		pruned.prune(3);
+		type Change = fn(&mut Blocks<SimDisk>, &[u8]) -> Result<(), Error>;
+		let changes: [(Change, &Model); 3] = [
+			(
+				|b, _| b.put(&header(2, 7)).map(|put| assert_eq!(put, Put::Added)),
+				&added,
+			),
+			(
+				|b, big| {
+					b.put_block(2, &header(2, 1).id(), big)
+						.map(|new| assert!(new))
+				},
+				&with_block,
+			),
+			(|b, _| b.prune(3), &pruned),
+		];
+		for (change, after) in changes {
+			let mut outcomes = [0, 0];
+			for at in 0.. {
+				let mut blocks = load(disk.clone().with(Fault::PowerCut(at)));
+				if change(&mut blocks, &big).is_ok() {
+					assert_is(&mut blocks, after);
+					break;
+				}
+				let cut = blocks.into_disk();
+				for (odds, torn) in [(0, false), (2, true), (4, false)] {
+					let mut blocks = load(cut.after_power_cut(&mut rng, odds, torn));
+					let mut now = blocks.low();
+					blocks.at(2, |_| now += 1).unwrap();
+					let mut buf = vec![0; 80_000];
+					let has = blocks
+						.block(2, &header(2, 1).id(), &mut buf)
+						.unwrap()
+						.is_some();
+					let is_after = blocks.low() != model.low || now != 3 || has;
+					outcomes[usize::from(is_after)] += 1;
+					assert_is(&mut blocks, if is_after { after } else { &model });
+				}
+			}
+			assert!(outcomes[0] > 2 && outcomes[1] > 0, "{outcomes:?}");
+		}
+	}
+
+	#[test]
+	fn nothing_is_allocated_after_opening() {
+		let dir = temp_dir("blocks-allocations");
+		let path = dir.join("blocks.dat");
+		create(&path).unwrap();
+		let mut blocks = open(&path).unwrap();
+		let bytes = vec![7; 70_000];
+		let mut buf = vec![0; 70_000];
+		let allocations = allocations_during(|| {
+			for height in 0..20 {
+				for n in 0..3 {
+					let header = header(height, n);
+					blocks.put(&header).unwrap();
+					blocks.put_block(height, &header.id(), &bytes).unwrap();
+					blocks.get(height, &header.id()).unwrap();
+					blocks.block(height, &header.id(), &mut buf).unwrap();
+				}
+				blocks.at(height, |_| {}).unwrap();
+			}
+			blocks.prune(15).unwrap();
+		});
+		assert_eq!(allocations, 0);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+}

@@ -796,7 +796,7 @@ pub(crate) mod tests {
 
 	// Keys whose halves differ, as a real key's do.
 	pub(crate) const A: Address = *b"one key, its halves not the same";
-	const B: Address = *b"and another key, of other halves";
+	pub(crate) const B: Address = *b"and another key, of other halves";
 
 	pub(crate) fn paid(address: &Address, value: u64) -> Output {
 		output(address, value, &[9; 16])

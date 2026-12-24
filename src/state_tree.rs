@@ -170,6 +170,10 @@ impl<T: Copy, const N: usize> List<T, N> {
 	fn as_slice(&self) -> &[T] {
 		&self.items[..self.len]
 	}
+
+	fn extend(&mut self, items: &[T]) {
+		items.iter().for_each(|item| self.push(*item));
+	}
 }
 
 type Records = List<Record, LEAF>;
@@ -364,6 +368,11 @@ fn node_hash(left: &Hash, right: &Hash) -> Hash {
 	domain::hash(Domain::StateNode, &[left, right])
 }
 
+/// The hash of the state with no outputs: where a chain begins.
+pub fn empty_hash() -> Hash {
+	Empty::new().at(HEIGHT)
+}
+
 /// Has the pages a change needs read ahead: all those on the way to its edits.
 /// The nodes go first, a level of the tree at a time, since each level says
 /// where the next one's pages are. Then the leaves, all at once. Each lot is
@@ -456,6 +465,78 @@ impl StateTree {
 			next = before.last().copied();
 		}
 		Ok(None)
+	}
+
+	/// The hashes beside the way up from `position` to the root, the
+	/// lowest first: at each height, the hash of the part of that height
+	/// beside the one `position` is in. With the hash at `position`, they
+	/// come to the state's hash; whoever proves a change is given them.
+	/// Reads the pages on the way down, as [`StateTree::get`] does.
+	/// Allocates nothing.
+	pub fn path<D: Disk>(
+		&self,
+		file: &PageFile<D>,
+		root: &Root,
+		position: u64,
+	) -> Result<[Hash; HEIGHT as usize], Error> {
+		assert!(position < 1 << HEIGHT, "a position past the tree");
+		let mut path = array::from_fn(|height| self.empty.at(height as u32));
+		let (mut base, mut height) = (0, HEIGHT);
+		let mut entries = no_entries();
+		entries.extend(root.0.as_slice());
+		let mut here = 0..entries.len;
+		// Down through the nodes: the part `position` is in, a height at a
+		// time, until it's one entry's.
+		let leaf = loop {
+			let items = &entries.as_slice()[here.clone()];
+			if let [entry] = items
+				&& entry.height == height
+			{
+				if !entry.is_node {
+					break *entry;
+				}
+				entries = file.node(entry)?;
+				here = 0..entries.len;
+				continue;
+			}
+			// With nothing here, nothing is below: what's beside is empty
+			// all the way down.
+			if items.is_empty() {
+				return Ok(path);
+			}
+			height -= 1;
+			let middle = end(base, height);
+			let at = here.start + items.partition_point(|e| e.base < middle);
+			let (low, high) = (here.start..at, at..here.end);
+			let ((part, beside), beside_at) = match position < middle {
+				true => ((low, high), middle),
+				false => ((high, low), base),
+			};
+			let beside = &entries.as_slice()[beside];
+			path[height as usize] = self.empty.hash_entries(beside_at, height, beside);
+			if position >= middle {
+				base = middle;
+			}
+			here = part;
+		};
+		// And through the leaf's outputs, to the place.
+		let records = file.leaf(&leaf)?;
+		let mut records = records.as_slice();
+		while height > 0 {
+			height -= 1;
+			let middle = end(base, height);
+			let (low, high) = split(records, middle, |r| r.0);
+			let (part, beside, beside_at) = match position < middle {
+				true => (low, high, middle),
+				false => (high, low, base),
+			};
+			path[height as usize] = self.empty.hash_records(beside_at, height, beside);
+			if position >= middle {
+				base = middle;
+			}
+			records = part;
+		}
+		Ok(path)
 	}
 
 	/// Makes `edits`, which are by position and one to a position, and returns
@@ -1051,6 +1132,75 @@ pub(crate) mod tests {
 		assert_eq!([6, 8, 9, 16, 41].map(offset_size), [1, 1, 2, 2, 6]);
 	}
 
+	/// The path of `position` from the definition: at each height, the
+	/// hash of the part beside.
+	fn simple_path(model: &Model, position: u64) -> Vec<Hash> {
+		let empty = empty_hashes();
+		let beside = |height: u32| ((position >> height) ^ 1) << height;
+		(0..HEIGHT)
+			.map(|h| simple_hash(beside(h), h, model, &empty))
+			.collect()
+	}
+
+	/// The way up from a place, by its path, to the root.
+	fn climbed(position: u64, at: Hash, path: &[Hash]) -> Hash {
+		let up = |(below, height): (Hash, usize)| {
+			let (left, right) = match position >> height & 1 {
+				0 => (below, path[height]),
+				_ => (path[height], below),
+			};
+			node_hash(&left, &right)
+		};
+		(0..HEIGHT as usize).fold(at, |below, height| up((below, height)))
+	}
+
+	#[test]
+	fn the_path_of_a_place() {
+		// Of trees of nothing, a leaf, nodes, and outputs far apart: of a
+		// place with an output, one without, at the edges and beyond what
+		// there is. Each the definition's, and climbing to the root.
+		let mut store = Store::new("state_path");
+		let mut rng = FuzzRng::new(41);
+		let places = |model: &Model, rng: &mut FuzzRng| {
+			let mut places = vec![0, 1, 63, 64, 1 << 20, (1 << HEIGHT) - 1];
+			places.extend(model.keys().copied().take(20));
+			places.extend((0..20).map(|_| rng.next() % (1 << HEIGHT)));
+			places.extend(model.keys().map(|p| p ^ 1).take(10));
+			places
+		};
+		let check = |store: &Store, places: Vec<u64>| {
+			for position in places {
+				let path = store.tree.path(&store.file, &store.root, position).unwrap();
+				assert_eq!(
+					path.to_vec(),
+					simple_path(&store.model, position),
+					"{position}"
+				);
+				let at = store.model.get(&position);
+				let at = at.map_or(NOTHING, |output| domain::hash(Domain::Output, &[output]));
+				assert_eq!(climbed(position, at, &path), store.tree.hash(&store.root));
+			}
+		};
+		check(&store, places(&store.model, &mut rng));
+		let steps: [(&[u64], Vec<Record>); 4] = [
+			(&[], run(0..40)),
+			(&[], run(40..3000)),
+			(
+				&[],
+				vec![(1 << 39, output(7)), ((1 << HEIGHT) - 1, output(8))],
+			),
+			(&[5, 6, 700, 2999], vec![]),
+		];
+		for (removes, adds) in steps {
+			store.change(removes, &adds);
+			check(&store, places(&store.model, &mut rng));
+		}
+		let n = allocations_during(|| {
+			assert!(store.tree.path(&store.file, &store.root, 1234).is_ok());
+		});
+		assert_eq!(n, 0);
+	}
+
 	/// New outputs, one after another, fill whole leaves.
 	#[test]
 	fn new_outputs_fill_their_pages() {
@@ -1314,6 +1464,23 @@ pub(crate) mod tests {
 			store.change(&removes, &adds);
 		}
 		store.check_hash();
+		// The paths of places there are outputs at, and of others: the
+		// definition's, and climbing to the root.
+		let there: Vec<u64> = store.model.keys().copied().collect();
+		let mut places: Vec<u64> = (0..4).map(|_| rng.next() % next.max(1)).collect();
+		places.extend((0..4).filter_map(|_| there.get(rng.below(there.len().max(1)))));
+		places.extend(places.clone().iter().map(|at| at ^ 1));
+		for position in places {
+			let path = store.tree.path(&store.file, &store.root, position).unwrap();
+			assert_eq!(
+				path.to_vec(),
+				simple_path(&store.model, position),
+				"{position}"
+			);
+			let at = store.model.get(&position);
+			let at = at.map_or(NOTHING, |output| domain::hash(Domain::Output, &[output]));
+			assert_eq!(climbed(position, at, &path), store.tree.hash(&store.root));
+		}
 	}
 
 	#[test]

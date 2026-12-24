@@ -439,7 +439,7 @@ impl<'p> Chaining<'p> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::circuit::{Circuit, Concrete, Ctx, Symbolic};
 	use crate::commit::Params;
@@ -447,7 +447,7 @@ mod tests {
 	use crate::test_support::{FuzzRng, allocations_during};
 
 	/// Parameters for a test: small, and with no work asked.
-	fn small() -> Params {
+	pub(crate) fn small() -> Params {
 		Params {
 			variables: 0,
 			log_rate: 1,

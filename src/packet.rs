@@ -53,6 +53,14 @@ pub const MAX_PEERS: usize =
 /// waiting (or every 30 seconds).
 pub const MAX_ANNOUNCED: usize = 10;
 
+/// The most fragments of a block: as many full payloads as hold the most a
+/// block may be, `block_bytes::MOST`.
+pub const MAX_BLOCK_FRAGMENTS: u16 = {
+	let count = crate::block_bytes::MOST.div_ceil(MAX_PAYLOAD_SIZE);
+	assert!(count <= u16::MAX as usize);
+	count as u16
+};
+
 /// Message types. The values are part of the wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -95,12 +103,13 @@ impl Type {
 		})
 	}
 
-	/// The most fragments a message of this type may have. Fragment types are
-	/// only limited by the 16-bit field until the maximum block and
-	/// transaction sizes are decided.
+	/// The most fragments a message of this type may have: a block's in as
+	/// many as hold the most a block may be. A transaction's is only limited
+	/// by the 16-bit field until its maximum size is decided.
 	pub fn max_count(self) -> u16 {
 		match self {
-			Type::BlockFragment | Type::TxFragment => u16::MAX,
+			Type::BlockFragment => MAX_BLOCK_FRAGMENTS,
+			Type::TxFragment => u16::MAX,
 			_ => 1,
 		}
 	}
@@ -453,7 +462,7 @@ mod tests {
 
 		let zero_count = header(Type::Ping, 0, 0).to_bytes();
 		assert_eq!(Header::parse(&zero_count), Err(HeaderError::ZeroCount));
-		for (seq, count) in [(1, 1), (5, 3), (65_535, 65_535)] {
+		for (seq, count) in [(1, 1), (5, 3), (1_463, 1_463)] {
 			let bad = header(Type::BlockFragment, seq, count).to_bytes();
 			assert_eq!(
 				Header::parse(&bad),
@@ -482,10 +491,20 @@ mod tests {
 				"{kind}"
 			);
 		}
-		for kind in [Type::BlockFragment, Type::TxFragment] {
-			let h = header(kind, 0, u16::MAX);
-			assert_eq!(Header::parse(&h.to_bytes()), Ok(h), "{kind}");
-		}
+		let h = header(Type::TxFragment, 0, u16::MAX);
+		assert_eq!(Header::parse(&h.to_bytes()), Ok(h));
+	}
+
+	#[test]
+	fn a_block_in_no_more_fragments_than_the_most_it_may_be() {
+		// The most a block may be fills 1,462 payloads and part of one more.
+		assert_eq!(MAX_BLOCK_FRAGMENTS, 1_463);
+		let most = crate::block_bytes::MOST;
+		assert!((1_462 * MAX_PAYLOAD_SIZE..1_463 * MAX_PAYLOAD_SIZE).contains(&most));
+		let h = header(Type::BlockFragment, 1_462, 1_463);
+		assert_eq!(Header::parse(&h.to_bytes()), Ok(h));
+		let more = header(Type::BlockFragment, 0, 1_464).to_bytes();
+		assert_eq!(Header::parse(&more), Err(HeaderError::CountTooLarge));
 	}
 
 	#[test]

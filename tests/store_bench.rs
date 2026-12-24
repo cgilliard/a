@@ -290,6 +290,7 @@ impl Chain {
 			spent: &self.spent,
 			outputs: &self.new[..adds],
 			hash: [0; 32],
+			tip: [0; 32],
 		});
 		let time = measured(|| state.apply(block).unwrap());
 		self.outputs += adds as u64;

@@ -1,6 +1,6 @@
 //! The state of the chain on disk: applying blocks to it, and undoing them.
 //!
-//! The file (`state_tree.dat`, see `page_file`) has the unspent outputs (see
+//! The file (`state.dat`, see `page_file`) has the unspent outputs (see
 //! `state_tree`), and for each of the last blocks a record of what undoing it
 //! takes. Applying or undoing a block is one transaction, so after a power cut
 //! the state is as before it or after it.
@@ -16,6 +16,7 @@
 //!    0..8   the next position before the block
 //!    8..40  the hash of the state before the block
 //!   40..56  reference to the page before this one, or zeros
+//!   56..88  the chain's tip before the block: its header's id
 //!   56..    outputs it spent: position (6) | output (56)
 //! list page: a reference to the last undo page of each block, oldest first
 //! root record's payload:
@@ -23,6 +24,8 @@
 //!   49..57  the next position
 //!   57..65  how many blocks have been applied
 //!   65..81  reference to the list page, or zeros
+//!   81..113 the chain's tip: the id of the last block's header, or zeros
+//!           before the first
 //! ```
 //!
 //! A record is written while the block is applied, a page at a time, so a
@@ -39,15 +42,19 @@ use crate::domain::Hash;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::page_file::{self, Disk, PageFile, PageRef, Transaction};
 use crate::read_ahead::ReadAhead;
-use crate::state_tree::{Ahead, Change, Edit, OUTPUT, Output, Pages, Root, StateTree};
+use crate::state_tree::{Ahead, Change, Edit, HEIGHT, OUTPUT, Output, Pages, Root, StateTree};
 use crate::touch;
 use std::fs::File;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"TABSTATE";
 
-/// How many blocks can be undone: the horizon, a week.
-pub const WINDOW: usize = 1008;
+/// The deepest reorg there can be, in blocks: a week. One number for three
+/// things that must agree. It's how many blocks can be undone, so a branch
+/// that forks deeper below the tip is refused: the state can't go back that
+/// far. And it's the horizon: a header this far below the tip is final, so
+/// it goes to `headers.dat`, and that height's blocks go from `blocks.dat`.
+pub const MAX_REORG: usize = 1008;
 /// The most bytes a block's inputs and outputs are: what it spends, and the
 /// outputs it makes. Its header and its proof are besides: the proof is as
 /// long as it is, and never longer than its shape lets it be
@@ -61,7 +68,7 @@ pub const MAX_CHANGES: usize = MAX_BODY / 6;
 pub const READERS: usize = 16;
 
 /// Before the outputs in an undo page.
-const UNDO_HEAD: usize = 56;
+const UNDO_HEAD: usize = 88;
 const POSITION: usize = 6;
 const SPENT: usize = POSITION + OUTPUT;
 /// The most outputs in an undo page. (Few in the unit tests, so that small
@@ -78,6 +85,8 @@ pub struct StateChange<'a> {
 	pub outputs: &'a [Output],
 	/// The hash of the state after it, from its header.
 	pub hash: Hash,
+	/// Its header's id: the chain's tip after it.
+	pub tip: Hash,
 }
 
 /// What a valid block does: its proof was checked, and so was that this is
@@ -90,6 +99,15 @@ pub struct Verified<'a> {
 }
 
 impl<'a> Verified<'a> {
+	/// Of a block that [`crate::block_check::check`] found to be one: what
+	/// nothing else makes, but for tests and benchmarks.
+	pub(crate) fn checked(change: StateChange<'a>) -> Self {
+		Self {
+			change,
+			hash_matters: true,
+		}
+	}
+
 	/// For tests, benchmarks, and until there are proofs. Never for a block
 	/// that came from someone else.
 	pub fn without_checking(change: StateChange<'a>) -> Self {
@@ -97,6 +115,11 @@ impl<'a> Verified<'a> {
 			change,
 			hash_matters: true,
 		}
+	}
+
+	/// The chain's tip after the block: its header's id.
+	pub fn tip(&self) -> Hash {
+		self.change.tip
 	}
 
 	/// For benchmarks: `change.hash` isn't compared, since working it out
@@ -116,10 +139,11 @@ struct Now {
 	next: u64,
 	blocks: u64,
 	list: Option<PageRef>,
+	tip: Hash,
 }
 
 impl Now {
-	const SIZE: usize = Root::SIZE + 8 + 8 + PageRef::SIZE;
+	const SIZE: usize = Root::SIZE + 8 + 8 + PageRef::SIZE + 32;
 
 	fn to_bytes(self) -> [u8; Self::SIZE] {
 		let mut bytes = [0; Self::SIZE];
@@ -127,7 +151,8 @@ impl Now {
 		tree.copy_from_slice(&self.tree.to_bytes());
 		rest[..8].copy_from_slice(&self.next.to_le_bytes());
 		rest[8..16].copy_from_slice(&self.blocks.to_le_bytes());
-		rest[16..].copy_from_slice(&to_bytes(self.list));
+		rest[16..32].copy_from_slice(&to_bytes(self.list));
+		rest[32..].copy_from_slice(&self.tip);
 		bytes
 	}
 
@@ -137,7 +162,8 @@ impl Now {
 			tree: Root::from_bytes(tree.try_into().unwrap()),
 			next: u64::from_le_bytes(rest[..8].try_into().unwrap()),
 			blocks: u64::from_le_bytes(rest[8..16].try_into().unwrap()),
-			list: to_page(&rest[16..]),
+			list: to_page(&rest[16..32]),
+			tip: rest[32..].try_into().unwrap(),
 		}
 	}
 }
@@ -157,6 +183,8 @@ struct UndoPage<'a> {
 	next: u64,
 	hash: Hash,
 	before: Option<PageRef>,
+	/// The chain's tip before the block.
+	tip: Hash,
 	/// `SPENT` bytes each.
 	spent: &'a [u8],
 }
@@ -171,7 +199,8 @@ impl<'a> UndoPage<'a> {
 		Some(Self {
 			next: u64::from_le_bytes(head[..8].try_into().unwrap()),
 			hash: head[8..40].try_into().unwrap(),
-			before: to_page(&head[40..]),
+			before: to_page(&head[40..56]),
+			tip: head[56..].try_into().unwrap(),
 			spent,
 		})
 	}
@@ -184,14 +213,14 @@ pub fn create(path: &Path) -> Result<(), Error> {
 
 /// Opens the state at `path`, as of the last block applied.
 pub fn open(path: &Path) -> Result<State<File>, Error> {
-	let state = State::load(page_file::open(path, MAGIC)?, WINDOW)?;
+	let state = State::load(page_file::open(path, MAGIC)?, MAX_REORG)?;
 	state.with_readers(path, READERS)
 }
 
 /// The same with the state on `disk`, which is the file at `path`, and
 /// `readers` threads to read ahead.
 pub fn open_on<D: Disk>(disk: D, path: &Path, readers: usize) -> Result<State<D>, Error> {
-	let state = State::load(page_file::open_on(disk, path, MAGIC)?, WINDOW)?;
+	let state = State::load(page_file::open_on(disk, path, MAGIC)?, MAX_REORG)?;
 	state.with_readers(path, readers)
 }
 
@@ -321,6 +350,17 @@ impl<D: Disk> State<D> {
 		self.now.next
 	}
 
+	/// The chain's tip: the id of the last block's header, or zeros before
+	/// the first.
+	pub fn tip(&self) -> Hash {
+		self.now.tip
+	}
+
+	#[cfg(test)]
+	pub(crate) fn into_disk(self) -> D {
+		self.file.into_disk()
+	}
+
 	/// How many blocks have been applied, less those undone.
 	pub fn blocks(&self) -> u64 {
 		self.now.blocks
@@ -336,6 +376,12 @@ impl<D: Disk> State<D> {
 		self.tree.get(&self.file, &self.now.tree, position)
 	}
 
+	/// The hashes beside the way up from `position` to the state's hash
+	/// ([`StateTree::path`]). Allocates nothing.
+	pub fn path(&self, position: u64) -> Result<[Hash; HEIGHT as usize], Error> {
+		self.tree.path(&self.file, &self.now.tree, position)
+	}
+
 	/// Applies a block. If that fails, the state is as it was (but see
 	/// `Transaction::commit`).
 	///
@@ -347,6 +393,7 @@ impl<D: Disk> State<D> {
 			spent,
 			outputs,
 			hash,
+			tip,
 		} = block.change;
 		assert!(spent.len() + outputs.len() <= MAX_CHANGES);
 		if !spent.is_sorted_by(|a, b| a < b) {
@@ -374,12 +421,13 @@ impl<D: Disk> State<D> {
 		undo.extend_from_slice(&before.next.to_le_bytes());
 		undo.extend_from_slice(&self.tree.hash(&before.tree));
 		undo.extend_from_slice(&to_bytes(None));
+		undo.extend_from_slice(&before.tip);
 		let mut txn = self.file.begin()?;
 		let mut keep = |txn: &mut Transaction<D>, position: u64, output: &Output| {
 			if undo.len() == UNDO_PAGE {
 				let page = txn.write(undo)?;
 				undo.truncate(UNDO_HEAD);
-				undo[40..].copy_from_slice(&page.to_bytes());
+				undo[40..56].copy_from_slice(&page.to_bytes());
 			}
 			undo.extend_from_slice(&position.to_le_bytes()[..POSITION]);
 			undo.extend_from_slice(output);
@@ -418,6 +466,7 @@ impl<D: Disk> State<D> {
 			next: before.next + outputs.len() as u64,
 			blocks: before.blocks + 1,
 			list: Some(txn.write(&self.page)?),
+			tip,
 		};
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
@@ -435,7 +484,9 @@ impl<D: Disk> State<D> {
 		};
 		let now = self.now;
 		let mut txn = self.file.begin()?;
-		let UndoPage { next, hash, .. } = read_undo(&txn, record, &mut self.page)?;
+		let UndoPage {
+			next, hash, tip, ..
+		} = read_undo(&txn, record, &mut self.page)?;
 		let added = now.next.checked_sub(next);
 		if added.is_none_or(|added| added > MAX_CHANGES as u64) {
 			return Err(txn.bad_page(record));
@@ -499,6 +550,7 @@ impl<D: Disk> State<D> {
 			next,
 			blocks: now.blocks - 1,
 			list,
+			tip,
 		};
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
@@ -550,6 +602,13 @@ pub(crate) mod tests {
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::fs;
 
+	#[test]
+	fn the_deepest_reorg_is_a_week() {
+		// At the main network's spacing, whatever that becomes.
+		let spacing = crate::genesis::genesis().schedule.spacing;
+		assert_eq!(MAX_REORG as u64 * spacing, 7 * 24 * 3600);
+	}
+
 	/// The state after some block, as it should be.
 	#[derive(Clone, Default, PartialEq)]
 	struct Expected {
@@ -570,6 +629,8 @@ pub(crate) mod tests {
 				spent: &self.spent,
 				outputs: &self.outputs,
 				hash: self.hash,
+				// Each block's own: its state's.
+				tip: self.hash,
 			})
 		}
 	}
@@ -607,6 +668,13 @@ pub(crate) mod tests {
 
 	fn assert_is(state: &mut State<SimDisk>, expected: &Expected, blocks: u64) {
 		assert_eq!(state.hash(), hash_of(&expected.model));
+		// Each test block's tip is its state's hash; none before the first.
+		let tip = if blocks == 0 {
+			[0; 32]
+		} else {
+			hash_of(&expected.model)
+		};
+		assert_eq!(state.tip(), tip);
 		assert_eq!(state.next_position(), expected.next);
 		assert_eq!(state.blocks(), blocks);
 		assert_eq!(state.check(true).unwrap(), expected.model.len() as u64);
@@ -882,7 +950,7 @@ pub(crate) mod tests {
 	#[test]
 	fn a_state_can_be_filled_at_once() {
 		let dir = temp_dir("state_filled");
-		let path = dir.join("state_tree.dat");
+		let path = dir.join("state.dat");
 		create(&path).unwrap();
 		let outputs = [output(1), output(2), output(3)];
 		let model: Model = (0..500).map(|i| (i * 7, outputs[i as usize % 3])).collect();
@@ -901,6 +969,7 @@ pub(crate) mod tests {
 				spent: &[14],
 				outputs: &outputs[..1],
 				hash: [0; 32],
+				tip: [0; 32],
 			});
 			state.apply(block).unwrap();
 			assert_eq!(state.get(14).unwrap(), None);
@@ -919,7 +988,7 @@ pub(crate) mod tests {
 	#[test]
 	fn blocks_do_not_allocate() {
 		let dir = temp_dir("state_blocks");
-		let path = dir.join("state_tree.dat");
+		let path = dir.join("state.dat");
 		create(&path).unwrap();
 		let mut state = open(&path).unwrap();
 		let mut rng = FuzzRng::new(9);

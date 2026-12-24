@@ -845,6 +845,82 @@ error type, our tests.
    a block's, none of which brings the reader to a stop.*
 9. **Into the node:** mining beside proving, checking blocks, then sync.
 
+   - **Checking a block** (`block_check`) **[agreed]**: the reference's
+     checks, but with the statement and the chain's proof before the
+     state, since the proof goes from where the chain begins to the
+     header's statement and needs nothing of the state. Cheapest first:
+     the bytes and the body; the header follows the tip (two hashes);
+     the statement is the hash of how far the chain has come with the
+     block (one hash); the header's own work (2.4 ms), as a block's proof
+     shows the work of the header before it; the chain's proof (4 ms);
+     and then the state, whose root is to be the header's, all or
+     nothing. A block refused before the state changes nothing. One the
+     state refuses after its proof held is a disagreement between the
+     node and the proof: refused, and to be logged as an error when the
+     node takes blocks, the node going on. A proof is checked once, when its block is taken. Only a
+     checked block makes what the state applies (`state::Verified`), but
+     for tests and benchmarks. A refusal is a small reason that allocates
+     nothing, for the node to log.
+
+     *Done, for a block after the tip (branches come with the block
+     store and sync). Tested: blocks taken and applied, the state then
+     the header's; every refusal at each step, at its edges; the state
+     refusing a block whose checks held, and left as it was; the node's
+     own checking of a proof that is none; nothing allocated. The proof
+     is given to the check by whoever calls it, so the tests can stand
+     in for it; a block with a real proof is checked when mining makes
+     one.*
+
+   - **Making a block** (`mine`), as the reference makes one. Its
+     header first, with nothing proven: what it spends and makes, and the
+     reward, of the new coins and the fees (`block_body`); the state
+     after it, from the paths of its changes; and how far the chain has
+     come with it. A block's proof is of nothing of its own header but its
+     height, so the search for a nonce may go on while the block is
+     proven. Then the proof: the block's leaves (`block_proof`), each a
+     step of the chain's (`chained`). Then its bytes, which the node
+     holds to as any other's. The nonce search is the reference's: each
+     try the work in full, with each item made, and no table of items.
+   - **The paths of a block's changes** (`StateTree::path`,
+     `mine::Paths`): the proof is given the path of each change as the
+     state is when it's made. Each is read from the state on disk as it
+     is at the tip, a page at a time down the tree, as an output is
+     found; and, as the block goes, each change makes right the paths of
+     those after it where it's beside them. In room made once, for as
+     many changes as the miner makes blocks of.
+
+     *Done, but for the node: tested, a path read from trees of every
+     shape is the definition's; the paths through a block of changes in
+     an order of their own are the prover's tests'; a header made is of
+     a block that `block_check` takes and the state applies as the header
+     says; blocks that can't be made are refused; nothing allocates in
+     making a header. And, in a slow test, two blocks from where a chain
+     begins, the reward alone and then a signed payment of it, made,
+     proven, worked, written, and checked by the chain's proof as any
+     node checks a block, at the prover's tests' size (22 s).*
+   - **The network's beginning** (`genesis`) **[agreed]**: the
+     reference's model, in one file: when it began, the first target,
+     the first header's miner's bytes and nonce (to be the hash of a
+     Bitcoin block new when the network begins), the work, and what the
+     first header's work comes to, kept there so no node does it. The
+     first header holds the mix its work comes to, so the first block's
+     proof shows it as any other header's; it meets no target. Every
+     chain's proof begins at how far the chain has come there.
+   - **Mining in the node** (`--mine`, `mining`), for trying it out: a
+     miner thread on the prover's threads, making blocks from the
+     beginning, each taken as any block is before it's applied. The
+     block is proven and then its nonce found, not yet side by side.
+
+     *Done. Run at the main network's level on 12 threads: a block every
+     20 s or so, proven in 19 to 20 s, 417 to 419 KB, 4.9 GB at the most,
+     and ready to mine 8 s after starting. Tested: the beginning's values
+     and what each changes; `--mine`'s address; the loop, three blocks at
+     the prover's tests' size, and gone on with after the store is opened
+     again (a slow test). The chain is kept in the store (`store`), and
+     mining goes on from its tip when the node starts again, its chain's
+     proof read back from the tip's block as another node's would be. To
+     come: sync, so the chain is shared, and the wallet's address.*
+
 ## Settled before launch
 
 What a pool's software can't change after launch, because nodes check it. Each needs
