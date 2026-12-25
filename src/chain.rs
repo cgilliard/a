@@ -1,0 +1,570 @@
+//! The chain thread: it runs the keeper ([`crate::keeper`]) on the packets
+//! the reader hands it, the peer table's connections, a clock, and its own
+//! copy of the socket; and, with `--mine`, hands the miner its jobs and
+//! takes its blocks ([`crate::mining::Exchange`]).
+//!
+//! - **Packets** come by a queue of [`QUEUE`] slots, a packet each, made
+//!   once: the reader never waits on it, and drops what doesn't fit.
+//! - **Peers** are the peer table's connected ones, looked at every
+//!   [`LINKS_EVERY`] under its lock (a copy, [`Peers::links_into`]), and as
+//!   a packet comes from an address not known yet: each has a slot while
+//!   it's connected, and a peer whose challenges changed (it restarted) is
+//!   a new one.
+//! - **Its wait** is on the queue, for as long as the keeper has nothing
+//!   due, and no longer than `LINKS_EVERY`.
+//!
+//! A read or write of the chain's files that fails stops it, as it can't
+//! go on: it's logged, and the node goes on without a chain.
+
+use crate::block_bytes;
+use crate::block_check::Rules;
+use crate::chained::{self, Chained, Checking, main_nodes};
+use crate::domain::Hash;
+use crate::error::Error;
+use crate::fetch::Micros;
+use crate::keeper::{self, Keeper, Mined, Sizes};
+use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
+use crate::mining::{self, Exchange, Job};
+use crate::packet::MAX_PACKET_SIZE;
+use crate::panic_log::named_thread;
+use crate::peers::{Link, Peers};
+use crate::serve::{self, host_of};
+use crate::store::Store;
+use crate::sync_file::SyncFile;
+use crate::touch;
+use std::collections::HashMap;
+use std::fs::File;
+use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Packets that can wait for the chain thread: 1,400 bytes each, so about
+/// 3 MB.
+pub const QUEUE: usize = 2048;
+
+/// How often the peer table's connections are looked at.
+pub const LINKS_EVERY: Duration = Duration::from_millis(250);
+
+/// A packet from an address with no slot looks at them again, but no more
+/// often than this.
+const UNKNOWN_EVERY: Micros = 50_000;
+
+/// What the chain thread is handed. A packet is in the queue's slot, as
+/// boxing it would allocate.
+#[allow(clippy::large_enum_variant)]
+pub enum Message {
+	/// A packet, from a peer that was connected as it came.
+	Packet(Inbound),
+	/// The miner handed a block in.
+	Mined,
+}
+
+/// A packet: the first `len` bytes.
+pub struct Inbound {
+	pub from: SocketAddrV4,
+	pub len: u16,
+	pub bytes: [u8; MAX_PACKET_SIZE],
+}
+
+/// The reader's end of the queue to the chain thread.
+#[derive(Clone)]
+pub struct Queue(SyncSender<Message>);
+
+impl Queue {
+	/// Hands over `packet` from `from`, if there's room: whether there was,
+	/// or why not.
+	pub fn packet(&self, packet: &[u8], from: SocketAddrV4) -> Result<(), &'static str> {
+		let mut inbound = Inbound {
+			from,
+			len: packet.len() as u16,
+			bytes: [0; MAX_PACKET_SIZE],
+		};
+		inbound.bytes[..packet.len()].copy_from_slice(packet);
+		match self.0.try_send(Message::Packet(inbound)) {
+			Ok(()) => Ok(()),
+			Err(TrySendError::Full(_)) => Err("the chain's queue is full"),
+			Err(TrySendError::Disconnected(_)) => Err("the chain has stopped"),
+		}
+	}
+
+	/// Says the miner handed a block in. If the queue is full, it's seen
+	/// within `LINKS_EVERY` anyway.
+	pub fn mined(&self) {
+		let _ = self.0.try_send(Message::Mined);
+	}
+}
+
+/// Everything the chain thread needs, until it starts.
+pub struct ChainThread {
+	store: Store<File>,
+	sync: SyncFile,
+	rules: Rules,
+	sizes: Sizes,
+	key: [u8; 32],
+	queue: Receiver<Message>,
+	socket: UdpSocket,
+	peers: Weak<Mutex<Peers>>,
+	logger: Logger,
+	debug: bool,
+	exchange: Option<Arc<Exchange>>,
+}
+
+/// What a `ChainThread` is made of: the chain, and how it's checked;
+/// the room it's given; and where it sends and logs.
+pub struct Parts {
+	pub store: Store<File>,
+	pub sync: SyncFile,
+	pub rules: Rules,
+	pub sizes: Sizes,
+	pub key: [u8; 32],
+	pub socket: UdpSocket,
+	pub peers: Weak<Mutex<Peers>>,
+	pub logger: Logger,
+	pub debug: bool,
+	/// With `--mine`: where the miner's jobs and blocks go.
+	pub exchange: Option<Arc<Exchange>>,
+}
+
+impl ChainThread {
+	/// The chain thread of `parts`, and the queue to it. The queue's slots
+	/// are made here.
+	pub fn new(parts: Parts) -> (Self, Queue) {
+		let (send, queue) = sync_channel(QUEUE);
+		let thread = Self {
+			store: parts.store,
+			sync: parts.sync,
+			rules: parts.rules,
+			sizes: parts.sizes,
+			key: parts.key,
+			queue,
+			socket: parts.socket,
+			peers: parts.peers,
+			logger: parts.logger,
+			debug: parts.debug,
+			exchange: parts.exchange,
+		};
+		(thread, Queue(send))
+	}
+
+	/// Starts it. It runs until every end of its queue is gone, or the
+	/// chain's files fail.
+	pub fn spawn(self) -> thread::JoinHandle<()> {
+		named_thread("chain", move || self.run())
+	}
+
+	fn run(self) {
+		let mut logger = self.logger.try_clone().expect("a logger that's open");
+		if let Err(error) = self.keep() {
+			logger.log(format_args!("Chain stopped: {error}"));
+		}
+	}
+
+	fn keep(self) -> Result<(), Error> {
+		let nodes = main_nodes();
+		let mut checking = Checking::new(&nodes, &chained::MAIN);
+		let mut into = Chained::of(&nodes);
+		let proof = |proof: &[u8], begin: &Hash, end: &Hash| {
+			checking.received(proof, begin, end, &mut into)
+		};
+		let peers = self.sizes.peers;
+		let mut keeper = Keeper::new(
+			(self.store, self.sync),
+			(self.rules, proof),
+			self.sizes,
+			self.key,
+		)?;
+		let mut wire = Wire {
+			socket: self.socket,
+			addrs: vec![None; peers],
+			logger: self.logger,
+			debug: self.debug,
+			send_errors: Throttle::new(ERROR_INTERVAL),
+		};
+		let mut links = Links::new(peers);
+		let started = Instant::now();
+		let clock = || started.elapsed().as_micros() as Micros;
+		let mut job = Job::new();
+		let mut mined = Vec::with_capacity(block_bytes::MOST);
+		touch::vec(&mut mined, 0);
+		let mut exchange = self.exchange;
+		let mut moves = None;
+		let (mut wake, mut links_at, mut unknown_at): (Micros, Micros, Micros) = (0, 0, 0);
+		loop {
+			let now = clock();
+			let until = wake.min(links_at).saturating_sub(now);
+			let message = match self.queue.recv_timeout(Duration::from_micros(until)) {
+				Ok(message) => Some(message),
+				Err(RecvTimeoutError::Timeout) => None,
+				Err(RecvTimeoutError::Disconnected) => return Ok(()),
+			};
+			let now = clock();
+			let at = (now, mining::now());
+			if now >= links_at {
+				links.refresh(&self.peers, &mut keeper, &mut wire);
+				links_at = now + LINKS_EVERY.as_micros() as Micros;
+			}
+			let mut soon = false;
+			let mut next = message;
+			while let Some(message) = next.take() {
+				if let Message::Packet(packet) = message {
+					let mut slot = links.slot(&packet.from);
+					if slot.is_none() && now >= unknown_at {
+						links.refresh(&self.peers, &mut keeper, &mut wire);
+						unknown_at = now + UNKNOWN_EVERY;
+						slot = links.slot(&packet.from);
+					}
+					if let Some(slot) = slot {
+						let bytes = &packet.bytes[..usize::from(packet.len)];
+						soon |= keeper.packet(slot, bytes, at, &mut wire)?;
+					}
+				}
+				// A few at a time, between polls.
+				if !soon {
+					next = self.queue.try_recv().ok();
+				}
+			}
+			if let Some(on) = &exchange
+				&& let Some(made) = on.take_block(&mut mined)
+				&& let Mined::Refused(_) = keeper.mined(&mined, made, at.1, &mut wire)?
+			{
+				// Mining stops: a block it made isn't one.
+				on.withdraw();
+				exchange = None;
+			}
+			if soon || now >= wake {
+				wake = keeper.poll(at, &mut wire)?;
+			}
+			if let Some(on) = &exchange
+				&& moves != Some(keeper.moves())
+			{
+				moves = Some(keeper.moves());
+				match keeper.job(&mut job)? {
+					true => on.post(&job),
+					false => on.withdraw(),
+				}
+			}
+		}
+	}
+}
+
+/// The peers the keeper has slots for: each slot's link, and each
+/// address's slot.
+struct Links {
+	slots: Vec<Option<Link>>,
+	of: HashMap<SocketAddrV4, usize>,
+	/// Room for the peer table's copy.
+	copy: Vec<Link>,
+}
+
+impl Links {
+	fn new(peers: usize) -> Self {
+		let mut of = HashMap::with_capacity(peers);
+		touch::map(&mut of, peers, |n| {
+			(SocketAddrV4::new(std::net::Ipv4Addr::from(n), 0), 0)
+		});
+		Self {
+			slots: vec![None; peers],
+			of,
+			copy: Vec::with_capacity(peers),
+		}
+	}
+
+	fn slot(&self, addr: &SocketAddrV4) -> Option<usize> {
+		self.of.get(addr).copied()
+	}
+
+	/// As the peer table has them: those gone, or changed, are let go, and
+	/// those new are given slots, as many as there are.
+	fn refresh<D, P>(
+		&mut self,
+		peers: &Weak<Mutex<Peers>>,
+		keeper: &mut Keeper<D, P>,
+		wire: &mut Wire,
+	) where
+		D: crate::page_file::Disk,
+		P: FnMut(&[u8], &Hash, &Hash) -> bool,
+	{
+		let Some(peers) = peers.upgrade() else {
+			return;
+		};
+		peers.lock().unwrap().links_into(&mut self.copy);
+		self.update(|change| apply(change, keeper, wire));
+	}
+
+	/// As `copy` has them, each change told to `change`: those gone, or
+	/// changed, first.
+	fn update(&mut self, mut change: impl FnMut(Change)) {
+		let same = |a: &Link, b: &Link| {
+			(a.addr, a.ours, a.theirs, a.outbound) == (b.addr, b.ours, b.theirs, b.outbound)
+		};
+		for slot in 0..self.slots.len() {
+			if let Some(had) = self.slots[slot]
+				&& !self.copy.iter().any(|link| same(link, &had))
+			{
+				self.of.remove(&had.addr);
+				self.slots[slot] = None;
+				change(Change::Gone(slot));
+			}
+		}
+		for link in &self.copy {
+			if self.of.contains_key(&link.addr) {
+				continue;
+			}
+			let Some(slot) = self.slots.iter().position(Option::is_none) else {
+				return;
+			};
+			self.of.insert(link.addr, slot);
+			self.slots[slot] = Some(*link);
+			change(Change::New(slot, *link));
+		}
+	}
+}
+
+/// `change`, told to `keeper`, and where `wire` sends to each slot.
+fn apply<D, P>(change: Change, keeper: &mut Keeper<D, P>, wire: &mut Wire)
+where
+	D: crate::page_file::Disk,
+	P: FnMut(&[u8], &Hash, &Hash) -> bool,
+{
+	match change {
+		Change::Gone(slot) => {
+			keeper.disconnect(slot);
+			wire.addrs[slot] = None;
+		}
+		Change::New(slot, link) => {
+			wire.addrs[slot] = Some(link.addr);
+			let host = host_of(&SocketAddr::V4(link.addr));
+			keeper.connect(slot, (&link, host), wire);
+		}
+	}
+}
+
+/// What changed of the peers with slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+	Gone(usize),
+	New(usize, Link),
+}
+
+/// Where the keeper sends and logs: the socket, to each slot's address.
+struct Wire {
+	socket: UdpSocket,
+	addrs: Vec<Option<SocketAddrV4>>,
+	logger: Logger,
+	debug: bool,
+	send_errors: Throttle,
+}
+
+impl serve::Out for Wire {
+	fn send(&mut self, peer: usize, packet: &[u8]) {
+		let Some(to) = self.addrs[peer] else {
+			return;
+		};
+		if let Err(e) = self.socket.send_to(packet, to)
+			&& let Some(held_back) = self.send_errors.check(Instant::now())
+		{
+			self.logger.log(format_args!(
+				"send to {to} failed: {}{held_back}",
+				crate::server::unknown_io_error(&e)
+			));
+		}
+	}
+}
+
+impl keeper::Out for Wire {
+	fn ban(&mut self, peer: usize) {
+		if self.debug
+			&& let Some(addr) = self.addrs[peer]
+		{
+			self.logger
+				.log(format_args!("banned {addr}: it sent what isn't"));
+		}
+	}
+
+	fn log(&mut self, line: std::fmt::Arguments) {
+		self.logger.log(line);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::net::Ipv4Addr;
+
+	fn link(n: u8, theirs: u8) -> Link {
+		Link {
+			addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 3737),
+			ours: [n; 16],
+			theirs: [theirs; 16],
+			outbound: true,
+			rtt: None,
+		}
+	}
+
+	#[test]
+	fn peers_are_given_slots_and_let_go() {
+		let mut links = Links::new(2);
+		let update = |links: &mut Links, copy: &[Link]| {
+			links.copy.clear();
+			links.copy.extend_from_slice(copy);
+			let mut changes = Vec::new();
+			links.update(|change| changes.push(change));
+			changes
+		};
+		let (a, b, c, d) = (link(1, 1), link(2, 2), link(3, 3), link(4, 4));
+		assert_eq!(
+			update(&mut links, &[a, b]),
+			[Change::New(0, a), Change::New(1, b)]
+		);
+		assert_eq!(
+			(links.slot(&a.addr), links.slot(&b.addr)),
+			(Some(0), Some(1))
+		);
+		// The same again: nothing.
+		assert_eq!(update(&mut links, &[b, a]), []);
+		// One gone: its slot is the next's.
+		assert_eq!(
+			update(&mut links, &[b, c]),
+			[Change::Gone(0), Change::New(0, c)]
+		);
+		assert_eq!(links.slot(&a.addr), None);
+		// One restarted, of a new challenge: a new peer, in the slot free.
+		let restarted = link(2, 9);
+		let changes = update(&mut links, &[c, restarted]);
+		assert_eq!(changes, [Change::Gone(1), Change::New(1, restarted)]);
+		// Its round trip measured: the same peer.
+		let measured = Link {
+			rtt: Some(Duration::from_millis(3)),
+			..restarted
+		};
+		assert_eq!(update(&mut links, &[c, measured]), []);
+		// No more than there are slots.
+		assert_eq!(update(&mut links, &[c, measured, d]), []);
+		assert_eq!(links.slot(&d.addr), None);
+		assert_eq!(update(&mut links, &[]), [Change::Gone(0), Change::Gone(1)]);
+	}
+
+	#[test]
+	fn the_thread_hands_out_jobs_and_takes_what_s_mined_as_any_block() {
+		// A job of the tip, as it starts; a block made on it handed back,
+		// and checked as any block is, the chain's proof for real: one of
+		// the quick provers' isn't one, so mining stops. A packet from an
+		// address that isn't a peer's is let go. With its queue gone, it
+		// ends.
+		use crate::mine::Miner;
+		use crate::mining::tests::{Quick, begins};
+		use crate::mining::{Proves, mine_on};
+		let dir = crate::test_support::temp_dir("chain-mined");
+		let begins = begins();
+		let rules = begins.rules();
+		let stats = Arc::new(crate::stats::Counters::default());
+		let limits = crate::config::NodeConfig::default().peer_limits();
+		let table = Arc::new(Mutex::new(Peers::new(
+			limits,
+			std::iter::empty(),
+			Instant::now(),
+			&stats,
+		)));
+		let log = dir.join("main.log");
+		let config = crate::logger::LogConfig {
+			path: Some(log.clone()),
+			..crate::logger::LogConfig::default()
+		};
+		let exchange = Arc::new(Exchange::new());
+		let (thread, queue) = ChainThread::new(Parts {
+			store: crate::store::open(&dir, &begins.first(), &rules).unwrap(),
+			sync: crate::sync_file::open(&dir).unwrap(),
+			rules,
+			sizes: Sizes {
+				peers: 2,
+				rooms: 1,
+				crew: 1,
+				serving: 1,
+				serve_rate: None,
+			},
+			key: [1; 32],
+			socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+			peers: Arc::downgrade(&table),
+			logger: Logger::without_stderr(config).unwrap(),
+			debug: false,
+			exchange: Some(Arc::clone(&exchange)),
+		});
+		let running = thread.spawn();
+		let mut job = Job::new();
+		exchange.take(&mut job);
+		assert_eq!(job.header, begins.first());
+		let mut quick = Quick::new(false);
+		let mut chained = quick.chained();
+		let mut miner = Miner::new(crate::network::DEV, 1024);
+		let mut bytes = Vec::with_capacity(block_bytes::MOST);
+		let mut rng = crate::rand::Rng::new().unwrap();
+		let to = ([7; 32], &mut rng);
+		let made = mine_on(
+			&job,
+			(&rules, &mut miner),
+			&mut quick,
+			&mut chained,
+			to,
+			&mut bytes,
+			|| false,
+		);
+		assert!(exchange.hand_in(&bytes, made.unwrap().unwrap()));
+		queue
+			.packet(&[0; 22], SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
+			.unwrap();
+		queue.mined();
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let line = "A block this node made isn't one: Proof";
+		while !std::fs::read_to_string(&log)
+			.unwrap_or_default()
+			.contains(line)
+		{
+			assert!(Instant::now() < deadline, "not refused");
+			thread::sleep(Duration::from_millis(2));
+		}
+		assert!(!exchange.fresh());
+		drop(queue);
+		running.join().unwrap();
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn changes_are_the_keeper_s_and_the_wire_s() {
+		let dir = crate::test_support::temp_dir("chain-apply");
+		let begins = crate::mining::tests::begins();
+		let rules = begins.rules();
+		let store = crate::store::open(&dir, &begins.first(), &rules).unwrap();
+		let sync = crate::sync_file::open(&dir).unwrap();
+		let sizes = Sizes {
+			peers: 2,
+			rooms: 1,
+			crew: 1,
+			serving: 1,
+			serve_rate: None,
+		};
+		let any = |_: &[u8], _: &Hash, _: &Hash| true;
+		let mut keeper = Keeper::new((store, sync), (rules, any), sizes, [1; 32]).unwrap();
+		let config = crate::logger::LogConfig {
+			path: Some(dir.join("main.log")),
+			..crate::logger::LogConfig::default()
+		};
+		let mut wire = Wire {
+			socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+			addrs: vec![None; 2],
+			logger: Logger::without_stderr(config).unwrap(),
+			debug: false,
+			send_errors: Throttle::new(ERROR_INTERVAL),
+		};
+		let peer = link(1, 1);
+		apply(Change::New(1, peer), &mut keeper, &mut wire);
+		assert!(keeper.connected(1) && !keeper.connected(0));
+		assert_eq!(wire.addrs, [None, Some(peer.addr)]);
+		apply(Change::Gone(1), &mut keeper, &mut wire);
+		assert!(!keeper.connected(1));
+		assert_eq!(wire.addrs, [None, None]);
+		drop(keeper);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+}

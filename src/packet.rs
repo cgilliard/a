@@ -4,6 +4,7 @@ use crate::blake3;
 use crate::block_bytes;
 use crate::domain::{Domain, Hash};
 use crate::header::{self, Header as BlockHeader};
+use crate::state_unit::{self, Unit};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -133,6 +134,12 @@ pub const BATCH_PARTS: u16 = (BATCH as usize).div_ceil(HEADERS_A_PART) as u16;
 /// Every `NO_BLOCK` is the header alone: never bigger than the `GET_BLOCK`
 /// it answers.
 pub const NO_BLOCK_SIZE: usize = HEADER_SIZE;
+
+/// The most parts a unit of the state is in: a full list's.
+pub const STATE_PARTS: u16 = state_unit::MOST.div_ceil(PART_SIZE) as u16;
+const _: () = assert!(STATE_PARTS <= MAX_ASKED);
+/// A `GET_STATE`'s head: a `GET_BLOCK`'s, with the unit's height besides.
+const GET_STATE_HEAD: usize = GET_BLOCK_HEAD + 1;
 const _: () = assert!(NO_BLOCK_SIZE < GET_BLOCK_HEAD + RUN_SIZE);
 
 /// Message types. The values are part of the wire format.
@@ -167,6 +174,13 @@ pub enum Type {
 	GetHeaders = 13,
 	/// A part of a batch of headers: [`HEADERS_A_PART`] of them.
 	Headers = 14,
+	/// Asks for runs of parts of a unit of the state at a sync point (see
+	/// `state_unit`), at a pace: laid out as `GET_BLOCK` is, but for the
+	/// unit's height and index in place of the block's height. Answered
+	/// `NO_BLOCK` if it isn't served.
+	GetState = 15,
+	/// A part of a unit of the state: as a `BLOCK_FRAGMENT` is of a block.
+	State = 16,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -190,6 +204,8 @@ impl Type {
 			12 => Type::NoBlock,
 			13 => Type::GetHeaders,
 			14 => Type::Headers,
+			15 => Type::GetState,
+			16 => Type::State,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -203,6 +219,7 @@ impl Type {
 		match self {
 			Type::BlockFragment => MAX_BLOCK_FRAGMENTS,
 			Type::Headers => BATCH_PARTS,
+			Type::State => STATE_PARTS,
 			Type::TxFragment => u16::MAX,
 			_ => 1,
 		}
@@ -227,6 +244,8 @@ impl fmt::Display for Type {
 			Type::NoBlock => "NO_BLOCK",
 			Type::GetHeaders => "GET_HEADERS",
 			Type::Headers => "HEADERS",
+			Type::GetState => "GET_STATE",
+			Type::State => "STATE",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -590,6 +609,10 @@ pub enum Asked {
 	/// `GET_HEADERS`: of the batch of the headers of the chain to the tip
 	/// whose id is asked, from the height asked.
 	Headers,
+	/// `GET_STATE`: of the unit of this height (one of
+	/// `state_unit::HEIGHTS`), and of the index asked, of the state at the
+	/// sync point whose block's id is asked.
+	State(u8),
 }
 
 impl Asked {
@@ -598,6 +621,7 @@ impl Asked {
 		match self {
 			Asked::Block => Type::GetBlock,
 			Asked::Headers => Type::GetHeaders,
+			Asked::State(_) => Type::GetState,
 		}
 	}
 
@@ -606,27 +630,29 @@ impl Asked {
 		match self {
 			Asked::Block => Type::BlockFragment,
 			Asked::Headers => Type::Headers,
+			Asked::State(_) => Type::State,
 		}
 	}
 
 	/// How many bytes each part has, but the last.
 	pub fn part_size(self) -> usize {
 		match self {
-			Asked::Block => PART_SIZE,
+			Asked::Block | Asked::State(_) => PART_SIZE,
 			Asked::Headers => HEADERS_PART_SIZE,
 		}
 	}
 }
 
-/// What a `GET_BLOCK` or `GET_HEADERS` asks for, besides its ID (the
-/// request's).
+/// What a `GET_BLOCK`, `GET_HEADERS` or `GET_STATE` asks for, besides its
+/// ID (the request's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GetBlock {
 	pub asked: Asked,
 	/// The responder's challenge.
 	pub challenge: [u8; ECHO_SIZE],
 	/// The block's id, its header's, and its height; or the tip's id, and
-	/// the height of the batch's first header (a multiple of [`BATCH`]).
+	/// the height of the batch's first header (a multiple of [`BATCH`]); or
+	/// the sync point's block id, and the unit's index.
 	pub block: Hash,
 	pub height: u32,
 	/// How fast to send: bytes a second, and the most packets back to back.
@@ -646,8 +672,8 @@ impl GetBlock {
 	/// Whether it's one to send: 1 to `MAX_RUNS` runs, each of a part at the
 	/// least, rising and none touching the next, of parts a block (or a
 	/// batch) may have, no more than `MAX_ASKED` parts in all; a rate, and a
-	/// burst of a packet at the least; and of headers, from the first of a
-	/// batch.
+	/// burst of a packet at the least; of headers, from the first of a
+	/// batch; and of the state, a unit there is.
 	pub fn holds(&self) -> bool {
 		if usize::from(self.len) > MAX_RUNS {
 			return false;
@@ -669,6 +695,10 @@ impl GetBlock {
 		let (most, from) = match self.asked {
 			Asked::Block => (MAX_BLOCK_FRAGMENTS, true),
 			Asked::Headers => (BATCH_PARTS, self.height.is_multiple_of(BATCH)),
+			Asked::State(height) => {
+				let unit = Unit::new(u32::from(height), u64::from(self.height));
+				(STATE_PARTS, unit.is_some())
+			}
 		};
 		!runs.is_empty()
 			&& from
@@ -679,9 +709,10 @@ impl GetBlock {
 	}
 }
 
-/// A `GET_BLOCK` or `GET_HEADERS`, into `out`, with the request's ID `id`:
-/// the header, the responder's challenge, the block's (or tip's) id and
-/// height, the rate and the burst, then the runs. Returns its length. A
+/// A `GET_BLOCK`, `GET_HEADERS` or `GET_STATE`, into `out`, with the
+/// request's ID `id`: the header, the responder's challenge, the block's (or
+/// tip's) id and height (or the point's id, and the unit's height and
+/// index), the rate and the burst, then the runs. Returns its length. A
 /// request that isn't one to send ([`GetBlock::holds`]) is a mistake of the
 /// caller's.
 pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
@@ -694,6 +725,9 @@ pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) 
 	};
 	put(&ask.challenge);
 	put(&ask.block);
+	if let Asked::State(height) = ask.asked {
+		put(&[height]);
+	}
 	put(&ask.height.to_be_bytes());
 	put(&ask.rate.to_be_bytes());
 	put(&ask.burst.to_be_bytes());
@@ -705,18 +739,18 @@ pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) 
 	at
 }
 
-/// What a `GET_BLOCK` or `GET_HEADERS` asks for, or `None` if it isn't
-/// one: its length isn't that of its runs, or they or the pace aren't ones
-/// to send ([`GetBlock::holds`]). Check the header first.
+/// What a `GET_BLOCK`, `GET_HEADERS` or `GET_STATE` asks for, or `None` if
+/// it isn't one: its length isn't that of its runs, or they or the pace
+/// aren't ones to send ([`GetBlock::holds`]). Check the header first.
 pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
-	let head = packet.get(..GET_BLOCK_HEAD)?;
-	let asked = match Type::from_u8(head[1])? {
-		Type::GetBlock => Asked::Block,
-		Type::GetHeaders => Asked::Headers,
-		_ => return None,
+	let kind = Type::from_u8(*packet.get(1)?)?;
+	let size = match kind {
+		Type::GetState => GET_STATE_HEAD,
+		_ => GET_BLOCK_HEAD,
 	};
-	let len = head[GET_BLOCK_HEAD - 1];
-	if usize::from(len) > MAX_RUNS || packet.len() != GET_BLOCK_HEAD + usize::from(len) * RUN_SIZE {
+	let head = packet.get(..size)?;
+	let len = head[size - 1];
+	if usize::from(len) > MAX_RUNS || packet.len() != size + usize::from(len) * RUN_SIZE {
 		return None;
 	}
 	let mut at = HEADER_SIZE;
@@ -726,11 +760,17 @@ pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 	};
 	let challenge = array(take(ECHO_SIZE));
 	let block = array(take(32));
+	let asked = match kind {
+		Type::GetBlock => Asked::Block,
+		Type::GetHeaders => Asked::Headers,
+		Type::GetState => Asked::State(take(1)[0]),
+		_ => return None,
+	};
 	let height = u32::from_be_bytes(array(take(4)));
 	let rate = u32::from_be_bytes(array(take(4)));
 	let burst = u16::from_be_bytes(array(take(2)));
 	let mut runs = [Run::default(); MAX_RUNS];
-	let (entries, _) = packet[GET_BLOCK_HEAD..].as_chunks::<RUN_SIZE>();
+	let (entries, _) = packet[size..].as_chunks::<RUN_SIZE>();
 	for (run, entry) in runs.iter_mut().zip(entries) {
 		run.first = u16::from_be_bytes([entry[0], entry[1]]);
 		run.count = u16::from_be_bytes([entry[2], entry[3]]);
@@ -785,6 +825,24 @@ pub fn block_fragment(
 	fragment(Type::BlockFragment, PART_SIZE, (id, seq, count), block, out)
 }
 
+/// The part `seq` of the unit of the state `unit` (its bytes, as
+/// `state_unit` puts them: never none), as `STATE` answering the request
+/// `id`, into `out`: as a block's. Returns its length.
+pub fn state_fragment(
+	id: [u8; 16],
+	unit: &[u8],
+	seq: u16,
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	assert!(
+		(1..=state_unit::MOST).contains(&unit.len()),
+		"a unit's bytes"
+	);
+	let count = parts_of(unit.len());
+	assert!(seq < count, "a part the unit hasn't");
+	fragment(Type::State, PART_SIZE, (id, seq, count), unit, out)
+}
+
 /// The part `seq` of the batch `headers` (its headers' bytes, in order,
 /// the lowest first), as `HEADERS` answering the request `id`, into `out`:
 /// the header, with the batch's count of parts, then the part's headers.
@@ -830,7 +888,7 @@ fn fragment(
 	HEADER_SIZE + bytes.len()
 }
 
-/// The bytes of the part a `BLOCK_FRAGMENT` or `HEADERS` with the header
+/// The bytes of the part a `BLOCK_FRAGMENT`, `HEADERS` or `STATE` with the header
 /// `header` holds, or `None` if they aren't a part's: `PART_SIZE` of them
 /// (or `HEADERS_PART_SIZE`), but for the last part, which has 1 to that (of
 /// whole headers). The header is to be the packet's, checked
@@ -849,7 +907,8 @@ pub fn fragment_bytes<'a>(header: &Header, packet: &'a [u8]) -> Option<&'a [u8]>
 	fits.then_some(bytes)
 }
 
-/// A `NO_BLOCK` answering the request `id`: the header alone.
+/// A `NO_BLOCK` answering the request `id`: the header alone. (It answers
+/// a `GET_STATE` too: `NO_STATE`, a point not served.)
 pub fn no_block(id: [u8; 16]) -> [u8; NO_BLOCK_SIZE] {
 	Header::single(Type::NoBlock, id).to_bytes()
 }
@@ -923,6 +982,8 @@ mod tests {
 			(Type::NoBlock, 12),
 			(Type::GetHeaders, 13),
 			(Type::Headers, 14),
+			(Type::GetState, 15),
+			(Type::State, 16),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -951,7 +1012,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 15, 200] {
+		for unknown in [0, 17, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -983,6 +1044,7 @@ mod tests {
 			Type::GetBlock,
 			Type::NoBlock,
 			Type::GetHeaders,
+			Type::GetState,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -1026,6 +1088,8 @@ mod tests {
 			Type::NoBlock,
 			Type::GetHeaders,
 			Type::Headers,
+			Type::GetState,
+			Type::State,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -1044,6 +1108,8 @@ mod tests {
 				"NO_BLOCK",
 				"GET_HEADERS",
 				"HEADERS",
+				"GET_STATE",
+				"STATE",
 				"TEST_STOP"
 			]
 		);
@@ -1420,6 +1486,123 @@ mod tests {
 			let len = get_block(ID, &ask, &mut out);
 			assert_eq!(read_get_block(&out[..len]), Some(ask));
 		}
+	}
+
+	/// A `GET_STATE`: a `GET_BLOCK` but for the unit's height before its
+	/// index, so one byte longer.
+	#[test]
+	fn a_get_state_and_its_layout() {
+		let ask = GetBlock {
+			asked: Asked::State(22),
+			height: 0x0007_0304,
+			..asking(&[(0, 2), (40, 1)])
+		};
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let len = get_block(ID, &ask, &mut out);
+		assert_eq!(len, 82 + 2 * 4);
+		let packet = &out[..len];
+		assert_eq!(
+			Header::parse(packet).unwrap(),
+			Header::single(Type::GetState, ID)
+		);
+		let mut expected = vec![0xC1; 16];
+		expected.extend([0xB1; 32]);
+		expected.extend([22, 0, 7, 3, 4, 0x0A, 0x0B, 0x0C, 0x0D, 5, 6, 2]);
+		expected.extend([0, 0, 0, 2, 0, 40, 0, 1]);
+		assert_eq!(packet[HEADER_SIZE..], expected);
+		assert_eq!(read_get_block(packet), Some(ask));
+		// Its length is its runs'.
+		assert!(read_get_block(&packet[..len - 1]).is_none());
+		assert!(read_get_block(&packet[..GET_STATE_HEAD - 1]).is_none());
+		let mut longer = packet.to_vec();
+		longer.push(0);
+		assert!(read_get_block(&longer).is_none());
+		// Every unit there is, and only those; and no more parts than a
+		// unit may have.
+		assert_eq!(STATE_PARTS, 96);
+		assert_eq!(Type::State.max_count(), 96);
+		let asked = Asked::State(10);
+		assert_eq!((asked.kind(), asked.parts()), (Type::GetState, Type::State));
+		assert_eq!(asked.part_size(), PART_SIZE);
+		let unit = |height: u8, index: u32, runs: &[(u16, u16)]| GetBlock {
+			asked: Asked::State(height),
+			height: index,
+			..asking(runs)
+		};
+		let good = [
+			unit(41, 0, &[(0, 3)]),
+			unit(34, 127, &[(0, 96)]),
+			unit(22, (1 << 19) - 1, &[(95, 1)]),
+			unit(10, (1 << 31) - 1, &[(0, 44)]),
+		];
+		let bad = [
+			unit(41, 1, &[(0, 3)]),
+			unit(34, 128, &[(0, 1)]),
+			unit(10, 1 << 31, &[(0, 1)]),
+			unit(33, 0, &[(0, 1)]),
+			unit(0, 0, &[(0, 1)]),
+			unit(34, 0, &[(95, 2)]),
+			unit(34, 0, &[(0, 97)]),
+		];
+		for ask in good {
+			assert!(ask.holds(), "{ask:?}");
+			let len = get_block(ID, &ask, &mut out);
+			assert_eq!(read_get_block(&out[..len]), Some(ask));
+		}
+		let mut packet = [0u8; MAX_PACKET_SIZE];
+		let len = get_block(ID, &good[1], &mut packet);
+		for ask in bad {
+			assert!(!ask.holds(), "{ask:?}");
+			// As it would be sent.
+			let mut sent = packet[..GET_STATE_HEAD].to_vec();
+			sent[70] = match ask.asked {
+				Asked::State(height) => height,
+				_ => unreachable!(),
+			};
+			sent[71..75].copy_from_slice(&ask.height.to_be_bytes());
+			sent[GET_STATE_HEAD - 1] = ask.len;
+			for run in ask.runs() {
+				sent.extend(run.first.to_be_bytes());
+				sent.extend(run.count.to_be_bytes());
+			}
+			assert!(read_get_block(&sent).is_none(), "{ask:?}");
+		}
+		assert_eq!(len, GET_STATE_HEAD + 4);
+	}
+
+	/// A unit is sent in parts as a block is, under its own type; and every
+	/// part is read back as one.
+	#[test]
+	fn a_unit_in_parts() {
+		let unit: Vec<u8> = (0..state_unit::MOST).map(|i| i as u8).collect();
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let mut whole: Vec<u8> = Vec::new();
+		for seq in 0..96 {
+			let len = state_fragment(ID, &unit, seq, &mut out);
+			let header = Header::parse(&out[..len]).unwrap();
+			assert_eq!(
+				(header.kind, header.seq, header.count),
+				(Type::State, seq, 96)
+			);
+			whole.extend(fragment_bytes(&header, &out[..len]).unwrap());
+		}
+		assert_eq!(whole, unit);
+		// A piece with no outputs: its count alone.
+		let len = state_fragment(ID, &[0, 0], 0, &mut out);
+		assert_eq!(out[HEADER_SIZE..len], [0, 0]);
+		assert_eq!(Header::parse(&out[..len]).unwrap().count, 1);
+	}
+
+	#[test]
+	#[should_panic(expected = "a unit's bytes")]
+	fn a_unit_has_bytes() {
+		state_fragment(ID, &[], 0, &mut [0; MAX_PACKET_SIZE]);
+	}
+
+	#[test]
+	#[should_panic(expected = "a part the unit hasn't")]
+	fn only_parts_a_unit_has() {
+		state_fragment(ID, &[1; 2000], 2, &mut [0; MAX_PACKET_SIZE]);
 	}
 
 	#[test]

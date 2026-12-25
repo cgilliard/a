@@ -34,6 +34,11 @@
 //!   [`Net::batch`], which may say to wait (for the batch above it), or
 //!   which header is false: its part's sender is banned, and the part
 //!   asked for again.
+//! - A unit of the state at a sync point (`state_unit`) is fetched as a
+//!   block with no list is: of one peer at a time, the least busy, each
+//!   that answers `NO_STATE` not asked again for it. It's checked whole,
+//!   through [`Net::unit`]: one that isn't bans the peer that sent it all,
+//!   and it's asked of another.
 
 use crate::blake3;
 use crate::block_bytes;
@@ -42,6 +47,8 @@ use crate::packet::{
 	self, Asked, GetBlock, HEADERS_A_PART, Header, MAX_ASKED, MAX_BLOCK_FRAGMENTS, MAX_PACKET_SIZE,
 	MAX_RUNS, MAX_SECTIONS, PART_SIZE, Run, SECTION_PARTS, SECTION_SIZE, SectionHash, Tip,
 };
+use crate::serve;
+use crate::state_unit::Unit;
 use crate::touch;
 use std::ops::Range;
 
@@ -68,6 +75,12 @@ const ROOMS_A_BLOCK: usize = 2;
 const NOBODY: u16 = u16::MAX;
 /// A room for a block with no list.
 const NO_LIST: u8 = u8::MAX;
+/// How a unit of the state is asked for: its kind, with its height, and its
+/// index (below 2^31, as a piece's are at the most).
+fn state_ask(unit: Unit) -> (Asked, u32) {
+	(Asked::State(unit.height() as u8), unit.index() as u32)
+}
+
 /// The fewest parts an ask is, unless fewer are left.
 const LEAST_ASK: usize = 8;
 /// How fast a peer is first asked to send (2 Mbit/s): a slow way is found
@@ -125,6 +138,9 @@ pub trait Net {
 	/// The batch of the headers from `first` of the chain to the tip `tip`
 	/// is whole: `headers`, the lowest first. Whether they're the chain's.
 	fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch;
+	/// The unit `unit` of the state at the sync point `point` is whole:
+	/// `bytes`. Whether it's the one (and then it's no longer wanted).
+	fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8]) -> bool;
 }
 
 /// What a batch of headers that came whole is.
@@ -780,6 +796,29 @@ impl Fetch {
 		self.want_of(Asked::Headers, tip, first, len).is_some()
 	}
 
+	/// The unit `unit` of the state at the sync point `point` is wanted.
+	/// False if there's no room for it.
+	pub fn want_unit(&mut self, point: &Hash, unit: Unit) -> bool {
+		let (asked, index) = state_ask(unit);
+		self.want_of(asked, point, index, 0).is_some()
+	}
+
+	/// Whether the unit `unit` of the state at `point` is wanted.
+	pub fn wanted_unit(&self, point: &Hash, unit: Unit) -> bool {
+		let (asked, index) = state_ask(unit);
+		self.find_want(asked, point, index).is_some()
+	}
+
+	/// No unit of the state at the sync point `point` is wanted any more.
+	pub fn forget_units(&mut self, point: &Hash) {
+		for w in 0..self.wants.len() {
+			let want = &self.wants[w];
+			if want.live && matches!(want.asked, Asked::State(_)) && want.id == *point {
+				self.drop_want(w);
+			}
+		}
+	}
+
 	/// The block `id` isn't wanted any more.
 	pub fn forget(&mut self, id: &Hash) {
 		if let Some(w) = self.find_want(Asked::Block, id, 0) {
@@ -1344,7 +1383,14 @@ impl Fetch {
 		if !whole {
 			return false;
 		}
-		if net.whole(&id, &room.bytes[..room.len]) {
+		let held = match asked {
+			Asked::State(_) => {
+				let what = serve::What { asked, id, height };
+				net.unit(&id, serve::unit_of(&what), &room.bytes[..room.len])
+			}
+			_ => net.whole(&id, &room.bytes[..room.len]),
+		};
+		if held {
 			let list = room.list;
 			self.held(w, list, net);
 			return true;
@@ -1555,12 +1601,17 @@ impl Fetch {
 		}
 		let room = &self.rooms[r];
 		if room.count == 0 {
-			// A block with no list, its length not known: its first parts.
+			// A block with no list, or a unit, its length not known: its
+			// first parts.
 			let asked = self.asks.iter().any(|a| a.live && usize::from(a.room) == r);
 			if !asked {
 				let peer = usize::from(self.crew[0]);
+				let most = match self.wants[usize::from(room.want)].asked {
+					Asked::State(_) => usize::from(packet::STATE_PARTS),
+					_ => PARTS,
+				};
 				let mut pick = Pick::new();
-				for part in 0..self.peers[peer].link.most_parts() {
+				for part in 0..self.peers[peer].link.most_parts().min(most) {
 					pick.add(part);
 				}
 				self.send_ask(peer, r, &pick, now, net);
@@ -1828,6 +1879,8 @@ mod tests {
 		/// Batches of headers it has: the tip's id, the first height, and
 		/// the headers.
 		batches: Vec<(Hash, u32, Vec<u8>)>,
+		/// Units of the state it serves: the point, the unit, its bytes.
+		units: Vec<(Hash, Unit, Vec<u8>)>,
 		lie: Lie,
 		/// What it serves, as a node does, and when it's to be woken for it.
 		serve: Serve,
@@ -1841,6 +1894,7 @@ mod tests {
 		block: &'a Option<Vec<u8>>,
 		more: &'a [Vec<u8>],
 		batches: &'a [(Hash, u32, Vec<u8>)],
+		units: &'a [(Hash, Unit, Vec<u8>)],
 	}
 
 	impl Shelf<'_> {
@@ -1852,6 +1906,9 @@ mod tests {
 				packet::Asked::Headers => (self.batches.iter())
 					.find(|(tip, first, _)| *tip == what.id && *first == what.height)
 					.map(|(_, _, headers)| headers.as_slice()),
+				packet::Asked::State(_) => (self.units.iter())
+					.find(|(point, unit, _)| *point == what.id && *unit == serve::unit_of(what))
+					.map(|(_, _, bytes)| bytes.as_slice()),
 			}
 		}
 	}
@@ -1887,7 +1944,10 @@ mod tests {
 		fn send(&mut self, _: usize, packet: &[u8]) {
 			let mut packet = packet.to_vec();
 			let header = Header::parse(&packet).unwrap();
-			if matches!(header.kind, Type::BlockFragment | Type::Headers) {
+			if matches!(
+				header.kind,
+				Type::BlockFragment | Type::Headers | Type::State
+			) {
 				*self.parts_sent += 1;
 				if self.lie == Lie::Part(header.seq) || self.lie == Lie::Every {
 					*packet.last_mut().unwrap() ^= 0xFF;
@@ -1954,6 +2014,9 @@ mod tests {
 		wait_until: Micros,
 		/// Header sync, when it's what's fetched for, and its chain.
 		sync: Option<(HeaderSync, TestChain)>,
+		/// The true units of the state, and those that held.
+		true_units: Vec<(Hash, Unit, Vec<u8>)>,
+		units_held: Vec<(Hash, Unit)>,
 		now: Micros,
 	}
 
@@ -1970,6 +2033,8 @@ mod tests {
 				batches_held: Vec::with_capacity(8),
 				wait_until: 0,
 				sync: None,
+				true_units: Vec::new(),
+				units_held: Vec::with_capacity(64),
 				now: 0,
 			}
 		}
@@ -2039,6 +2104,16 @@ mod tests {
 			}
 			self.batches_held.push((*tip, first, self.now));
 			Batch::Held
+		}
+
+		fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8]) -> bool {
+			let held = (self.true_units.iter())
+				.any(|(at, u, truth)| at == point && *u == unit && truth == bytes);
+			match held {
+				true => self.units_held.push((*point, unit)),
+				false => self.failed += 1,
+			}
+			held
 		}
 	}
 
@@ -2110,6 +2185,7 @@ mod tests {
 				block: block.map(<[u8]>::to_vec),
 				more: Vec::new(),
 				batches: Vec::new(),
+				units: Vec::new(),
 				lie: Lie::None,
 				serve: Serve::new(SERVE, None),
 				waking: None,
@@ -2245,7 +2321,7 @@ mod tests {
 			let mut poll = false;
 			self.allocations += allocations_during(|| {
 				poll = match header.kind {
-					Type::BlockFragment | Type::Headers => {
+					Type::BlockFragment | Type::Headers | Type::State => {
 						fetch.fragment(peer, &header, packet, now, world)
 					}
 					Type::NoBlock => fetch.no_block(peer, &header.id, now),
@@ -2258,7 +2334,10 @@ mod tests {
 		/// A peer gets a `GET_BLOCK` or `GET_HEADERS`.
 		fn serve(&mut self, peer: usize, packet: &[u8]) {
 			let header = Header::parse(packet).unwrap();
-			assert!(matches!(header.kind, Type::GetBlock | Type::GetHeaders));
+			assert!(matches!(
+				header.kind,
+				Type::GetBlock | Type::GetHeaders | Type::GetState
+			));
 			let ask = packet::read_get_block(packet).unwrap();
 			assert_eq!(ask.challenge, self.nodes[peer].challenge);
 			let us = (std::net::IpAddr::from([10, 0, 0, 1]), 0);
@@ -2293,6 +2372,7 @@ mod tests {
 				block: &node.block,
 				more: &node.more,
 				batches: &node.batches,
+				units: &node.units,
 			};
 			let mut carry = Carry {
 				from: &mut node.from,
@@ -2328,6 +2408,90 @@ mod tests {
 		sim.tips();
 		let at = sim.run(&[id], limit);
 		(sim, at)
+	}
+
+	/// Units of the state at the point `[8; 32]`: `sizes` bytes each, the
+	/// `n`th a piece at `n`.
+	fn units(sizes: &[usize]) -> Vec<(Hash, Unit, Vec<u8>)> {
+		let unit = |n: usize| Unit::new(10, n as u64).unwrap();
+		let bytes = |n: usize, len: usize| (0..len).map(|at| (at * 7 + n) as u8).collect();
+		(sizes.iter().enumerate())
+			.map(|(n, &len)| ([8; 32], unit(n), bytes(n, len)))
+			.collect()
+	}
+
+	/// A sim of `peers` peers over `way`, each with `units`, and all of
+	/// them wanted.
+	fn units_from(peers: usize, way: &Way, units: &[(Hash, Unit, Vec<u8>)]) -> Sim {
+		let mut sim = Sim::new(SIZES);
+		sim.world.true_units = units.to_vec();
+		for _ in 0..peers {
+			let peer = sim.peer(way.clone(), way.clone(), None);
+			sim.nodes[peer].units = units.to_vec();
+		}
+		for (point, unit, _) in units {
+			assert!(sim.fetch.want_unit(point, *unit));
+			assert!(sim.fetch.wanted_unit(point, *unit));
+		}
+		sim
+	}
+
+	fn units_held(sim: &mut Sim, units: usize, limit: Micros) -> Option<Micros> {
+		let now = |world: &World| world.now;
+		sim.run_until(limit, |world| {
+			(world.units_held.len() == units).then(|| now(world))
+		})
+	}
+
+	/// Units come whole, each of one peer (so a bad one says whose it is),
+	/// spread over the peers; the most a unit is, 96 parts, in one ask on a
+	/// fast way. A unit held is no longer wanted.
+	#[test]
+	fn units_of_the_state_from_one_peer_each() {
+		let way = Way::new(mbit(1_000), 5 * MILLI, 0);
+		let truth = units(&[1, 2, packet::PART_SIZE + 1, crate::state_unit::MOST, 59_394]);
+		let mut sim = units_from(3, &way, &truth);
+		let at = units_held(&mut sim, truth.len(), 10 * SECOND);
+		assert!(at.is_some(), "the units came");
+		assert!(sim.world.banned.is_empty() && sim.world.failed == 0);
+		assert_eq!(sim.allocations, 0, "fetching allocated");
+		for (point, unit, _) in &truth {
+			assert!(!sim.fetch.wanted_unit(point, *unit));
+		}
+		let sent: Vec<usize> = sim.nodes.iter().map(|node| node.parts_sent).collect();
+		assert!(sent.iter().filter(|&&n| n > 0).count() >= 2, "{sent:?}");
+		// Forgotten, none of that point's is asked for: another's are.
+		assert!(sim.fetch.want_unit(&[8; 32], truth[0].1));
+		assert!(sim.fetch.want_unit(&[9; 32], truth[0].1));
+		sim.fetch.forget_units(&[8; 32]);
+		assert!(!sim.fetch.wanted_unit(&[8; 32], truth[0].1));
+		assert!(sim.fetch.wanted_unit(&[9; 32], truth[0].1));
+	}
+
+	/// A peer that doesn't serve the point answers `NO_STATE`, and isn't
+	/// asked again for that unit: the others are.
+	#[test]
+	fn a_peer_without_the_point_isnt_asked_again() {
+		let way = Way::new(mbit(100), 10 * MILLI, 0);
+		let truth = units(&[3_000, 3_000, 3_000]);
+		let mut sim = units_from(2, &way, &truth);
+		sim.nodes[0].units.clear();
+		assert!(units_held(&mut sim, truth.len(), 10 * SECOND).is_some());
+		assert_eq!(sim.nodes[0].parts_sent, 0);
+		assert!(sim.world.banned.is_empty());
+	}
+
+	/// A unit that isn't the one, all of one peer, bans that peer: and it's
+	/// asked of another.
+	#[test]
+	fn a_false_unit_bans_its_sender() {
+		let way = Way::new(mbit(100), 10 * MILLI, 0);
+		let truth = units(&[3_000, 3_000, 3_000, 3_000]);
+		let mut sim = units_from(3, &way, &truth);
+		sim.nodes[1].lie = Lie::Every;
+		assert!(units_held(&mut sim, truth.len(), 20 * SECOND).is_some());
+		assert_eq!(sim.world.banned, [1]);
+		assert!(sim.world.failed > 0);
 	}
 
 	#[test]

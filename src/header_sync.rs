@@ -1,0 +1,1309 @@
+//! Header sync: from a tip a peer says it has, down to the headers we have
+//! (genesis, at the least). See `docs/protocol.md`, "Header sync".
+//!
+//! Only the logic: no sockets, no disk and no clock. It's told of `TIP`s,
+//! of the tip's block and of batches of headers as they come, and asks
+//! [`Fetch`] for them; what it keeps, and what it holds headers to, is the
+//! [`Chain`]'s.
+//!
+//! 1. **A `TIP` of the header after ours** is checked in full, its work too
+//!    (2.4 ms), and is the chain's next header.
+//! 2. **A `TIP` of a chain of more work than ours** is checked for what it
+//!    can be without the headers below it: its work, and that what it
+//!    states is how far the chain has come (with the `next` the `TIP`
+//!    says), so the chain's proof is of the header before it. The tip of the
+//!    most work claimed is synced, one at a time.
+//! 3. **Its block is fetched,** and the chain's proof in it checked (4 ms):
+//!    so every header below the tip had its work done.
+//! 4. **The headers below it are fetched in batches**, from the top down.
+//!    Each header is the one whose id the header above names, or it's false
+//!    and its sender banned: nobody can send a header that isn't the
+//!    chain's. As each is known, the one 11 above it is held to what its
+//!    proof doesn't show: its target, from the header below it, and its
+//!    time, after the middle of the 11 below. Its work is added up.
+//! 5. **It's done** when a header is ours, the one at its height: then the
+//!    chain is ours below it. Its work is ours to there and what was added
+//!    up; whoever claimed more is banned. If it's more than ours, it's the
+//!    chain ([`Chain::synced`]).
+//!
+//! A chain one of whose headers doesn't meet its rules, or that doesn't
+//! begin with our first header, isn't one: all who told of it are banned.
+//!
+//! Everything is made at the start: nothing allocates after.
+
+use crate::block_bytes;
+use crate::block_check::Rules;
+use crate::domain::Hash;
+use crate::fetch::{Batch, Fetch};
+use crate::header::{self, Header, MEDIAN};
+use crate::packet::{self, BATCH, Tip};
+use crate::reach::Reach;
+use crate::state::MAX_CHANGES;
+use crate::target::Work;
+
+/// What headers are held to, kept and taken from: the store's.
+pub trait Chain {
+	/// The height of our best header chain's tip.
+	fn height(&mut self) -> u32;
+	/// Our best header chain's header at `height`, if it's that high.
+	fn ours(&mut self, height: u32) -> Option<Header>;
+	/// Our best header chain's work to the header at `height`, it in.
+	fn work_to(&mut self, height: u32) -> Work;
+	/// `header`, checked, is after our tip: the chain's work with it is
+	/// `work`.
+	fn extend(&mut self, header: &Header, work: Work);
+	/// Headers of the chain to `tip` that link down to it (`headers`, from
+	/// the height `first`, the lowest first): to keep until it's synced.
+	fn keep(&mut self, tip: &Hash, first: u32, headers: &[u8]);
+	/// The chain to `tip`, its work `work`, is ours from the height `from`
+	/// up: its headers there are what was kept.
+	fn synced(&mut self, tip: &Header, from: u32, work: Work);
+	/// What was kept of the chain to `tip` goes: it isn't one, or has no
+	/// more work than ours.
+	fn dropped(&mut self, tip: &Hash);
+	/// Whether `proof`, the chain's proof in a block, is of the chain from
+	/// `begin` to `statement` ([`crate::chained::Checking::received`]).
+	fn proof(&mut self, proof: &[u8], begin: &Hash, statement: &Hash) -> bool;
+}
+
+/// What a `TIP` was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+	/// Of a header we have, or a chain of no more work than ours.
+	Known,
+	/// Of the header after ours: it's ours now.
+	Extended,
+	/// Of a chain to sync, now or later.
+	Synced,
+	/// Of no chain: its sender is to be banned ([`HeaderSync::bans`]).
+	False,
+}
+
+/// Chains to sync that are kept: more are refused, but for more work.
+const CANDIDATES: usize = 4;
+/// Headers kept of the last linked: one, and the eleven below it.
+const WINDOW: usize = MEDIAN + 1;
+/// No claim.
+const NONE: u64 = u64::MAX;
+
+/// A tip to sync to, and what each peer claimed its chain's work is.
+struct Candidate {
+	live: bool,
+	header: Header,
+	id: Hash,
+	/// Each peer's claim, rounded, or `NONE`.
+	claims: Vec<u64>,
+	/// The most claimed.
+	best: u64,
+}
+
+impl Candidate {
+	fn new(peers: usize) -> Self {
+		Self {
+			live: false,
+			header: Header::default(),
+			id: [0; 32],
+			claims: vec![NONE; peers],
+			best: 0,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+	Idle,
+	/// The tip's block, for its proof, is being fetched.
+	Anchoring,
+	/// Its headers are.
+	Syncing,
+}
+
+/// Header sync; see the module's doc.
+pub struct HeaderSync {
+	rules: Rules,
+	/// Batches fetched at once, of those all above our tip.
+	ahead: u32,
+	candidates: Vec<Candidate>,
+	stage: Stage,
+	/// The candidate being synced.
+	target: usize,
+	/// Its tip's id, while being synced or to be forgotten.
+	syncing: Option<Hash>,
+	forget: Option<Hash>,
+	/// The lowest height linked: the next header is the one below it, and
+	/// its id `expected`.
+	frontier: u32,
+	expected: Hash,
+	/// The last headers linked, each at its height's place, down to the
+	/// height `linked`.
+	window: [Header; WINDOW],
+	linked: u32,
+	/// What the headers held to their rules add up to.
+	work: Work,
+	/// The time, in seconds, as last told.
+	now: u64,
+	/// Peers to ban, to be taken.
+	bans: Vec<u16>,
+	/// Room to read a block in.
+	spent: Vec<u64>,
+}
+
+impl HeaderSync {
+	/// For `peers` peer slots, `rules`, fetching up to `ahead` batches at
+	/// once.
+	pub fn new(peers: usize, rules: Rules, ahead: u32) -> Self {
+		assert!(
+			ahead >= 1 && peers < usize::from(u16::MAX),
+			"a batch at once"
+		);
+		Self {
+			rules,
+			ahead,
+			candidates: (0..CANDIDATES).map(|_| Candidate::new(peers)).collect(),
+			stage: Stage::Idle,
+			target: 0,
+			syncing: None,
+			forget: None,
+			frontier: 0,
+			expected: [0; 32],
+			window: [Header::default(); WINDOW],
+			linked: 0,
+			work: Work::default(),
+			now: 0,
+			bans: Vec::with_capacity(peers),
+			spent: Vec::with_capacity(MAX_CHANGES),
+		}
+	}
+
+	/// The peers to ban, since last taken: they told of what isn't.
+	pub fn bans(&mut self) -> impl Iterator<Item = usize> + '_ {
+		self.bans.drain(..).map(usize::from)
+	}
+
+	/// The next of those, taken.
+	pub fn next_ban(&mut self) -> Option<usize> {
+		self.bans.pop().map(usize::from)
+	}
+
+	/// The tip being synced to, if any.
+	pub fn syncing(&self) -> Option<Hash> {
+		self.syncing
+	}
+
+	/// The peer `peer` is gone: it backs no chain.
+	pub fn disconnect(&mut self, peer: usize) {
+		for c in 0..CANDIDATES {
+			self.unclaim(c, peer);
+		}
+	}
+
+	/// The peer `peer` sent the `TIP` `tip` at `now` (seconds): what it was.
+	pub fn tip(&mut self, peer: usize, tip: &Tip, now: u64, chain: &mut impl Chain) -> Told {
+		self.now = now;
+		let header = tip.header;
+		let id = header.id();
+		let height = header.height;
+		if height == 0 || chain.ours(height).is_some_and(|ours| ours.id() == id) {
+			return Told::Known;
+		}
+		let top = chain.height();
+		if Self::after_ours(&header, chain) {
+			return self.extend(peer, &header, chain);
+		}
+		let Some(claimed) = Work::of_rounded(tip.work) else {
+			return self.false_(peer);
+		};
+		if claimed <= chain.work_to(top) {
+			return Told::Known;
+		}
+		let c = match self.candidates.iter().position(|c| c.live && c.id == id) {
+			Some(c) => c,
+			None => {
+				// What it can be held to without the headers below it.
+				let reach = Reach {
+					height,
+					next: tip.next,
+					state: header.state,
+					tip: header.before,
+				};
+				if reach.hash() != header.statement || header.worked(&self.rules.work).is_none() {
+					return self.false_(peer);
+				}
+				let Some(c) = self.room_for(tip.work) else {
+					return Told::Known;
+				};
+				let candidate = &mut self.candidates[c];
+				candidate.live = true;
+				candidate.header = header;
+				candidate.id = id;
+				candidate.claims.fill(NONE);
+				candidate.best = 0;
+				c
+			}
+		};
+		for other in 0..CANDIDATES {
+			self.unclaim(other, peer);
+		}
+		let candidate = &mut self.candidates[c];
+		candidate.claims[peer] = tip.work;
+		candidate.best = candidate.best.max(tip.work);
+		Told::Synced
+	}
+
+	/// The header after ours, from `peer`: checked in full, and ours.
+	fn extend(&mut self, peer: usize, header: &Header, chain: &mut impl Chain) -> Told {
+		match self.extended(header, chain) {
+			true => Told::Extended,
+			false => self.false_(peer),
+		}
+	}
+
+	/// Whether `header` is the one after our tip.
+	fn after_ours(header: &Header, chain: &mut impl Chain) -> bool {
+		let top = chain.height();
+		header.height == top + 1
+			&& chain
+				.ours(top)
+				.is_some_and(|ours| ours.id() == header.before)
+	}
+
+	/// Whether `header`, the one after ours, holds in full: then it's ours.
+	fn extended(&mut self, header: &Header, chain: &mut impl Chain) -> bool {
+		let before = chain.ours(header.height - 1).expect("our tip");
+		let mut times = [0; MEDIAN];
+		let n = times_below(header.height, &mut times, |height| chain.ours(height));
+		let target = (self.rules.schedule).after(self.rules.began, before.height, before.time);
+		let follows = header.follows(&before, &times[..n], self.now, &target);
+		if follows.is_err() || header.worked(&self.rules.work).is_none() {
+			return false;
+		}
+		let work = chain.work_to(before.height).with(&target.work());
+		chain.extend(header, work);
+		true
+	}
+
+	fn false_(&mut self, peer: usize) -> Told {
+		self.ban(peer);
+		Told::False
+	}
+
+	/// A slot for a tip claimed to be of `work`: a free one, or that of the
+	/// least claimed, not being synced, if this is more.
+	fn room_for(&self, work: u64) -> Option<usize> {
+		if let Some(c) = self.candidates.iter().position(|c| !c.live) {
+			return Some(c);
+		}
+		let busy = self.stage != Stage::Idle;
+		(0..CANDIDATES)
+			.filter(|&c| !(busy && c == self.target))
+			.min_by_key(|&c| self.candidates[c].best)
+			.filter(|&c| self.candidates[c].best < work)
+	}
+
+	fn unclaim(&mut self, c: usize, peer: usize) {
+		let candidate = &mut self.candidates[c];
+		if candidate.claims[peer] == NONE {
+			return;
+		}
+		candidate.claims[peer] = NONE;
+		candidate.best = candidate
+			.claims
+			.iter()
+			.filter(|&&claim| claim != NONE)
+			.max()
+			.copied()
+			.unwrap_or(0);
+	}
+
+	/// Does what's due at `now` (seconds): the next chain to sync, and the
+	/// block or batches of it to fetch.
+	pub fn poll(&mut self, now: u64, fetch: &mut Fetch, chain: &mut impl Chain) {
+		self.now = now;
+		if let Some(tip) = self.forget.take() {
+			fetch.forget_headers(&tip);
+			fetch.forget(&tip);
+		}
+		while self.stage == Stage::Idle {
+			let top = chain.height();
+			let ours = chain.work_to(top).rounded();
+			let best = (0..CANDIDATES)
+				.filter(|&c| self.candidates[c].live && self.candidates[c].best > ours)
+				.max_by_key(|&c| self.candidates[c].best);
+			let Some(c) = best else {
+				return;
+			};
+			self.target = c;
+			// One that goes on from our tip now (ours moved on, while it
+			// waited) is the header after ours.
+			let header = self.candidates[c].header;
+			if Self::after_ours(&header, chain) {
+				if !self.extended(&header, chain) {
+					self.fail(chain);
+				}
+				self.candidates[c].live = false;
+				continue;
+			}
+			self.stage = Stage::Anchoring;
+			self.syncing = Some(self.candidates[c].id);
+		}
+		let candidate = &self.candidates[self.target];
+		let (tip, height) = (candidate.id, candidate.header.height);
+		match self.stage {
+			Stage::Anchoring => {
+				fetch.want(&tip, height);
+			}
+			Stage::Syncing => {
+				// The batches below what's linked: all at once while above
+				// our tip, as they're all new; one at a time after, as ours
+				// is likely soon met.
+				let ours = chain.height();
+				let mut first = (self.frontier - 1) / BATCH * BATCH;
+				for _ in 0..self.ahead {
+					if !fetch.want_headers(&tip, first, packet::batch_of(height, first)) {
+						break;
+					}
+					if first == 0 || first <= ours {
+						break;
+					}
+					first -= BATCH;
+				}
+			}
+			Stage::Idle => unreachable!("a stage was taken"),
+		}
+	}
+
+	/// The block `id` came whole: if it's the tip being synced's, whether
+	/// the chain's proof in it is of the chain to its header. Then its
+	/// headers are fetched. `None` if it isn't that tip's.
+	pub fn block(&mut self, id: &Hash, bytes: &[u8], chain: &mut impl Chain) -> Option<bool> {
+		if self.stage != Stage::Anchoring || self.syncing != Some(*id) {
+			return None;
+		}
+		let header = self.candidates[self.target].header;
+		let Some(block) = block_bytes::read(bytes, &mut self.spent) else {
+			return Some(false);
+		};
+		if block.header != header || !chain.proof(block.proof, &self.rules.begin, &header.statement)
+		{
+			return Some(false);
+		}
+		self.stage = Stage::Syncing;
+		self.frontier = header.height;
+		self.expected = header.before;
+		self.window[header.height as usize % WINDOW] = header;
+		self.linked = header.height;
+		self.work = Work::default();
+		Some(true)
+	}
+
+	/// The batch of headers from `first` of the chain to `tip` came whole:
+	/// whether it's the chain's ([`crate::fetch::Net::batch`]).
+	pub fn batch(
+		&mut self,
+		tip: &Hash,
+		first: u32,
+		headers: &[u8],
+		chain: &mut impl Chain,
+	) -> Batch {
+		if self.stage != Stage::Syncing || self.syncing != Some(*tip) {
+			// Of a chain no longer synced: not wanted.
+			return Batch::Held;
+		}
+		let next = (self.frontier - 1) / BATCH * BATCH;
+		if first < next {
+			return Batch::Wait;
+		}
+		if first > next {
+			return Batch::Held;
+		}
+		let height = self.candidates[self.target].header.height;
+		let (lines, _) = headers.as_chunks::<{ header::BYTES }>();
+		assert_eq!(
+			lines.len() as u32,
+			self.frontier - first,
+			"the batch asked for"
+		);
+		let ours = chain.height();
+		// As it was, for a false header: the batch is told again whole.
+		let was = (self.expected, self.linked, self.work, self.window);
+		for at in (0..lines.len()).rev() {
+			let header = Header::from_bytes(&lines[at]);
+			if header.id() != self.expected {
+				(self.expected, self.linked, self.work, self.window) = was;
+				return Batch::False(at);
+			}
+			// The chain's: whoever told of it is to stand by it. (A height
+			// that isn't its place breaks its rules, as it's held to them.)
+			let h = first + at as u32;
+			self.expected = header.before;
+			self.window[h as usize % WINDOW] = header;
+			self.linked = h;
+			if h + MEDIAN as u32 <= height && !self.hold(h + MEDIAN as u32, chain) {
+				self.fail(chain);
+				return Batch::Held;
+			}
+			if h <= ours && chain.ours(h) == Some(header) {
+				chain.keep(tip, h + 1, lines[at + 1..].as_flattened());
+				self.finish(h, chain);
+				return Batch::Held;
+			}
+			if h == 0 {
+				// Of another first header.
+				self.fail(chain);
+				return Batch::Held;
+			}
+		}
+		chain.keep(tip, first, headers);
+		self.frontier = first;
+		Batch::Held
+	}
+
+	/// Holds the header at `height` to its rules, the headers below it known
+	/// (linked, or ours below `self.frontier`'s fork), and adds up its work.
+	fn hold(&mut self, height: u32, chain: &mut impl Chain) -> bool {
+		let (window, linked) = (&self.window, self.linked);
+		let mut header_at = |h: u32| match h >= linked {
+			true => Some(window[h as usize % WINDOW]),
+			false => chain.ours(h),
+		};
+		let header = header_at(height).expect("a header linked");
+		let before = header_at(height - 1).expect("the header below");
+		let mut times = [0; MEDIAN];
+		let n = times_below(height, &mut times, &mut header_at);
+		let target = (self.rules.schedule).after(self.rules.began, before.height, before.time);
+		if header
+			.follows(&before, &times[..n], self.now, &target)
+			.is_err()
+		{
+			return false;
+		}
+		self.work = self.work.with(&target.work());
+		true
+	}
+
+	/// The headers are ours at `fork`: those above it not yet held to their
+	/// rules are, and then the chain is ours if it's of more work.
+	fn finish(&mut self, fork: u32, chain: &mut impl Chain) {
+		let tip = self.candidates[self.target].header;
+		let last = (fork + MEDIAN as u32 - 1).min(tip.height);
+		for height in fork + 1..=last {
+			if !self.hold(height, chain) {
+				self.fail(chain);
+				return;
+			}
+		}
+		let work = chain.work_to(fork).with(&self.work);
+		// Whoever claimed more work than it is, lied.
+		let candidate = &self.candidates[self.target];
+		for peer in 0..candidate.claims.len() {
+			let claim = self.candidates[self.target].claims[peer];
+			if claim != NONE && Work::of_rounded(claim).is_none_or(|claimed| claimed > work) {
+				self.ban(peer);
+			}
+		}
+		let top = chain.height();
+		if work > chain.work_to(top) {
+			chain.synced(&tip, fork + 1, work);
+		} else {
+			chain.dropped(&tip.id());
+		}
+		self.end();
+	}
+
+	/// The chain being synced isn't one: all who told of it are banned, and
+	/// what was kept of it goes.
+	fn fail(&mut self, chain: &mut impl Chain) {
+		for peer in 0..self.candidates[self.target].claims.len() {
+			if self.candidates[self.target].claims[peer] != NONE {
+				self.ban(peer);
+			}
+		}
+		chain.dropped(&self.candidates[self.target].id);
+		self.end();
+	}
+
+	/// The peer `peer` is to be banned: once.
+	fn ban(&mut self, peer: usize) {
+		let peer = peer as u16;
+		if !self.bans.contains(&peer) {
+			self.bans.push(peer);
+		}
+	}
+
+	fn end(&mut self) {
+		self.candidates[self.target].live = false;
+		self.stage = Stage::Idle;
+		self.forget = self.syncing.take();
+	}
+}
+
+/// The times of the header below `height` and of up to ten below it, into
+/// `times`, as `header_at` has them: how many.
+fn times_below(
+	height: u32,
+	times: &mut [u64; MEDIAN],
+	mut header_at: impl FnMut(u32) -> Option<Header>,
+) -> usize {
+	let n = (height as usize).min(MEDIAN);
+	for (at, time) in times[..n].iter_mut().enumerate() {
+		let below = height - 1 - at as u32;
+		*time = header_at(below).expect("a header below").time;
+	}
+	n
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+	use super::*;
+	use crate::block_bytes::body_of;
+	use crate::fetch::Sizes;
+	use crate::target::{Schedule, Target};
+	use crate::test_support::allocations_during;
+	use crate::work::{self, Params};
+
+	/// Work that is quick.
+	const SMALL: Params = Params {
+		steps: 4,
+		reads: 2,
+		log_items: 6,
+		log_most: 8,
+		epoch: 10,
+		log_cache: 6,
+	};
+
+	pub(crate) const NOW: u64 = 1_000 + 600 * 100_000;
+
+	/// Rules whose first target is `first`.
+	pub(crate) fn rules(first: Target) -> Rules {
+		Rules {
+			begin: [8; 32],
+			began: 1_000,
+			schedule: Schedule::main(first, Target::MOST),
+			work: SMALL,
+		}
+	}
+
+	pub(crate) fn easy() -> Rules {
+		rules(Target::MOST)
+	}
+
+	pub(crate) fn genesis() -> Header {
+		Header {
+			time: 1_000,
+			body: body_of(&[], &[]),
+			..Header::default()
+		}
+	}
+
+	/// What a header's `TIP` says the next position is: any number will do.
+	pub(crate) fn next_of(height: u32) -> u64 {
+		u64::from(height) * 3
+	}
+
+	/// `count` headers after the last of `chain`, of `seed`: each meeting its
+	/// target, with its work done, and stating how far the chain has come.
+	pub(crate) fn grow(chain: &mut Vec<Header>, count: u32, seed: u8, rules: &Rules) {
+		for _ in 0..count {
+			let before = *chain.last().unwrap();
+			let target = (rules.schedule).after(rules.began, before.height, before.time);
+			// At its place: so a header above one whose height is false is at
+			// its own.
+			let mut header = Header {
+				before: before.id(),
+				height: chain.len() as u32,
+				time: before.time + 600,
+				body: body_of(&[], &[]),
+				state: [seed; 32],
+				..Header::default()
+			};
+			header.statement = Reach {
+				height: header.height,
+				next: next_of(header.height),
+				state: header.state,
+				tip: header.before,
+			}
+			.hash();
+			for n in 0u64.. {
+				header.nonce[..8].copy_from_slice(&n.to_le_bytes());
+				header.nonce[8] = seed;
+				header.mix =
+					work::work(&rules.work, header.height, &header.work(), &header.nonce).mix;
+				if target.met(&header.claimed()) {
+					break;
+				}
+			}
+			chain.push(header);
+		}
+	}
+
+	/// A chain from genesis of `height` headers after it.
+	pub(crate) fn chain_of(height: u32, seed: u8, rules: &Rules) -> Vec<Header> {
+		let mut chain = vec![genesis()];
+		grow(&mut chain, height, seed, rules);
+		chain
+	}
+
+	/// Its work to `height`.
+	pub(crate) fn work_of(chain: &[Header], height: u32, rules: &Rules) -> Work {
+		(1..=height as usize).fold(Work::default(), |work, at| {
+			let before = &chain[at - 1];
+			let target = (rules.schedule).after(rules.began, before.height, before.time);
+			work.with(&target.work())
+		})
+	}
+
+	/// The bytes of the batch from `first` of the chain to its tip at
+	/// `tip`.
+	pub(crate) fn batch_bytes(chain: &[Header], tip: u32, first: u32) -> Vec<u8> {
+		let count = packet::batch_of(tip, first);
+		(first..first + count)
+			.flat_map(|height| chain[height as usize].to_bytes())
+			.collect()
+	}
+
+	pub(crate) const GOOD: &[u8] = b"a good proof";
+
+	/// The block of `header`, with the proof `proof`.
+	pub(crate) fn block_of(header: &Header, proof: &[u8]) -> Vec<u8> {
+		let mut bytes = header.to_bytes().to_vec();
+		bytes.extend([0; 5]);
+		bytes.extend_from_slice(proof);
+		bytes
+	}
+
+	/// What a `TIP` of the header at `height` of `chain` says, claiming
+	/// `work`.
+	pub(crate) fn tip_of(chain: &[Header], height: u32, work: Work) -> Tip<'static> {
+		let header = chain[height as usize];
+		Tip {
+			header,
+			len: block_of(&header, GOOD).len(),
+			next: next_of(height),
+			work: work.rounded(),
+			hashes: &[[0; packet::SECTION_HASH]],
+		}
+	}
+
+	/// A chain in memory: ours, and what's kept of one being synced.
+	pub(crate) struct TestChain {
+		pub(crate) rules: Rules,
+		pub(crate) ours: Vec<Header>,
+		pub(crate) kept: Vec<Header>,
+		pub(crate) synced: Vec<(Hash, u32, Work)>,
+		pub(crate) dropped: Vec<Hash>,
+		pub(crate) extended: usize,
+		/// Statements of chains whose proofs hold.
+		pub(crate) proven: Vec<Hash>,
+	}
+
+	impl TestChain {
+		pub(crate) fn new(ours: &[Header], rules: Rules) -> Self {
+			let mut kept = Vec::with_capacity(20_000);
+			kept.extend_from_slice(&[]);
+			let mut all = Vec::with_capacity(20_000);
+			all.extend_from_slice(ours);
+			Self {
+				rules,
+				ours: all,
+				kept,
+				synced: Vec::with_capacity(8),
+				dropped: Vec::with_capacity(8),
+				extended: 0,
+				proven: Vec::with_capacity(8),
+			}
+		}
+	}
+
+	impl Chain for TestChain {
+		fn height(&mut self) -> u32 {
+			self.ours.len() as u32 - 1
+		}
+
+		fn ours(&mut self, height: u32) -> Option<Header> {
+			self.ours.get(height as usize).copied()
+		}
+
+		fn work_to(&mut self, height: u32) -> Work {
+			work_of(&self.ours, height, &self.rules)
+		}
+
+		fn extend(&mut self, header: &Header, work: Work) {
+			self.ours.push(*header);
+			assert_eq!(work, work_of(&self.ours, header.height, &self.rules));
+			self.extended += 1;
+		}
+
+		fn keep(&mut self, _tip: &Hash, first: u32, headers: &[u8]) {
+			for (at, bytes) in headers
+				.as_chunks::<{ header::BYTES }>()
+				.0
+				.iter()
+				.enumerate()
+			{
+				let header = Header::from_bytes(bytes);
+				assert_eq!(header.height, first + at as u32);
+				self.kept.push(header);
+			}
+		}
+
+		fn synced(&mut self, tip: &Header, from: u32, work: Work) {
+			self.synced.push((tip.id(), from, work));
+			self.ours.truncate(from as usize);
+			self.kept.sort_unstable_by_key(|header| header.height);
+			assert_eq!(self.kept.first().map_or(tip.height, |h| h.height), from);
+			self.ours.extend_from_slice(&self.kept);
+			self.ours.push(*tip);
+			self.kept.clear();
+		}
+
+		fn dropped(&mut self, tip: &Hash) {
+			self.dropped.push(*tip);
+			self.kept.clear();
+		}
+
+		fn proof(&mut self, proof: &[u8], begin: &Hash, statement: &Hash) -> bool {
+			proof == GOOD && *begin == self.rules.begin && self.proven.contains(statement)
+		}
+	}
+
+	pub(crate) const SIZES: Sizes = Sizes {
+		rooms: 4,
+		peers: 16,
+		crew: 8,
+		wants: 8,
+	};
+
+	/// Syncing to `theirs`'s tip from `ours`, with no network: the batches
+	/// handed over as wanted.
+	struct Run {
+		sync: HeaderSync,
+		fetch: Fetch,
+		chain: TestChain,
+		theirs: Vec<Header>,
+	}
+
+	impl Run {
+		fn new(ours: &[Header], theirs: Vec<Header>, rules: Rules) -> Self {
+			let mut chain = TestChain::new(ours, rules);
+			let tip = *theirs.last().unwrap();
+			chain.proven.push(tip.statement);
+			Self {
+				sync: HeaderSync::new(SIZES.peers, rules, 4),
+				fetch: Fetch::new(SIZES, [1; 32]),
+				chain,
+				theirs,
+			}
+		}
+
+		fn top(&self) -> u32 {
+			self.theirs.len() as u32 - 1
+		}
+
+		fn tip_id(&self) -> Hash {
+			self.theirs.last().unwrap().id()
+		}
+
+		/// `peer` tells of their tip, claiming `work`.
+		fn told(&mut self, peer: usize, work: Work) -> Told {
+			let tip = tip_of(&self.theirs, self.top(), work);
+			self.sync.tip(peer, &tip, NOW, &mut self.chain)
+		}
+
+		fn true_work(&self) -> Work {
+			work_of(&self.theirs, self.top(), &self.chain.rules)
+		}
+
+		/// Told by `peer`, truly, and its block taken.
+		fn anchored(&mut self, peer: usize) {
+			assert_eq!(self.told(peer, self.true_work()), Told::Synced);
+			self.poll();
+			let id = self.tip_id();
+			assert!(self.fetch.wanted(&id));
+			let block = block_of(self.theirs.last().unwrap(), GOOD);
+			assert_eq!(self.sync.block(&id, &block, &mut self.chain), Some(true));
+			// As fetching does with a block that held.
+			self.fetch.forget(&id);
+		}
+
+		fn poll(&mut self) {
+			self.sync.poll(NOW, &mut self.fetch, &mut self.chain);
+		}
+
+		/// The batch from `first`, as it truly is.
+		fn batch(&mut self, first: u32) -> Batch {
+			let bytes = batch_bytes(&self.theirs, self.top(), first);
+			let tip = self.tip_id();
+			self.sync.batch(&tip, first, &bytes, &mut self.chain)
+		}
+
+		/// Each batch as it's wanted, the top first, until none is.
+		fn batches(&mut self) {
+			loop {
+				self.poll();
+				let tip = self.tip_id();
+				let Some(first) = (0..=self.top() / BATCH)
+					.rev()
+					.map(|k| k * BATCH)
+					.find(|&first| self.fetch.wanted_headers(&tip, first))
+				else {
+					return;
+				};
+				assert_eq!(self.batch(first), Batch::Held);
+				self.fetch.forget_headers(&tip);
+			}
+		}
+	}
+
+	#[test]
+	fn from_genesis_through_batches_down() {
+		let rules = easy();
+		let theirs = chain_of(5_000, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		run.anchored(3);
+		run.poll();
+		// All three batches are above our tip: all wanted at once.
+		let tip = run.tip_id();
+		for first in [0, BATCH, 2 * BATCH] {
+			assert!(run.fetch.wanted_headers(&tip, first), "{first}");
+		}
+		// One below the next isn't told yet.
+		assert_eq!(run.batch(BATCH), Batch::Wait);
+		assert_eq!(run.batch(0), Batch::Wait);
+		let mut sync_allocations = 0;
+		for first in [2 * BATCH, BATCH, 0] {
+			let bytes = batch_bytes(&run.theirs, 5_000, first);
+			let (sync, chain) = (&mut run.sync, &mut run.chain);
+			let mut told = Batch::Wait;
+			sync_allocations +=
+				allocations_during(|| told = sync.batch(&tip, first, &bytes, chain));
+			assert_eq!(told, Batch::Held);
+			// One already linked, come again, isn't wanted, and isn't kept.
+			if first == BATCH {
+				let kept = run.chain.kept.len();
+				assert_eq!(run.batch(2 * BATCH), Batch::Held);
+				assert_eq!(run.chain.kept.len(), kept);
+			}
+		}
+		assert_eq!(sync_allocations, 0, "syncing allocated");
+		let work = work_of(&theirs, 5_000, &rules);
+		assert_eq!(run.chain.synced, [(tip, 1, work)]);
+		assert_eq!(run.chain.ours, theirs);
+		assert_eq!(run.sync.bans().count(), 0);
+		assert_eq!(run.sync.syncing(), None);
+		// What was asked for is forgotten.
+		run.poll();
+		assert!(!run.fetch.wanted_headers(&tip, 0));
+	}
+
+	#[test]
+	fn a_short_chain_and_one_of_a_header() {
+		let rules = easy();
+		for height in [2, 11, 12, 13, BATCH, BATCH + 1] {
+			let theirs = chain_of(height, 1, &rules);
+			let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+			run.anchored(0);
+			run.batches();
+			assert_eq!(run.chain.ours, theirs, "{height}");
+			assert_eq!(run.chain.synced.len(), 1, "{height}");
+		}
+		// One after genesis is the header after ours.
+		let theirs = chain_of(1, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		assert_eq!(run.told(0, run.true_work()), Told::Extended);
+		assert_eq!(run.chain.ours, theirs);
+	}
+
+	#[test]
+	fn to_where_the_chains_part() {
+		let rules = easy();
+		let ours = chain_of(3_000, 1, &rules);
+		let mut theirs = ours[..=2_500].to_vec();
+		grow(&mut theirs, 2_000, 2, &rules);
+		let mut run = Run::new(&ours, theirs.clone(), rules);
+		run.anchored(0);
+		run.poll();
+		// Batches above our tip at once; at or below it, one at a time.
+		let tip = run.tip_id();
+		assert!(run.fetch.wanted_headers(&tip, 4_096));
+		assert!(run.fetch.wanted_headers(&tip, 2_048));
+		assert!(!run.fetch.wanted_headers(&tip, 0));
+		run.batches();
+		assert_eq!(
+			run.chain.synced,
+			[(tip, 2_501, work_of(&theirs, 4_500, &rules))]
+		);
+		assert_eq!(run.chain.ours, theirs);
+		// Batches below where they part aren't fetched.
+		assert!(!run.fetch.wanted_headers(&tip, 0));
+	}
+
+	#[test]
+	fn batches_wait_for_room_to_fetch_them() {
+		let rules = easy();
+		let theirs = chain_of(5_000, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		run.anchored(0);
+		// Every want taken but one: the top batch is wanted, the rest wait.
+		for at in 0..SIZES.wants as u8 - 1 {
+			assert!(run.fetch.want(&[at; 32], 1));
+		}
+		run.poll();
+		let tip = run.tip_id();
+		assert!(run.fetch.wanted_headers(&tip, 2 * BATCH));
+		assert!(!run.fetch.wanted_headers(&tip, BATCH));
+		for at in 0..SIZES.wants as u8 - 1 {
+			run.fetch.forget(&[at; 32]);
+		}
+		run.batches();
+		assert_eq!(run.chain.ours, theirs);
+	}
+
+	#[test]
+	fn a_false_header_is_its_sender_s() {
+		let rules = easy();
+		let theirs = chain_of(3_000, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		run.anchored(0);
+		let tip = run.tip_id();
+		let mut bytes = batch_bytes(&theirs, 3_000, BATCH);
+		// The header at 2,900 is changed: the first false, from the top.
+		let at = 2_900 - BATCH as usize;
+		bytes[at * header::BYTES + 100] ^= 1;
+		bytes[10] ^= 1;
+		assert_eq!(
+			run.sync.batch(&tip, BATCH, &bytes, &mut run.chain),
+			Batch::False(at)
+		);
+		// Asked again, it's held.
+		run.batches();
+		assert_eq!(run.chain.ours, theirs);
+		assert_eq!(run.sync.bans().count(), 0);
+	}
+
+	#[test]
+	fn a_claim_of_more_work_than_there_is() {
+		let rules = easy();
+		let theirs = chain_of(100, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		let truth = run.true_work();
+		let more = truth.with(&work_of(&theirs, 1, &rules));
+		// Peer 4 claims more, peer 2 the truth: the chain is synced, and peer 4
+		// banned.
+		assert_eq!(run.told(4, more), Told::Synced);
+		run.anchored(2);
+		run.batches();
+		assert_eq!(run.chain.ours, theirs);
+		assert_eq!(run.sync.bans().collect::<Vec<_>>(), [4]);
+		// Claimed more than ours, but none is: dropped, and banned.
+		let mut run = Run::new(&theirs, theirs[..=50].to_vec(), rules);
+		let mut short = theirs[..=50].to_vec();
+		grow(&mut short, 1, 9, &rules);
+		run.theirs = short;
+		run.chain.proven.push(run.theirs.last().unwrap().statement);
+		assert_eq!(run.told(1, truth.with(&truth)), Told::Synced);
+		run.poll();
+		let id = run.tip_id();
+		let block = block_of(run.theirs.last().unwrap(), GOOD);
+		assert_eq!(run.sync.block(&id, &block, &mut run.chain), Some(true));
+		run.batches();
+		assert_eq!(run.chain.dropped, [id]);
+		assert!(run.chain.synced.is_empty());
+		assert_eq!(run.chain.ours, theirs);
+		assert_eq!(run.sync.bans().collect::<Vec<_>>(), [1]);
+	}
+
+	/// Syncs to `theirs` from genesis, told by peers 0 and 5: whether it was
+	/// taken, and whom it banned.
+	fn synced_to(theirs: Vec<Header>, rules: Rules) -> (bool, Vec<usize>) {
+		let mut run = Run::new(&[genesis()], theirs, rules);
+		let truth = run.true_work();
+		assert_eq!(run.told(5, truth), Told::Synced);
+		run.anchored(0);
+		run.batches();
+		let tip = run.tip_id();
+		assert_eq!(run.sync.syncing(), None);
+		let taken = run.chain.synced.iter().any(|(at, ..)| *at == tip);
+		assert_eq!(!taken, run.chain.dropped == [tip]);
+		(taken, run.sync.bans().collect())
+	}
+
+	#[test]
+	fn a_chain_that_breaks_its_rules_isnt_one() {
+		let rules = easy();
+		assert_eq!(synced_to(chain_of(3_000, 1, &rules), rules), (true, vec![]));
+		// A header whose time is no later than the middle of the eleven
+		// before: low, near the top, and near the bottom.
+		for at in [2_000, 2_995, 3_000, 5, 1] {
+			let mut theirs = chain_of(at - 1, 1, &rules);
+			let mut header = chain_of(at, 1, &rules)[at as usize];
+			// The middle of the eleven below, or of all below near genesis.
+			let middle = (at as usize).saturating_sub(6).max(at as usize / 2);
+			header.time = theirs[middle].time;
+			header.mix = work::work(&rules.work, at, &header.work(), &header.nonce).mix;
+			// The headers above it made again, so they link.
+			theirs.push(header);
+			if at < 3_000 {
+				grow(&mut theirs, 3_000 - at, 1, &rules);
+			}
+			assert_eq!(synced_to(theirs, rules), (false, vec![0, 5]), "{at}");
+		}
+		// A header whose height isn't its place.
+		let mut theirs = chain_of(1_999, 1, &rules);
+		let mut header = theirs[1_999];
+		header.before = theirs[1_998].id();
+		header.height = 7;
+		theirs[1_999] = header;
+		grow(&mut theirs, 1_000, 1, &rules);
+		assert_eq!(synced_to(theirs, rules), (false, vec![0, 5]));
+		// Of another first header.
+		let mut other = vec![Header {
+			time: 999,
+			..genesis()
+		}];
+		grow(&mut other, 30, 1, &rules);
+		assert_eq!(synced_to(other, rules), (false, vec![0, 5]));
+	}
+
+	#[test]
+	fn a_header_that_misses_its_target() {
+		// Half of all results meet the target.
+		let rules = rules(Target::of_zeros(1));
+		assert_eq!(synced_to(chain_of(40, 1, &rules), rules), (true, vec![]));
+		for at in [3, 20, 40] {
+			let mut theirs = chain_of(at - 1, 1, &rules);
+			let before = theirs[at as usize - 1];
+			let target = (rules.schedule).after(rules.began, before.height, before.time);
+			let mut header = chain_of(at, 1, &rules)[at as usize];
+			for n in 0u64.. {
+				header.nonce[16..24].copy_from_slice(&n.to_le_bytes());
+				header.mix = work::work(&rules.work, at, &header.work(), &header.nonce).mix;
+				if !target.met(&header.claimed()) {
+					break;
+				}
+			}
+			theirs.push(header);
+			grow(&mut theirs, 40 - at, 1, &rules);
+			assert_eq!(synced_to(theirs, rules), (false, vec![0, 5]), "{at}");
+		}
+	}
+
+	#[test]
+	fn a_tip_is_checked_before_its_chain_is_fetched() {
+		let rules = easy();
+		let theirs = chain_of(50, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		let truth = run.true_work();
+		let told = |run: &mut Run, tip: Tip| run.sync.tip(1, &tip, NOW, &mut run.chain);
+		// What it states isn't of the header before, by the next it says.
+		let tip = tip_of(&theirs, 50, truth);
+		assert_eq!(told(&mut run, Tip { next: 4, ..tip }), Told::False);
+		// Its work wasn't done.
+		let mut unworked = tip;
+		unworked.header.mix = [0; 32];
+		assert_eq!(told(&mut run, unworked), Told::False);
+		// A claim that's no work.
+		assert_eq!(
+			told(
+				&mut run,
+				Tip {
+					work: u64::MAX,
+					..tip
+				}
+			),
+			Told::False
+		);
+		assert_eq!(run.sync.bans().collect::<Vec<_>>(), [1]);
+		// Of no more work than ours, or of a header we have.
+		let ours = work_of(&[genesis()], 0, &rules);
+		assert_eq!(
+			told(
+				&mut run,
+				Tip {
+					work: ours.rounded(),
+					..tip
+				}
+			),
+			Told::Known
+		);
+		assert_eq!(told(&mut run, tip_of(&[genesis()], 0, truth)), Told::Known);
+		assert_eq!(run.sync.syncing(), None);
+		run.poll();
+		assert_eq!(run.sync.syncing(), None);
+		// Its block is to have a proof of the chain to it.
+		assert_eq!(told(&mut run, tip), Told::Synced);
+		run.poll();
+		let id = tip.header.id();
+		assert_eq!(run.sync.syncing(), Some(id));
+		let block = |run: &mut Run, header: &Header, proof: &[u8]| {
+			let bytes = block_of(header, proof);
+			run.sync.block(&id, &bytes, &mut run.chain)
+		};
+		assert_eq!(block(&mut run, &tip.header, b"no proof"), Some(false));
+		assert_eq!(block(&mut run, &theirs[49], GOOD), Some(false));
+		let other = run
+			.sync
+			.block(&[3; 32], &block_of(&tip.header, GOOD), &mut run.chain);
+		assert_eq!(other, None);
+		assert_eq!(run.sync.block(&id, &[1; 10], &mut run.chain), Some(false));
+		run.chain.proven.clear();
+		assert_eq!(block(&mut run, &tip.header, GOOD), Some(false));
+		run.chain.proven.push(tip.header.statement);
+		// A batch before the block isn't taken.
+		assert_eq!(run.batch(0), Batch::Held);
+		assert!(run.chain.kept.is_empty());
+		assert_eq!(block(&mut run, &tip.header, GOOD), Some(true));
+		assert_eq!(block(&mut run, &tip.header, GOOD), None);
+		// A batch of another tip isn't taken.
+		let bytes = batch_bytes(&theirs, 50, 0);
+		assert_eq!(
+			run.sync.batch(&[3; 32], 0, &bytes, &mut run.chain),
+			Batch::Held
+		);
+		assert!(run.chain.kept.is_empty());
+		run.batches();
+		assert_eq!(run.chain.ours, theirs);
+	}
+
+	#[test]
+	fn the_header_after_ours_is_checked_in_full() {
+		let rules = easy();
+		let theirs = chain_of(30, 1, &rules);
+		let mut chain = TestChain::new(&theirs[..=20], rules);
+		let mut sync = HeaderSync::new(SIZES.peers, rules, 4);
+		for height in 21..=30 {
+			let tip = tip_of(&theirs, height, work_of(&theirs, height, &rules));
+			let mut told = Told::False;
+			let allocations = allocations_during(|| told = sync.tip(2, &tip, NOW, &mut chain));
+			assert_eq!((told, allocations), (Told::Extended, 0));
+		}
+		assert_eq!((chain.ours, chain.extended), (theirs.clone(), 10));
+		// Again: it's known.
+		let mut chain = TestChain::new(&theirs, rules);
+		let tip = tip_of(&theirs, 30, work_of(&theirs, 30, &rules));
+		assert_eq!(sync.tip(2, &tip, NOW, &mut chain), Told::Known);
+		// One too early, too far ahead, or unworked, is false.
+		let mut next = theirs.clone();
+		grow(&mut next, 1, 1, &rules);
+		let good = tip_of(&next, 31, work_of(&next, 31, &rules));
+		let reworked = |header: Header| Header {
+			mix: work::work(&rules.work, 31, &header.work(), &header.nonce).mix,
+			..header
+		};
+		for bad in [
+			reworked(Header {
+				time: next[25].time,
+				..good.header
+			}),
+			reworked(Header {
+				time: NOW + 3 * 3600,
+				..good.header
+			}),
+			Header {
+				mix: [1; 32],
+				..good.header
+			},
+		] {
+			let tip = Tip {
+				header: bad,
+				..good
+			};
+			assert_eq!(sync.tip(3, &tip, NOW, &mut chain), Told::False);
+		}
+		assert_eq!(sync.bans().collect::<Vec<_>>(), [3]);
+		assert_eq!(sync.tip(3, &good, NOW, &mut chain), Told::Extended);
+	}
+
+	#[test]
+	fn tips_to_sync_are_ranked_by_work_claimed() {
+		let rules = easy();
+		let mut sync = HeaderSync::new(SIZES.peers, rules, 4);
+		let mut chain = TestChain::new(&[genesis()], rules);
+		let mut fetch = Fetch::new(SIZES, [1; 32]);
+		let chains: Vec<Vec<Header>> = (0..6)
+			.map(|seed| chain_of(10 + seed, seed as u8, &rules))
+			.collect();
+		let tip = |c: usize| {
+			tip_of(
+				&chains[c],
+				10 + c as u32,
+				work_of(&chains[c], 10 + c as u32, &rules),
+			)
+		};
+		// Four are kept; a fifth of less work isn't; one of more takes the
+		// place of the least.
+		for c in 1..=4 {
+			assert_eq!(sync.tip(c, &tip(c), NOW, &mut chain), Told::Synced);
+		}
+		assert_eq!(sync.tip(9, &tip(0), NOW, &mut chain), Told::Known);
+		assert_eq!(sync.tip(5, &tip(5), NOW, &mut chain), Told::Synced);
+		sync.poll(NOW, &mut fetch, &mut chain);
+		assert_eq!(sync.syncing(), Some(chains[5].last().unwrap().id()));
+		// Its claimer gone, the one being synced stays; the rest are told of
+		// by whoever's left.
+		sync.disconnect(5);
+		assert_eq!(sync.candidates[sync.target].best, 0);
+		let backed: Vec<u64> = sync.candidates.iter().map(|c| c.best).collect();
+		assert!(!backed.contains(&tip(1).work), "{backed:?}");
+		// A peer backs one tip at a time.
+		assert_eq!(sync.tip(2, &tip(4), NOW, &mut chain), Told::Synced);
+		let claims = sync
+			.candidates
+			.iter()
+			.filter(|c| c.claims[2] != NONE)
+			.count();
+		assert_eq!(claims, 1);
+		// The one being synced isn't the place taken, though it's claimed the
+		// least now: the least of the rest is.
+		let sixth = chain_of(16, 6, &rules);
+		let more = tip_of(&sixth, 16, work_of(&sixth, 16, &rules));
+		assert_eq!(sync.tip(7, &more, NOW, &mut chain), Told::Synced);
+		assert_eq!(sync.syncing(), Some(chains[5].last().unwrap().id()));
+		let kept: Vec<Hash> = sync.candidates.iter().map(|c| c.id).collect();
+		assert!(kept.contains(&chains[5].last().unwrap().id()));
+		assert!(kept.contains(&sixth.last().unwrap().id()));
+		// Tip 2 has no backer left, since peer 2 went over to tip 4.
+		assert!(!kept.contains(&chains[2].last().unwrap().id()), "{kept:?}");
+		assert!(kept.contains(&chains[3].last().unwrap().id()));
+	}
+
+	#[test]
+	fn a_tip_told_of_while_syncing_goes_on_from_the_chain_synced() {
+		let rules = easy();
+		let theirs = chain_of(3_000, 1, &rules);
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		run.anchored(0);
+		// The next block's header is told of while the headers come: a chain
+		// to sync later.
+		let mut next = theirs.clone();
+		grow(&mut next, 1, 1, &rules);
+		let tip = tip_of(&next, 3_001, work_of(&next, 3_001, &rules));
+		assert_eq!(run.sync.tip(1, &tip, NOW, &mut run.chain), Told::Synced);
+		run.batches();
+		// When synced, it's the header after ours: taken as it is.
+		assert_eq!(run.chain.extended, 1);
+		assert_eq!(run.chain.ours, next);
+		assert_eq!(run.sync.syncing(), None);
+		assert!(!run.fetch.wanted(&tip.header.id()));
+		// One that isn't the next after all: whoever told of it is banned.
+		let mut after = theirs.clone();
+		grow(&mut after, 1, 1, &rules);
+		let mut late = after[3_001];
+		late.time = after[2_990].time;
+		late.mix = work::work(&rules.work, 3_001, &late.work(), &late.nonce).mix;
+		after[3_001] = late;
+		let mut run = Run::new(&[genesis()], theirs.clone(), rules);
+		run.anchored(0);
+		let tip = tip_of(&after, 3_001, work_of(&after, 3_001, &rules));
+		assert_eq!(run.sync.tip(6, &tip, NOW, &mut run.chain), Told::Synced);
+		run.batches();
+		assert_eq!(run.chain.ours, theirs);
+		assert_eq!(run.chain.extended, 0);
+		assert_eq!(run.sync.bans().collect::<Vec<_>>(), [6]);
+	}
+
+	#[test]
+	#[should_panic(expected = "a batch at once")]
+	fn a_batch_at_once_at_the_least() {
+		HeaderSync::new(SIZES.peers, easy(), 0);
+	}
+}

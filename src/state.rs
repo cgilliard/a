@@ -26,11 +26,29 @@
 //!   65..81  reference to the list page, or zeros
 //!   81..113 the chain's tip: the id of the last block's header, or zeros
 //!           before the first
+//!  113..405 the pasts, `past::PASTS` of them (see `Past`); a file from
+//!           before they were kept ends at 113, and has none
+//!  405..421 reference to the page of what's aside (see `take`), or zeros;
+//!           a file from before ends at 405, and has nothing aside
 //! ```
+//!
+//! # Pasts
+//!
+//! For serving the state as it was at a sync point (see `past`). When the
+//! state reaches a multiple of `SYNC_EVERY` blocks, a past begins there, and
+//! the oldest of `PASTS` goes. A block adds to each the hashes of the parts
+//! it's the first to change, and to the latest what it spends; undoing it
+//! takes out what it spent, and undoing the block at a past's point drops the
+//! past.
 //!
 //! A record is written while the block is applied, a page at a time, so a
 //! block that spends hundreds of thousands of outputs takes no more memory
 //! than another. It's read back the same way.
+//!
+//! # Taking a state
+//!
+//! A state at a sync point can be taken beside the live one, sharing its
+//! pages, a piece at a time, and swapped in when it's whole (see `take`).
 //!
 //! # Memory
 //!
@@ -41,11 +59,20 @@
 use crate::domain::Hash;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::page_file::{self, Disk, PageFile, PageRef, Transaction};
+use crate::past::{self, LEVELS, PASTS, Past, SYNC_EVERY};
 use crate::read_ahead::ReadAhead;
-use crate::state_tree::{Ahead, Change, Edit, HEIGHT, OUTPUT, Output, Pages, Root, StateTree};
+use crate::state_tree::{
+	Ahead, Beside, Change, Edit, HEIGHT, OUTPUT, Output, Pages, Removed, Root, StateTree,
+};
+use crate::state_unit::{self, PIECE_OUTPUTS, Unit, UnitRoom};
 use crate::touch;
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
+
+mod take;
+
+pub use take::Point;
 
 const MAGIC: &[u8; 8] = b"TABSTATE";
 
@@ -140,10 +167,17 @@ struct Now {
 	blocks: u64,
 	list: Option<PageRef>,
 	tip: Hash,
+	pasts: [Option<Past>; PASTS],
+	/// The page of what's aside (see `take`), if there's any.
+	aside: Option<PageRef>,
 }
 
 impl Now {
-	const SIZE: usize = Root::SIZE + 8 + 8 + PageRef::SIZE + 32;
+	/// A root record from before pasts were kept: one with none.
+	const BEFORE_PASTS: usize = Root::SIZE + 8 + 8 + PageRef::SIZE + 32;
+	/// One from before states were taken: with nothing aside.
+	const BEFORE_ASIDE: usize = Self::BEFORE_PASTS + PASTS * Past::SIZE;
+	const SIZE: usize = Self::BEFORE_ASIDE + PageRef::SIZE;
 
 	fn to_bytes(self) -> [u8; Self::SIZE] {
 		let mut bytes = [0; Self::SIZE];
@@ -152,19 +186,37 @@ impl Now {
 		rest[..8].copy_from_slice(&self.next.to_le_bytes());
 		rest[8..16].copy_from_slice(&self.blocks.to_le_bytes());
 		rest[16..32].copy_from_slice(&to_bytes(self.list));
-		rest[32..].copy_from_slice(&self.tip);
+		rest[32..64].copy_from_slice(&self.tip);
+		let (pasts, aside) = rest[64..].as_chunks_mut::<{ Past::SIZE }>();
+		for (bytes, past) in pasts.iter_mut().zip(&self.pasts) {
+			*bytes = Past::to_bytes(past.as_ref());
+		}
+		aside.copy_from_slice(&to_bytes(self.aside));
 		bytes
 	}
 
-	fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+	/// `None` if it can't be one.
+	fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let sizes = [Self::BEFORE_PASTS, Self::BEFORE_ASIDE, Self::SIZE];
+		if !sizes.contains(&bytes.len()) {
+			return None;
+		}
 		let (tree, rest) = bytes.split_at(Root::SIZE);
-		Self {
+		let mut pasts = [None; PASTS];
+		let (kept, aside) = rest[64..].as_chunks::<{ Past::SIZE }>();
+		for (past, bytes) in pasts.iter_mut().zip(kept) {
+			*past = Past::from_bytes(bytes);
+		}
+		let aside = (!aside.is_empty()).then(|| to_page(aside)).flatten();
+		Some(Self {
 			tree: Root::from_bytes(tree.try_into().unwrap()),
 			next: u64::from_le_bytes(rest[..8].try_into().unwrap()),
 			blocks: u64::from_le_bytes(rest[8..16].try_into().unwrap()),
 			list: to_page(&rest[16..32]),
-			tip: rest[32..].try_into().unwrap(),
-		}
+			tip: rest[32..64].try_into().unwrap(),
+			pasts,
+			aside,
+		})
 	}
 }
 
@@ -229,6 +281,8 @@ pub struct State<D: Disk> {
 	tree: StateTree,
 	/// How many blocks can be undone, at most.
 	window: usize,
+	/// How far apart sync points are (`SYNC_EVERY`, but in tests).
+	every: u64,
 	now: Now,
 	/// The last undo page of each block that can be undone, oldest first.
 	records: Vec<PageRef>,
@@ -242,6 +296,12 @@ pub struct State<D: Disk> {
 	undo: Vec<u8>,
 	/// A page read, or the list of records.
 	page: Vec<u8>,
+	/// For the pasts.
+	parts: Room,
+	/// What's aside: a state being taken, and what's being freed.
+	aside: take::Aside,
+	/// For taking a state.
+	taking: take::Room,
 }
 
 /// An empty list with room for `len`, in memory that's really there.
@@ -258,8 +318,7 @@ impl<D: Disk> State<D> {
 			// Just created.
 			[] => Now::default(),
 			root => {
-				let root = root.try_into();
-				Now::from_bytes(root.map_err(|_| file.problem(StoreFileProblem::WrongKind))?)
+				Now::from_bytes(root).ok_or_else(|| file.problem(StoreFileProblem::WrongKind))?
 			}
 		};
 		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
@@ -271,6 +330,7 @@ impl<D: Disk> State<D> {
 			file,
 			tree: StateTree::new(),
 			window,
+			every: SYNC_EVERY,
 			now,
 			records: room(window, nothing),
 			ahead: None,
@@ -278,6 +338,9 @@ impl<D: Disk> State<D> {
 			outputs: room(UNDO_OUTPUTS, [1; OUTPUT]),
 			undo: room(UNDO_PAGE, 1),
 			page: room(UNDO_PAGE.max(window * PageRef::SIZE), 1),
+			parts: Room::new(),
+			aside: take::Aside::default(),
+			taking: take::Room::new(),
 		};
 		if let Some(list) = now.list {
 			let size = window * PageRef::SIZE;
@@ -289,6 +352,9 @@ impl<D: Disk> State<D> {
 			state
 				.records
 				.extend(records.iter().map(PageRef::from_bytes));
+		}
+		if let Some(page) = now.aside {
+			state.aside = take::Aside::read(&state.file, page, &mut state.page)?;
 		}
 		Ok(state)
 	}
@@ -311,7 +377,7 @@ impl<D: Disk> State<D> {
 		position: impl Fn(u64) -> u64,
 		outputs: &[Output],
 	) -> Result<(), Error> {
-		assert!(self.now.blocks == 0 && self.now.next == 0);
+		assert!(self.now.blocks == 0 && self.now.next == 0 && self.now.aside.is_none());
 		let mut from = 0;
 		while from < count {
 			let to = count.min(from + MAX_CHANGES as u64);
@@ -366,9 +432,93 @@ impl<D: Disk> State<D> {
 		self.now.blocks
 	}
 
+	/// How many blocks apart sync points are: `SYNC_EVERY`, but in tests.
+	pub fn sync_every(&self) -> u64 {
+		self.every
+	}
+
 	/// How many of the last blocks can be undone.
 	pub fn undoable(&self) -> usize {
 		self.records.len()
+	}
+
+	/// The pasts kept, of sync points (see `past`), in no order.
+	pub fn pasts(&self) -> impl Iterator<Item = &Past> {
+		self.now.pasts.iter().flatten()
+	}
+
+	/// Begins a past at the state as it is (see `past`), as reaching a sync
+	/// point does: for a state that's just been taken at one. There mustn't
+	/// be one there already, nor no blocks.
+	pub fn begin_past(&mut self) -> Result<(), Error> {
+		let mut now = self.now;
+		assert!(now.blocks > 0 && !self.pasts().any(|past| past.height == now.blocks));
+		let mut txn = self.file.begin()?;
+		let past = Past::at(now.blocks, now.tip, now.next);
+		begin(&self.tree, &mut txn, &mut now.pasts, past)?;
+		txn.commit(&now.to_bytes())?;
+		self.now = now;
+		Ok(())
+	}
+
+	/// For tests: sync points `every` blocks apart.
+	#[cfg(test)]
+	pub(crate) fn with_sync_points(mut self, every: u64) -> Self {
+		self.every = every;
+		self
+	}
+
+	/// The unit `unit` of the state at the sync point whose block's header
+	/// is `tip` (see `state_unit`), to `out`. `false` if there's no past of
+	/// it here, so it isn't served. Allocates nothing if `out` has room for
+	/// `state_unit::MOST`.
+	pub fn unit(
+		&self,
+		tip: &Hash,
+		unit: Unit,
+		room: &mut UnitRoom,
+		out: &mut Vec<u8>,
+	) -> Result<bool, Error> {
+		let Some(past) = self.pasts().find(|past| past.tip == *tip) else {
+			return Ok(false);
+		};
+		let (file, tree) = (&self.file, &self.tree);
+		let UnitRoom {
+			bases,
+			hashes,
+			records,
+		} = room;
+		records.clear();
+		let Some(below) = unit.below() else {
+			// The outputs there now, and those spent since.
+			let base = unit.base();
+			let there = base..past.next.min(base + PIECE_OUTPUTS as u64);
+			tree.range(file, &self.now.tree, there.clone(), records)?;
+			for later in self.pasts().filter(|later| later.height >= past.height) {
+				tree.range(file, &later.spent, there.clone(), records)?;
+			}
+			records.sort_unstable_by_key(|record| record.0);
+			state_unit::put_piece(unit, records, out);
+			return Ok(true);
+		};
+		// The parts' hashes now, but for those it has, which have changed.
+		let parts = unit.parts(past.next);
+		bases.clear();
+		bases.extend(parts.clone().map(|index| index << below));
+		hashes.clear();
+		tree.part_hashes(file, &self.now.tree, below, bases, hashes)?;
+		let level = LEVELS.iter().position(|height| *height == below).unwrap();
+		let first = past::key(level, parts.start);
+		let kept = first..first + (parts.end - parts.start);
+		tree.range(file, &past.hashes, kept, records)?;
+		for (key, output) in records.iter() {
+			hashes[(key - first) as usize] = past::kept_hash(output);
+		}
+		match unit == Unit::TOP {
+			true => state_unit::put_top(past.next, hashes, out),
+			false => state_unit::put_list(hashes, out),
+		}
+		Ok(true)
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
@@ -437,13 +587,33 @@ impl<D: Disk> State<D> {
 			self.tree
 				.read_ahead(&txn, &before.tree, &self.edits, ahead)?;
 		}
-		let tree = self
-			.tree
-			.update(&mut txn, &before.tree, &self.edits, outputs, &mut keep)?;
+		let beside = take::beside(&self.aside);
+		let live = (&before.tree, beside);
+		let tree = update_live(&self.tree, &mut txn, live, &self.edits, outputs, &mut keep)?;
 		if block.hash_matters && self.tree.hash(&tree) != hash {
 			return Err(Error::new(Code::StateHashWrong));
 		}
 		let record = txn.write(&self.undo)?;
+
+		let mut pasts = before.pasts;
+		let added = before.next..before.next + outputs.len() as u64;
+		let latest = latest(&pasts);
+		for past in pasts.iter_mut().flatten() {
+			let is_latest = Some(past.height) == latest;
+			let mut keep = Keep {
+				tree: &self.tree,
+				txn: &mut txn,
+				past,
+				edits: &mut self.edits,
+				outputs: &mut self.outputs,
+				room: &mut self.parts,
+			};
+			keep.hashes(&before.tree, spent, added.clone())?;
+			// What it spends, only in the latest.
+			if is_latest {
+				keep.spent(&self.undo, &mut self.page)?;
+			}
+		}
 
 		// The oldest record goes if there's no room.
 		let oldest = usize::from(self.records.len() == self.window);
@@ -461,12 +631,19 @@ impl<D: Disk> State<D> {
 		if let Some(list) = before.list {
 			txn.free(list)?;
 		}
+		let blocks = before.blocks + 1;
+		if blocks.is_multiple_of(self.every) {
+			let past = Past::at(blocks, tip, added.end);
+			begin(&self.tree, &mut txn, &mut pasts, past)?;
+		}
 		let now = Now {
 			tree,
-			next: before.next + outputs.len() as u64,
-			blocks: before.blocks + 1,
+			next: added.end,
+			blocks,
 			list: Some(txn.write(&self.page)?),
 			tip,
+			pasts,
+			aside: before.aside,
 		};
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
@@ -500,9 +677,21 @@ impl<D: Disk> State<D> {
 			change: Change::Remove,
 		}));
 		let mut ignore = |_: &mut Transaction<D>, _, _: &Output| Ok(());
-		let mut tree = self
-			.tree
-			.update(&mut txn, &now.tree, &self.edits, &[], &mut ignore)?;
+		let beside = take::beside(&self.aside);
+		let live = (&now.tree, beside);
+		let mut tree = update_live(&self.tree, &mut txn, live, &self.edits, &[], &mut ignore)?;
+
+		// The past at this block goes; the latest before it, which has what
+		// it spent, loses that.
+		let mut pasts = now.pasts;
+		for slot in &mut pasts {
+			// (Its spent outputs are none: the blocks after it are undone.
+			// If a bug left some, the file's check finds their pages.)
+			if let Some(past) = slot.take_if(|past| past.height == now.blocks) {
+				self.tree.free(&mut txn, &past.hashes)?;
+			}
+		}
+		let latest = latest(&pasts);
 
 		// What it spent comes back, a page at a time.
 		let mut page = Some(record);
@@ -524,10 +713,27 @@ impl<D: Disk> State<D> {
 			if let Some(ahead) = &mut self.ahead {
 				self.tree.read_ahead(&txn, &tree, &self.edits, ahead)?;
 			}
-			tree = self
-				.tree
-				.update(&mut txn, &tree, &self.edits, &self.outputs, &mut ignore)?;
+			let live = (&tree, beside);
+			tree = update_live(
+				&self.tree,
+				&mut txn,
+				live,
+				&self.edits,
+				&self.outputs,
+				&mut ignore,
+			)?;
 			txn.free(this)?;
+			for edit in &mut self.edits {
+				edit.change = Change::Remove;
+			}
+			let mut kept = pasts.iter_mut().flatten();
+			if let Some(past) = kept.find(|past| Some(past.height) == latest) {
+				let before = self.edits.partition_point(|e| e.position < past.next);
+				let edits = &self.edits[..before];
+				past.spent = self
+					.tree
+					.update_unhashed(&mut txn, &past.spent, edits, &[])?;
+			}
 		}
 		if self.tree.hash(&tree) != hash {
 			return Err(txn.bad_page(record));
@@ -551,6 +757,8 @@ impl<D: Disk> State<D> {
 			blocks: now.blocks - 1,
 			list,
 			tip,
+			pasts,
+			aside: now.aside,
 		};
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
@@ -569,6 +777,12 @@ impl<D: Disk> State<D> {
 		if let Some(list) = self.now.list {
 			check.mark(list)?;
 		}
+		for past in self.now.pasts.iter().flatten() {
+			for root in [&past.spent, &past.hashes] {
+				self.tree
+					.check_unhashed(&self.file, root, &mut check, all)?;
+			}
+		}
 		for record in &self.records {
 			let mut next = Some(*record);
 			while let Some(page) = next {
@@ -576,8 +790,191 @@ impl<D: Disk> State<D> {
 				next = read_undo(&self.file, page, &mut self.page)?.before;
 			}
 		}
+		let (tree, file) = (&self.tree, &self.file);
+		let aside = (&self.now, &self.aside);
+		take::check((tree, file), aside, &mut check, &mut self.page, all)?;
 		check.finish()?;
 		Ok(count)
+	}
+}
+
+/// Changes the live tree, with what's beside it, if anything (see `take`).
+fn update_live<D: Disk>(
+	tree: &StateTree,
+	txn: &mut Transaction<'_, D>,
+	(root, beside): (&Root, Option<Beside>),
+	edits: &[Edit],
+	outputs: &[Output],
+	removed: &mut Removed<'_, D>,
+) -> Result<Root, Error> {
+	match beside {
+		Some(beside) => tree.update_beside(txn, (root, beside), edits, outputs, removed),
+		None => tree.update(txn, root, edits, outputs, removed),
+	}
+}
+
+/// The height of the latest of `pasts`, if there's one.
+fn latest(pasts: &[Option<Past>; PASTS]) -> Option<u64> {
+	pasts.iter().flatten().map(|past| past.height).max()
+}
+
+/// Puts `past` in place of the oldest of `pasts`, if there's no room.
+fn begin<D: Disk>(
+	tree: &StateTree,
+	txn: &mut Transaction<D>,
+	pasts: &mut [Option<Past>; PASTS],
+	past: Past,
+) -> Result<(), Error> {
+	let height = |past: &Option<Past>| past.map_or(0, |past| past.height);
+	let slot = pasts.iter_mut().min_by_key(|past| height(past)).unwrap();
+	if let Some(old) = slot.take() {
+		tree.free(txn, &old.spent)?;
+		tree.free(txn, &old.hashes)?;
+	}
+	*slot = Some(past);
+	Ok(())
+}
+
+/// Room for the parts a block changes, `UNDO_OUTPUTS` at a time.
+struct Room {
+	/// Where in a past's tree of hashes they'd be; then where they are.
+	keys: Vec<u64>,
+	/// Those with no hash there.
+	absent: Vec<u64>,
+	hashes: Vec<Hash>,
+}
+
+impl Room {
+	fn new() -> Self {
+		Self {
+			keys: room(UNDO_OUTPUTS, 1),
+			absent: room(UNDO_OUTPUTS, 1),
+			hashes: room(UNDO_OUTPUTS, [1; 32]),
+		}
+	}
+}
+
+/// What a block adds to a past.
+struct Keep<'a, 'f, D: Disk> {
+	tree: &'a StateTree,
+	txn: &'a mut Transaction<'f, D>,
+	past: &'a mut Past,
+	edits: &'a mut Vec<Edit>,
+	/// With room for `UNDO_OUTPUTS`.
+	outputs: &'a mut Vec<Output>,
+	room: &'a mut Room,
+}
+
+impl<D: Disk> Keep<'_, '_, D> {
+	/// The hash at the past's point of every part the block is the first to
+	/// change since: from `before`, the state before it, which `spent` (by
+	/// position) and `added` change. A chunk of parts at a time, each page
+	/// read once for it.
+	fn hashes(&mut self, before: &Root, spent: &[u64], added: Range<u64>) -> Result<(), Error> {
+		for (level, height) in LEVELS.into_iter().enumerate() {
+			// Those added are after those spent. Only one part can have
+			// both what was there at the point and what's added: so of
+			// these, only the first.
+			let mut positions = spent.iter().copied().chain(added.clone().take(1));
+			let first = past::key(level, 0);
+			let (mut last, mut done) = (None, false);
+			while !done {
+				self.room.keys.clear();
+				while self.room.keys.len() < UNDO_OUTPUTS {
+					let Some(position) = positions.next() else {
+						done = true;
+						break;
+					};
+					let index = position >> height;
+					if last == Some(index) {
+						continue;
+					}
+					last = Some(index);
+					// Empty at the point, so its hash is known.
+					if index << height >= self.past.next {
+						done = true;
+						break;
+					}
+					self.room.keys.push(first + index);
+				}
+				let Room {
+					keys,
+					absent,
+					hashes,
+				} = &mut *self.room;
+				absent.clear();
+				let had = &self.past.hashes;
+				self.tree.absent(self.txn, had, keys, absent)?;
+				keys.clear();
+				keys.extend(absent.iter().map(|key| (key - first) << height));
+				hashes.clear();
+				self.tree
+					.part_hashes(self.txn, before, height, keys, hashes)?;
+				self.edits.clear();
+				self.outputs.clear();
+				for (key, hash) in absent.iter().zip(hashes.iter()) {
+					self.edits.push(Edit {
+						position: *key,
+						change: Change::Add(self.outputs.len() as u32),
+					});
+					self.outputs.push(past::hash_output(hash));
+				}
+				self.put_hashes()?;
+			}
+		}
+		Ok(())
+	}
+
+	fn put_hashes(&mut self) -> Result<(), Error> {
+		if !self.edits.is_empty() {
+			let hashes = &self.past.hashes;
+			let root = self
+				.tree
+				.update_unhashed(self.txn, hashes, self.edits, self.outputs)?;
+			self.past.hashes = root;
+		}
+		self.edits.clear();
+		self.outputs.clear();
+		Ok(())
+	}
+
+	/// What the block spent that was there at the past's point: from its
+	/// undo record, of which `last` is the last page, not yet read back.
+	fn spent(&mut self, last: &[u8], buf: &mut Vec<u8>) -> Result<(), Error> {
+		let last = UndoPage::read(last).expect("the page being filled");
+		let mut page = self.put_spent(&last)?;
+		while let Some(this) = page {
+			page = self.put_spent(&read_undo(self.txn, this, buf)?)?;
+		}
+		Ok(())
+	}
+
+	/// The outputs in an undo page; and the one before it.
+	fn put_spent(&mut self, undo: &UndoPage) -> Result<Option<PageRef>, Error> {
+		self.edits.clear();
+		self.outputs.clear();
+		for spent in undo.spent.chunks(SPENT) {
+			let (position, output) = spent.split_at(POSITION);
+			let mut wide = [0; 8];
+			wide[..POSITION].copy_from_slice(position);
+			let position = u64::from_le_bytes(wide);
+			if position >= self.past.next {
+				break;
+			}
+			self.edits.push(Edit {
+				position,
+				change: Change::Add(self.outputs.len() as u32),
+			});
+			self.outputs.push(output.try_into().unwrap());
+		}
+		let spent = &self.past.spent;
+		let root = self
+			.tree
+			.update_unhashed(self.txn, spent, self.edits, self.outputs)?;
+		self.past.spent = root;
+		self.edits.clear();
+		self.outputs.clear();
+		Ok(undo.before)
 	}
 }
 
@@ -598,7 +995,7 @@ fn read_undo<'b>(
 pub(crate) mod tests {
 	use super::*;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
-	use crate::state_tree::tests::{Model, hash_of, output};
+	use crate::state_tree::tests::{Model, empty_hashes, hash_of, output, records, simple_hash};
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::fs;
 
@@ -611,20 +1008,20 @@ pub(crate) mod tests {
 
 	/// The state after some block, as it should be.
 	#[derive(Clone, Default, PartialEq)]
-	struct Expected {
-		model: Model,
-		next: u64,
+	pub(super) struct Expected {
+		pub(super) model: Model,
+		pub(super) next: u64,
 	}
 
 	#[derive(Clone)]
-	struct Block {
+	pub(super) struct Block {
 		spent: Vec<u64>,
 		outputs: Vec<Output>,
 		hash: Hash,
 	}
 
 	impl Block {
-		fn verified(&self) -> Verified<'_> {
+		pub(super) fn verified(&self) -> Verified<'_> {
 			Verified::without_checking(StateChange {
 				spent: &self.spent,
 				outputs: &self.outputs,
@@ -637,11 +1034,16 @@ pub(crate) mod tests {
 
 	impl Expected {
 		/// Any block that can come next, and the state after it.
-		fn block(&self, rng: &mut FuzzRng) -> (Block, Self) {
-			let mut after = self.clone();
+		pub(super) fn block(&self, rng: &mut FuzzRng) -> (Block, Self) {
 			let odds = [1, 2, 5, 50][rng.below(4)];
 			let mut spent: Vec<u64> = self.model.keys().copied().collect();
 			spent.retain(|_| rng.one_in(odds));
+			self.block_spending(spent, rng)
+		}
+
+		/// The block after, spending `spent` (in order) and adding a few.
+		pub(super) fn block_spending(&self, spent: Vec<u64>, rng: &mut FuzzRng) -> (Block, Self) {
+			let mut after = self.clone();
 			for position in &spent {
 				after.model.remove(position);
 			}
@@ -662,11 +1064,134 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// How far apart sync points are in these tests: so most have pasts.
+	const EVERY: u64 = 2;
+
 	pub(crate) fn load(disk: SimDisk, window: usize) -> State<SimDisk> {
-		State::load(open_disk(disk).unwrap(), window).unwrap()
+		let state = State::load(open_disk(disk).unwrap(), window).unwrap();
+		state.with_sync_points(EVERY)
 	}
 
-	fn assert_is(state: &mut State<SimDisk>, expected: &Expected, blocks: u64) {
+	/// The pasts kept are of `heights`, and each is as defined: the outputs at
+	/// its point are those now below its next position and those it has
+	/// spent; and each part's hash at the point is the one it has, or if it
+	/// has none, the part's hash now. `history` is of the chain we're on.
+	fn assert_pasts(state: &State<SimDisk>, history: &[Expected], heights: &[u64]) {
+		let now = history.last().unwrap();
+		let mut kept: Vec<u64> = state.pasts().map(|past| past.height).collect();
+		kept.sort_unstable();
+		assert_eq!(kept, heights);
+		let empty = empty_hashes();
+		for past in state.pasts() {
+			let at = &history[past.height as usize];
+			assert_eq!((past.next, past.tip), (at.next, hash_of(&at.model)));
+			// Each has what's spent until the next.
+			let spent = records(&state.file, &past.spent);
+			let live = |position: &u64| now.model.contains_key(position);
+			assert!(!spent.keys().any(live));
+			let mut there: Model = now.model.range(..at.next).map(|(p, o)| (*p, *o)).collect();
+			for later in state.pasts().filter(|later| later.height >= past.height) {
+				let spent = records(&state.file, &later.spent);
+				there.extend(spent.range(..at.next).map(|(p, o)| (*p, *o)));
+			}
+			assert!(there == at.model, "the outputs at {}", past.height);
+			let next = state
+				.pasts()
+				.map(|p| p.height)
+				.filter(|h| *h > past.height)
+				.min();
+			if let Some(next) = next {
+				let then = &history[next as usize].model;
+				let gone = at.model.iter().filter(|(p, _)| !then.contains_key(p));
+				let gone: Model = gone.map(|(p, o)| (*p, *o)).collect();
+				assert!(spent == gone, "what's spent after {}", past.height);
+			}
+			let hashes = records(&state.file, &past.hashes);
+			let mut found = 0;
+			for (level, height) in LEVELS.into_iter().enumerate() {
+				for index in 0..at.next.div_ceil(1 << height) {
+					let base = index << height;
+					let hash = simple_hash(base, height, &at.model, &empty);
+					match hashes.get(&past::key(level, index)) {
+						Some(kept) => {
+							assert_eq!(*kept, past::hash_output(&hash));
+							found += 1;
+						}
+						None => assert_eq!(simple_hash(base, height, &now.model, &empty), hash),
+					}
+				}
+			}
+			// And none of parts empty at the point.
+			assert_eq!(found, hashes.len());
+		}
+	}
+
+	/// Each past's point is served as it was, in units: taken from the top
+	/// down, each checked against the hash in the one above it, they come to
+	/// the outputs at the point. Nothing else is served.
+	fn assert_units(state: &State<SimDisk>, history: &[Expected]) {
+		let tree = StateTree::new();
+		let mut room = UnitRoom::new();
+		let mut out = state_unit::unit_room();
+		let mut hashes = Vec::with_capacity(state_unit::LIST);
+		let mut records = Vec::with_capacity(PIECE_OUTPUTS);
+		for past in state.pasts() {
+			// A test block's id is its state's hash, so two points can have
+			// one (with next positions apart): it's the first that's served.
+			// (Real blocks' ids are their own.)
+			let served = state.pasts().find(|served| served.tip == past.tip);
+			let at = &history[served.unwrap().height as usize];
+			let mut taken = Model::new();
+			let mut asked = vec![(Unit::TOP, hash_of(&at.model))];
+			while let Some((unit, hash)) = asked.pop() {
+				assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
+				let Some(below) = unit.below() else {
+					let next = at.next;
+					assert!(state_unit::take_piece(
+						&tree,
+						unit,
+						next,
+						&hash,
+						&out,
+						&mut records
+					));
+					assert!(!records.is_empty());
+					taken.extend(records.iter().copied());
+					continue;
+				};
+				let taken = match unit == Unit::TOP {
+					true => {
+						let height = past.height as u32;
+						let header = state_unit::tests::point_header(height, at.next, hash);
+						state_unit::take_top(&tree, &header, &out, &mut hashes) == Some(at.next)
+					}
+					false => state_unit::take_list(&tree, unit, at.next, &hash, &out, &mut hashes),
+				};
+				assert!(taken);
+				for (index, hash) in unit.parts(at.next).zip(&hashes) {
+					if *hash != tree.empty(below) {
+						asked.push((unit.part(index), *hash));
+					}
+				}
+			}
+			assert!(taken == at.model, "the outputs at {}", past.height);
+		}
+		let tip = [0xee; 32];
+		assert!(!state.pasts().any(|past| past.tip == tip));
+		assert!(!state.unit(&tip, Unit::TOP, &mut room, &mut out).unwrap());
+	}
+
+	/// The heights of the pasts after a block, from those before it.
+	fn applied(heights: &mut Vec<u64>, blocks: u64) {
+		if blocks.is_multiple_of(EVERY) {
+			heights.push(blocks);
+			if heights.len() > PASTS {
+				heights.remove(0);
+			}
+		}
+	}
+
+	pub(super) fn assert_is(state: &mut State<SimDisk>, expected: &Expected, blocks: u64) {
 		assert_eq!(state.hash(), hash_of(&expected.model));
 		// Each test block's tip is its state's hash; none before the first.
 		let tip = if blocks == 0 {
@@ -688,6 +1213,7 @@ pub(crate) mod tests {
 		let mut state = load(SimDisk::new(), WINDOW);
 		let mut history = vec![Expected::default()];
 		let mut undoable = 0;
+		let mut heights = Vec::new();
 		for _ in 0..30 {
 			if rng.one_in(3) {
 				let result = state.undo();
@@ -696,6 +1222,8 @@ pub(crate) mod tests {
 				} else {
 					result.unwrap();
 					undoable -= 1;
+					let undone = history.len() as u64 - 1;
+					heights.retain(|height| *height != undone);
 					history.pop();
 				}
 			} else {
@@ -703,6 +1231,7 @@ pub(crate) mod tests {
 				state.apply(block.verified()).unwrap();
 				undoable = (undoable + 1).min(WINDOW);
 				history.push(after);
+				applied(&mut heights, history.len() as u64 - 1);
 			}
 			assert_eq!(state.undoable(), undoable);
 			if rng.one_in(4) {
@@ -711,6 +1240,8 @@ pub(crate) mod tests {
 			}
 			let blocks = history.len() as u64 - 1;
 			assert_is(&mut state, history.last().unwrap(), blocks);
+			assert_pasts(&state, &history, &heights);
+			assert_units(&state, &history);
 		}
 	}
 
@@ -835,7 +1366,8 @@ pub(crate) mod tests {
 				let mut failed = 0;
 				for at in 0.. {
 					let opened = open_disk(disk.clone().with(fault(at)));
-					let Ok(mut state) = opened.and_then(|file| State::load(file, 3)) else {
+					let loaded = opened.and_then(|file| State::load(file, 3));
+					let Ok(mut state) = loaded.map(|state| state.with_sync_points(EVERY)) else {
 						failed += 1;
 						continue;
 					};
@@ -1047,7 +1579,8 @@ pub(crate) mod tests {
 		let dir = temp_dir("state_blocks");
 		let path = dir.join("state.dat");
 		create(&path).unwrap();
-		let mut state = open(&path).unwrap();
+		// With pasts begun, and dropped.
+		let mut state = open(&path).unwrap().with_sync_points(3);
 		let mut rng = FuzzRng::new(9);
 		let mut now = Expected::default();
 		let mut blocks = Vec::new();
@@ -1067,5 +1600,205 @@ pub(crate) mod tests {
 		assert_eq!(allocations, 0);
 		assert_eq!(state.hash(), hash_of(&Model::new()));
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Outputs far apart, so a block changes many parts of each height: and
+	/// blocks undone past a point, and others taken in their place.
+	#[test]
+	fn a_past_has_the_hashes_of_many_parts() {
+		let mut rng = FuzzRng::new(5);
+		let mut state = load(SimDisk::new(), 8);
+		let outputs: Vec<Output> = (0..7).map(output).collect();
+		let position = |i: u64| i * 3001 + i * i % 17;
+		state.fill(3000, position, &outputs).unwrap();
+		let model: Model = (0..3000)
+			.map(|i| (position(i), outputs[i as usize % 7]))
+			.collect();
+		let filled = Expected {
+			next: position(2999) + 1,
+			model,
+		};
+		let mut history = vec![filled];
+		let mut heights = Vec::new();
+		let mut most = 0;
+		for round in 0..3 {
+			for _ in 0..5 {
+				let (block, after) = history.last().unwrap().block(&mut rng);
+				state.apply(block.verified()).unwrap();
+				history.push(after);
+				applied(&mut heights, history.len() as u64 - 1);
+				assert_pasts(&state, &history, &heights);
+				state.check(true).unwrap();
+				for past in state.pasts() {
+					most = most.max(records(&state.file, &past.hashes).len());
+				}
+			}
+			// Back below a point, or two.
+			for _ in 0..2 + round {
+				state.undo().unwrap();
+				let undone = history.len() as u64 - 1;
+				heights.retain(|height| *height != undone);
+				history.pop();
+				assert_pasts(&state, &history, &heights);
+			}
+		}
+		// Parts of each height.
+		assert!(most > 100, "{most}");
+		state.check(true).unwrap();
+		let state = load(state.file.into_disk(), 8);
+		assert_pasts(&state, &history, &heights);
+	}
+
+	/// Units of every kind, of a state with outputs in many of them: full
+	/// lists, a full piece, and lists of the top's first and later parts.
+	/// Also as blocks change them, and are undone.
+	#[test]
+	fn a_point_is_served_in_units() {
+		let mut rng = FuzzRng::new(7);
+		let mut state = load(SimDisk::new(), 8);
+		let outputs: Vec<Output> = (0..7).map(output).collect();
+		let position = |i: u64| match i {
+			..1024 => i,
+			_ => 1024 + (i - 1024) * 4999 + ((i / 2000) << 34),
+		};
+		state.fill(3000, position, &outputs).unwrap();
+		let model: Model = (0..3000)
+			.map(|i| (position(i), outputs[i as usize % 7]))
+			.collect();
+		let next = position(2999) + 1;
+		assert!(next > 1 << 34 && position(1999) > 4096 << 10);
+		let mut history = vec![Expected { next, model }];
+		for _ in 0..4 {
+			let (block, after) = loop {
+				let (block, after) = history.last().unwrap().block(&mut rng);
+				// Most stay.
+				if block.spent.len() < history.last().unwrap().model.len() / 10 {
+					break (block, after);
+				}
+			};
+			state.apply(block.verified()).unwrap();
+			history.push(after);
+			assert_units(&state, &history);
+		}
+		state.undo().unwrap();
+		history.pop();
+		assert_units(&state, &history);
+		let state = load(state.file.into_disk(), 8);
+		assert_units(&state, &history);
+
+		// The longest units, and an empty piece below the next position.
+		let past = *state.pasts().max_by_key(|past| past.height).unwrap();
+		let mut room = UnitRoom::default();
+		let mut out = state_unit::unit_room();
+		let mut read = |unit: Option<Unit>, out: &mut Vec<u8>| {
+			let allocated = allocations_during(|| {
+				assert!(
+					state
+						.unit(&past.tip, unit.unwrap(), &mut room, out)
+						.unwrap()
+				);
+			});
+			assert_eq!(allocated, 0);
+			out.len()
+		};
+		assert_eq!(read(Some(Unit::TOP), &mut out), 8 + 2 * 32);
+		assert_eq!(read(Unit::new(34, 0), &mut out), state_unit::MOST);
+		assert_eq!(read(Unit::new(22, 0), &mut out), state_unit::MOST);
+		assert_eq!(
+			read(Unit::new(34, 1), &mut out),
+			32 * (past.next - (1 << 34)).div_ceil(1 << 22) as usize
+		);
+		let full = history[past.height as usize].model.range(..1024).count();
+		assert_eq!(read(Unit::new(10, 0), &mut out), 2 + 58 * full);
+		assert!(full > 900, "{full}");
+		assert_eq!(read(Unit::new(10, 2), &mut out), 2);
+		assert_eq!(out, [0, 0]);
+	}
+
+	/// A past begun where the state is, as a state just taken has, is kept as
+	/// one a block begins.
+	#[test]
+	fn a_past_can_be_begun_where_the_state_is() {
+		let mut rng = FuzzRng::new(6);
+		let mut state = load(SimDisk::new(), 4).with_sync_points(1000);
+		let mut history = vec![Expected::default()];
+		for _ in 0..3 {
+			let (block, after) = history.last().unwrap().block(&mut rng);
+			state.apply(block.verified()).unwrap();
+			history.push(after);
+		}
+		state.begin_past().unwrap();
+		let (block, after) = history.last().unwrap().block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		history.push(after);
+		state.begin_past().unwrap();
+		assert_pasts(&state, &history, &[3, 4]);
+		// A third: the oldest goes.
+		let (block, after) = history.last().unwrap().block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		history.push(after);
+		state.begin_past().unwrap();
+		assert_pasts(&state, &history, &[4, 5]);
+		assert_units(&state, &history);
+		state.check(true).unwrap();
+		let state = load(state.file.into_disk(), 4);
+		assert_pasts(&state, &history, &[4, 5]);
+	}
+
+	#[test]
+	#[should_panic]
+	fn no_two_pasts_are_of_one_point() {
+		let mut rng = FuzzRng::new(6);
+		let mut state = load(SimDisk::new(), 4).with_sync_points(1000);
+		let (block, _) = Expected::default().block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		state.begin_past().unwrap();
+		state.begin_past().unwrap();
+	}
+
+	#[test]
+	#[should_panic]
+	fn there_is_no_past_before_the_first_block() {
+		load(SimDisk::new(), 4).begin_past().unwrap();
+	}
+
+	/// A file from before pasts were kept: it has none, and they're begun as
+	/// blocks are taken.
+	#[test]
+	fn a_state_from_before_pasts_has_none() {
+		let mut rng = FuzzRng::new(2);
+		let mut state = load(SimDisk::new(), 3);
+		let (block, first) = Expected::default().block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		let old = &state.now.to_bytes()[..Now::BEFORE_PASTS];
+		state.file.begin().unwrap().commit(old).unwrap();
+		let mut state = load(state.file.into_disk(), 3);
+		assert_eq!(state.pasts().count(), 0);
+		let history = vec![Expected::default(), first];
+		let (block, second) = history[1].block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		let history = [history, vec![second]].concat();
+		assert_pasts(&state, &history, &[2]);
+		// Any other length isn't one.
+		let longer = [old, &[0]].concat();
+		state.file.begin().unwrap().commit(&longer).unwrap();
+		let disk = state.file.into_disk();
+		let opened = State::load(open_disk(disk).unwrap(), 3);
+		assert_eq!(problem(opened), StoreFileProblem::WrongKind);
+	}
+
+	/// A file from before states were taken has nothing aside.
+	#[test]
+	fn a_state_from_before_taking_has_nothing_aside() {
+		let mut rng = FuzzRng::new(3);
+		let mut state = load(SimDisk::new(), 3);
+		let (block, first) = Expected::default().block(&mut rng);
+		state.apply(block.verified()).unwrap();
+		let old = &state.now.to_bytes()[..Now::BEFORE_ASIDE];
+		state.file.begin().unwrap().commit(old).unwrap();
+		let mut state = load(state.file.into_disk(), 3);
+		assert!(state.taking().is_none() && state.can_take());
+		assert_is(&mut state, &first, 1);
+		assert_eq!(state.now.to_bytes().len(), Now::SIZE);
 	}
 }

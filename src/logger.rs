@@ -129,8 +129,9 @@ struct LogFile {
 	max_age: Duration,
 	/// Bytes in the current file.
 	size: u64,
-	/// When the logger was created, or the last rotation.
-	started: Instant,
+	/// When the logger was created, or the last rotation: by the wall
+	/// clock, so time asleep (a laptop's lid shut) counts toward `max_age`.
+	started: SystemTime,
 	/// Unit tests only: makes every rotation fail with permission denied,
 	/// without touching the filesystem.
 	#[cfg(test)]
@@ -151,7 +152,7 @@ impl LogFile {
 			max_size,
 			max_age,
 			size,
-			started: Instant::now(),
+			started: SystemTime::now(),
 			#[cfg(test)]
 			fail_rotations: false,
 		})
@@ -169,8 +170,7 @@ impl LogFile {
 	/// archives.
 	fn rotate_if_due(&mut self, next_line_len: usize) -> Result<(), Error> {
 		let due = self.size > 0
-			&& (self.size + next_line_len as u64 > self.max_size
-				|| self.started.elapsed() >= self.max_age);
+			&& (self.size + next_line_len as u64 > self.max_size || self.age() >= self.max_age);
 		if !due {
 			return Ok(());
 		}
@@ -187,7 +187,18 @@ impl LogFile {
 
 	fn restart_limits(&mut self) {
 		self.size = 0;
-		self.started = Instant::now();
+		self.started = SystemTime::now();
+	}
+
+	/// How long since the logger was created or last rotated. If the clock
+	/// was set back past then, the age begins again from now, rather than
+	/// waiting for the clock to come back.
+	fn age(&mut self) -> Duration {
+		let now = SystemTime::now();
+		now.duration_since(self.started).unwrap_or_else(|_| {
+			self.started = now;
+			Duration::ZERO
+		})
 	}
 
 	/// A few system calls: `stat` per archive name tried, `rename`, `open`,
@@ -1262,7 +1273,7 @@ mod tests {
 		let max_age = Duration::from_secs(10);
 		// Made as if 10 seconds ago, rather than waiting.
 		let mut file = LogFile::open(LogName::Main, path.clone(), u64::MAX, max_age).unwrap();
-		file.started = Instant::now().checked_sub(max_age).unwrap();
+		file.started = SystemTime::now().checked_sub(max_age).unwrap();
 		let mut logger = Logger::with_main(false, Main::File(file), Box::new(Buffer::default()));
 		log_line(&mut logger, 1); // an empty file isn't rotated
 		log_line(&mut logger, 2); // too old: rotates, restarting the clock
@@ -1271,6 +1282,20 @@ mod tests {
 		assert_eq!(archived.len(), 1);
 		assert_eq!(read(&archived[0]), lines(&[1]));
 		assert_eq!(read(&path), lines(&[2, 3]));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_clock_set_back_begins_the_age_again() {
+		let dir = temp_dir("age_clock_back");
+		let path = dir.join("node.log");
+		let max_age = Duration::from_secs(10);
+		let mut file = LogFile::open(LogName::Main, path, u64::MAX, max_age).unwrap();
+		// As if the clock was an hour ahead when it was made.
+		file.started = SystemTime::now() + HOUR;
+		assert_eq!(file.age(), Duration::ZERO);
+		assert!(file.started <= SystemTime::now());
+		assert!(file.age() < max_age);
 		let _ = fs::remove_dir_all(dir);
 	}
 

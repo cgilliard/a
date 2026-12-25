@@ -1,0 +1,1771 @@
+//! The chain thread's logic: it keeps the chain ([`Store`]) and what's
+//! synced of a chain of more work ([`SyncFile`]); takes `TIP`s, blocks and
+//! batches of headers from peers, through header sync ([`HeaderSync`]) and
+//! fetching ([`Fetch`]); serves blocks and batches ([`Serve`]); takes the
+//! blocks mined here as any block; and tells peers of its tip. See
+//! `docs/protocol.md`, "Following a chain".
+//!
+//! Only the logic: no sockets, no threads and no clock, as fetching has it.
+//! It's told of peers as they come and go, of what they send, and when;
+//! through [`Out`] it sends, bans and logs. Everything is made at the
+//! start: nothing allocates after, but to build an error.
+//!
+//! - **The chain it goes by** is the store's, and above where `sync.dat`
+//!   begins, `sync.dat`'s ([`Ours`]): header sync keeps there a chain of
+//!   more work than the store's, or the headers after the store's tip.
+//! - **Its blocks are fetched** in turn, from the first that isn't the
+//!   store's, a few at once. Each, as it comes, is held to its header there,
+//!   and its chain's proof is checked. The one after the store's tip is
+//!   taken, and then those after it that came. Where the chain parts from
+//!   the store's, the store's blocks are undone first, once the first of
+//!   the other's has come. With the last, `sync.dat` goes.
+//! - **A block mined here** is taken as any is, if it's after the tip and
+//!   nothing is being synced; and a job ([`Job`]) is to be had only then.
+//! - **A `TIP`** of our tip goes to each peer as it connects, to all when
+//!   the tip moves, and to all every [`TIPS_EVERY`].
+
+use crate::block_bytes;
+use crate::block_check::{self, Refused, Rules, Tip as After};
+use crate::domain::Hash;
+use crate::error::Error;
+use crate::fetch::{self, Batch, FIRST_RTT, Fetch, Micros, SECOND};
+use crate::header::{Header, MEDIAN};
+use crate::header_sync::{HeaderSync, Told};
+use crate::mining::{Hex, Job, Made};
+use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
+use crate::page_file::Disk;
+use crate::peers::Link;
+use crate::serve::{self, Host, Serve};
+use crate::state::MAX_CHANGES;
+use crate::store::Store;
+use crate::sync_file::{Ours, SyncFile};
+use crate::touch;
+use std::fmt;
+
+mod take;
+
+/// How often our tip is told to every peer, besides when it moves.
+pub const TIPS_EVERY: Micros = 30 * SECOND;
+
+/// How soon to be polled again while there's more to do at once in taking
+/// a state: a batch freed, or parts emptied.
+const BUSY: Micros = 10 * fetch::MILLI;
+
+/// Batches of headers fetched at once, in header sync.
+const AHEAD: u32 = 4;
+
+/// What the keeper does to the world: sends, as serving does; bans; and
+/// logs, to the main log.
+pub trait Out: serve::Out {
+	/// The peer `peer` sent what isn't: it's let go for a while.
+	fn ban(&mut self, peer: usize);
+	fn log(&mut self, line: fmt::Arguments);
+}
+
+/// How much there's room for: all made at the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sizes {
+	/// Peer slots: a peer is a number below this, the caller's to choose.
+	pub peers: usize,
+	/// Blocks fetched at once (`--fetch-rooms`); as many again are held
+	/// as they come before the one they go on from.
+	pub rooms: usize,
+	/// The most peers a block is asked of at once (`--fetch-peers`).
+	pub crew: usize,
+	/// Hosts served at once, each a room of 2 MB (8 in a node).
+	pub serving: usize,
+	/// What's sent in all, in bytes a second (`--serve-rate`), if it's held
+	/// to a rate.
+	pub serve_rate: Option<u64>,
+}
+
+/// What came of a block mined here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mined {
+	/// Taken: the tip, at this height.
+	Taken(u32),
+	/// After a tip that isn't ours any more.
+	Old,
+	/// Not taken while a chain is synced.
+	Syncing,
+	/// It isn't one: a bug.
+	Refused(Refused),
+}
+
+/// A peer, as the keeper knows it.
+#[derive(Clone, Copy, Debug)]
+struct Peer {
+	on: bool,
+	/// What it sends is let go, until it connects again.
+	banned: bool,
+	host: Host,
+	ours: [u8; 16],
+	theirs: [u8; 16],
+}
+
+impl Peer {
+	const OFF: Self = Self {
+		on: false,
+		banned: false,
+		host: (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+		ours: [0; 16],
+		theirs: [0; 16],
+	};
+}
+
+/// A block of our chain, come before the one it goes on from: held to its
+/// header, and its chain's proof checked. Free if it has no bytes.
+struct Held {
+	height: u32,
+	id: Hash,
+	bytes: Vec<u8>,
+}
+
+/// Our tip, as it's told: its header, its block's length (none at the
+/// chain's first header, which isn't told), the next position, the
+/// chain's work, rounded, and the block's sections' hashes.
+struct OurTip {
+	header: Header,
+	len: usize,
+	next: u64,
+	work: u64,
+	hashes: [SectionHash; MAX_SECTIONS],
+	count: usize,
+}
+
+/// The chain thread's logic; see the module's doc.
+pub struct Keeper<D: Disk, P> {
+	fetch: Fetch,
+	world: World<D, P>,
+}
+
+/// All but fetching: what fetching acts on.
+struct World<D: Disk, P> {
+	rules: Rules,
+	store: Store<D>,
+	sync: SyncFile,
+	headers: HeaderSync,
+	serve: Serve,
+	/// Whether a chain's proof is one: of the chain from `begin` to the
+	/// statement given ([`crate::chained::Checking::received`]).
+	proof: P,
+	peers: Vec<Peer>,
+	held: Vec<Held>,
+	/// Blocks asked of fetching, to be forgotten when they aren't ours.
+	asked: Vec<(Hash, u32)>,
+	tip: OurTip,
+	/// How many times the tip has moved, or syncing begun or ended.
+	moves: u64,
+	syncing: bool,
+	/// When our tip was last told to all; `None` if it's to be told now.
+	told_at: Option<Micros>,
+	now: Micros,
+	/// The time, in seconds since the start of 1970.
+	secs: u64,
+	failed: Option<Error>,
+	/// The state being taken at a sync point, if one is.
+	taking: take::Taking,
+	spent: Vec<u64>,
+	/// Room for a block.
+	block: Vec<u8>,
+	packet: [u8; MAX_PACKET_SIZE],
+}
+
+impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
+	/// The keeper of `store`'s chain, with `sync` (checked against it, as
+	/// it's opened), of `rules`, with `proof` to check chains' proofs; room
+	/// for `sizes`, and request IDs made with the secret `key`. Allocates:
+	/// made once.
+	pub fn new(
+		(store, mut sync): (Store<D>, SyncFile),
+		(rules, proof): (Rules, P),
+		sizes: Sizes,
+		key: [u8; 32],
+	) -> Result<Self, Error> {
+		let wants = 2 * sizes.rooms + AHEAD as usize + 8;
+		let fetch = Fetch::new(
+			fetch::Sizes {
+				rooms: sizes.rooms,
+				peers: sizes.peers,
+				crew: sizes.crew,
+				wants,
+			},
+			key,
+		);
+		let serving = serve::Sizes {
+			hosts: sizes.peers,
+			jobs_each: 32,
+			at_once: sizes.serving,
+		};
+		let room = || {
+			let mut bytes = Vec::with_capacity(block_bytes::MOST);
+			touch::vec(&mut bytes, 0);
+			bytes
+		};
+		let held = (0..sizes.rooms)
+			.map(|_| Held {
+				height: 0,
+				id: [0; 32],
+				bytes: room(),
+			})
+			.collect();
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		touch::vec(&mut spent, 0);
+		let mut asked = Vec::with_capacity(wants);
+		touch::vec(&mut asked, ([0; 32], 0));
+		sync.check(&store)?;
+		let mut world = World {
+			rules,
+			store,
+			sync,
+			headers: HeaderSync::new(sizes.peers, rules, AHEAD),
+			serve: Serve::new(serving, sizes.serve_rate),
+			proof,
+			peers: vec![Peer::OFF; sizes.peers],
+			held,
+			asked,
+			tip: OurTip {
+				header: Header::default(),
+				len: 0,
+				next: 0,
+				work: 0,
+				hashes: [[0; packet::SECTION_HASH]; MAX_SECTIONS],
+				count: 0,
+			},
+			moves: 0,
+			syncing: false,
+			told_at: None,
+			now: 0,
+			secs: 0,
+			failed: None,
+			taking: take::Taking::new(sizes.rooms),
+			spent,
+			block: vec![0; block_bytes::MOST],
+			packet: [0; MAX_PACKET_SIZE],
+		};
+		world.refresh_tip()?;
+		world.syncing = world.is_syncing();
+		Ok(Self { fetch, world })
+	}
+
+	/// The store's tip.
+	pub fn tip(&self) -> &Header {
+		self.world.store.tip()
+	}
+
+	/// The store, for what's kept.
+	pub fn store(&self) -> &Store<D> {
+		&self.world.store
+	}
+
+	/// Whether a chain is being synced: then nothing's to be mined.
+	pub fn syncing(&self) -> bool {
+		self.world.syncing
+	}
+
+	/// How many times the tip has moved, or syncing begun or ended: a job
+	/// for the miner is due when it changes.
+	pub fn moves(&self) -> u64 {
+		self.world.moves
+	}
+
+	/// Whether the peer `peer` is connected.
+	pub fn connected(&self, peer: usize) -> bool {
+		self.world.peers[peer].on
+	}
+
+	/// The peer `peer`, of `host`, is connected by `link`, at `now`: it's
+	/// told of our tip.
+	pub fn connect(&mut self, peer: usize, (link, host): (&Link, Host), out: &mut impl Out) {
+		self.disconnect(peer);
+		let rtt = link.rtt.map_or(FIRST_RTT, |rtt| rtt.as_micros() as Micros);
+		self.world.peers[peer] = Peer {
+			on: true,
+			banned: false,
+			host,
+			ours: link.ours,
+			theirs: link.theirs,
+		};
+		self.fetch.connect(peer, link.theirs, link.outbound, rtt);
+		self.world.tell(peer, out);
+	}
+
+	/// The peer `peer` is gone.
+	pub fn disconnect(&mut self, peer: usize) {
+		if !self.world.peers[peer].on {
+			return;
+		}
+		self.fetch.disconnect(peer);
+		self.world.headers.disconnect(peer);
+		self.world.serve.disconnect(peer);
+		self.world.peers[peer] = Peer::OFF;
+	}
+
+	/// The packet `bytes` from `peer`, at `now` (and `secs`, seconds since
+	/// 1970). Returns whether to [`poll`](Self::poll) soon.
+	pub fn packet(
+		&mut self,
+		peer: usize,
+		bytes: &[u8],
+		(now, secs): (Micros, u64),
+		out: &mut impl Out,
+	) -> Result<bool, Error> {
+		let world = &mut self.world;
+		(world.now, world.secs) = (now, secs);
+		let from = world.peers[peer];
+		let Ok(header) = packet::Header::parse(bytes) else {
+			return Ok(false);
+		};
+		if !from.on || from.banned {
+			return Ok(false);
+		}
+		let soon = match header.kind {
+			Type::Tip => {
+				if header.id == from.ours
+					&& let Some(tip) = packet::read_tip(bytes)
+				{
+					world.told(peer, &tip, &mut self.fetch, out);
+				}
+				true
+			}
+			Type::GetBlock | Type::GetHeaders | Type::GetState => {
+				if let Some(ask) = packet::read_get_block(bytes)
+					&& ask.challenge == from.ours
+				{
+					let served = &mut world.serve;
+					served.ask(
+						(peer, from.host),
+						header.id,
+						&ask,
+						now,
+						&mut world.store,
+						out,
+					)?;
+				}
+				true
+			}
+			Type::BlockFragment | Type::Headers | Type::State => {
+				let mut acting = Acting { world, out };
+				self.fetch.fragment(peer, &header, bytes, now, &mut acting)
+			}
+			Type::NoBlock => self.fetch.no_block(peer, &header.id, now),
+			_ => false,
+		};
+		self.world.after()?;
+		Ok(soon)
+	}
+
+	/// Does what's due at `now` (and `secs`): the next chain to sync, the
+	/// blocks to fetch, what to send. Returns when to be called again at
+	/// the latest.
+	pub fn poll(
+		&mut self,
+		(now, secs): (Micros, u64),
+		out: &mut impl Out,
+	) -> Result<Micros, Error> {
+		let world = &mut self.world;
+		(world.now, world.secs) = (now, secs);
+		let fetch = &mut self.fetch;
+		world.with_ours(|headers, ours| headers.poll(secs, fetch, ours));
+		world.bans(fetch, out);
+		world.clean(fetch);
+		let busy = world.take_state(fetch, out);
+		world.want_blocks(fetch);
+		let mut wake = fetch.poll(now, &mut Acting { world, out });
+		if busy {
+			wake = wake.min(now + BUSY);
+		}
+		let world = &mut self.world;
+		world.serve.poll(now, &mut world.store, out)?;
+		if world.told_at.is_none_or(|at| now >= at + TIPS_EVERY) {
+			for peer in 0..world.peers.len() {
+				world.tell(peer, out);
+			}
+			world.told_at = Some(now);
+		}
+		wake = wake.min(world.told_at.map_or(now, |at| at + TIPS_EVERY));
+		if let Some(at) = world.serve.wake() {
+			wake = wake.min(at);
+		}
+		world.after()?;
+		Ok(wake)
+	}
+
+	/// The block `bytes`, mined here as `made` says, at `secs`: what came
+	/// of it.
+	pub fn mined(
+		&mut self,
+		bytes: &[u8],
+		made: Made,
+		secs: u64,
+		out: &mut impl Out,
+	) -> Result<Mined, Error> {
+		let world = &mut self.world;
+		world.secs = secs;
+		if world.syncing {
+			return Ok(Mined::Syncing);
+		}
+		let before = block_bytes::read(bytes, &mut world.spent).map(|block| block.header.before);
+		if before.is_some_and(|before| before != world.store.tip().id()) {
+			return Ok(Mined::Old);
+		}
+		let mined = match world.take(bytes, false)? {
+			Ok((header, outputs)) => {
+				out.log(format_args!(
+					"Mined block {} {}: {} outputs, {} bytes, proven in {:.1} s, worked in {} ms",
+					header.height,
+					Hex(&header.id()),
+					outputs,
+					bytes.len(),
+					made.proven.as_secs_f64(),
+					made.worked.as_millis()
+				));
+				Mined::Taken(header.height)
+			}
+			Err(refused) => {
+				out.log(format_args!(
+					"A block this node made isn't one: {refused:?}"
+				));
+				Mined::Refused(refused)
+			}
+		};
+		world.after()?;
+		Ok(mined)
+	}
+
+	/// Into `into`, a job for the miner: of our tip. False, and nothing in
+	/// `into`, while a chain is synced. Allocates nothing.
+	pub fn job(&mut self, into: &mut Job) -> Result<bool, Error> {
+		let world = &mut self.world;
+		if world.syncing {
+			return Ok(false);
+		}
+		into.of(&mut world.store, &mut world.block, &mut world.spent)?;
+		Ok(true)
+	}
+}
+
+impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
+	/// `f`, with header sync and the chain it goes by. A read or write of
+	/// that chain that failed is kept.
+	fn with_ours<T>(
+		&mut self,
+		f: impl FnOnce(&mut HeaderSync, &mut Ours<'_, D, &mut P>) -> T,
+	) -> T {
+		let mut ours = Ours::new(&self.store, &mut self.sync, &mut self.proof);
+		let result = f(&mut self.headers, &mut ours);
+		if let Some(error) = ours.failed() {
+			self.failed.get_or_insert(error);
+		}
+		result
+	}
+
+	/// `result`'s, or `or` if it failed: kept, to be seen by `after`.
+	fn kept<T>(&mut self, result: Result<T, Error>, or: T) -> T {
+		result.unwrap_or_else(|error| {
+			self.failed.get_or_insert(error);
+			or
+		})
+	}
+
+	/// After anything is done: the first read or write that failed, if one
+	/// did; and whether syncing has begun or ended.
+	fn after(&mut self) -> Result<(), Error> {
+		if let Some(error) = self.failed.take() {
+			return Err(error);
+		}
+		let syncing = self.is_syncing();
+		if syncing != self.syncing {
+			self.syncing = syncing;
+			self.moves += 1;
+		}
+		Ok(())
+	}
+
+	fn is_syncing(&self) -> bool {
+		self.sync.tip().is_some() || self.headers.syncing().is_some()
+	}
+
+	/// The header of the chain we go by at `height`, if it's that high.
+	fn ours(&mut self, height: u32) -> Option<Header> {
+		let header = match self.sync.from() {
+			Some(from) if height >= from => self.sync.header(height),
+			_ => self.store.header(height),
+		};
+		self.kept(header, None)
+	}
+
+	/// The height of the last block that's both the store's and of the
+	/// chain we go by: the next to fetch is after it.
+	fn base(&mut self) -> u32 {
+		let tip = *self.store.tip();
+		match self.sync.from() {
+			Some(from) if tip.height >= from => match self.ours(tip.height) == Some(tip) {
+				true => tip.height,
+				false => from - 1,
+			},
+			_ => tip.height,
+		}
+	}
+
+	/// Whether the block at `height` has come, and is held.
+	fn is_held(&self, height: u32) -> bool {
+		(self.held.iter()).any(|held| !held.bytes.is_empty() && held.height == height)
+	}
+
+	/// The peer `peer` sent the `TIP` `tip`: told to header sync; a block
+	/// of our chain that's yet to be had is fetched of it too.
+	fn told(&mut self, peer: usize, tip: &Tip, fetch: &mut Fetch, out: &mut impl Out) {
+		let secs = self.secs;
+		let told = self.with_ours(|headers, ours| headers.tip(peer, tip, secs, ours));
+		self.bans(fetch, out);
+		if !matches!(told, Told::Known | Told::Extended) {
+			return;
+		}
+		let header = tip.header;
+		let height = header.height;
+		if self.taking.is_on() || self.parts_too_deep() {
+			return;
+		}
+		if height > self.base()
+			&& !self.is_held(height)
+			&& self.ours(height) == Some(header)
+			&& fetch.offer(peer, tip)
+		{
+			self.asking(header.id(), height);
+		}
+	}
+
+	/// The block `id`, at `height`, is wanted of fetching.
+	fn asking(&mut self, id: Hash, height: u32) {
+		let room = self.asked.len() < self.asked.capacity();
+		if room && !self.asked.iter().any(|&(at, _)| at == id) {
+			self.asked.push((id, height));
+		}
+	}
+
+	/// Those header sync found told of what isn't are banned.
+	fn bans(&mut self, fetch: &mut Fetch, out: &mut impl Out) {
+		while let Some(peer) = self.headers.next_ban() {
+			fetch.disconnect(peer);
+			self.ban(peer, out);
+		}
+	}
+
+	/// Bans `peer`, as fetching has (it's gone from there).
+	fn ban(&mut self, peer: usize, out: &mut impl Out) {
+		out.ban(peer);
+		self.headers.disconnect(peer);
+		self.serve.disconnect(peer);
+		self.peers[peer].banned = true;
+	}
+
+	/// Blocks no longer of our chain, or taken, are let go: asked for, and
+	/// held.
+	fn clean(&mut self, fetch: &mut Fetch) {
+		let base = self.base();
+		let mut at = 0;
+		while at < self.asked.len() {
+			let (id, height) = self.asked[at];
+			let ours = height > base && self.ours(height).is_some_and(|h| h.id() == id);
+			if ours && fetch.wanted(&id) {
+				at += 1;
+				continue;
+			}
+			if !ours {
+				fetch.forget(&id);
+			}
+			self.asked.swap_remove(at);
+		}
+		for h in 0..self.held.len() {
+			let (height, id) = (self.held[h].height, self.held[h].id);
+			if self.held[h].bytes.is_empty() {
+				continue;
+			}
+			if height <= base || self.ours(height).is_none_or(|h| h.id() != id) {
+				self.held[h].bytes.clear();
+			}
+		}
+	}
+
+	/// The blocks of our chain after the store's, as many as can be held:
+	/// none while a state is taken, nor of a chain refused.
+	fn want_blocks(&mut self, fetch: &mut Fetch) {
+		let Some(top) = self.sync.tip() else {
+			return;
+		};
+		if self.taking.is_on() || self.parts_too_deep() {
+			return;
+		}
+		let base = self.base();
+		let last = top.min(base + 1 + self.held.len() as u32);
+		for height in base + 1..=last {
+			if self.is_held(height) {
+				continue;
+			}
+			let Some(header) = self.ours(height) else {
+				return;
+			};
+			let id = header.id();
+			if !fetch.wanted(&id) {
+				if !fetch.want(&id, height) {
+					return;
+				}
+				self.asking(id, height);
+			}
+		}
+	}
+
+	/// Our tip, as it's told, after the store's has moved.
+	fn refresh_tip(&mut self) -> Result<(), Error> {
+		let header = *self.store.tip();
+		let tip = &mut self.tip;
+		(tip.header, tip.len, tip.count) = (header, 0, 0);
+		if header.height == 0 {
+			return Ok(());
+		}
+		let Some(block) = self.store.block(header.height, &mut self.block)? else {
+			return Ok(());
+		};
+		tip.len = block.len();
+		tip.count = packet::section_hashes(block, &mut tip.hashes).len();
+		tip.next = self.store.state().next_position();
+		tip.work = self.store.work().rounded();
+		Ok(())
+	}
+
+	/// Tells `peer` of our tip, if it's connected and there's one to tell.
+	fn tell(&mut self, peer: usize, out: &mut impl Out) {
+		let to = self.peers[peer];
+		let tip = &self.tip;
+		if !to.on || to.banned || tip.len == 0 {
+			return;
+		}
+		let told = Tip {
+			header: tip.header,
+			len: tip.len,
+			next: tip.next,
+			work: tip.work,
+			hashes: &tip.hashes[..tip.count],
+		};
+		let len = packet::tip(to.theirs, &told, &mut self.packet);
+		out.send(peer, &self.packet[..len]);
+	}
+
+	/// The block `id` came whole, `bytes`: whether it holds. The tip of a
+	/// chain synced is header sync's; one of our chain is taken, if it's
+	/// next, or held; any other is let go.
+	fn whole(&mut self, id: &Hash, bytes: &[u8], out: &mut impl Out) -> bool {
+		if let Some(holds) = self.with_ours(|headers, ours| headers.block(id, bytes, ours)) {
+			return holds;
+		}
+		let Some(block) = block_bytes::read(bytes, &mut self.spent) else {
+			return false;
+		};
+		let header = block.header;
+		if header.id() != *id || !(self.proof)(block.proof, &self.rules.begin, &header.statement) {
+			return false;
+		}
+		let height = header.height;
+		let base = self.base();
+		if height <= base || self.ours(height) != Some(header) {
+			return true;
+		}
+		if height > base + 1 {
+			let free = self.held.iter().position(|held| held.bytes.is_empty());
+			if let Some(h) = free {
+				let held = &mut self.held[h];
+				(held.height, held.id) = (height, *id);
+				held.bytes.extend_from_slice(bytes);
+			}
+			return true;
+		}
+		let holds = self.take_next(bytes, out);
+		if holds {
+			self.take_held(out);
+		}
+		holds
+	}
+
+	/// Takes the blocks held that go on from the store's tip, in turn.
+	fn take_held(&mut self, out: &mut impl Out) {
+		loop {
+			let next = self.store.tip().height + 1;
+			let held =
+				(self.held.iter()).position(|held| !held.bytes.is_empty() && held.height == next);
+			let Some(h) = held else {
+				return;
+			};
+			let bytes = std::mem::take(&mut self.held[h].bytes);
+			let taken = self.take_next(&bytes, out);
+			self.held[h].bytes = bytes;
+			self.held[h].bytes.clear();
+			if !taken {
+				return;
+			}
+		}
+	}
+
+	/// Takes `bytes`, the block of our chain after the last that's the
+	/// store's too, its proof checked: the store's blocks after that are
+	/// undone first. Whether it held.
+	fn take_next(&mut self, bytes: &[u8], out: &mut impl Out) -> bool {
+		let base = self.base();
+		let undo = self.store.tip().height - base;
+		for _ in 0..undo {
+			let undone = self.store.undo();
+			if !self.kept(undone.map(|()| true), false) {
+				return true;
+			}
+		}
+		if undo > 0 {
+			out.log(format_args!(
+				"Undid {undo} blocks, to {base}: to go over to a chain of more work"
+			));
+		}
+		let taken = self.take(bytes, true);
+		match self.kept(taken, Ok((Header::default(), 0))) {
+			Ok((header, _)) if header.height == 0 => true,
+			Ok((header, _)) => {
+				out.log(format_args!(
+					"Took block {} {} ({} bytes)",
+					header.height,
+					Hex(&header.id()),
+					bytes.len()
+				));
+				true
+			}
+			Err(refused) => {
+				out.log(format_args!("A block of the chain isn't one: {refused:?}"));
+				false
+			}
+		}
+	}
+
+	/// Takes `bytes`, the block after the store's tip, if it holds (its
+	/// chain's proof already checked if `proven`): it's kept, and the tip.
+	/// Its header, and how many outputs it made; or why it doesn't hold.
+	fn take(
+		&mut self,
+		bytes: &[u8],
+		proven: bool,
+	) -> Result<Result<(Header, usize), Refused>, Error> {
+		let mut times = [0; MEDIAN];
+		let known = self.store.times(&mut times)?;
+		let tip = After {
+			header: *self.store.tip(),
+			times: &times[..known],
+			next: self.store.state().next_position(),
+		};
+		let (rules, proof) = (&self.rules, &mut self.proof);
+		let checked =
+			block_check::check(rules, &tip, self.secs, bytes, &mut self.spent, |p, b, s| {
+				proven || proof(p, b, s)
+			});
+		let checked = match checked {
+			Ok(checked) => checked,
+			Err(refused) => return Ok(Err(refused)),
+		};
+		let (header, outputs) = (checked.header, checked.outputs.len());
+		self.store.extend(&header, bytes, checked.change)?;
+		self.sync.check(&self.store)?;
+		self.refresh_tip()?;
+		self.moves += 1;
+		self.told_at = None;
+		Ok(Ok((header, outputs)))
+	}
+}
+
+/// What fetching acts on, with what the keeper does to the world.
+struct Acting<'a, D: Disk, P, O> {
+	world: &'a mut World<D, P>,
+	out: &'a mut O,
+}
+
+impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acting<'_, D, P, O> {
+	fn send(&mut self, peer: usize, packet: &[u8]) {
+		self.out.send(peer, packet);
+	}
+
+	fn ban(&mut self, peer: usize) {
+		self.world.ban(peer, self.out);
+	}
+
+	fn whole(&mut self, id: &Hash, block: &[u8]) -> bool {
+		self.world.whole(id, block, self.out)
+	}
+
+	fn bad(&mut self, id: &Hash) {
+		(self.out).log(format_args!("No block holds to the header {}", Hex(id)));
+	}
+
+	fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch {
+		(self.world).with_ours(|sync, ours| sync.batch(tip, first, headers, ours))
+	}
+
+	fn unit(&mut self, point: &Hash, unit: crate::state_unit::Unit, bytes: &[u8]) -> bool {
+		self.world.unit_came(point, unit, bytes)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::mine::Miner;
+	use crate::mining::tests::{Quick, begins};
+	use crate::mining::{Proves, mine_on, now};
+	use crate::network::DEV;
+	use crate::rand::Rng;
+	use crate::state_unit::Unit;
+	use crate::store;
+	use crate::sync_file;
+	use crate::test_support::{allocations_during, temp_dir};
+	use std::cell::Cell;
+	use std::fs::{self, File};
+	use std::net::{IpAddr, Ipv4Addr};
+	use std::path::PathBuf;
+	use std::rc::Rc;
+
+	type Proof = Box<dyn FnMut(&[u8], &Hash, &Hash) -> bool>;
+
+	/// Every chain's proof is one: the blocks are of the quick provers.
+	fn any() -> Proof {
+		Box::new(|_, _, _| true)
+	}
+
+	const SIZES: Sizes = Sizes {
+		peers: 4,
+		rooms: 2,
+		crew: 2,
+		serving: 2,
+		serve_rate: None,
+	};
+
+	/// The most packets a node sends between steps.
+	const SENDS: usize = 4096;
+
+	/// What a node sent (to whom, how long, the bytes), banned and logged;
+	/// the room for it made at the start. Lines are only counted while
+	/// `quiet`.
+	struct Sent {
+		packets: Vec<(usize, usize, [u8; MAX_PACKET_SIZE])>,
+		bans: Vec<usize>,
+		lines: Vec<String>,
+		quiet: bool,
+		logged: usize,
+	}
+
+	impl Sent {
+		fn new() -> Self {
+			let mut packets = Vec::with_capacity(SENDS);
+			touch::vec(&mut packets, (0, 0, [0; MAX_PACKET_SIZE]));
+			Self {
+				packets,
+				bans: Vec::with_capacity(16),
+				lines: Vec::new(),
+				quiet: false,
+				logged: 0,
+			}
+		}
+
+		/// The packets sent to `to`.
+		fn to(&self, to: usize) -> impl Iterator<Item = &[u8]> {
+			(self.packets.iter())
+				.filter(move |(peer, _, _)| *peer == to)
+				.map(|(_, len, bytes)| &bytes[..*len])
+		}
+	}
+
+	impl serve::Out for Sent {
+		fn send(&mut self, peer: usize, packet: &[u8]) {
+			assert!(
+				self.packets.len() < SENDS,
+				"more sent than there's room for"
+			);
+			let mut bytes = [0; MAX_PACKET_SIZE];
+			bytes[..packet.len()].copy_from_slice(packet);
+			self.packets.push((peer, packet.len(), bytes));
+		}
+	}
+
+	impl Out for Sent {
+		fn ban(&mut self, peer: usize) {
+			self.bans.push(peer);
+		}
+
+		fn log(&mut self, line: fmt::Arguments) {
+			self.logged += 1;
+			if !self.quiet {
+				self.lines.push(line.to_string());
+			}
+		}
+	}
+
+	/// A node: its keeper, of a store in `dir`, and what it sent.
+	struct Node {
+		keeper: Keeper<File, Proof>,
+		sent: Sent,
+		dir: PathBuf,
+		wake: Micros,
+	}
+
+	impl Node {
+		fn new(name: &str) -> Self {
+			Self::open(temp_dir(name))
+		}
+
+		/// The node of the store in `dir`, as after a restart.
+		fn open(dir: PathBuf) -> Self {
+			Self::checking(dir, any())
+		}
+
+		/// The node of the store in `dir`, which checks chains' proofs with
+		/// `proof`.
+		fn checking(dir: PathBuf, proof: Proof) -> Self {
+			Self::of(dir, proof, None)
+		}
+
+		/// A node whose sync points are `every` blocks apart.
+		fn spaced(name: &str, every: u64) -> Self {
+			Self::of(temp_dir(name), any(), Some(every))
+		}
+
+		fn of(dir: PathBuf, proof: Proof, every: Option<u64>) -> Self {
+			let begins = begins();
+			let rules = begins.rules();
+			let mut store = store::open(&dir, &begins.first(), &rules).unwrap();
+			if let Some(every) = every {
+				store = store.with_sync_points(every);
+			}
+			let sync = sync_file::open(&dir).unwrap();
+			let keeper = Keeper::new((store, sync), (rules, proof), SIZES, [7; 32]).unwrap();
+			Self {
+				keeper,
+				sent: Sent::new(),
+				dir,
+				wake: 0,
+			}
+		}
+
+		/// Mines `blocks` blocks after its tip, as the miner does, each
+		/// handed in: their ids.
+		fn mine(&mut self, blocks: u32) -> Vec<Hash> {
+			let rules = begins().rules();
+			let mut quick = Quick::new(false);
+			let mut chained = quick.chained();
+			let mut miner = Miner::new(DEV, 1024);
+			let mut job = Job::new();
+			let mut bytes = Vec::with_capacity(block_bytes::MOST);
+			let mut rng = Rng::new().unwrap();
+			let mut ids = Vec::new();
+			for _ in 0..blocks {
+				assert!(self.keeper.job(&mut job).unwrap());
+				let to = ([7; 32], &mut rng);
+				let made = mine_on(
+					&job,
+					(&rules, &mut miner),
+					&mut quick,
+					&mut chained,
+					to,
+					&mut bytes,
+					|| false,
+				);
+				let made = made.unwrap().unwrap();
+				let mined = self
+					.keeper
+					.mined(&bytes, made, now(), &mut self.sent)
+					.unwrap();
+				assert_eq!(mined, Mined::Taken(job.header.height + 1));
+				ids.push(self.keeper.tip().id());
+			}
+			ids
+		}
+
+		/// Its chain's headers, from the first.
+		fn chain(&self) -> Vec<Header> {
+			let store = self.keeper.store();
+			(0..=store.tip().height)
+				.map(|height| store.header(height).unwrap().unwrap())
+				.collect()
+		}
+
+		fn logged(&self, line: &str) -> bool {
+			self.sent.lines.iter().any(|l| l.starts_with(line))
+		}
+	}
+
+	impl Drop for Node {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.dir);
+		}
+	}
+
+	/// Our challenge to `to`, of the node `of`.
+	fn challenge(of: usize, to: usize) -> [u8; 16] {
+		[(of * 16 + to) as u8 + 1; 16]
+	}
+
+	/// Each a host of its own, as nodes on one machine are.
+	fn host(of: usize) -> Host {
+		(IpAddr::V4(Ipv4Addr::LOCALHOST), 1000 + of as u16)
+	}
+
+	/// Nodes, each peer slot of each the node of that number; and how many
+	/// times stepping them allocated.
+	struct Net {
+		nodes: Vec<Node>,
+		now: Micros,
+		allocations: usize,
+	}
+
+	impl Net {
+		fn new(nodes: Vec<Node>) -> Self {
+			Self {
+				nodes,
+				now: 0,
+				allocations: 0,
+			}
+		}
+
+		/// The nodes `a` and `b` are connected.
+		fn connect(&mut self, a: usize, b: usize) {
+			for (of, to) in [(a, b), (b, a)] {
+				let link = Link {
+					addr: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1000 + to as u16),
+					ours: challenge(of, to),
+					theirs: challenge(to, of),
+					outbound: of < to,
+					rtt: None,
+				};
+				let node = &mut self.nodes[of];
+				node.keeper.connect(to, (&link, host(to)), &mut node.sent);
+			}
+		}
+
+		/// Each step: what was sent is delivered, and each node polled as
+		/// it's due; then the clock goes on a millisecond. Until `done`;
+		/// how long that took.
+		fn run(&mut self, mut done: impl FnMut(&Net) -> bool) -> Micros {
+			let begun = self.now;
+			while !done(self) {
+				assert!(self.now - begun < 600 * SECOND, "never done");
+				self.step();
+			}
+			self.now - begun
+		}
+
+		fn step(&mut self) {
+			let at = (self.now, now());
+			for from in 0..self.nodes.len() {
+				let sent = self.nodes[from].sent.packets.len();
+				for k in 0..sent {
+					let (to, len, bytes) = self.nodes[from].sent.packets[k];
+					let node = &mut self.nodes[to];
+					let mut soon = false;
+					self.allocations += allocations_during(|| {
+						soon = node
+							.keeper
+							.packet(from, &bytes[..len], at, &mut node.sent)
+							.unwrap();
+					});
+					if soon {
+						node.wake = self.now;
+					}
+				}
+				self.nodes[from].sent.packets.drain(..sent);
+			}
+			for node in &mut self.nodes {
+				if self.now >= node.wake {
+					self.allocations += allocations_during(|| {
+						node.wake = node.keeper.poll(at, &mut node.sent).unwrap();
+					});
+				}
+			}
+			self.now += fetch::MILLI;
+		}
+
+		fn synced(&self, node: usize, to: usize) -> bool {
+			let (it, other) = (&self.nodes[node].keeper, &self.nodes[to].keeper);
+			it.tip() == other.tip() && !it.syncing()
+		}
+	}
+
+	#[test]
+	fn a_node_syncs_the_chain_of_one_that_mines_and_follows_it() {
+		let mut a = Node::new("keeper-a");
+		a.mine(6);
+		let b = Node::new("keeper-b");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert_eq!(b.chain(), a.chain());
+		assert!(b.logged("Took block 6 "), "{:?}", b.sent.lines);
+		assert!(!b.dir.join("sync.dat").exists());
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+		// Then each block mined is told of at once, and taken: the header
+		// after the tip, and its block.
+		for _ in 0..3 {
+			net.nodes[0].mine(1);
+			let took = net.run(|net| net.synced(1, 0));
+			assert!(took < SECOND, "{took}");
+		}
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert_eq!(b.keeper.tip().height, 9);
+		assert_eq!(b.chain(), a.chain());
+		// Nor does the one that mines take anything back.
+		assert!(!a.logged("Took block"), "{:?}", a.sent.lines);
+	}
+
+	/// A new node far behind takes the state at a sync point, not every
+	/// block: the one a spacing below the best header; then the blocks
+	/// after it. It mines on from there, and serves the state at its own
+	/// points.
+	#[test]
+	fn a_new_node_takes_the_state_at_a_sync_point() {
+		let mut a = Node::spaced("keeper-state-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-state-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		// A block mined meanwhile, the point still 16, isn't fetched till
+		// the state's taken.
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		net.nodes[0].mine(1);
+		net.run(|net| {
+			let world = &net.nodes[1].keeper.world;
+			assert!(!world.taking.is_on() || world.asked.is_empty());
+			net.synced(1, 0)
+		});
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Taking the state at 16 "), "{:?}", b.sent.lines);
+		assert!(b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
+		for height in 1..=16 {
+			assert!(!b.logged(&format!("Took block {height} ")), "{height}");
+		}
+		assert!(b.logged("Took block 17 ") && b.logged("Took block 23 "));
+		let store = b.keeper.store();
+		assert_eq!(store.state().hash(), a.keeper.store().state().hash());
+		assert_eq!(b.chain(), a.chain());
+		assert!(!b.dir.join("sync.dat").exists());
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+		// It mines on what it took, and the other follows.
+		net.nodes[1].mine(3);
+		net.run(|net| net.synced(0, 1));
+		assert_eq!(net.nodes[0].keeper.tip().height, 26);
+		// Restarted, it's as it was.
+		let b = net.nodes.pop().unwrap();
+		let (dir, tip) = (b.dir.clone(), *b.keeper.tip());
+		std::mem::forget(b);
+		let b = Node::of(dir, any(), Some(4));
+		assert_eq!(*b.keeper.tip(), tip);
+		assert!(!b.keeper.syncing());
+	}
+
+	/// A node behind on the same chain takes the state from what it has:
+	/// only what differs is fetched.
+	#[test]
+	fn a_node_behind_takes_the_state_from_its_own() {
+		let mut a = Node::spaced("keeper-behind-a", 4);
+		a.mine(5);
+		let b = Node::spaced("keeper-behind-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		assert!(!net.nodes[1].logged("Taking the state"));
+		// Far behind: it has 5, and the chain goes on to 22 without it. A
+		// block it was fetching is let go as it takes the state.
+		net.nodes[0].keeper.disconnect(1);
+		net.nodes[1].keeper.disconnect(0);
+		net.nodes[0].mine(17);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
+		assert!(!b.logged("Took block 6 ") && b.logged("Took block 17 "));
+		assert_eq!(b.chain(), a.chain());
+		let state = (b.keeper.store().state(), a.keeper.store().state());
+		assert_eq!(state.0.hash(), state.1.hash());
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+	}
+
+	/// A node fetching the blocks after its tip, less than two spacings
+	/// behind, that falls further behind takes the state: the blocks it was
+	/// fetching are let go.
+	#[test]
+	fn a_node_falling_behind_lets_its_blocks_go() {
+		let mut a = Node::spaced("keeper-fall-a", 4);
+		a.mine(5);
+		let b = Node::spaced("keeper-fall-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		net.nodes[0].keeper.disconnect(1);
+		net.nodes[1].keeper.disconnect(0);
+		let ids = net.nodes[0].mine(7);
+		net.connect(0, 1);
+		net.run(|net| !net.nodes[1].keeper.world.asked.is_empty());
+		assert!(!net.nodes[1].keeper.world.taking.is_on());
+		net.nodes[0].mine(4);
+		net.run(|net| {
+			let keeper = &net.nodes[1].keeper;
+			let taking = keeper.world.taking.is_on();
+			assert!(!taking || ids.iter().all(|id| !keeper.fetch.wanted(id)));
+			net.synced(1, 0)
+		});
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Took the state at 12 "), "{:?}", b.sent.lines);
+		assert_eq!(b.chain(), a.chain());
+	}
+
+	/// A point that goes on while its state is taken: what's taken goes on
+	/// toward the new one.
+	#[test]
+	fn the_point_goes_on_as_the_chain_does() {
+		let mut a = Node::spaced("keeper-on-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-on-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		net.nodes[0].mine(4);
+		// No block is fetched meanwhile: not those told of.
+		net.run(|net| {
+			let world = &net.nodes[1].keeper.world;
+			assert!(!world.taking.is_on() || world.asked.is_empty());
+			net.synced(1, 0)
+		});
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Taking the state at 20 "), "{:?}", b.sent.lines);
+		assert!(b.logged("Took the state at 20 "), "{:?}", b.sent.lines);
+		assert!(!b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
+		assert_eq!(b.chain(), a.chain());
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+	}
+
+	/// A unit that isn't the one isn't taken. And a state no longer wanted
+	/// (here, `sync.dat` gone in a power cut) is given up, and freed.
+	#[test]
+	fn a_false_unit_is_refused_and_a_state_not_wanted_given_up() {
+		let mut a = Node::spaced("keeper-give-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-give-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		let point = net.nodes[0].keeper.store().header(16).unwrap().unwrap();
+		net.run(|net| !net.nodes[1].keeper.world.taking.asked().is_empty());
+		let world = &mut net.nodes[1].keeper.world;
+		let (unit, _) = world.taking.asked()[0];
+		assert_eq!(unit, Unit::TOP);
+		for bytes in [&[0; 8][..], &[0; 9], &[1; 72]] {
+			assert!(!world.unit_came(&point.id(), unit, bytes));
+		}
+		// Not asked for: let go.
+		assert!(world.unit_came(&[9; 32], unit, &[0; 9]));
+		assert_eq!(world.taking.asked().len(), 1);
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		let b = net.nodes.pop().unwrap();
+		let dir = b.dir.clone();
+		std::mem::forget(b);
+		fs::remove_file(dir.join("sync.dat")).unwrap();
+		let mut b = Node::of(dir, any(), Some(4));
+		let at = (0, now());
+		b.keeper.poll(at, &mut b.sent).unwrap();
+		assert!(b.logged("Gave up the state at 16"), "{:?}", b.sent.lines);
+		// Freed in batches from the same poll: here, one.
+		assert!(b.keeper.store().state().taking().is_none());
+		for _ in 0..100 {
+			if b.keeper.store().state().can_take() {
+				break;
+			}
+			b.keeper.poll(at, &mut b.sent).unwrap();
+		}
+		assert!(b.keeper.store().state().can_take());
+		assert_eq!(b.keeper.tip().height, 0);
+	}
+
+	/// What's taken where the point has nothing (as after a fork, or a
+	/// state of a chain that went on further) is emptied, a few parts at a
+	/// time. Here put in after the top's parts were known: so the swap finds
+	/// what's taken isn't the point's, and it's done again from the top.
+	#[test]
+	fn what_is_taken_where_the_point_has_nothing_is_emptied() {
+		let mut a = Node::spaced("keeper-empty-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-empty-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		let state = net.nodes[1].keeper.world.store.state_mut();
+		for k in 1..=6u64 {
+			let piece = Unit::new(10, k << 24).unwrap();
+			state.put_piece(piece, &[(k << 34, [k as u8; 56])]).unwrap();
+		}
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		let count = |line: &str| b.sent.lines.iter().filter(|l| l.starts_with(line)).count();
+		assert_eq!(
+			count("The state taken at 16 isn't"),
+			1,
+			"{:?}",
+			b.sent.lines
+		);
+		assert_eq!(count("Took the state at 16 "), 1, "{:?}", b.sent.lines);
+		let state = (b.keeper.store().state(), a.keeper.store().state());
+		assert_eq!(state.0.hash(), state.1.hash());
+		assert_eq!(b.chain(), a.chain());
+	}
+
+	/// Parts are emptied a few at a time, a part a batch at a time: so the
+	/// chain thread is never held up for long.
+	#[test]
+	fn parts_are_emptied_a_few_at_a_time() {
+		let mut a = Node::spaced("keeper-few-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-few-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		let keeper = &mut net.nodes[1].keeper;
+		let state = keeper.world.store.state_mut();
+		let empty = crate::state_tree::StateTree::new().empty(34);
+		// 6 parts of an output each, and one of 10: more than a batch (7).
+		for k in 1..=7u64 {
+			let piece = Unit::new(10, k << 24).unwrap();
+			let outputs = if k == 7 { 10 } else { 1 };
+			let records: Vec<_> = (0..outputs)
+				.map(|i| ((k << 34) + i, [k as u8; 56]))
+				.collect();
+			state.put_piece(piece, &records).unwrap();
+		}
+		let todo = keeper.world.taking.todo();
+		todo.push((Unit::TOP.part(7), empty));
+		for k in 1..=6 {
+			todo.push((Unit::TOP.part(k), empty));
+		}
+		let mut sent = Sent::new();
+		let before = keeper.world.taking.todo().len();
+		assert!(keeper.world.take_state(&mut keeper.fetch, &mut sent));
+		assert_eq!(keeper.world.taking.todo().len(), before - take::CLEARS);
+		// The last two of one, and a batch of the one of 10: then the rest.
+		assert!(keeper.world.take_state(&mut keeper.fetch, &mut sent));
+		assert_eq!(keeper.world.taking.todo().len(), before - 6);
+		keeper.world.take_state(&mut keeper.fetch, &mut sent);
+		assert_eq!(keeper.world.taking.todo().len(), before - 7);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(
+			!b.logged("The state taken at 16 isn't"),
+			"{:?}",
+			b.sent.lines
+		);
+		let state = (b.keeper.store().state(), a.keeper.store().state());
+		assert_eq!(state.0.hash(), state.1.hash());
+	}
+
+	/// A list is asked one at a time, so what's yet to fetch stays within
+	/// the room made for it.
+	#[test]
+	fn a_list_is_asked_one_at_a_time() {
+		let mut a = Node::spaced("keeper-lists-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-lists-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		let point = net.nodes[0]
+			.keeper
+			.store()
+			.header(16)
+			.unwrap()
+			.unwrap()
+			.id();
+		let keeper = &mut net.nodes[1].keeper;
+		let lists = |keeper: &Keeper<File, Proof>| {
+			let asked = keeper.world.taking.asked();
+			asked
+				.iter()
+				.filter(|(unit, _)| unit.below().is_some())
+				.count()
+		};
+		// Nothing asked, then two lists to fetch.
+		keeper.fetch.forget_units(&point);
+		keeper.world.taking.forget_asked();
+		let mut sent = Sent::new();
+		let todo = keeper.world.taking.todo();
+		todo.push((Unit::TOP.part(1), [1; 32]));
+		todo.push((Unit::TOP.part(2), [2; 32]));
+		keeper.world.take_state(&mut keeper.fetch, &mut sent);
+		assert_eq!(lists(keeper), 1);
+		assert_eq!(
+			keeper.world.taking.todo().last().unwrap().0,
+			Unit::TOP.part(1)
+		);
+		// Pieces, as many as there are rooms.
+		keeper.fetch.forget_units(&point);
+		keeper.world.taking.forget_asked();
+		keeper.world.taking.todo().clear();
+		for k in 1..=3u8 {
+			let piece = Unit::new(10, u64::from(k)).unwrap();
+			keeper.world.taking.todo().push((piece, [k; 32]));
+		}
+		keeper.world.take_state(&mut keeper.fetch, &mut sent);
+		assert_eq!(keeper.world.taking.asked().len(), SIZES.rooms);
+		assert_eq!(keeper.world.taking.todo().len(), 3 - SIZES.rooms);
+	}
+
+	/// A node restarted while taking a state goes on with what it took.
+	#[test]
+	fn a_node_restarted_while_taking_a_state_goes_on() {
+		let mut a = Node::spaced("keeper-restart-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-restart-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		let b = net.nodes.pop().unwrap();
+		let dir = b.dir.clone();
+		std::mem::forget(b);
+		let b = Node::of(dir, any(), Some(4));
+		assert!(b.keeper.store().state().taking().is_some());
+		net.nodes.push(b);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
+		assert_eq!(b.chain(), a.chain());
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+	}
+
+	#[test]
+	fn a_node_goes_over_to_a_chain_of_more_work() {
+		let mut a = Node::new("keeper-more");
+		a.mine(6);
+		let mut b = Node::new("keeper-less");
+		let ours = b.mine(3);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert_eq!(b.chain(), a.chain());
+		assert!(!b.chain().iter().any(|header| ours.contains(&header.id())));
+		assert!(
+			b.logged("Undid 3 blocks, to 0: to go over to a chain of more work"),
+			"{:?}",
+			b.sent.lines
+		);
+		// The one of more work kept its own.
+		assert_eq!(a.keeper.tip().height, 6);
+		assert!(!a.logged("Undid"), "{:?}", a.sent.lines);
+	}
+
+	#[test]
+	fn a_sync_cut_short_goes_on_after_a_restart() {
+		let mut a = Node::new("keeper-whole");
+		a.mine(8);
+		let b = Node::new("keeper-cut");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		// Cut short once the headers are synced, and a block of them taken.
+		net.run(|net| {
+			let b = &net.nodes[1];
+			b.dir.join("sync.dat").exists() && b.keeper.tip().height >= 1
+		});
+		let b = net.nodes.pop().unwrap();
+		let height = b.keeper.tip().height;
+		assert!(height < 8, "{height}");
+		let dir = b.dir.clone();
+		std::mem::forget(b);
+		let b = Node::open(dir);
+		assert!(b.keeper.syncing());
+		assert_eq!(b.keeper.tip().height, height);
+		net.nodes.push(b);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].chain(), net.nodes[0].chain());
+	}
+
+	#[test]
+	fn what_is_mined_while_syncing_or_on_an_old_tip_is_let_go() {
+		let mut a = Node::new("keeper-old");
+		a.mine(3);
+		let mut b = Node::new("keeper-busy");
+		// A block made on the tip before another came: of an old tip.
+		let rules = begins().rules();
+		let mut quick = Quick::new(false);
+		let mut chained = quick.chained();
+		let mut miner = Miner::new(DEV, 1024);
+		let mut job = Job::new();
+		let mut bytes = Vec::with_capacity(block_bytes::MOST);
+		let mut rng = Rng::new().unwrap();
+		assert!(b.keeper.job(&mut job).unwrap());
+		let to = ([7; 32], &mut rng);
+		let made = mine_on(
+			&job,
+			(&rules, &mut miner),
+			&mut quick,
+			&mut chained,
+			to,
+			&mut bytes,
+			|| false,
+		);
+		let made = made.unwrap().unwrap();
+		b.mine(1);
+		let moves = b.keeper.moves();
+		assert_eq!(
+			b.keeper.mined(&bytes, made, now(), &mut b.sent).unwrap(),
+			Mined::Old
+		);
+		assert_eq!(b.keeper.tip().height, 1);
+		// While a chain is synced, nothing is mined, nor taken.
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.syncing());
+		let b = &mut net.nodes[1];
+		assert_ne!(b.keeper.moves(), moves);
+		assert!(!b.keeper.job(&mut job).unwrap());
+		assert_eq!(
+			b.keeper.mined(&bytes, made, now(), &mut b.sent).unwrap(),
+			Mined::Syncing
+		);
+		net.run(|net| net.synced(1, 0));
+		assert!(net.nodes[1].keeper.job(&mut job).unwrap());
+		assert_eq!(job.header, *net.nodes[0].keeper.tip());
+	}
+
+	#[test]
+	fn our_tip_is_told_as_a_peer_connects_when_it_moves_and_every_while() {
+		let mut a = Node::new("keeper-tells");
+		let b = Node::new("keeper-told");
+		let tips = |sent: &Sent| {
+			sent.to(1)
+				.filter(|packet| packet::Header::parse(packet).unwrap().kind == Type::Tip)
+				.count()
+		};
+		// None of the first header: there's no block to it.
+		let mut net = Net::new(vec![Node::new("keeper-none"), b]);
+		net.connect(0, 1);
+		assert_eq!(tips(&net.nodes[0].sent), 0);
+		a.mine(1);
+		net.nodes[0] = a;
+		net.connect(0, 1);
+		let sent = &net.nodes[0].sent;
+		assert_eq!(tips(sent), 1);
+		let packet = sent.to(1).next().unwrap();
+		assert_eq!(packet::Header::parse(packet).unwrap().id, challenge(1, 0));
+		let tip = packet::read_tip(packet).unwrap();
+		assert_eq!(tip.header, *net.nodes[0].keeper.tip());
+		net.nodes[0].sent.packets.clear();
+		// Polled: none more till 30 seconds on, though polled often.
+		let node = &mut net.nodes[0];
+		node.keeper.poll((0, now()), &mut node.sent).unwrap();
+		let told = tips(&node.sent);
+		node.sent.packets.clear();
+		let wake = node.keeper.poll((SECOND, now()), &mut node.sent).unwrap();
+		assert_eq!(tips(&node.sent), 0);
+		assert!(wake <= TIPS_EVERY, "{wake}");
+		node.keeper
+			.poll((TIPS_EVERY, now()), &mut node.sent)
+			.unwrap();
+		assert_eq!(tips(&node.sent), 1);
+		assert!(told <= 1);
+	}
+
+	#[test]
+	fn a_tip_that_isnt_bans_its_sender_and_what_it_sends_after_is_let_go() {
+		let mut a = Node::new("keeper-liar");
+		a.mine(2);
+		let mut b = Node::new("keeper-wary");
+		let mut net_a = Net::new(vec![a]);
+		net_a.nodes.push(Node::new("keeper-unused"));
+		net_a.connect(0, 1);
+		let (_, len, bytes) = net_a.nodes[0].sent.packets.pop().unwrap();
+		let mut packet = bytes[..len].to_vec();
+		// A connected peer's, of our challenge: but its header's work isn't
+		// done.
+		let link = Link {
+			addr: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1000),
+			ours: challenge(1, 0),
+			theirs: challenge(0, 1),
+			outbound: false,
+			rtt: None,
+		};
+		b.keeper.connect(0, (&link, host(0)), &mut b.sent);
+		let at = (0, now());
+		// Of another's challenge, it's let go.
+		let mut forged = packet.clone();
+		forged[2..18].copy_from_slice(&[9; 16]);
+		assert!(packet::Header::parse(&forged).is_ok());
+		b.keeper.packet(0, &forged, at, &mut b.sent).unwrap();
+		b.keeper.poll(at, &mut b.sent).unwrap();
+		assert!(b.sent.bans.is_empty() && !b.keeper.syncing());
+		// The header's nonce changed: its work isn't done.
+		let nonce = packet::HEADER_SIZE + crate::header::BYTES - 1;
+		packet[nonce] ^= 1;
+		b.keeper.packet(0, &packet, at, &mut b.sent).unwrap();
+		assert_eq!(b.sent.bans, [0]);
+		// And after, nothing it sends is taken.
+		packet[nonce] ^= 1;
+		b.keeper.packet(0, &packet, at, &mut b.sent).unwrap();
+		b.keeper.poll(at, &mut b.sent).unwrap();
+		assert!(!b.keeper.syncing());
+		assert_eq!(b.sent.bans, [0]);
+		// Fetching has let it go too.
+		let tip = packet::read_tip(&packet).unwrap();
+		assert!(!b.keeper.fetch.offer(0, &tip));
+	}
+
+	#[test]
+	fn blocks_no_longer_of_our_chain_are_forgotten() {
+		let mut a = Node::new("keeper-forgets");
+		let id = [5; 32];
+		assert!(a.keeper.fetch.want(&id, 3));
+		a.keeper.world.asking(id, 3);
+		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		assert!(!a.keeper.fetch.wanted(&id));
+		assert!(a.keeper.world.asked.is_empty());
+	}
+
+	#[test]
+	fn a_block_of_another_chain_isnt_taken() {
+		// Synced the headers of a chain of more work, the node fetches its
+		// blocks, several at once; and a block that holds, but that isn't
+		// of that chain, it doesn't take.
+		let mut a = Node::new("keeper-theirs");
+		a.mine(4);
+		let mut c = Node::new("keeper-other");
+		c.mine(1);
+		let mut buf = vec![0; block_bytes::MOST];
+		let other = c
+			.keeper
+			.world
+			.store
+			.block(1, &mut buf)
+			.unwrap()
+			.unwrap()
+			.to_vec();
+		let id = c.keeper.tip().id();
+		let mut net = Net::new(vec![a, Node::new("keeper-between")]);
+		net.connect(0, 1);
+		net.run(|net| {
+			let b = &net.nodes[1];
+			b.dir.join("sync.dat").exists() && b.keeper.tip().height == 0
+		});
+		let b = &mut net.nodes[1];
+		b.keeper.poll((net.now, now()), &mut b.sent).unwrap();
+		assert!(
+			b.keeper.world.asked.len() >= 2,
+			"{}",
+			b.keeper.world.asked.len()
+		);
+		let mut acting = Acting {
+			world: &mut b.keeper.world,
+			out: &mut b.sent,
+		};
+		assert!(fetch::Net::whole(&mut acting, &id, &other));
+		assert_eq!(b.keeper.tip().height, 0);
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].chain(), net.nodes[0].chain());
+	}
+
+	#[test]
+	fn a_block_whose_proof_isnt_one_isnt_taken_and_its_sender_is_banned() {
+		// Of the header after the tip, told of: its block's proof refused.
+		let mut a = Node::new("keeper-false-proof");
+		a.mine(1);
+		let refused = Rc::new(Cell::new([0; 32]));
+		let statement = Rc::clone(&refused);
+		let proof: Proof = Box::new(move |_, _, end| *end != statement.get());
+		let b = Node::checking(temp_dir("keeper-refuses"), proof);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		net.nodes[0].mine(1);
+		refused.set(net.nodes[0].keeper.tip().statement);
+		net.run(|net| !net.nodes[1].sent.bans.is_empty());
+		let b = &net.nodes[1];
+		assert_eq!(b.sent.bans, [0]);
+		assert_eq!(b.keeper.tip().height, 1);
+	}
+
+	#[test]
+	fn an_ask_is_served_only_of_our_challenge() {
+		let mut a = Node::new("keeper-asked");
+		let link = Link {
+			addr: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1001),
+			ours: challenge(0, 1),
+			theirs: challenge(1, 0),
+			outbound: true,
+			rtt: None,
+		};
+		a.keeper.connect(1, (&link, host(1)), &mut a.sent);
+		let mut ask = packet::GetBlock {
+			asked: packet::Asked::Block,
+			challenge: [9; 16],
+			block: [5; 32],
+			height: 1,
+			rate: 1_000_000,
+			burst: 4,
+			runs: [packet::Run::default(); packet::MAX_RUNS],
+			len: 1,
+		};
+		ask.runs[0] = packet::Run { first: 0, count: 1 };
+		let mut out = [0; MAX_PACKET_SIZE];
+		let answers = |a: &mut Node, ask: &packet::GetBlock, out: &mut [u8; MAX_PACKET_SIZE]| {
+			let len = packet::get_block([3; 16], ask, out);
+			a.keeper
+				.packet(1, &out[..len], (0, now()), &mut a.sent)
+				.unwrap();
+			let no = packet::no_block([3; 16]);
+			a.sent.to(1).filter(|packet| *packet == no).count()
+		};
+		assert_eq!(answers(&mut a, &ask, &mut out), 0);
+		ask.challenge = challenge(0, 1);
+		assert_eq!(answers(&mut a, &ask, &mut out), 1);
+		// What isn't asked of it: let go, and nothing's due soon.
+		let at = (0, now());
+		let ping = packet::ping(challenge(0, 1), [1; 8]);
+		for packet in [&packet::no_block([4; 16])[..], &ping, &[1, 2, 3]] {
+			assert!(!a.keeper.packet(1, packet, at, &mut a.sent).unwrap());
+		}
+		// Nor of a peer gone.
+		a.keeper.disconnect(1);
+		a.sent.packets.clear();
+		assert_eq!(answers(&mut a, &ask, &mut out), 0);
+	}
+
+	#[test]
+	fn following_allocates_nothing() {
+		// Once made, a node syncing a chain and following it, and the one
+		// serving it, allocate nothing: from the headers synced, through
+		// the blocks fetched and taken, to blocks told of and taken after.
+		let mut a = Node::new("keeper-alloc-a");
+		a.mine(5);
+		let mut b = Node::new("keeper-alloc-b");
+		(a.sent.quiet, b.sent.quiet) = (true, true);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		net.nodes[0].mine(1);
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].sent.logged, 6);
+		assert_eq!(net.allocations, 0);
+	}
+
+	#[test]
+	fn taking_a_state_allocates_nothing() {
+		// From the top through the pieces, the swap and freeing what went,
+		// to the blocks after.
+		let mut a = Node::spaced("keeper-alloc-state-a", 4);
+		a.mine(22);
+		let mut b = Node::spaced("keeper-alloc-state-b", 4);
+		(a.sent.quiet, b.sent.quiet) = (true, true);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		net.run(|net| net.nodes[1].keeper.store().state().can_take());
+		// Taking it, it, and the 6 blocks after.
+		assert_eq!(net.nodes[1].sent.logged, 8);
+		assert_eq!(net.allocations, 0);
+	}
+}

@@ -486,8 +486,11 @@ impl Server {
 				return;
 			}
 		};
-		// Not the parts of blocks and batches: a block is up to 1,463.
-		let part = matches!(request.header.kind, Type::BlockFragment | Type::Headers);
+		// Not the parts of blocks, batches and units: a block is up to 1,463.
+		let part = matches!(
+			request.header.kind,
+			Type::BlockFragment | Type::Headers | Type::State
+		);
 		if self.debug && !part {
 			self.logger.log_all(format_args!(
 				"received {} ({} bytes) from {from}",
@@ -508,8 +511,10 @@ impl Server {
 			Type::Tip
 			| Type::GetBlock
 			| Type::GetHeaders
+			| Type::GetState
 			| Type::BlockFragment
 			| Type::Headers
+			| Type::State
 			| Type::NoBlock => self.on_chain_packet(&request),
 			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
@@ -1164,7 +1169,8 @@ mod tests {
 	fn blocks_and_headers_are_asked_of_the_chain_thread() {
 		// A connected peer's ask for a block the node hasn't is answered
 		// NO_BLOCK, by the chain thread, through its own copy of the
-		// socket; a stranger's isn't answered.
+		// socket; a stranger's isn't answered. So is an ask for the state at
+		// a point it doesn't serve (NO_STATE).
 		let dir = temp_dir("chain-thread");
 		let server = spawn(bind(&dir, false));
 		let (peer, stranger) = (client(), client());
@@ -1195,6 +1201,21 @@ mod tests {
 			}
 		};
 		assert_eq!(answer, packet::no_block([3; 16]));
+		let state = packet::GetBlock {
+			asked: packet::Asked::State(41),
+			height: 0,
+			..ask
+		};
+		let len = packet::get_block([4; 16], &state, &mut out);
+		peer.send_to(&out[..len], server.addr).unwrap();
+		let answer = loop {
+			assert!(Instant::now() < deadline, "no answer");
+			let (answer, _) = next_packet(&peer);
+			if Header::parse(&answer).unwrap().kind == Type::NoBlock {
+				break answer;
+			}
+		};
+		assert_eq!(answer, packet::no_block([4; 16]));
 		stranger.set_nonblocking(true).unwrap();
 		let mut buf = [0; MAX_PACKET_SIZE];
 		let unanswered = stranger.recv_from(&mut buf).unwrap_err();

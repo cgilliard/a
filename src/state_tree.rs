@@ -51,6 +51,7 @@ use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction};
 use crate::touch;
 use std::array;
 use std::collections::VecDeque;
+use std::ops::Range;
 
 /// The bytes of an output.
 pub const OUTPUT: usize = 56;
@@ -74,6 +75,10 @@ const NOTHING: Hash = [0; 32];
 const HASH: usize = 32;
 const ENTRY: usize = 1 + HASH + PageRef::SIZE;
 const NODE_PAGE: usize = SLOTS * ENTRY;
+/// The fewest pages a batch of `StateTree::free_some` frees: more than a
+/// tree is deep, so it always gets on.
+pub const FREE_MOST: usize = 16;
+const _: () = assert!(FREE_MOST > (HEIGHT - SLOT_HEIGHT).div_ceil(NODE_LEVELS) as usize + 1);
 /// The longest leaf: its positions take up to 6 bytes.
 const LEAF_PAGE: usize = LEAF * (6 + OUTPUT);
 
@@ -143,7 +148,7 @@ impl Root {
 }
 
 /// An output and its position.
-type Record = (u64, Output);
+pub type Record = (u64, Output);
 
 /// A list with its room on the stack.
 struct List<T, const N: usize> {
@@ -347,6 +352,23 @@ impl Empty {
 		}
 	}
 
+	/// The hash of the part of `height` whose parts of height `below` have
+	/// `hashes`, from its first.
+	fn hash_list(&self, below: u32, height: u32, hashes: &[Hash]) -> Hash {
+		match hashes {
+			[] => self.at(height),
+			[hash] if height == below => *hash,
+			_ => {
+				let half = 1 << (height - 1 - below);
+				let (left, right) = hashes.split_at(hashes.len().min(half));
+				node_hash(
+					&self.hash_list(below, height - 1, left),
+					&self.hash_list(below, height - 1, right),
+				)
+			}
+		}
+	}
+
 	/// The hash of the part at `base` with `entries`.
 	fn hash_entries(&self, base: u64, height: u32, entries: &[Entry]) -> Hash {
 		match entries {
@@ -449,22 +471,211 @@ impl StateTree {
 		root: &Root,
 		position: u64,
 	) -> Result<Option<Output>, Error> {
+		self.find(file, root, position)
+	}
+
+	/// The same from any pages: those of a transaction, say, which has
+	/// written some of them.
+	pub(crate) fn find(
+		&self,
+		pages: &impl Pages,
+		root: &Root,
+		position: u64,
+	) -> Result<Option<Output>, Error> {
 		let mut next = root.0;
 		while let Some(entry) = next {
 			if !(entry.base..end(entry.base, entry.height)).contains(&position) {
 				break;
 			}
 			if !entry.is_node {
-				let records = file.leaf(&entry)?;
+				let records = pages.leaf(&entry)?;
 				let records = records.as_slice();
 				let found = records.binary_search_by_key(&position, |r| r.0);
 				return Ok(found.ok().map(|i| records[i].1));
 			}
-			let entries = file.node(&entry)?;
+			let entries = pages.node(&entry)?;
 			let (before, _) = split(entries.as_slice(), position + 1, |e| e.base);
 			next = before.last().copied();
 		}
 		Ok(None)
+	}
+
+	/// Of `positions` (in order), those with no output there, to `absent`
+	/// in order. Reads each page on the way to them once. Allocates nothing.
+	pub(crate) fn absent(
+		&self,
+		pages: &impl Pages,
+		root: &Root,
+		positions: &[u64],
+		absent: &mut Vec<u64>,
+	) -> Result<(), Error> {
+		assert!(positions.is_sorted_by(|a, b| a < b));
+		assert!(positions.last().is_none_or(|p| *p < end(0, HEIGHT)));
+		match &root.0 {
+			Some(top) => absent_in(pages, top, positions, absent),
+			None => {
+				absent.extend_from_slice(positions);
+				Ok(())
+			}
+		}
+	}
+
+	/// The hashes of the parts of the tree of `height` at `bases` (in order,
+	/// each a multiple of its size), to `hashes` in that order. Reads each
+	/// page on the way down to them once. Allocates nothing.
+	pub(crate) fn part_hashes(
+		&self,
+		pages: &impl Pages,
+		root: &Root,
+		height: u32,
+		bases: &[u64],
+		hashes: &mut Vec<Hash>,
+	) -> Result<(), Error> {
+		assert!(height <= HEIGHT && bases.is_sorted_by(|a, b| a < b));
+		assert!(
+			bases
+				.iter()
+				.all(|b| b.is_multiple_of(1 << height) && *b < end(0, HEIGHT))
+		);
+		self.hashes_in(pages, root.0.as_slice(), height, bases, hashes)
+	}
+
+	/// The same for parts in `entries`, those of a node (or the root).
+	fn hashes_in(
+		&self,
+		pages: &impl Pages,
+		entries: &[Entry],
+		height: u32,
+		mut bases: &[u64],
+		hashes: &mut Vec<Hash>,
+	) -> Result<(), Error> {
+		while let Some(&base) = bases.first() {
+			// Parts of the tree are in each other or apart: those in this
+			// one, or the one it's in.
+			let last = end(base, height);
+			let from = entries.partition_point(|e| end(e.base, e.height) <= base);
+			let to = entries.partition_point(|e| e.base < last);
+			let entry = match &entries[from..to] {
+				[entry] if entry.height > height => *entry,
+				items => {
+					hashes.push(self.empty.hash_entries(base, height, items));
+					bases = &bases[1..];
+					continue;
+				}
+			};
+			// All those in it at once.
+			let (inside, rest) = split(bases, end(entry.base, entry.height), |b| *b);
+			if entry.is_node {
+				let below = pages.node(&entry)?;
+				self.hashes_in(pages, below.as_slice(), height, inside, hashes)?;
+			} else {
+				let records = pages.leaf(&entry)?;
+				for base in inside {
+					let (_, from) = split(records.as_slice(), *base, |r| r.0);
+					let (part, _) = split(from, end(*base, height), |r| r.0);
+					hashes.push(self.empty.hash_records(*base, height, part));
+				}
+			}
+			bases = rest;
+		}
+		Ok(())
+	}
+
+	/// The outputs at the positions in `range`, by position, to `records`.
+	/// Reads only the pages on the way to them. Allocates nothing if
+	/// `records` has room.
+	pub(crate) fn range(
+		&self,
+		pages: &impl Pages,
+		root: &Root,
+		range: Range<u64>,
+		records: &mut Vec<Record>,
+	) -> Result<(), Error> {
+		self.range_with(pages, root, range, &mut |record| {
+			records.push(*record);
+			true
+		})
+	}
+
+	/// The same, each to `each`, until it says to stop.
+	pub(crate) fn range_with(
+		&self,
+		pages: &impl Pages,
+		root: &Root,
+		range: Range<u64>,
+		each: &mut impl FnMut(&Record) -> bool,
+	) -> Result<(), Error> {
+		if let Some(top) = &root.0 {
+			range_in(pages, top, &range, each)?;
+		}
+		Ok(())
+	}
+
+	/// The hash of the part of `height` whose parts of height `below` have
+	/// `hashes`, from its first: the rest are empty.
+	pub fn list_hash(&self, below: u32, height: u32, hashes: &[Hash]) -> Hash {
+		assert!(below <= height && height <= HEIGHT);
+		assert!(hashes.len() as u64 <= 1 << (height - below));
+		self.empty.hash_list(below, height, hashes)
+	}
+
+	/// The hash of the part of `height` at `base` with `records`, which are in
+	/// it, by position.
+	pub fn records_hash(&self, base: u64, height: u32, records: &[Record]) -> Hash {
+		self.empty.hash_records(base, height, records)
+	}
+
+	/// The hash of an empty part of `height`.
+	pub fn empty(&self, height: u32) -> Hash {
+		self.empty.at(height)
+	}
+
+	/// Frees the pages of the tree at `root`, which goes, a batch at a time:
+	/// those `beside` doesn't have, from the first position. Those of parts
+	/// wholly below `*from` are freed already. At most `*budget`, less those
+	/// it frees, and at least `FREE_MOST`. Whether all are; if not, `*from`
+	/// is how far it's got, for the next batch. (Each batch can be committed
+	/// on its own: what's left is all there.)
+	pub(crate) fn free_some<D: Disk>(
+		&self,
+		txn: &mut Transaction<'_, D>,
+		(root, beside): (&Root, Option<Beside>),
+		from: &mut u64,
+		budget: &mut usize,
+	) -> Result<bool, Error> {
+		match &root.0 {
+			Some(top) => {
+				assert!(*budget >= FREE_MOST, "batches of at least `FREE_MOST`");
+				free_from(txn, (top, 0), beside, from, budget)
+			}
+			None => Ok(true),
+		}
+	}
+
+	/// Marks what's left of a tree being freed by `free_some`, from `from`.
+	pub(crate) fn mark_left<D: Disk>(
+		&self,
+		file: &PageFile<D>,
+		(root, beside): (&Root, Option<Beside>),
+		from: u64,
+		check: &mut Check<'_, D>,
+	) -> Result<(), Error> {
+		match &root.0 {
+			Some(top) => mark_left(file, top, beside, from, check),
+			None => Ok(()),
+		}
+	}
+
+	/// Frees every page of the tree at `root`, which goes.
+	pub(crate) fn free<D: Disk>(
+		&self,
+		txn: &mut Transaction<'_, D>,
+		root: &Root,
+	) -> Result<(), Error> {
+		match &root.0 {
+			Some(top) => free_part(txn, top),
+			None => Ok(()),
+		}
 	}
 
 	/// The hashes beside the way up from `position` to the root, the
@@ -553,13 +764,62 @@ impl StateTree {
 		outputs: &[Output],
 		removed: &mut Removed<'_, D>,
 	) -> Result<Root, Error> {
+		self.update_in(Kind::HASHED, txn, root, edits, outputs, removed)
+	}
+
+	/// The same for a tree that may share pages with another (see `Beside`):
+	/// none that the other has is freed.
+	pub(crate) fn update_beside<D: Disk>(
+		&self,
+		txn: &mut Transaction<'_, D>,
+		(root, beside): (&Root, Beside),
+		edits: &[Edit],
+		outputs: &[Output],
+		removed: &mut Removed<'_, D>,
+	) -> Result<Root, Error> {
+		let kind = Kind {
+			beside: Some(beside),
+			..Kind::HASHED
+		};
+		self.update_in(kind, txn, root, edits, outputs, removed)
+	}
+
+	/// The same for a tree whose hashes aren't used: they're all zeros, and
+	/// none is worked out. (Its pages are laid out as if they were.) It's
+	/// most of what a change costs.
+	pub(crate) fn update_unhashed<D: Disk>(
+		&self,
+		txn: &mut Transaction<'_, D>,
+		root: &Root,
+		edits: &[Edit],
+		outputs: &[Output],
+	) -> Result<Root, Error> {
+		let mut ignore = |_: &mut Transaction<D>, _, _: &Output| Ok(());
+		let kind = Kind {
+			hashed: false,
+			beside: None,
+		};
+		self.update_in(kind, txn, root, edits, outputs, &mut ignore)
+	}
+
+	fn update_in<D: Disk>(
+		&self,
+		Kind { hashed, beside }: Kind,
+		txn: &mut Transaction<'_, D>,
+		root: &Root,
+		edits: &[Edit],
+		outputs: &[Output],
+		removed: &mut Removed<'_, D>,
+	) -> Result<Root, Error> {
 		assert!(edits.is_sorted_by(|a, b| a.position < b.position));
 		assert!(edits.last().is_none_or(|e| e.position < end(0, HEIGHT)));
 		let mut update = Update {
 			empty: &self.empty,
+			hashed,
 			txn,
 			outputs,
 			removed,
+			beside,
 		};
 		// As if it was the one slot of a node above.
 		let mut above = no_entries();
@@ -636,35 +896,95 @@ impl StateTree {
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
+		self.check_in(true, file, root, check, all)
+	}
+
+	/// The same for a tree that may share pages with `beside`: those it has
+	/// aren't marked, since its own check marks them, but they're checked.
+	pub(crate) fn check_beside<D: Disk>(
+		&self,
+		file: &PageFile<D>,
+		(root, beside): (&Root, Beside),
+		check: &mut Check<'_, D>,
+		all: bool,
+	) -> Result<u64, Error> {
 		let Some(top) = &root.0 else {
 			return Ok(0);
 		};
-		self.check_part(file, top, check, all)
+		let kind = Kind {
+			beside: Some(beside),
+			..Kind::HASHED
+		};
+		self.check_part(kind, file, top, check, all)
+	}
+
+	/// The same for a tree made by `update_unhashed`: its hashes are zeros.
+	pub(crate) fn check_unhashed<D: Disk>(
+		&self,
+		file: &PageFile<D>,
+		root: &Root,
+		check: &mut Check<'_, D>,
+		all: bool,
+	) -> Result<u64, Error> {
+		self.check_in(false, file, root, check, all)
+	}
+
+	fn check_in<D: Disk>(
+		&self,
+		hashed: bool,
+		file: &PageFile<D>,
+		root: &Root,
+		check: &mut Check<'_, D>,
+		all: bool,
+	) -> Result<u64, Error> {
+		let Some(top) = &root.0 else {
+			return Ok(0);
+		};
+		let kind = Kind {
+			hashed,
+			beside: None,
+		};
+		self.check_part(kind, file, top, check, all)
 	}
 
 	fn check_part<D: Disk>(
 		&self,
+		kind: Kind,
 		file: &PageFile<D>,
 		entry: &Entry,
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
-		check.mark(entry.page)?;
+		let hashed = kind.hashed;
+		let shared = match kind.beside {
+			Some(beside) => beside.holds(file, entry)?,
+			None => false,
+		};
+		if !shared {
+			check.mark(entry.page)?;
+		}
 		let (base, height) = (entry.base, entry.height);
 		let (count, hash) = if entry.is_node {
 			let entries = file.node(entry)?;
 			let entries = entries.as_slice();
 			let mut count = 0;
 			for entry in entries {
-				count += self.check_part(file, entry, check, all)?;
+				count += self.check_part(kind, file, entry, check, all)?;
 			}
 			if count <= LEAF as u64 {
 				return Err(file.bad_page(entry.page));
 			}
-			(count, self.empty.hash_entries(base, height, entries))
+			let hash = match hashed {
+				true => self.empty.hash_entries(base, height, entries),
+				false => NOTHING,
+			};
+			(count, hash)
 		} else if all {
 			let records = file.leaf(entry)?;
-			let hash = self.empty.hash_records(base, height, records.as_slice());
+			let hash = match hashed {
+				true => self.empty.hash_records(base, height, records.as_slice()),
+				false => NOTHING,
+			};
 			(records.len as u64, hash)
 		} else {
 			(entry.count().unwrap_or(0) as u64, entry.hash)
@@ -674,6 +994,199 @@ impl StateTree {
 		}
 		Ok(count)
 	}
+}
+
+/// Of `positions`, which are in `entry`'s part, those with no output, to
+/// `absent`.
+fn absent_in(
+	pages: &impl Pages,
+	entry: &Entry,
+	positions: &[u64],
+	absent: &mut Vec<u64>,
+) -> Result<(), Error> {
+	if !entry.is_node {
+		let records = pages.leaf(entry)?;
+		let mut records = records.as_slice();
+		for position in positions {
+			records = split(records, *position, |r| r.0).1;
+			if records.first().is_none_or(|r| r.0 != *position) {
+				absent.push(*position);
+			}
+		}
+		return Ok(());
+	}
+	let mut rest = positions;
+	for below in pages.node(entry)?.as_slice() {
+		let (before, from) = split(rest, below.base, |p| *p);
+		absent.extend_from_slice(before);
+		let (inside, after) = split(from, end(below.base, below.height), |p| *p);
+		if !inside.is_empty() {
+			absent_in(pages, below, inside, absent)?;
+		}
+		rest = after;
+	}
+	absent.extend_from_slice(rest);
+	Ok(())
+}
+
+/// The outputs in `entry`'s part at the positions in `range`, to `each`.
+/// Whether to go on.
+fn range_in(
+	pages: &impl Pages,
+	entry: &Entry,
+	range: &Range<u64>,
+	each: &mut impl FnMut(&Record) -> bool,
+) -> Result<bool, Error> {
+	if !entry.is_node {
+		let leaf = pages.leaf(entry)?;
+		for record in leaf.as_slice().iter().filter(|r| range.contains(&r.0)) {
+			if !each(record) {
+				return Ok(false);
+			}
+		}
+		return Ok(true);
+	}
+	for below in pages.node(entry)?.as_slice() {
+		if below.base < range.end
+			&& end(below.base, below.height) > range.start
+			&& !range_in(pages, below, range, each)?
+		{
+			return Ok(false);
+		}
+	}
+	Ok(true)
+}
+
+/// Frees the page of `entry`, and all below it. (Nodes are a few deep.)
+fn free_part<D: Disk>(txn: &mut Transaction<'_, D>, entry: &Entry) -> Result<(), Error> {
+	if entry.is_node {
+		for below in txn.node(entry)?.as_slice() {
+			free_part(txn, below)?;
+		}
+	}
+	txn.free(entry.page)
+}
+
+/// What kind of tree a change is to.
+#[derive(Clone, Copy)]
+struct Kind<'b> {
+	/// Whether it has hashes, or zeros in their place.
+	hashed: bool,
+	beside: Option<Beside<'b>>,
+}
+
+impl Kind<'_> {
+	const HASHED: Self = Self {
+		hashed: true,
+		beside: None,
+	};
+}
+
+/// Another tree that may share pages with one: the state being taken beside
+/// the live one, which began as it (see `state`). A tree's layout depends
+/// only on its outputs, so a page they share is at the same place in both.
+/// It's freed only when the last of them lets go of it. Of a tree being
+/// freed a batch at a time, the parts wholly below `from` are gone already.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Beside<'b> {
+	pub(crate) root: &'b Root,
+	pub(crate) from: u64,
+}
+
+impl Beside<'_> {
+	/// Whether this tree has `entry`'s page, at its place. Reads the nodes on
+	/// the way down to it.
+	fn holds(&self, pages: &impl Pages, entry: &Entry) -> Result<bool, Error> {
+		let mut next = self.root.0;
+		while let Some(at) = next {
+			// Gone, or not where it is.
+			let last = end(at.base, at.height);
+			if last <= self.from || last <= entry.base {
+				break;
+			}
+			if (at.base, at.height) == (entry.base, entry.height) {
+				return Ok(at.page == entry.page);
+			}
+			if !at.is_node || at.height < entry.height {
+				break;
+			}
+			let entries = pages.node(&at)?;
+			let (before, _) = split(entries.as_slice(), entry.base + 1, |e| e.base);
+			next = before.last().copied();
+		}
+		Ok(false)
+	}
+}
+
+/// Frees the pages of `entry`'s part that `beside` doesn't have, but for
+/// those of parts wholly below `*from`, which are freed already: at most
+/// `*budget` of them, less those freed. Whether all are; `*from` is how far
+/// it's got. The pages below a node go before it, so a node still there has
+/// all it needs to go on. `closing` nodes above end where it does, so it
+/// goes only if there's room for them too: `*from` never passes a node
+/// that's there.
+fn free_from<D: Disk>(
+	txn: &mut Transaction<'_, D>,
+	(entry, closing): (&Entry, usize),
+	beside: Option<Beside>,
+	from: &mut u64,
+	budget: &mut usize,
+) -> Result<bool, Error> {
+	let last = end(entry.base, entry.height);
+	if last <= *from {
+		return Ok(true);
+	}
+	let shared = match beside {
+		Some(beside) => beside.holds(txn, entry)?,
+		None => false,
+	};
+	if !shared {
+		if entry.is_node {
+			for below in txn.node(entry)?.as_slice() {
+				let closes = end(below.base, below.height) == last;
+				let closing = if closes { closing + 1 } else { 0 };
+				if !free_from(txn, (below, closing), beside, from, budget)? {
+					return Ok(false);
+				}
+			}
+		} else if *budget < 1 + closing {
+			return Ok(false);
+		}
+		// (A node's room was kept by the last below it.)
+		txn.free(entry.page)?;
+		*budget -= 1;
+	} else if *budget < closing {
+		return Ok(false);
+	}
+	*from = last;
+	Ok(true)
+}
+
+/// Marks the pages of `entry`'s part for a check of the page file, but for
+/// those `beside` has and those of parts wholly below `from`: of a tree
+/// being freed.
+fn mark_left<D: Disk>(
+	file: &PageFile<D>,
+	entry: &Entry,
+	beside: Option<Beside>,
+	from: u64,
+	check: &mut Check<'_, D>,
+) -> Result<(), Error> {
+	if end(entry.base, entry.height) <= from {
+		return Ok(());
+	}
+	if let Some(beside) = beside
+		&& beside.holds(file, entry)?
+	{
+		return Ok(());
+	}
+	check.mark(entry.page)?;
+	if entry.is_node {
+		for below in file.node(entry)?.as_slice() {
+			mark_left(file, below, beside, from, check)?;
+		}
+	}
+	Ok(())
 }
 
 /// A part of the tree to be changed.
@@ -741,12 +1254,27 @@ impl Part<'_> {
 
 struct Update<'a, 'f, D: Disk> {
 	empty: &'a Empty,
+	/// Whether the tree has hashes, or zeros in their place.
+	hashed: bool,
 	txn: &'a mut Transaction<'f, D>,
 	outputs: &'a [Output],
 	removed: &'a mut Removed<'a, D>,
+	/// A tree that may share pages with this one.
+	beside: Option<Beside<'a>>,
 }
 
 impl<D: Disk> Update<'_, '_, D> {
+	/// Frees the page of `entry`, which this tree has let go of, unless the
+	/// tree beside still has it.
+	fn let_go(&mut self, entry: &Entry) -> Result<(), Error> {
+		if let Some(beside) = self.beside
+			&& beside.holds(self.txn, entry)?
+		{
+			return Ok(());
+		}
+		self.txn.free(entry.page)
+	}
+
 	/// Changes `part`, which is in a node with slots of height `slot`, or is
 	/// such a slot. What it's made of goes to `out`.
 	fn part(&mut self, out: &mut Entries, slot: u32, part: Part) -> Result<(), Error> {
@@ -787,7 +1315,7 @@ impl<D: Disk> Update<'_, '_, D> {
 		part: Part,
 	) -> Result<(), Error> {
 		let records = self.txn.leaf(leaf)?;
-		self.txn.free(leaf.page)?;
+		self.let_go(leaf)?;
 		let part = Part {
 			had: Had::Records(records.as_slice()),
 			..part
@@ -803,7 +1331,7 @@ impl<D: Disk> Update<'_, '_, D> {
 		let had = match part.had {
 			Had::Entries([node]) if node.is_node => {
 				old = self.txn.node(node)?;
-				self.txn.free(node.page)?;
+				self.let_go(node)?;
 				Had::Entries(old.as_slice())
 			}
 			had => had,
@@ -838,7 +1366,10 @@ impl<D: Disk> Update<'_, '_, D> {
 			base,
 			height,
 			is_node: true,
-			hash: self.empty.hash_entries(base, height, entries),
+			hash: match self.hashed {
+				true => self.empty.hash_entries(base, height, entries),
+				false => NOTHING,
+			},
 			page,
 		});
 		Ok(())
@@ -887,7 +1418,7 @@ impl<D: Disk> Update<'_, '_, D> {
 			Had::Entries(leaves) => {
 				for leaf in leaves {
 					let records = self.txn.leaf(leaf)?;
-					self.txn.free(leaf.page)?;
+					self.let_go(leaf)?;
 					let last = end(leaf.base, leaf.height);
 					let (its, rest) = split(edits, last, |e| e.position);
 					self.edit(records.as_slice(), its, &mut left)?;
@@ -912,7 +1443,10 @@ impl<D: Disk> Update<'_, '_, D> {
 			base: part.base,
 			height: part.height,
 			is_node: false,
-			hash: self.empty.hash_records(part.base, part.height, records),
+			hash: match self.hashed {
+				true => self.empty.hash_records(part.base, part.height, records),
+				false => NOTHING,
+			},
 			page: self.txn.write(&page[..records.len() * size])?,
 		});
 		Ok(())
@@ -975,6 +1509,24 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// Everything in the tree at `root`, by position.
+	pub(crate) fn records<D: Disk>(file: &PageFile<D>, root: &Root) -> Model {
+		fn all<D: Disk>(file: &PageFile<D>, entry: &Entry, model: &mut Model) {
+			if entry.is_node {
+				for below in file.node(entry).unwrap().as_slice() {
+					all(file, below, model);
+				}
+			} else {
+				model.extend(file.leaf(entry).unwrap().as_slice().iter().copied());
+			}
+		}
+		let mut model = Model::new();
+		if let Some(top) = &root.0 {
+			all(file, top, &mut model);
+		}
+		model
+	}
+
 	pub(crate) fn output(n: u64) -> Output {
 		let mut output = [0; OUTPUT];
 		output[..8].copy_from_slice(&n.to_le_bytes());
@@ -984,7 +1536,7 @@ pub(crate) mod tests {
 
 	/// The hash of a part, straight from the definition. `empty` has those of
 	/// empty parts by height.
-	fn simple_hash(base: u64, height: u32, model: &Model, empty: &[Hash]) -> Hash {
+	pub(crate) fn simple_hash(base: u64, height: u32, model: &Model, empty: &[Hash]) -> Hash {
 		let mut there = model.range(base..end(base, height));
 		let Some((_, output)) = there.next() else {
 			return empty[height as usize];
@@ -1002,7 +1554,7 @@ pub(crate) mod tests {
 		simple_hash(0, HEIGHT, model, &empty_hashes())
 	}
 
-	fn empty_hashes() -> Vec<Hash> {
+	pub(crate) fn empty_hashes() -> Vec<Hash> {
 		let above = |below: &Hash| Some(domain::hash(Domain::StateNode, &[below, below]));
 		std::iter::successors(Some([0; 32]), above)
 			.take(42)
@@ -1419,6 +1971,379 @@ pub(crate) mod tests {
 			assert_eq!(get(&store, at), store.model.get(&at).copied(), "{at}");
 		}
 		assert_eq!(get(&store, u64::MAX), None);
+	}
+
+	/// Any parts' hashes, from the pages, are as defined: whole pages, parts
+	/// of leaves, parts of nodes, and empty parts, one at a time and many.
+	#[test]
+	fn parts_have_their_hashes() {
+		let mut store = Store::new("state_part_hash");
+		let empty = empty_hashes();
+		let hashes_of = |store: &Store, height, bases: &[u64]| {
+			let mut hashes = Vec::new();
+			store
+				.tree
+				.part_hashes(&store.file, &store.root, height, bases, &mut hashes)
+				.unwrap();
+			let expected: Vec<_> = bases
+				.iter()
+				.map(|base| simple_hash(*base, height, &store.model, &empty))
+				.collect();
+			assert!(hashes == expected, "{height} {bases:?}");
+		};
+		hashes_of(&store, HEIGHT, &[0]);
+		hashes_of(&store, 10, &[1024, 2048]);
+		// A leaf, a part of it, and a node of leaves with sparse ones beside.
+		store.change(&[], &run(0..40));
+		let far: Vec<_> = (0..300).map(|i| (5000 + i * 37, output(i))).collect();
+		store.change(&[], &far);
+		store.change(&[], &run(1 << 30..(1 << 30) + 3));
+		let mut rng = FuzzRng::new(3);
+		for _ in 0..200 {
+			let height = rng.below(HEIGHT as usize + 1) as u32;
+			let top = 1u64 << (HEIGHT - height);
+			let mut bases: Vec<u64> = (0..1 + rng.below(20))
+				.map(|_| {
+					// Mostly where the outputs are.
+					let place = match rng.below(3) {
+						0 => rng.below(20_000) as u64,
+						1 => (1 << 30) + rng.below(10) as u64,
+						_ => rng.next(),
+					};
+					((place >> height) % top) << height
+				})
+				.collect();
+			bases.sort_unstable();
+			bases.dedup();
+			hashes_of(&store, height, &bases);
+		}
+		for height in [0, 6, 10, 14, 22, 34, 41] {
+			hashes_of(&store, height, &[0]);
+		}
+		let all: Vec<u64> = (0..20).map(|i| i << 10).collect();
+		hashes_of(&store, 10, &all);
+	}
+
+	/// The outputs in any range of positions: in leaves, across them, in
+	/// nodes, and where there are none.
+	#[test]
+	fn a_range_has_the_outputs_in_it() {
+		let mut store = Store::new("state_range");
+		let range = |store: &Store, range: std::ops::Range<u64>| {
+			let mut records = Vec::new();
+			let tree = &store.tree;
+			tree.range(&store.file, &store.root, range.clone(), &mut records)
+				.unwrap();
+			let expected: Vec<Record> = store
+				.model
+				.range(range.clone())
+				.map(|(p, o)| (*p, *o))
+				.collect();
+			assert!(records == expected, "{range:?}");
+		};
+		range(&store, 0..1 << HEIGHT);
+		store.change(&[], &run(0..40));
+		range(&store, 3..17);
+		range(&store, 40..41);
+		let far: Vec<_> = (0..3000).map(|i| (5000 + i * 37, output(i))).collect();
+		store.change(&[], &far);
+		store.change(&[], &run(1 << 30..(1 << 30) + 3));
+		let mut rng = FuzzRng::new(4);
+		for _ in 0..200 {
+			let from = match rng.below(3) {
+				0 => rng.below(120_000) as u64,
+				1 => (1 << 30) + rng.below(4) as u64,
+				_ => rng.next() % (1 << HEIGHT),
+			};
+			let to = from + [1, 2, 100, 1024, 1 << 20, 1 << HEIGHT][rng.below(6)];
+			range(&store, from..to.min(1 << HEIGHT));
+		}
+		range(&store, 0..1 << HEIGHT);
+		range(&store, 7..7);
+	}
+
+	/// A list of parts' hashes comes to the hash of the part they're in, and
+	/// a part's outputs to its hash, as the definition has them.
+	#[test]
+	fn lists_and_outputs_come_to_their_hashes() {
+		let tree = StateTree::new();
+		let empty = empty_hashes();
+		let mut rng = FuzzRng::new(5);
+		for _ in 0..100 {
+			let mut model = Model::new();
+			// Each part of height 14 or below is in one of these.
+			let base = rng.below(4) as u64 * (1 << 14);
+			for _ in 0..rng.below(50) {
+				let position = base + rng.below(1 << 14) as u64;
+				model.insert(position, output(rng.next()));
+			}
+			let below = [0, 3, 10][rng.below(3)];
+			let height = below + rng.below(5) as u32;
+			// Of the first parts, those up to the last with outputs, or more.
+			let first = base >> below;
+			let parts = (1 << (height - below)).min(rng.below(20) as u64);
+			let hashes: Vec<Hash> = (first..first + parts)
+				.map(|i| simple_hash(i << below, below, &model, &empty))
+				.collect();
+			let mut within = model.clone();
+			within.retain(|p, _| *p >= base && *p < (first + parts) << below);
+			let hash = simple_hash(base, height, &within, &empty);
+			assert_eq!(tree.list_hash(below, height, &hashes), hash);
+			let records: Vec<Record> = within.iter().map(|(p, o)| (*p, *o)).collect();
+			assert_eq!(tree.records_hash(base, height, &records), hash);
+		}
+		assert_eq!(tree.list_hash(34, HEIGHT, &[]), empty_hash());
+		assert_eq!(tree.empty(HEIGHT), empty_hash());
+		assert_eq!(tree.empty(10), empty[10]);
+	}
+
+	/// Random edits to `model`, which it's changed by: some spent, some
+	/// added. The edits and the outputs they add.
+	fn some_edits(model: &mut Model, rng: &mut FuzzRng) -> (Vec<Edit>, Vec<Output>) {
+		let mut edits = Vec::new();
+		let mut outputs = Vec::new();
+		let odds = [2, 10, 100][rng.below(3)];
+		let spent: Vec<u64> = model.keys().copied().filter(|_| rng.one_in(odds)).collect();
+		let mut changes: BTreeMap<u64, Change> =
+			spent.iter().map(|p| (*p, Change::Remove)).collect();
+		for _ in 0..rng.below(300) {
+			let position = match rng.below(2) {
+				0 => rng.below(20_000) as u64,
+				_ => rng.below(1 << 20) as u64 * 37,
+			};
+			if !model.contains_key(&position) && !changes.contains_key(&position) {
+				changes.insert(position, Change::Add(outputs.len() as u32));
+				outputs.push(output(rng.next()));
+			}
+		}
+		for (position, change) in changes {
+			match change {
+				Change::Remove => model.remove(&position),
+				Change::Add(i) => model.insert(position, outputs[i as usize]),
+			};
+			edits.push(Edit { position, change });
+		}
+		(edits, outputs)
+	}
+
+	/// Checks the file has the pages of two trees that share some, each once,
+	/// and no others; and that each has its outputs and hashes.
+	fn check_both(store: &Store, roots: &[Root; 2], models: &[Model; 2]) {
+		let tree = &store.tree;
+		let mut check = store.file.check().unwrap();
+		let first = tree.check(&store.file, &roots[0], &mut check, true);
+		assert_eq!(first.unwrap(), models[0].len() as u64);
+		let beside = Beside {
+			root: &roots[0],
+			from: 0,
+		};
+		let second = tree.check_beside(&store.file, (&roots[1], beside), &mut check, true);
+		assert_eq!(second.unwrap(), models[1].len() as u64);
+		check.finish().unwrap();
+		for (root, model) in roots.iter().zip(models) {
+			assert!(records(&store.file, root) == *model);
+			assert_eq!(tree.hash(root), hash_of(model));
+		}
+	}
+
+	/// Checks the file has the pages of `kept`, and of what's left of `going`
+	/// from `from` that `kept` doesn't have, each once, and no others.
+	fn check_going(store: &Store, kept: &Root, going: &Root, from: u64, model: &Model) {
+		let tree = &store.tree;
+		let mut check = store.file.check().unwrap();
+		let count = tree.check(&store.file, kept, &mut check, true);
+		assert_eq!(count.unwrap(), model.len() as u64);
+		let beside = Some(Beside {
+			root: kept,
+			from: 0,
+		});
+		tree.mark_left(&store.file, (going, beside), from, &mut check)
+			.unwrap();
+		check.finish().unwrap();
+		assert!(records(&store.file, kept) == *model);
+	}
+
+	/// Two trees that began as one, each changed with the other beside: each
+	/// has its outputs and hashes, and the file has the pages of one or both,
+	/// none lost and none freed twice. Then one is freed a batch at a time,
+	/// with the other changed between: and then the file has only the
+	/// other's pages.
+	#[test]
+	fn two_trees_can_share_their_pages() {
+		let all: usize = (0..2).map(|seed| share(seed, 20)).sum();
+		assert!(all > 4, "{all}");
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_state_trees_sharing_pages() {
+		for seed in 0..24 {
+			share(seed, 40);
+		}
+	}
+
+	/// `rounds` of changes to the two, then one freed: how many batches that
+	/// took.
+	fn share(seed: u64, rounds: usize) -> usize {
+		let mut store = Store::new("state_beside");
+		let mut rng = FuzzRng::new(seed);
+		store.change(&[], &run(0..3000));
+		let far: Vec<_> = (0..2000).map(|i| (5000 + i * 37, output(i))).collect();
+		store.change(&[], &far);
+		let tree = StateTree::new();
+		let mut roots = [store.root; 2];
+		let mut models = [store.model.clone(), store.model.clone()];
+		// The first is changed more, so it has more of its own.
+		for round in 0..rounds {
+			let which = usize::from(round % 4 == 3);
+			let (edits, outputs) = some_edits(&mut models[which], &mut rng);
+			let other = roots[1 - which];
+			let beside = Beside {
+				root: &other,
+				from: 0,
+			};
+			let mut txn = store.file.begin().unwrap();
+			let mut ignore = |_: &mut Transaction<File>, _, _: &Output| Ok(());
+			roots[which] = tree
+				.update_beside(
+					&mut txn,
+					(&roots[which], beside),
+					&edits,
+					&outputs,
+					&mut ignore,
+				)
+				.unwrap();
+			txn.commit(&[]).unwrap();
+			check_both(&store, &roots, &models);
+		}
+		// One goes, a batch at a time; the other is changed between.
+		let (going, mut kept) = (roots[0], roots[1]);
+		let mut model = models[1].clone();
+		let mut from = 0;
+		let mut batches = 0;
+		loop {
+			let mut txn = store.file.begin().unwrap();
+			if rng.one_in(3) {
+				let (edits, outputs) = some_edits(&mut model, &mut rng);
+				let beside = Beside { root: &going, from };
+				let mut ignore = |_: &mut Transaction<File>, _, _: &Output| Ok(());
+				kept = tree
+					.update_beside(&mut txn, (&kept, beside), &edits, &outputs, &mut ignore)
+					.unwrap();
+			}
+			let mut budget = FREE_MOST + rng.below(2);
+			let beside = Some(Beside {
+				root: &kept,
+				from: 0,
+			});
+			let done = tree
+				.free_some(&mut txn, (&going, beside), &mut from, &mut budget)
+				.unwrap();
+			txn.commit(&[]).unwrap();
+			batches += 1;
+			if done {
+				break;
+			}
+			check_going(&store, &kept, &going, from, &model);
+		}
+		assert!(batches >= 2, "{batches}");
+		assert_eq!(from, 1 << HEIGHT);
+		check_going(&store, &kept, &going, from, &model);
+		batches
+	}
+
+	/// A tree with nothing beside it is freed whole, a batch at a time.
+	#[test]
+	fn a_tree_is_freed_a_batch_at_a_time() {
+		let mut store = Store::new("state_free_some");
+		// What an empty file has in use: its own map.
+		store.file.begin().unwrap().commit(&[]).unwrap();
+		let empty = store.file.space().0;
+		store.change(&[], &run(0..5000));
+		let tree = StateTree::new();
+		let (mut from, mut batches) = (0, 0);
+		loop {
+			let mut txn = store.file.begin().unwrap();
+			let mut budget = FREE_MOST;
+			let done = tree
+				.free_some(&mut txn, (&store.root, None), &mut from, &mut budget)
+				.unwrap();
+			txn.commit(&[]).unwrap();
+			batches += 1;
+			if done {
+				break;
+			}
+			let mut check = store.file.check().unwrap();
+			tree.mark_left(&store.file, (&store.root, None), from, &mut check)
+				.unwrap();
+			check.finish().unwrap();
+		}
+		assert!(batches > 4, "{batches}");
+		assert_eq!(store.file.space().0, empty);
+		store.file.check().unwrap().finish().unwrap();
+		let mut txn = store.file.begin().unwrap();
+		let (mut from, mut budget) = (0, FREE_MOST);
+		assert!(
+			tree.free_some(&mut txn, (&Root::default(), None), &mut from, &mut budget)
+				.unwrap()
+		);
+	}
+
+	/// Which places have no output, all at once.
+	#[test]
+	fn places_with_nothing_are_found() {
+		let mut store = Store::new("state_absent");
+		let absent = |store: &Store, positions: &[u64]| {
+			let mut absent = Vec::new();
+			let root = &store.root;
+			store
+				.tree
+				.absent(&store.file, root, positions, &mut absent)
+				.unwrap();
+			let expected: Vec<u64> = positions
+				.iter()
+				.copied()
+				.filter(|p| !store.model.contains_key(p))
+				.collect();
+			assert_eq!(absent, expected);
+		};
+		absent(&store, &[0, 5, 1 << 40]);
+		store.change(&[], &run(0..40));
+		absent(&store, &[0, 5, 39, 40, 1 << 40]);
+		let far: Vec<_> = (0..3000).map(|i| (5000 + i * 37, output(i))).collect();
+		store.change(&[], &far);
+		store.change(&[], &run(1 << 30..(1 << 30) + 3));
+		let mut rng = FuzzRng::new(4);
+		for _ in 0..100 {
+			let mut positions: Vec<u64> = (0..rng.below(300))
+				.map(|_| match rng.below(3) {
+					0 => 5000 + 37 * rng.below(4000) as u64,
+					1 => rng.below(200_000) as u64,
+					_ => rng.next() >> 23,
+				})
+				.collect();
+			positions.sort_unstable();
+			positions.dedup();
+			absent(&store, &positions);
+		}
+	}
+
+	/// A tree freed leaves nothing in the file.
+	#[test]
+	fn a_tree_is_freed_whole() {
+		let mut store = Store::new("state_freed");
+		// What an empty file has in use: its own map.
+		store.file.begin().unwrap().commit(&[]).unwrap();
+		let empty = store.file.space().0;
+		store.change(&[], &run(0..3000));
+		store.change(&[], &run(1 << 35..(1 << 35) + 10));
+		let mut txn = store.file.begin().unwrap();
+		store.tree.free(&mut txn, &store.root).unwrap();
+		store.tree.free(&mut txn, &Root::default()).unwrap();
+		txn.commit(&[]).unwrap();
+		assert_eq!(store.file.space().0, empty);
+		store.file.check().unwrap().finish().unwrap();
 	}
 
 	#[test]

@@ -1,0 +1,492 @@
+//! Taking the state at a sync point (see "State download" in
+//! `docs/protocol.md`): when, at which point, and the units, top-down.
+//!
+//! - **When:** a chain is synced (`sync.dat`), and either its best header
+//!   is at least two sync points' spacing (288) above our tip, or it parts
+//!   from ours below the oldest block we can undo. A chain that parts from
+//!   ours more than the horizon below our tip is refused: neither its
+//!   blocks nor its state are taken.
+//! - **The point:** the highest multiple of the spacing at least one
+//!   spacing below the best header; or, if that isn't above where the
+//!   chains part, the highest at all (a fork below a point taken lately).
+//!   As the best header goes on, so does the point: what's taken goes on
+//!   toward the new one.
+//! - **The units:** the top first, which says the next position and is held
+//!   to the point's header; then, depth-first, each part
+//!   where what's taken differs from what the list says. A list is asked one
+//!   at a time, so what's yet to fetch is at most the rest of the top's, a
+//!   list's and a list's again; pieces several at once. A part empty at the
+//!   point is emptied, a batch a commit. Each unit is checked as it comes;
+//!   one that isn't bans its sender, and is asked of another.
+//! - **The swap,** when nothing's left and what's taken is the point's
+//!   state: then block sync goes on from the point.
+//!
+//! Nothing is allocated after it's made.
+
+use super::{Out, World};
+use crate::domain::Hash;
+use crate::error::Error;
+use crate::fetch::Fetch;
+use crate::header::Header;
+use crate::mining::Hex;
+use crate::page_file::Disk;
+use crate::state::Point;
+use crate::state_tree::{Record, StateTree};
+use crate::state_unit::{self, LIST, PIECE_OUTPUTS, Unit};
+use crate::touch;
+
+/// Parts yet to fetch, at the most: the rest of the top's, of a list's, and
+/// of a list's again.
+const TODO: usize = 128 + 2 * LIST;
+/// Commits emptying parts, at most, each time it's polled.
+pub(super) const CLEARS: usize = 4;
+
+/// Whether a chain that's ours below `from` parts from ours, its tip at
+/// `tip`, more than `reorg` blocks below the tip: then it's refused.
+fn too_deep(tip: u32, from: u32, reorg: u32) -> bool {
+	tip - (from - 1) > reorg
+}
+
+/// The heights the point is chosen by.
+#[derive(Clone, Copy, Debug)]
+struct Heights {
+	/// The best header's, of the chain synced.
+	best: u32,
+	/// The lowest of that chain's not the store's: it parts from ours below.
+	from: u32,
+	/// The store's tip's; how many of its blocks aren't the chain's, and
+	/// how many can be undone.
+	tip: u32,
+	undo: u32,
+	undoable: u32,
+}
+
+/// The height of the sync point whose state is to be taken, sync points
+/// `every` blocks apart, if one is: if the best header is two spacings above
+/// our tip, or the chains part below what we can undo (see the module's
+/// doc). Not for a chain that parts too deep (`parts_too_deep`).
+fn point_of(at: Heights, every: u32) -> Option<u32> {
+	let behind = at.best >= at.tip + 2 * every;
+	let below = at.undo > at.undoable;
+	if !behind && !below {
+		return None;
+	}
+	let deep = at.best.saturating_sub(every) / every * every;
+	let point = match deep >= at.from {
+		true => deep,
+		false => at.best / every * every,
+	};
+	(point >= at.from && point > 0).then_some(point)
+}
+
+/// What's being taken.
+pub(super) struct Taking {
+	/// The header of the point, and its next position once the top has
+	/// come.
+	point: Option<(Header, Option<u64>)>,
+	/// Parts yet to fetch or empty, with their hashes at the point: the
+	/// last pushed first.
+	todo: Vec<(Unit, Hash)>,
+	/// Units asked of fetching, with their hashes.
+	asked: Vec<(Unit, Hash)>,
+	/// Units asked at once, at the most.
+	most: usize,
+	/// How many pieces have been put in.
+	pieces: u64,
+	/// The tip of the chain last refused for parting too deep: it's logged
+	/// once.
+	refused: Option<Hash>,
+	tree: StateTree,
+	hashes: Vec<Hash>,
+	differ: Vec<u64>,
+	records: Vec<Record>,
+}
+
+impl Taking {
+	/// Room to take a state, `most` units asked at once.
+	pub(super) fn new(most: usize) -> Self {
+		let mut taking = Self {
+			point: None,
+			todo: Vec::with_capacity(TODO),
+			asked: Vec::with_capacity(most),
+			most,
+			pieces: 0,
+			refused: None,
+			tree: StateTree::new(),
+			hashes: Vec::with_capacity(LIST),
+			differ: Vec::with_capacity(LIST),
+			records: Vec::with_capacity(PIECE_OUTPUTS),
+		};
+		touch::vec(&mut taking.todo, (Unit::TOP, [1; 32]));
+		touch::vec(&mut taking.asked, (Unit::TOP, [1; 32]));
+		touch::vec(&mut taking.hashes, [1; 32]);
+		touch::vec(&mut taking.differ, 1);
+		touch::vec(&mut taking.records, (1, [1; crate::state_tree::OUTPUT]));
+		taking
+	}
+
+	/// Whether a state is being taken.
+	pub(super) fn is_on(&self) -> bool {
+		self.point.is_some()
+	}
+
+	/// The units asked for, with their hashes.
+	#[cfg(test)]
+	pub(super) fn asked(&self) -> &[(Unit, Hash)] {
+		&self.asked
+	}
+
+	/// Nothing's asked.
+	#[cfg(test)]
+	pub(super) fn forget_asked(&mut self) {
+		self.asked.clear();
+	}
+
+	/// The parts yet to fetch or empty, the last first.
+	#[cfg(test)]
+	pub(super) fn todo(&mut self) -> &mut Vec<(Unit, Hash)> {
+		&mut self.todo
+	}
+
+	/// Nothing's being taken: what was asked is forgotten.
+	fn stop(&mut self, fetch: &mut Fetch) {
+		if let Some((header, _)) = self.point.take() {
+			fetch.forget_units(&header.id());
+		}
+		self.todo.clear();
+		self.asked.clear();
+		self.pieces = 0;
+	}
+}
+
+impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
+	/// Whether the chain synced parts from ours more than the horizon below
+	/// our tip: it's refused.
+	pub(super) fn parts_too_deep(&self) -> bool {
+		let Some(from) = self.sync.from() else {
+			return false;
+		};
+		too_deep(self.store.tip().height, from, self.store.reorg())
+	}
+
+	/// The header of the sync point whose state is to be taken now, if one
+	/// is (see the module's doc).
+	fn sync_point(&mut self, out: &mut impl Out) -> Option<Header> {
+		let (Some(best), Some(from)) = (self.sync.tip(), self.sync.from()) else {
+			return None;
+		};
+		if self.parts_too_deep() {
+			let tip = self.sync.header(best);
+			if let Some(tip) = self.kept(tip, None)
+				&& self.taking.refused != Some(tip.id())
+			{
+				self.taking.refused = Some(tip.id());
+				out.log(format_args!(
+					"Refused the chain to {} {}: it parts from ours more than {} blocks below our tip",
+					best,
+					Hex(&tip.id()),
+					self.store.reorg()
+				));
+			}
+			return None;
+		}
+		// Ours to undo: none if our tip is on the chain.
+		let ours = *self.store.tip();
+		let on = self.sync.header(ours.height);
+		let undo = match self.kept(on, None) == Some(ours) {
+			true => 0,
+			false => ours.height - (from - 1),
+		};
+		let state = self.store.state();
+		let heights = Heights {
+			best,
+			from,
+			tip: ours.height,
+			undo,
+			undoable: state.undoable() as u32,
+		};
+		let point = point_of(heights, state.sync_every() as u32)?;
+		self.ours(point)
+	}
+
+	/// Does what's due in taking a state: begins, goes on toward another
+	/// point, gives up, asks for units, empties parts, swaps; and frees what
+	/// went, a batch at a time. Whether there's more to do at once.
+	pub(super) fn take_state(&mut self, fetch: &mut Fetch, out: &mut impl Out) -> bool {
+		let wanted = self.sync_point(out);
+		let Some(header) = wanted else {
+			self.taking.stop(fetch);
+			if let Some((point, _)) = self.store.state().taking() {
+				out.log(format_args!(
+					"Gave up the state at {}: it's no longer wanted",
+					point.height
+				));
+				let given = self.store.state_mut().give_up();
+				self.kept(given, ());
+			}
+			return self.tidy();
+		};
+		if self.taking.point.map(|(at, _)| at) != Some(header) {
+			self.taking.stop(fetch);
+			// Blocks aren't fetched meanwhile.
+			for &(id, _) in &self.asked {
+				fetch.forget(&id);
+			}
+			self.asked.clear();
+			for held in &mut self.held {
+				held.bytes.clear();
+			}
+			out.log(format_args!(
+				"Taking the state at {} {}",
+				header.height,
+				Hex(&header.id())
+			));
+			self.taking.point = Some((header, None));
+		}
+		let id = header.id();
+		let Some((_, Some(next))) = self.taking.point else {
+			// The top first, once what went before is freed.
+			let more = self.tidy();
+			if self.store.state().can_take()
+				&& self.taking.asked.is_empty()
+				&& fetch.want_unit(&id, Unit::TOP)
+			{
+				self.taking.asked.push((Unit::TOP, header.state));
+			}
+			return more;
+		};
+		let mut clears = 0;
+		let mut more = false;
+		while let Some(&(unit, hash)) = self.taking.todo.last() {
+			if hash == self.taking.tree.empty(unit.height()) {
+				// Emptied here, nothing fetched: as many rooms or none.
+				let cleared = self.store.state_mut().clear(unit);
+				clears += 1;
+				if !self.kept(cleared, true) {
+					more = true;
+					break;
+				}
+				self.taking.todo.pop();
+				if clears == CLEARS {
+					more = true;
+					break;
+				}
+				continue;
+			}
+			let list = unit.below().is_some();
+			let listing = self.taking.asked.iter().any(|(u, _)| u.below().is_some());
+			let full = self.taking.asked.len() == self.taking.most;
+			if full || (list && listing) || !fetch.want_unit(&id, unit) {
+				break;
+			}
+			self.taking.todo.pop();
+			self.taking.asked.push((unit, hash));
+		}
+		if self.taking.todo.is_empty() && self.taking.asked.is_empty() {
+			self.swap(&header, next, fetch, out);
+			return true;
+		}
+		more
+	}
+
+	/// Frees a batch of what went, if anything is going and no state is
+	/// being taken. Whether there's more.
+	fn tidy(&mut self) -> bool {
+		let state = self.store.state();
+		if state.can_take() || state.taking().is_some() {
+			return false;
+		}
+		let tidied = self.store.state_mut().tidy();
+		self.kept(tidied, false)
+	}
+
+	/// Nothing's left of the state at the point `header`: swapped in if it's
+	/// the point's, else the top is asked for again.
+	fn swap(&mut self, header: &Header, next: u64, fetch: &mut Fetch, out: &mut impl Out) {
+		let pieces = self.taking.pieces;
+		let swapped = self.store.swap(&self.sync);
+		if !self.kept(swapped, true) {
+			// What's taken differs, though no list said so: from the top
+			// again.
+			out.log(format_args!(
+				"The state taken at {} isn't the point's: again from the top",
+				header.height
+			));
+			self.taking.point = Some((*header, None));
+			return;
+		}
+		self.taking.stop(fetch);
+		out.log(format_args!(
+			"Took the state at {} {}: {} outputs placed, {} pieces fetched",
+			header.height,
+			Hex(&header.id()),
+			next,
+			pieces
+		));
+		let after = self
+			.sync
+			.check(&self.store)
+			.and_then(|()| self.refresh_tip());
+		self.kept(after, ());
+		self.moves += 1;
+		self.told_at = None;
+	}
+
+	/// The unit `unit` of the state at `point` came whole, `bytes`: whether
+	/// it's the one. One no longer asked for is let go.
+	pub(super) fn unit_came(&mut self, point: &Hash, unit: Unit, bytes: &[u8]) -> bool {
+		let Some((header, next)) = self.taking.point else {
+			return true;
+		};
+		let asked = self.taking.asked.iter().position(|(u, _)| *u == unit);
+		let (Some(at), true) = (asked, header.id() == *point) else {
+			return true;
+		};
+		let hash = self.taking.asked[at].1;
+		let taken = match (unit.below(), next) {
+			(Some(_), None) => self.took_top(&header, bytes),
+			(Some(_), Some(next)) => {
+				let t = &mut self.taking;
+				let held = state_unit::take_list(&t.tree, unit, next, &hash, bytes, &mut t.hashes);
+				held.then(|| self.parts_of(unit, next))
+			}
+			(None, Some(next)) => {
+				let t = &mut self.taking;
+				let held =
+					state_unit::take_piece(&t.tree, unit, next, &hash, bytes, &mut t.records);
+				held.then(|| {
+					t.pieces += 1;
+					self.store.state_mut().put_piece(unit, &t.records)
+				})
+			}
+			(None, None) => unreachable!("a piece before the top"),
+		};
+		let Some(result) = taken else {
+			return false;
+		};
+		self.taking.asked.swap_remove(at);
+		self.kept(result, ());
+		true
+	}
+
+	/// The top came: its next position and list, if they're the point's
+	/// header's; the state taken goes toward the point; and its parts that
+	/// differ are yet to fetch.
+	fn took_top(&mut self, header: &Header, bytes: &[u8]) -> Option<Result<(), Error>> {
+		let t = &mut self.taking;
+		let next = state_unit::take_top(&t.tree, header, bytes, &mut t.hashes)?;
+		t.point = Some((*header, Some(next)));
+		let point = Point {
+			height: u64::from(header.height),
+			tip: header.id(),
+			next,
+		};
+		let state = self.store.state_mut();
+		if state.taking().map(|(at, _)| at) != Some(point)
+			&& let Err(e) = state.take(point)
+		{
+			return Some(Err(e));
+		}
+		Some(self.parts_of(Unit::TOP, next))
+	}
+
+	/// The parts of the list `unit` (its hashes in `self.taking.hashes`) in
+	/// which what's taken differs, yet to fetch: depth-first, so what's yet
+	/// to fetch is at most `TODO`.
+	fn parts_of(&mut self, unit: Unit, next: u64) -> Result<(), Error> {
+		let t = &mut self.taking;
+		self.store
+			.state_mut()
+			.differs(unit, &t.hashes, &mut t.differ)?;
+		let below = unit.below().expect("a list");
+		let first = unit.parts(next).start;
+		let empty = t.tree.empty(below);
+		for &index in &t.differ {
+			let hash = t.hashes.get((index - first) as usize).copied();
+			t.todo.push((unit.part(index), hash.unwrap_or(empty)));
+		}
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Of a chain that parts from ours below `from`.
+	fn at(best: u32, from: u32, tip: u32, undoable: u32) -> Option<u32> {
+		let heights = Heights {
+			best,
+			from,
+			tip,
+			undo: tip - (from - 1),
+			undoable,
+		};
+		point_of(heights, 144)
+	}
+
+	/// Two spacings behind: the point at least one spacing below the best,
+	/// on the grid.
+	#[test]
+	fn a_node_behind_takes_the_point_a_spacing_below_the_best() {
+		// A new node.
+		assert_eq!(at(288, 1, 0, 0), Some(144));
+		assert_eq!(at(431, 1, 0, 0), Some(144));
+		assert_eq!(at(432, 1, 0, 0), Some(288));
+		assert_eq!(at(1_000_000, 1, 0, 0), Some(999_792));
+		// Less behind: the blocks are fetched.
+		assert_eq!(at(287, 1, 0, 0), None);
+		assert_eq!(at(1_287, 1_001, 1_000, 1_000), None);
+		// Behind on our chain, with every block undoable.
+		assert_eq!(at(1_288, 1_001, 1_000, 1_000), Some(1_008));
+		assert_eq!(at(1_431, 1_001, 1_000, 1_000), Some(1_152));
+	}
+
+	/// A chain that parts from ours below what we can undo: its point,
+	/// though that's less than a spacing below the best header when the
+	/// first a spacing below isn't on it.
+	#[test]
+	fn a_fork_below_what_we_can_undo_takes_a_point_on_it() {
+		// Took the state at 1,008, and has 10 blocks since; a chain parts
+		// at 1,000 (from 1,001), its best header at 1,020.
+		assert_eq!(at(1_020, 1_001, 1_018, 10), Some(1_008));
+		// A spacing below the best is on it.
+		assert_eq!(at(1_200, 1_001, 1_018, 10), Some(1_008));
+		assert_eq!(at(1_300, 1_001, 1_018, 10), Some(1_152));
+		// Within what we can undo: the blocks are fetched.
+		assert_eq!(at(1_020, 1_009, 1_018, 10), None);
+		assert_eq!(at(1_020, 1_008, 1_018, 10), Some(1_008));
+		// No point on it yet: none.
+		assert_eq!(at(1_007, 1_001, 1_005, 0), None);
+		// Never the first header.
+		assert_eq!(at(100, 1, 50, 0), None);
+	}
+
+	/// A chain is refused if it parts more than the horizon below our tip.
+	#[test]
+	fn a_chain_that_parts_too_deep_is_refused() {
+		assert!(!too_deep(0, 1, 1_008));
+		assert!(!too_deep(1_008, 1, 1_008));
+		assert!(too_deep(1_009, 1, 1_008));
+		assert!(!too_deep(2_000, 993, 1_008));
+		assert!(too_deep(2_000, 992, 1_008));
+	}
+
+	/// Points every 4 blocks, as the keeper's tests have them.
+	#[test]
+	fn points_as_far_apart_as_the_state_has_them() {
+		let heights = Heights {
+			best: 22,
+			from: 1,
+			tip: 0,
+			undo: 0,
+			undoable: 0,
+		};
+		assert_eq!(point_of(heights, 4), Some(16));
+		assert_eq!(point_of(Heights { best: 7, ..heights }, 4), None);
+		assert_eq!(point_of(Heights { best: 8, ..heights }, 4), Some(4));
+		// Once it's taken, our tip on the chain: the blocks after it.
+		let after = Heights { tip: 16, ..heights };
+		assert_eq!(point_of(after, 4), None);
+	}
+}

@@ -170,9 +170,11 @@ any state:
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
 | 10 | `TIP` | 1, 302 to 1,382 bytes | Sent to each connected peer | The sender's last header, its block's length, the next output's position after it, its chain's work (rounded) and the hashes of the block's sections, carrying the receiver's challenge. *(Decided.)* |
 | 11 | `GET_BLOCK` | 1, 85 to 145 bytes | The asker sends; the responder sends the parts | Asks for runs of parts of a block, carrying the responder's challenge and the pace to send at. *(Decided.)* |
-| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not on that chain", repeating the `GET_HEADERS`'. *(Decided.)* |
+| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not on that chain", repeating the `GET_HEADERS`'; or "I don't serve that point" (`NO_STATE`), repeating the `GET_STATE`'s. *(Decided.)* |
 | 13 | `GET_HEADERS` | 1, 85 to 145 bytes | The asker sends; the responder sends `HEADERS` | Asks for runs of parts of a batch of 2,048 headers of the chain to a tip, laid out as `GET_BLOCK` is; see [Header sync](#header-sync). *(Decided.)* |
 | 14 | `HEADERS` | 1..410 | The asker | A part of a batch: 5 whole headers (the last part fewer), answering a `GET_HEADERS`. *(Decided.)* |
+| 15 | `GET_STATE` | 1, 86 to 146 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's height before its index; see [State download](#state-download). *(Implemented: served.)* |
+| 16 | `STATE` | 1..96 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
 Blocks: see [Blocks between nodes](#blocks-between-nodes). **Open**:
@@ -1155,9 +1157,11 @@ A `TIP` of the header after our tip: its block is fetched, and taken. One
 of a chain of more work that doesn't go on from our tip: its headers are
 synced first ([Header sync](#header-sync)), then its blocks are fetched,
 forward from where the chains part. A chain that parts from ours more than
-[`MAX_REORG`](#chain-storage) (1,008) back can't be gone over to by
-undoing blocks; it needs the state synced at a point of it (**Open**, see
-[Sync](#sync)).
+[`MAX_REORG`](#chain-storage) (1,008) back is refused, whatever its work:
+the horizon is a checkpoint (**Decided** 2026-12-24). One that parts within
+it but below the oldest block we can undo (a node that has taken the state
+lately) is gone over to by taking the state at a point of it (see
+[State download](#state-download)).
 
 ### Fetching
 
@@ -1360,13 +1364,12 @@ A node that's behind, or new, has four things to do, in this order
    chain that long, or one that's been away. Closer than that, the blocks
    are fetched, from genesis for a new node of a short chain. Twice 144, so
    a node that has just taken the state, 144 behind, isn't far enough
-   behind to take it again. **Open:** how.
+   behind to take it again. How: see [State download](#state-download)
+   (**Decided**).
 3. **Block sync:** the blocks after the sync point, or after our tip:
    fewer than 288, 60 MB to 576 MB. Each is checked and taken in turn.
    **Open:** how they're fetched (see below).
 4. **Once synced:** a block every 10 minutes, 420 KB to 2 MB.
-
-Until state download is built, every block is fetched from genesis.
 
 **Where it's kept.** The headers synced go to `sync.dat` (see [Chain
 storage](#chain-storage)): the chain to the tip, above where it parts from
@@ -1376,8 +1379,8 @@ after its last is taken onto it. The blocks are fetched along it. From a
 state download the store is made anew: the headers below the horizon to
 `headers.dat`, the rest to `blocks.dat` (with no blocks below the sync
 point, so no reorg goes below it until 1,008 blocks are taken), the state
-last. Then `sync.dat` goes. A sync that's cut short begins again: the
-headers are cheap.
+last. `sync.dat` stays until the blocks after the sync point reach its tip.
+A sync that's cut short begins again: the headers are cheap.
 
 **Open: fetching blocks.** A block is split over the crew now, with each
 section checked against hashes the `TIP` lists. Whether that stays, or the
@@ -1503,7 +1506,9 @@ named on the command line with `@<file>`:
 - **Options per log:** its path (`--main-log`, `--request-log`,
   `--stat-log`), `--<log>-max-age` (default 1 hour) and `--<log>-max-size`
   (default 1 MiB). Sizes take `K`, `M` or `G` (powers of 1,024), e.g. `10M`;
-  ages take `s`, `m`, `h` or `d`, e.g. `30m`. Whether a log is sync is fixed
+  ages take `s`, `m`, `h` or `d`, e.g. `30m`. A log's age is by the wall
+  clock, so time asleep (a laptop's lid shut) counts; a clock set back
+  begins it again. Whether a log is sync is fixed
   by the code, not configurable.
 - **Where a log goes**, in order of precedence: its own path; else
   `<--logs-dir>/<name>.log`; else `<--data-dir>/<name>.log`. Relative paths
@@ -1596,7 +1601,10 @@ named on the command line with `@<file>`:
   what the node did. Every interval (`--stat-log-interval`, default 10
   seconds) a line for that interval; every 6 intervals (a minute, by
   default) the totals since startup under a header; and the first summary
-  at startup:
+  at startup. Lines are on whole intervals from startup by the wall clock,
+  so time asleep counts: the line after a gap covers all of it and says how
+  long (`3610s ending 01:00:30:`), and the uptime counts it. A clock set back
+  is gone on from where the last line was.
 
   ```text
   Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers__Inbound_Seeking_SendErrors_LogDropped_Held___PeerDrops_AddrIn___AddrNew
@@ -1699,6 +1707,279 @@ tip, is let go. While a chain is synced there's no job, and no mining.
 
 A block this node made that isn't one is a bug: it's logged, and mining
 stops. So does a tip whose block's proof isn't one.
+
+### State download
+
+**Implemented** (the chain thread's part: `src/keeper/take.rs`, with the
+units fetched by `src/fetch.rs`). It
+follows (`tmp/z`) closely: the
+state goes in fixed pieces of the tree, each checked on its own; any synced
+peer serves it, from its live state and a record of what's changed since;
+and what's taken goes to a file of its own, put in place when it's whole.
+Where it differs, it says why.
+
+**When** (as decided above). When the best header is 288 (twice
+`SYNC_EVERY`) or more above our tip, or the chain of most work parts from
+ours below the oldest block we can undo, but within 1,008 blocks of our tip
+(a deeper fork is refused, its blocks too, and logged once: see [Chain
+storage](#chain-storage)). Otherwise the blocks are fetched. A block of
+ours on that chain isn't one to undo: once a node has taken the state, it
+fetches the blocks after the point. 288 is in the protocol, not a flag: a
+node with a lower one would take the state again just after taking it.
+
+**The sync point.** Every 144th block (`SYNC_EVERY`): the highest multiple
+of 144 that's at least 144 below the best header. So it's 144 to 287 below,
+and a node that has just taken it isn't 288 behind. *Differs:* the reference
+syncs to exactly 144 below the tip (`--sync-point`). With points on a grid,
+every server serves the same one, and each keeps what that takes for one
+point at a time (below). So `--sync-point` goes, and 144 is part of the
+protocol. For a fork below what we can undo, if that point isn't above
+where the chains part, it's the highest multiple of 144 on the new chain;
+if there's none, nothing is taken yet. (So the store never makes itself at
+a point whose header is its own.)
+
+**Trust.** Header sync has already held every header to a tip whose chain
+proof was checked, and that proof covers every block below, the state of
+each included. So the sync point's header is trusted as it is: its `state`
+is the root of the tree at it, and its `statement` binds the next position
+(`Reach`). Nothing else of the block at the sync point is needed. (The
+reference fetches that block's proof; ours is the tip's, already checked.)
+
+**What's sent: parts of the tree, by place, not pages.** A page's layout is
+each node's own business, and page numbers aren't the same from node to
+node, so the tree is cut at fixed heights instead:
+
+| Unit | Covers | Holds | Most |
+|---|---|---|---|
+| top | the whole tree (2^41 places) | the next position at the point, then the hashes of its 128 parts of height 34 | 4,104 bytes |
+| list at 34 | 2^34 places | the hashes of its 4,096 parts of height 22 | 128 KB |
+| list at 22 | 2^22 places | the hashes of its 4,096 pieces | 128 KB |
+| piece | 1,024 places (height 10) | its outputs: a count (2 bytes), then each output's place in the piece (2 bytes) and its 56 bytes | 59,394 bytes, 44 parts |
+
+- Only what's below the next position is sent: a list stops at the last part
+  that begins below it, and the rest are empty, with hashes known.
+- A part whose hash is that of an empty part is never asked for.
+- Each unit is checked against the hash its parent unit gave it, the top
+  against the header's `state`. So a bad unit is caught when it's in, and
+  costs only itself.
+- The heights are among those our tree's node pages are at, so a server
+  finds most of these hashes in its pages.
+- *Differs:* the reference sends every piece's root in one blob checked
+  whole (about 28 MB at 180M outputs, and it has no roots of its own past
+  64 MB). Lists of 128 KB fit our fixed rooms, and each is checked as it
+  comes.
+- The receiver makes its own pages from the outputs, so it never takes
+  another node's layout.
+- On the wire, a list is its parts' hashes in order, exactly as many as
+  begin below the next position; the top is the next position (8 bytes,
+  little-endian), then its list; a piece is its count, then its outputs by
+  place, each place above the one before it. All else is refused, so a
+  unit has one form.
+- **The next position comes with the top** (**Decided** 2026-12-24), as
+  the reference's comes with its roots: the receiver needs it to hold each
+  list to its length, and to apply the block after the point. The header
+  doesn't hold it as it is, only in its `statement`, so the top's is held
+  to that: one hash, of it with the header's height, state and header
+  before (`Reach`), before the top's list is taken. 8 bytes and one hash a
+  download.
+- **Implemented** (`src/state_unit.rs`: units, their forms and the
+  receiver's checks; `State::unit` reads one at a point, from the live tree
+  and the pasts, allocating nothing). Served (`GET_STATE`, below), and
+  asked for by the chain thread.
+
+**Fetching.** Each unit is asked of one peer, `GET_STATE` (the sync point's
+block id, the unit's height and index, and runs of parts, as `GET_BLOCK`
+asks), and answered in parts of 1,378 bytes, `STATE`.
+
+**`GET_STATE` (15)** (**Implemented**: `src/packet.rs`; served by
+`src/serve.rs` from `Store::state_unit`, at the pace asked, as blocks are):
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 22 | header: `id` a new random request ID, chosen by the asker |
+| 22 | 16 | the responder's challenge |
+| 38 | 32 | the sync point's block id |
+| 70 | 1 | the unit's height: 41 (the top), 34, 22 or 10 (a piece) |
+| 71 | 4 | the unit's index among those of its height: below 2^(41 − height) |
+| 75 | 4 | the rate to send at, in bytes a second |
+| 79 | 2 | the most packets to send back to back |
+| 81 | 1 | how many runs follow: 1 to 16 |
+| 82 | 4 each | a run: its first part (2), and how many parts (2) |
+
+A unit is at most 96 parts (a full list, 131,072 bytes), so a run past that
+is refused. **`STATE` (16)** is a part of the unit's bytes as
+`BLOCK_FRAGMENT` is of a block's: `seq` the part, `count` how many, 1,378
+bytes but for the last. A unit is never empty (a piece has its count; a
+unit past the point's last output is never asked for, and isn't served).
+The responder serves a point it keeps a past of; else it answers
+`NO_BLOCK` at once. When all its parts
+are in it's checked whole; a bad one is a strike against its sender, and is
+asked of another peer. A peer that doesn't serve that point answers
+`NO_STATE`, so the asker knows at once. It's a `NO_BLOCK` packet (the same
+type, which already answers blocks and headers), so there's no new type for
+it. (The reference doesn't answer, and
+lists that as open.)
+
+- The crew: each unit is asked of one connected peer at a time, the least
+  busy, as a block with no list is (`src/fetch.rs`). So a bad unit is all
+  of one peer, and that peer is banned. A peer that answers `NO_STATE` isn't
+  asked again for that unit; one that goes quiet is let go, and another
+  asked.
+  *Differs:* the reference picks peers by their tips; ours asks any, since
+  `NO_STATE` answers at once.
+- Top-down: the top, then, depth-first, each part where what's taken
+  differs from the list. A list is asked one at a time, so
+  what's yet to fetch is at most the rest of the top's, a list's and a
+  list's again (8,320 hashes, made at startup); pieces as many at once as
+  there are rooms. A part empty at the point is emptied in what's taken,
+  a batch a commit, a few each time the chain thread is polled.
+- Rooms are made at startup: units are at most 128 KB, so a few dozen take
+  a few MB. Nothing allocates while a state is taken (tested from the top
+  to the blocks after).
+- While a state is taken, no blocks are fetched nor `TIP`s' blocks taken,
+  and mining is off (the node is syncing). If the point goes on (the best
+  header passes the next multiple of 144 plus 144), the units asked are
+  let go and the new point's top asked: what's taken goes on toward it.
+
+**Where it's taken: in `state.dat` itself, beside the live state**
+(**Implemented**: `src/state/take.rs`, with `Beside` in
+`src/state_tree.rs`). No second file, and nothing copied. The rules (**Decided** 2026-12-24): no
+transaction that grows with the state or with a reorg's depth, so a synced
+node's store is never held for long; and every cost (the download, the
+writes, the disk) grows with how far the state at the point differs from
+ours, not with the state's size.
+
+- **Two trees.** The state's file keeps, beside the live state, the tree
+  being taken at the point (its height, block id and next position). It
+  begins as the live tree: the same root, every page shared. The page file
+  never changes a page in place, so nothing is copied.
+- **A piece at a time.** Each checked piece is put in the taken tree in a
+  commit of its own, which writes only the pages it changes. A power cut
+  loses at most that piece.
+- **One rule for both trees:** a change to either never frees a page the
+  other still has. A tree's layout depends only on its outputs, so a shared
+  page is the one at the same place in both, and that's one look down a
+  path.
+- **The live chain goes on** meanwhile: blocks are applied and undone,
+  pasts are kept, and its points are served, until the swap.
+- **What's left is where the taken tree differs from the lists:** top-down,
+  a part whose hash the taken tree already has is done. So a restart, a new
+  sync point (the best header passes the next multiple of 144 plus 144)
+  and a reorg below the point while it's at it all go on from what's there,
+  with nothing fetched twice. A node that's behind, or on the other side of
+  a reorg, fetches only what's changed between our state and the point; a
+  new node, everything.
+- **The lists aren't kept.** After a restart, those still needed are asked
+  for again: at most 28 MB at 180M outputs, and fewer, since the parts
+  already right are skipped.
+- **A server still on the other chain answers `NO_STATE`,** since units are
+  asked by the point's block id: no strike for being on another branch.
+
+**The swap,** when the taken tree's hash is the header's `state`
+(`Store::swap`, **Implemented**):
+
+1. One commit of `state.dat`: the taken tree becomes the live state, at
+   the point's height and id, with no undo records and an empty past there
+   (so the node serves the point it took). The old tree, the old undo
+   records and the pasts go on a list to free. This is the moment it's
+   swapped.
+2. The rest of the store is made from `sync.dat`, by steps that can each
+   be done again: the final headers (to 1,008 below the point) are
+   appended to `headers.dat`, a run at a time with one sync each; the
+   heights below them go from `blocks.dat`; and the point's last 1,008
+   headers go to `blocks.dat`, headers only, no blocks (`GET_BLOCK` for one
+   gets `NO_BLOCK`). After a power cut, opening the store finds the state's
+   tip isn't in `blocks.dat`, and makes the rest again, mending the end of
+   `headers.dat` first: from the first header that isn't whole or isn't the
+   chain's.
+3. `headers.dat` is never cut back: a chain we go over to parts from ours
+   within 1,008 blocks of our tip (a deeper one is refused), so every final
+   header we have is on both. Those below where `sync.dat` begins are ours.
+4. What's on the list to free goes a batch at a time (`State::tidy`), with
+   commits of their own: never all at once. (Of the old tree, only the
+   pages the new one doesn't share.) A new state can't be taken until it's
+   all gone.
+5. `sync.dat` stays: the blocks after the point are fetched along it, as
+   block sync does now, and it goes once they reach its tip.
+
+**Giving up.** If the chain the point is of isn't the one of most work any
+more and none is to be taken, the taken tree goes on the list to free. The
+live chain never stopped.
+
+**A reorg below the sync point soon after.** A node that has taken the
+state has undo records only from its point up: none at first, 1,008 after
+a week. So a chain of more work that parts from ours below the point but
+within 1,008 blocks of our tip is taken as above, at the new chain's
+point. Deeper than 1,008 blocks, it's refused, as any is (see
+[Chain storage](#chain-storage)).
+
+**Serving: the state as it was at the sync point.** `state.dat` keeps only
+the live state, so each node keeps, in `state.dat`, a **past** for a sync
+point: what's changed since it. **Implemented** (`src/past.rs`, kept by
+`src/state.rs`; served by `src/serve.rs`).
+
+- **The outputs spent since it** that were there at it (their place below
+  its next position), by place, until the next past's point: a spend is kept
+  once, by the latest past before its block. The outputs at the point are
+  those live now below its next position, and those spent in its past and
+  the later one, since a place is never used twice.
+- **The hash at the point of every part** (pieces, and parts of heights 22
+  and 34) **a block after it changed,** written by the first block that
+  changes it, from the hash before. Any other part's hash is what it is now.
+- So a piece is read from the live tree and the past, a few pages; a list,
+  from the live tree's node pages, with the past's hashes in place of those
+  that have changed.
+- It's kept as blocks are taken, in the block's transaction: a block adds
+  what it spends; undoing a block takes that out again.
+- Both are trees on the state tree's pages, laid out as it is, but with no
+  hashes worked out (they'd be most of the cost, and nothing uses them).
+- **A reorg** (to the deepest, 1,008 blocks): undoing the block at a point
+  drops its past. Taking the new chain's block at that height starts the
+  past of the new point there, empty, as the tip reaching a point does, and
+  the blocks after fill it. So right after a reorg, a node serves the new
+  chain's point. A point below the fork keeps its past.
+- **Two at a time:** the past of the point being served, and of the next,
+  which begins empty when the tip reaches it. At 288 above a point, the
+  next is the one served, and the old one goes.
+- A node that has just taken the state begins a past at the point it took
+  (`State::begin_past`): what it has is the state there.
+- *Differs:* the reference keeps spent outputs in its live tree, marked
+  dead, for the 1,008 blocks it can undo, with each block's old piece hashes
+  in its undo record, and makes a view of a height from them when asked
+  (limited to a few views every 8 s). Ours costs only what's changed in at
+  most 288 blocks, and there's nothing to make when asked.
+- **The cost to a node:** each block also writes what it spends to the
+  latest past, and the hashes of parts it changes for the first time to
+  each; the disk the outputs spent in up to 288 blocks take, below the undo
+  records' (1,008 blocks of the same). Measured (`tests/store_bench.rs`, 2M
+  outputs, both pasts begun just before, so nearly every part a block
+  changes is new to them): a full block of payments 15% longer to take
+  (1.36 s to 1.57 s), one of spends 12%, and the first after a restart
+  about 1 s more, with the pasts' pages not in memory; the file 394 MB in
+  place of 346. Serving is paced as blocks are.
+
+**Sizes.** An early chain's state is a few MB. At 180M outputs, about 880k
+pieces, 10.4 GB, and 215 lists of 22 (28 MB): about 18 minutes from one
+server at the reference's pace, less from more.
+
+**Decided** (2026-12-24):
+
+1. The grid of sync points, every 144 blocks, in the protocol in place of
+   `--sync-point`, with reorgs to the deepest (1,008 blocks) handled as
+   above.
+2. Pasts on servers, not the reference's dead outputs and views.
+3. The units: heights 10, 22 and 34, each from one peer and checked whole.
+4. `NO_STATE` for a point not served, on the `NO_BLOCK` type.
+5. The state is taken in `state.dat`, beside the live state and sharing its
+   pages, a piece a commit, with the live chain going on until one commit
+   swaps them; what goes is freed in bounded batches. No copy of the state,
+   and no long transaction: copying it for a reorg would be a cost that
+   grows with the state, and a long hold on a synced node's store would be
+   a way to attack it.
+6. The lists aren't kept on disk: they're asked for again after a restart.
+7. A fork deeper than 1,008 blocks is refused (the horizon is a
+   checkpoint): it stops a rewrite of history, and leaves no reason to try
+   one, since it would only split the network.
 
 ### Chain thread
 
@@ -2038,8 +2319,11 @@ peers we choose ourselves are at most one per /16 (fixed peers are exempt).
 number for three things that must agree:
 
 - **How many blocks the state can undo:** each of the last 1,008 has an undo
-  record. So a branch that forks deeper than that below our tip is refused:
-  our state can't go back to where it began, whatever its work.
+  record. So a branch that forks deeper than that below our tip is refused,
+  whatever its work: the horizon is a checkpoint. (A node that has taken the
+  state lately has fewer records; a fork within 1,008 but below them is
+  gone over to by taking the state again: see
+  [State download](#state-download).)
 - **The horizon:** a header 1,008 blocks below the tip is final. No reorg
   can reach it, so it can be appended to `headers.dat` for good, and every
   other block and header at its height can go.
@@ -2226,8 +2510,9 @@ leaves the state before or after it.
 - Records are written and read a page of 4,096 outputs at a time, so memory
   doesn't depend on what a block spends.
 
-Serving the state as of an earlier block, for sync, will also need the hashes
-that a block changed; they aren't in the records yet.
+Serving the state as of an earlier block, for sync, needs more than the
+records hold: see the pasts in [State download](#state-download)
+(**Decided**).
 
 ## Signatures
 

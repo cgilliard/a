@@ -18,6 +18,15 @@
 //! block that's in `blocks.dat` and not in the state is a branch's, as any
 //! other is.
 //!
+//! # At a sync point
+//!
+//! A store can be made at a point a state was taken at ([`Store::swap`]):
+//! the state is swapped in first, in one commit, and then the rest is made
+//! from `sync.dat` ([`Along`]): the final headers appended, and the last
+//! ones put in `blocks.dat` with no blocks. If the power goes before that's
+//! done, the state's tip isn't in `blocks.dat` when the store opens, and the
+//! rest is made again.
+//!
 //! # What's in memory
 //!
 //! The best chain's last headers, from the horizon to the tip: 1,009 of
@@ -34,7 +43,9 @@ use crate::header::{self, Header, MEDIAN};
 use crate::headers::{self, Headers};
 use crate::packet;
 use crate::page_file::Disk;
+use crate::past::Past;
 use crate::state::{self, MAX_REORG, State, Verified};
+use crate::state_unit::{self, Unit, UnitRoom};
 use crate::target::{Schedule, Work};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -68,6 +79,7 @@ pub fn open(dir: &Path, first: &Header, rules: &Rules) -> Result<Store<File>, Er
 	}
 	let headers = headers::open(headers_path)?;
 	let mut blocks = blocks::open(blocks_path)?;
+	let state_exists = !fresh;
 	if fresh {
 		let mut any = false;
 		blocks.at(0, |_| any = true)?;
@@ -77,7 +89,59 @@ pub fn open(dir: &Path, first: &Header, rules: &Rules) -> Result<Store<File>, Er
 		state::create(state_path)?;
 	}
 	let state = state::open(state_path)?;
-	Store::new((headers, blocks, state), (first, rules), MAX_REORG, dir)
+	// A state swapped in at a sync point, with the rest not yet made: from
+	// `sync.dat`.
+	let height = u32::try_from(state.blocks()).unwrap_or(u32::MAX);
+	let made = !state_exists || state.blocks() == 0 || blocks.get(height, &state.tip())?.is_some();
+	let sync = match made {
+		true => None,
+		false => Some(crate::sync_file::open(dir)?),
+	};
+	let along = sync.as_ref().map(|sync| sync as &dyn Along);
+	Store::new(
+		(headers, blocks, state),
+		(first, rules),
+		MAX_REORG,
+		dir,
+		along,
+	)
+}
+
+/// Whether `past` serves the unit `unit` of the state at the sync point
+/// `point`: it's of that point, and the unit begins below its next position.
+/// (One that doesn't would be empty: a list of no parts.)
+fn serves(past: &Past, point: &Hash, unit: Unit) -> bool {
+	past.tip == *point && unit.base() < past.next
+}
+
+/// The headers of the chain a state was taken at, by height: those of
+/// `sync.dat`, from where it parts from the store's.
+pub trait Along {
+	/// The lowest height it has.
+	fn lowest(&self) -> u32;
+	/// Its header at `height`, if it has one.
+	fn along(&self, height: u32) -> Result<Option<Header>, Error>;
+}
+
+impl Along for crate::sync_file::SyncFile {
+	fn lowest(&self) -> u32 {
+		self.from().unwrap_or(u32::MAX)
+	}
+
+	fn along(&self, height: u32) -> Result<Option<Header>, Error> {
+		self.header(height)
+	}
+}
+
+/// A header whose height isn't its place in `headers.dat`.
+fn is_bad_page(e: &Error) -> bool {
+	matches!(
+		e.code(),
+		Code::StoreFile {
+			problem: StoreFileProblem::BadPage(_),
+			..
+		}
+	)
 }
 
 fn problem(path: &Path, problem: StoreFileProblem) -> Error {
@@ -107,16 +171,21 @@ pub struct Store<D: Disk> {
 	schedule: Schedule,
 	/// Where the files are, for errors.
 	dir: PathBuf,
+	/// Room for reading a unit of the state, to serve it.
+	unit_room: UnitRoom,
+	unit: Vec<u8>,
 }
 
 impl<D: Disk> Store<D> {
 	/// The chain in these files, put right after however they were left.
-	/// `reorg` must be the state's window.
+	/// `reorg` must be the state's window. `along` has the headers of a
+	/// state that's been swapped in, if the rest isn't made yet.
 	fn new(
 		(headers, blocks, state): (Headers<D>, Blocks<D>, State<D>),
 		(first, rules): (&Header, &Rules),
 		reorg: usize,
 		dir: &Path,
+		along: Option<&dyn Along>,
 	) -> Result<Self, Error> {
 		let mut store = Self {
 			headers,
@@ -130,10 +199,17 @@ impl<D: Disk> Store<D> {
 			began: rules.began,
 			schedule: rules.schedule,
 			dir: dir.into(),
+			unit_room: UnitRoom::new(),
+			unit: state_unit::unit_room(),
 		};
 		if store.state.blocks() == 0 {
 			store.begin(first)?;
 		} else {
+			if let Some(along) = along
+				&& !store.has_tip()?
+			{
+				store.make_at_point(along)?;
+			}
 			store.find_tip()?;
 		}
 		store.walk_back()?;
@@ -215,6 +291,15 @@ impl<D: Disk> Store<D> {
 		Ok(())
 	}
 
+	/// Whether the tip the state is at is in `blocks.dat`. (Only not when
+	/// the state's been swapped in at a sync point, and the rest isn't made
+	/// yet.)
+	fn has_tip(&mut self) -> Result<bool, Error> {
+		let height = u32::try_from(self.state.blocks())
+			.map_err(|_| self.problem(STATE_FILE, StoreFileProblem::NotInStep))?;
+		Ok(self.blocks.get(height, &self.state.tip())?.is_some())
+	}
+
 	/// The tip the state is at, from `blocks.dat`, where it was put before
 	/// the state took it.
 	fn find_tip(&mut self) -> Result<(), Error> {
@@ -275,17 +360,7 @@ impl<D: Disk> Store<D> {
 				Ok(Some(header)) => self.blocks.get(height, &header.id())?.is_some(),
 				Ok(None) => unreachable!("a header below the length"),
 				// Its height isn't its place.
-				Err(e)
-					if matches!(
-						e.code(),
-						Code::StoreFile {
-							problem: StoreFileProblem::BadPage(_),
-							..
-						}
-					) =>
-				{
-					false
-				}
+				Err(e) if is_bad_page(&e) => false,
 				Err(e) => return Err(e),
 			};
 			if !whole {
@@ -311,6 +386,172 @@ impl<D: Disk> Store<D> {
 		// block has the chain's proof to go on from.
 		self.blocks
 			.prune(self.headers.len().saturating_sub(1) as u32)
+	}
+
+	/// Whether the unit `unit` of the state at the sync point whose block's
+	/// id is `point` is served: a past of it is kept, and the unit begins
+	/// below its next position (the rest are empty, and never asked for).
+	pub fn serves_state(&self, point: &Hash, unit: Unit) -> bool {
+		(self.state.pasts()).any(|past| serves(past, point, unit))
+	}
+
+	/// The unit `unit` of the state at the sync point `point`, into the front
+	/// of `buf` (room for a block): how many bytes, or `None` if it isn't
+	/// served ([`Store::serves_state`]). Allocates nothing.
+	pub fn state_unit(
+		&mut self,
+		point: &Hash,
+		unit: Unit,
+		buf: &mut [u8],
+	) -> Result<Option<usize>, Error> {
+		if !self.serves_state(point, unit) {
+			return Ok(None);
+		}
+		self.unit.clear();
+		self.state
+			.unit(point, unit, &mut self.unit_room, &mut self.unit)?;
+		buf[..self.unit.len()].copy_from_slice(&self.unit);
+		Ok(Some(self.unit.len()))
+	}
+
+	/// How deep a reorg can be: `MAX_REORG`, but in tests.
+	pub fn reorg(&self) -> u32 {
+		self.reorg
+	}
+
+	/// For tests: sync points `every` blocks apart.
+	#[cfg(test)]
+	pub(crate) fn with_sync_points(self, every: u64) -> Self {
+		Self {
+			state: self.state.with_sync_points(every),
+			..self
+		}
+	}
+
+	/// The state, for taking one at a sync point (see `State::take`): not
+	/// for applying or undoing blocks, which go by the store.
+	pub fn state_mut(&mut self) -> &mut State<D> {
+		&mut self.state
+	}
+
+	/// Swaps in the state taken at a sync point, if it's whole: its hash is
+	/// the state in the point's header, which `along` has (`sync.dat`). Then
+	/// the store is of that chain, at the point: its headers, the final ones
+	/// in `headers.dat` and the rest in `blocks.dat`, with no blocks. Whether
+	/// it was whole.
+	pub fn swap(&mut self, along: &dyn Along) -> Result<bool, Error> {
+		let (point, _) = self.state.taking().expect("a state being taken");
+		let height = u32::try_from(point.height).expect("a height");
+		let header = along.along(height)?;
+		let Some(header) = header.filter(|header| header.id() == point.tip) else {
+			return Err(self.problem(STATE_FILE, StoreFileProblem::NotInStep));
+		};
+		if !self.state.swap(&header.state)? {
+			return Ok(false);
+		}
+		// From here, as after a power cut.
+		self.make_at_point(along)?;
+		self.find_tip()?;
+		self.walk_back()?;
+		self.put_right()?;
+		self.count_work()?;
+		Ok(true)
+	}
+
+	/// Makes the rest of the store for a state swapped in at a point, from
+	/// `along`, or makes sure it's made: each step can be done again.
+	/// `headers.dat` has the final headers (to `reorg` below the point),
+	/// and `blocks.dat` the rest. Those below where `along` begins are ours
+	/// already: the chains part above them.
+	fn make_at_point(&mut self, along: &dyn Along) -> Result<(), Error> {
+		let height = u32::try_from(self.state.blocks())
+			.map_err(|_| self.problem(STATE_FILE, StoreFileProblem::NotInStep))?;
+		let from = along.lowest();
+		let not_in_step = |store: &Self| store.problem(STATE_FILE, StoreFileProblem::NotInStep);
+		let top = along.along(height)?;
+		if from == 0 || top.is_none_or(|top| top.id() != self.state.tip()) {
+			return Err(not_in_step(self));
+		}
+		let finals = u64::from((height + 1).saturating_sub(self.reorg));
+		self.mend_headers(along, from)?;
+		// The final headers, a run at a time: in `recent`, which is filled
+		// again after.
+		while self.headers.len() < finals {
+			let low = self.headers.len() as u32;
+			let n = if low < from {
+				// Ours: by the ids from the one where `along` begins down.
+				let to = from.min(finals as u32);
+				let Some(first) = along.along(from)? else {
+					return Err(not_in_step(self));
+				};
+				let mut id = first.before;
+				for at in (low..from).rev() {
+					let header = self.stored(at, &id)?;
+					id = header.before;
+					if at < to {
+						self.recent[(at - low) as usize] = header;
+					}
+				}
+				(to - low) as usize
+			} else {
+				let n = ((finals - u64::from(low)) as usize).min(self.recent.len());
+				for i in 0..n {
+					let at = low + i as u32;
+					match along.along(at)? {
+						Some(header) => self.recent[i] = header,
+						None => return Err(not_in_step(self)),
+					}
+				}
+				n
+			};
+			self.headers.append_all(&self.recent[..n])?;
+		}
+		self.blocks.prune(finals.saturating_sub(1) as u32)?;
+		// The rest, `along`'s, in `blocks.dat`, headers only.
+		let lowest = height
+			.saturating_sub(self.reorg)
+			.max(from)
+			.max(self.blocks.low());
+		for at in lowest..=height {
+			let Some(header) = along.along(at)? else {
+				return Err(not_in_step(self));
+			};
+			if self.blocks.put(&header)? == Put::Full {
+				return Err(Error::new(Code::HeightFull));
+			}
+		}
+		Ok(())
+	}
+
+	/// Drops the headers at the end of `headers.dat` that a power cut may
+	/// have left wrong as a run was appended (a run is at most `recent`'s
+	/// length): from the first that isn't `along`'s, or, below where it
+	/// begins, isn't ours in `blocks.dat`. (Those below `blocks.dat` were
+	/// synced before it let them go.)
+	fn mend_headers(&mut self, along: &dyn Along, from: u32) -> Result<(), Error> {
+		let len = self.headers.len();
+		let low = len.saturating_sub(self.recent.len() as u64);
+		for at in low..len {
+			let at = at as u32;
+			let header = match self.headers.get(at) {
+				Ok(header) => header,
+				Err(e) if is_bad_page(&e) => None,
+				Err(e) => return Err(e),
+			};
+			let right = match header {
+				Some(header) if at >= from => along.along(at)? == Some(header),
+				Some(header) if at >= self.blocks.low() => {
+					self.blocks.get(at, &header.id())?.is_some()
+				}
+				Some(_) => true,
+				None => false,
+			};
+			if !right {
+				self.headers.cut(u64::from(at));
+				return Ok(());
+			}
+		}
+		Ok(())
 	}
 
 	/// The chain's tip: the last block's header, or the first header.
@@ -554,6 +795,7 @@ pub(crate) mod tests {
 			(&first(), &rules()),
 			REORG,
 			Path::new("dir"),
+			None,
 		)
 	}
 
@@ -563,6 +805,9 @@ pub(crate) mod tests {
 		pub(crate) headers: Vec<Header>,
 		pub(crate) blocks: Vec<Vec<u8>>,
 		models: Vec<Model>,
+		/// The heights with headers but no blocks: those of a chain whose
+		/// state was taken, to its point. (And the first, always.)
+		bare: std::ops::Range<u32>,
 	}
 
 	impl Chain {
@@ -571,6 +816,7 @@ pub(crate) mod tests {
 				headers: vec![first()],
 				blocks: vec![vec![]],
 				models: vec![Model::new()],
+				bare: 0..1,
 			}
 		}
 
@@ -653,7 +899,7 @@ pub(crate) mod tests {
 			let height = height as u32;
 			assert_eq!(store.header(height).unwrap(), Some(*header), "{height}");
 			let block = store.block(height, &mut buf).unwrap();
-			let kept = height >= store.blocks.low() && height > 0;
+			let kept = height >= store.blocks.low() && !chain.bare.contains(&height);
 			let expected = kept.then(|| &chain.blocks[height as usize][..]);
 			assert_eq!(block, expected, "{height}");
 		}
@@ -982,6 +1228,7 @@ pub(crate) mod tests {
 				(&first, &rules()),
 				REORG,
 				Path::new("dir"),
+				None,
 			)
 		};
 		assert_eq!(problem_of(other(disks)), StoreFileProblem::OtherNetwork);
@@ -1021,6 +1268,386 @@ pub(crate) mod tests {
 				..
 			}
 		));
+	}
+
+	/// A unit is served only if it begins below the point's next position:
+	/// the top not of a state with no outputs, a piece not at the next.
+	#[test]
+	fn units_served_begin_below_the_next_position() {
+		let piece = |index| Unit::new(10, index).unwrap();
+		let past = Past::at(4, [1; 32], 1024);
+		assert!(serves(&past, &[1; 32], Unit::TOP));
+		assert!(serves(&past, &[1; 32], piece(0)));
+		assert!(!serves(&past, &[1; 32], piece(1)));
+		assert!(!serves(&past, &[2; 32], piece(0)));
+		assert!(!serves(&Past::at(4, [1; 32], 0), &[1; 32], Unit::TOP));
+	}
+
+	/// The headers of a chain from `from`, as `sync.dat` has them.
+	struct Synced<'c> {
+		chain: &'c Chain,
+		from: u32,
+	}
+
+	impl Along for Synced<'_> {
+		fn lowest(&self) -> u32 {
+			self.from
+		}
+
+		fn along(&self, height: u32) -> Result<Option<Header>, Error> {
+			let header = self.chain.headers.get(height as usize);
+			Ok(header.copied().filter(|_| height >= self.from))
+		}
+	}
+
+	fn on_along(disks: Disks, along: &dyn Along) -> Result<Store<SimDisk>, Error> {
+		let headers = headers::open_on(disks.0, Path::new("headers"))?;
+		let blocks = Blocks::load(open_disk(disks.1)?)?;
+		let state = State::load(open_disk(disks.2)?, REORG)?;
+		let files = (headers, blocks, state);
+		Store::new(
+			files,
+			(&first(), &rules()),
+			REORG,
+			Path::new("dir"),
+			Some(along),
+		)
+	}
+
+	/// Takes the state of `chain` at `height` (into piece 0, where all of a
+	/// test chain's outputs are), not yet swapped in.
+	fn take(store: &mut Store<SimDisk>, chain: &Chain, height: u32) {
+		let model = &chain.models[height as usize];
+		let point = crate::state::Point {
+			height: u64::from(height),
+			tip: chain.headers[height as usize].id(),
+			next: model.len() as u64,
+		};
+		let state = store.state_mut();
+		state.take(point).unwrap();
+		let records: Vec<_> = model.iter().map(|(p, o)| (*p, *o)).collect();
+		let piece = crate::state_unit::Unit::new(10, 0).unwrap();
+		state.put_piece(piece, &records).unwrap();
+		assert_eq!(state.taking().unwrap().1, hash_of(model));
+	}
+
+	/// `chain` to `height`, with no blocks at or below it: as a store that
+	/// took the state there has it.
+	fn taken(chain: &Chain, height: u32) -> Chain {
+		let mut taken = chain.clone();
+		let len = height as usize + 1;
+		taken.headers.truncate(len);
+		taken.blocks.truncate(len);
+		taken.models.truncate(len);
+		taken.bare = 0..height + 1;
+		taken
+	}
+
+	/// A chain of `blocks` on `branch`, after `chain`.
+	fn longer(chain: &Chain, blocks: usize, branch: u8) -> Chain {
+		let mut longer = chain.clone();
+		for _ in 0..blocks {
+			longer = longer.after(branch);
+		}
+		longer
+	}
+
+	/// A new node's store, at the first header, is made at a point of a
+	/// chain: and goes on from there, also when it's opened again.
+	#[test]
+	fn a_new_store_is_made_at_a_point() {
+		let target = longer(&Chain::new(), 14, 0);
+		let along = Synced {
+			chain: &target,
+			from: 1,
+		};
+		let mut store = on(fresh()).unwrap();
+		take(&mut store, &target, 11);
+		// Not whole: no.
+		let piece = crate::state_unit::Unit::new(10, 0).unwrap();
+		store.state_mut().put_piece(piece, &[]).unwrap();
+		assert!(!store.swap(&along).unwrap());
+		take(&mut store, &target, 11);
+		assert!(store.swap(&along).unwrap());
+		let mut chain = taken(&target, 11);
+		assert_is(&mut store, &chain);
+		assert_eq!(store.undo().unwrap_err().code(), &Code::NothingToUndo);
+		let mut store = on(store.into_disks()).unwrap();
+		assert_is(&mut store, &chain);
+		for _ in 0..3 {
+			chain.extend(&mut store, 0).unwrap();
+			assert_is(&mut store, &chain);
+		}
+		assert_eq!(chain.headers, target.headers);
+		assert_is(&mut on(store.into_disks()).unwrap(), &chain);
+	}
+
+	/// A store far behind is made at a point of a longer chain: the headers
+	/// below where it parts are its own.
+	#[test]
+	fn a_store_behind_is_made_at_a_point() {
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..5 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let target = longer(&chain, 15, 0);
+		let along = Synced {
+			chain: &target,
+			from: 6,
+		};
+		take(&mut store, &target, 16);
+		// The chain goes on meanwhile.
+		chain.extend(&mut store, 0).unwrap();
+		assert_is(&mut store, &chain);
+		assert!(store.swap(&along).unwrap());
+		let mut chain = taken(&target, 16);
+		assert_is(&mut store, &chain);
+		chain.extend(&mut store, 0).unwrap();
+		assert_is(&mut on(store.into_disks()).unwrap(), &chain);
+	}
+
+	/// A store behind on the same chain, by less than the horizon: where the
+	/// headers it fetched begin is above the final headers at the point.
+	#[test]
+	fn a_store_a_little_behind_is_made_at_a_point() {
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..10 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let target = longer(&chain, 2, 0);
+		let along = Synced {
+			chain: &target,
+			from: 11,
+		};
+		take(&mut store, &target, 12);
+		assert!(store.swap(&along).unwrap());
+		// Final to `REORG` below the point.
+		assert_eq!(store.headers.len(), 10);
+		// Our blocks on it stay.
+		let mut chain = Chain {
+			bare: 11..13,
+			..target.clone()
+		};
+		assert_is(&mut store, &chain);
+		chain.extend(&mut store, 0).unwrap();
+		assert_is(&mut on(store.into_disks()).unwrap(), &chain);
+	}
+
+	/// A chain that parts from ours below the blocks we can undo, but within
+	/// the horizon (a store that took the state lately): its state is taken
+	/// at a point of it, below our tip.
+	#[test]
+	fn a_store_goes_over_to_a_chain_by_its_point() {
+		let target = longer(&Chain::new(), 8, 0);
+		let mut store = on(fresh()).unwrap();
+		take(&mut store, &target, 8);
+		let along = Synced {
+			chain: &target,
+			from: 1,
+		};
+		assert!(store.swap(&along).unwrap());
+		let mut ours = taken(&target, 8);
+		ours.extend(&mut store, 0).unwrap();
+		ours.extend(&mut store, 0).unwrap();
+		// Another, from 7: we can undo only to 8.
+		let other = longer(&taken(&target, 7), 5, 1);
+		assert_eq!(store.state().undoable(), 2);
+		// What the first swap left goes first.
+		assert!(!store.state().can_take());
+		while store.state_mut().tidy().unwrap() {}
+		let along = Synced {
+			chain: &other,
+			from: 8,
+		};
+		take(&mut store, &other, 10);
+		assert!(store.swap(&along).unwrap());
+		let mut chain = taken(&other, 10);
+		assert_is(&mut store, &chain);
+		chain.extend(&mut store, 1).unwrap();
+		chain.extend(&mut store, 1).unwrap();
+		assert_eq!(chain.headers, other.headers);
+		assert_is(&mut on(store.into_disks()).unwrap(), &chain);
+	}
+
+	/// The power is cut at every write and sync of the swap, in each file:
+	/// when it's opened again, it's as before the swap or after, and goes on
+	/// from there.
+	#[test]
+	fn a_power_cut_while_swapping_leaves_a_whole_store() {
+		let mut rng = FuzzRng::new(5);
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..4 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let target = longer(&chain, 12, 0);
+		let along = Synced {
+			chain: &target,
+			from: 5,
+		};
+		take(&mut store, &target, 14);
+		let after = taken(&target, 14);
+		let disks = store.into_disks();
+		let mut outcomes = [0, 0];
+		for file in 0..3 {
+			for at in 0.. {
+				let mut cut = disks.clone();
+				let disk = match file {
+					0 => &mut cut.0,
+					1 => &mut cut.1,
+					_ => &mut cut.2,
+				};
+				*disk = disk.clone().with(Fault::PowerCut(at));
+				let mut store = on(cut).unwrap();
+				if store.swap(&along).is_ok() {
+					assert_is(&mut store, &after);
+					break;
+				}
+				let (a, b, c) = store.into_disks();
+				for (odds, torn) in [(0, false), (2, true), (4, false)] {
+					let disks = (
+						a.after_power_cut(&mut rng, odds, torn),
+						b.after_power_cut(&mut rng, odds, torn),
+						c.after_power_cut(&mut rng, odds, torn),
+					);
+					let mut store = on_along(disks, &along).unwrap();
+					let done = store.state().taking().is_none();
+					outcomes[usize::from(done)] += 1;
+					if !done {
+						assert_is(&mut store, &chain);
+						assert!(store.swap(&along).unwrap());
+					}
+					let mut expected = after.clone();
+					assert_is(&mut store, &expected);
+					expected.extend(&mut store, 0).unwrap();
+					assert_is(&mut on(store.into_disks()).unwrap(), &expected);
+				}
+			}
+		}
+		assert!(outcomes[0] > 3 && outcomes[1] > 3, "{outcomes:?}");
+	}
+
+	/// A run of final headers a power cut left wrong in `headers.dat`, as a
+	/// disk can, sectors out of order: from a gap, or a header that isn't the
+	/// chain's (ours or the other's, in the run or last), it's dropped and
+	/// made again when the store opens.
+	#[test]
+	fn a_run_of_headers_left_wrong_is_mended() {
+		let mut rng = FuzzRng::new(6);
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..4 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let target = longer(&chain, 12, 0);
+		let along = Synced {
+			chain: &target,
+			from: 5,
+		};
+		take(&mut store, &target, 14);
+		// The state's swapped in; the headers aren't appended.
+		let mut disks = store.into_disks();
+		disks.0 = disks.0.with(Fault::PowerCut(0));
+		let mut store = on(disks).unwrap();
+		assert!(store.swap(&along).is_err());
+		let (a, b, c) = store.into_disks();
+		let cut = (
+			a.after_power_cut(&mut rng, 0, false),
+			b.after_power_cut(&mut rng, 0, false),
+			c.after_power_cut(&mut rng, 0, false),
+		);
+		let opened = headers::open_on(cut.0.clone(), Path::new("headers")).unwrap();
+		assert_eq!(opened.len(), 2);
+		assert_eq!(on_along(cut.clone(), &along).unwrap().headers.len(), 12);
+		let other = |header: &Header| Header {
+			nonce: [9; 32],
+			..*header
+		};
+		let h = &target.headers;
+		let zeros = Header::default();
+		let wrong: [&[Header]; 4] = [
+			&[h[2], zeros, h[4], h[5]],
+			&[h[2], h[3], other(&h[4]), h[5]],
+			&[
+				h[2],
+				h[3],
+				Header {
+					before: h[2].id(),
+					..other(&h[4])
+				},
+			],
+			&[h[2], h[3], h[4], other(&h[5])],
+		];
+		for run in wrong {
+			let mut disks = cut.clone();
+			for (header, at) in run.iter().zip(2..) {
+				let offset = 16 + at * header::BYTES as u64;
+				disks.0.write_at(&header.to_bytes(), offset).unwrap();
+			}
+			disks.0.sync().unwrap();
+			let mut store = on_along(disks, &along).unwrap();
+			let mut expected = taken(&target, 14);
+			assert_is(&mut store, &expected);
+			expected.extend(&mut store, 0).unwrap();
+			assert_is(&mut on(store.into_disks()).unwrap(), &expected);
+		}
+	}
+
+	fn not_along<T>(result: Result<T, Error>) -> StoreFileProblem {
+		match result.map(|_| ()).unwrap_err().code() {
+			Code::StoreFile { problem, .. } => *problem,
+			code => panic!("{code:?}"),
+		}
+	}
+
+	/// A state taken at a point that isn't along `sync.dat` isn't swapped
+	/// in; and a store whose state was swapped in doesn't open with a
+	/// `sync.dat` that doesn't have the point.
+	#[test]
+	fn a_point_not_along_the_chain_is_refused() {
+		let mut rng = FuzzRng::new(7);
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..4 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let target = longer(&chain, 12, 0);
+		take(&mut store, &target, 14);
+		let others = longer(&chain, 12, 1);
+		let along = Synced {
+			chain: &others,
+			from: 5,
+		};
+		assert_eq!(not_along(store.swap(&along)), StoreFileProblem::NotInStep);
+		let along = Synced {
+			chain: &target,
+			from: 5,
+		};
+		let mut disks = store.into_disks();
+		disks.0 = disks.0.with(Fault::PowerCut(0));
+		let mut store = on(disks).unwrap();
+		assert!(store.swap(&along).is_err());
+		let (a, b, c) = store.into_disks();
+		let cut = (
+			a.after_power_cut(&mut rng, 0, false),
+			b.after_power_cut(&mut rng, 0, false),
+			c.after_power_cut(&mut rng, 0, false),
+		);
+		let short = taken(&target, 13);
+		let along = Synced {
+			chain: &short,
+			from: 5,
+		};
+		let opened = on_along(cut.clone(), &along);
+		assert_eq!(not_along(opened), StoreFileProblem::NotInStep);
+		let along = Synced {
+			chain: &target,
+			from: 0,
+		};
+		let opened = on_along(cut, &along);
+		assert_eq!(not_along(opened), StoreFileProblem::NotInStep);
 	}
 
 	#[test]

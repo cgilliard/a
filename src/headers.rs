@@ -189,6 +189,37 @@ impl<D: Disk> Headers<D> {
 		Ok(())
 	}
 
+	/// Appends `headers`, the next ones in order, and syncs once: they're
+	/// there for good when this returns. (A power cut can leave any of them
+	/// cut short or wrong; the store finds the first that's wrong, as it does
+	/// the last header.)
+	pub fn append_all(&mut self, headers: &[Header]) -> Result<(), Error> {
+		const RUN: usize = 64;
+		if self.failed {
+			return Err(problem(&self.path, StoreFileProblem::EarlierFailure));
+		}
+		let mut buf = [0; RUN * header::BYTES];
+		for (run, i) in headers.chunks(RUN).zip(0..) {
+			for (header, j) in run.iter().zip(0..) {
+				let height = self.len + (i * RUN + j) as u64;
+				assert_eq!(u64::from(header.height), height, "the next height");
+				buf[j * header::BYTES..][..header::BYTES].copy_from_slice(&header.to_bytes());
+			}
+			let offset = HEAD + (self.len + (i * RUN) as u64) * BYTES;
+			let bytes = &buf[..run.len() * header::BYTES];
+			if let Err(e) = self.disk.write_at(bytes, offset) {
+				self.failed = true;
+				return Err(io_error(&self.path, &e));
+			}
+		}
+		if let Err(e) = self.disk.sync() {
+			self.failed = true;
+			return Err(io_error(&self.path, &e));
+		}
+		self.len += headers.len() as u64;
+		Ok(())
+	}
+
 	/// Drops the headers from `len` on, so the next append is at `len`:
 	/// for a last header that isn't the one in `blocks.dat`. They're written
 	/// over by what's appended next.
@@ -431,6 +462,38 @@ pub(crate) mod tests {
 			headers.append(&chain[2]).unwrap();
 			assert_eq!(all(&on(headers.into_disk())), chain);
 		}
+	}
+
+	/// Runs of headers, of more than are written at once, with one sync
+	/// each; and runs after a write or a sync that failed: nothing is.
+	#[test]
+	fn runs_appended() {
+		let chain = chain(300);
+		let mut headers = on(empty_disk());
+		headers.append(&chain[0]).unwrap();
+		headers.append_all(&chain[1..1]).unwrap();
+		headers.append_all(&chain[1..130]).unwrap();
+		headers.append_all(&chain[130..300]).unwrap();
+		assert_eq!(headers.len(), 300);
+		assert_eq!(all(&on(headers.into_disk())), chain);
+		// The run's second write, or its sync (after three).
+		for at in [3, 5] {
+			let mut headers = on(empty_disk().with(Fault::Fails(at)));
+			headers.append(&chain[0]).unwrap();
+			let failed = headers.append_all(&chain[1..130]);
+			assert_eq!(problem_of(failed), StoreFileProblem::DiskFull);
+			assert_eq!(headers.len(), 1);
+			let failed = headers.append_all(&chain[1..2]);
+			assert_eq!(problem_of(failed), StoreFileProblem::EarlierFailure);
+		}
+	}
+
+	#[test]
+	#[should_panic(expected = "the next height")]
+	fn only_the_next_heights_are_appended() {
+		let mut headers = on(empty_disk());
+		let chain = chain(3);
+		headers.append_all(&[chain[0], chain[2]]).unwrap();
 	}
 
 	#[test]

@@ -694,11 +694,13 @@ mod tests {
 		let mut all = Compressions::with_room(16);
 		let more = gathered(&calls(3, 2));
 		let mut words = vec![0; 512 * 8];
+		// Made before, should this test be the first to need it.
+		let circuit = shared();
 		let n = allocations_during(|| {
 			all.hash(Domain::Output, &[&bytes[..100], &bytes[100..]]);
 			all.append(&more);
 			all.push(Call::default());
-			all.rows(shared(), &mut words);
+			all.rows(circuit, &mut words);
 			all.clear();
 		});
 		assert_eq!(n, 0);

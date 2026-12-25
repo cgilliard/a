@@ -27,7 +27,7 @@ use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A summary every 6 intervals: each minute, at the default interval.
 pub const SUMMARY_EVERY: u32 = 6;
@@ -390,25 +390,55 @@ impl StatLog {
 	}
 
 	/// A summary at once, then a line every interval, and a summary every
-	/// `SUMMARY_EVERY`. Each line is due at an exact multiple of the
-	/// interval from the start, however long writing the last one took.
-	fn run(mut self) {
-		let (start, started_at) = (Instant::now(), SystemTime::now());
+	/// `SUMMARY_EVERY`.
+	fn run(self) {
+		self.run_on(SystemTime::now, thread::sleep);
+	}
+
+	/// As `run`, by the clock `now`, sleeping with `sleep`. Each line is due
+	/// at an exact multiple of the interval from the start, by the wall
+	/// clock, however long writing the last one took: so time asleep (a
+	/// laptop's lid shut) counts. A line after such a gap covers all of it,
+	/// and says how long that was; the uptime counts it. A clock set back
+	/// is gone on from as if no time had passed.
+	fn run_on(mut self, mut now: impl FnMut() -> SystemTime, mut sleep: impl FnMut(Duration)) {
+		let mut start = now();
 		let Some((mut last, connections)) = self.read() else {
 			return;
 		};
 		self.summary(Duration::ZERO, last, connections);
-		for n in 1.. {
-			let elapsed = self.interval * n;
-			thread::sleep((start + elapsed).saturating_duration_since(Instant::now()));
+		// Intervals done.
+		let mut done: u32 = 0;
+		loop {
+			let next = self.interval * (done + 1);
+			let elapsed = loop {
+				let at = now();
+				let elapsed = match at.duration_since(start) {
+					Ok(elapsed) if elapsed >= self.interval * done => elapsed,
+					// Set back: from where the last line was.
+					_ => {
+						start = at - self.interval * done;
+						self.interval * done
+					}
+				};
+				if elapsed >= next {
+					break elapsed;
+				}
+				// At most an interval: `elapsed` is at least `done`.
+				sleep(next - elapsed);
+			};
+			let reached = (elapsed.as_nanos() / self.interval.as_nanos()) as u32;
 			let Some((totals, connections)) = self.read() else {
 				return;
 			};
-			self.interval_line(started_at + elapsed, totals - last, connections);
+			let span = self.interval * (reached - done);
+			let end = start + self.interval * reached;
+			self.interval_line(span, end, totals - last, connections);
 			last = totals;
-			if n % SUMMARY_EVERY == 0 {
-				self.summary(elapsed, totals, connections);
+			if reached / SUMMARY_EVERY > done / SUMMARY_EVERY {
+				self.summary(self.interval * reached, totals, connections);
 			}
+			done = reached;
 		}
 	}
 
@@ -430,9 +460,17 @@ impl StatLog {
 		self.logger.log_no_header(Separator);
 	}
 
-	fn interval_line(&mut self, end: SystemTime, delta: Totals, connections: Connections) {
+	/// What happened in the `span` ending at `end`: an interval, or more
+	/// after a gap.
+	fn interval_line(
+		&mut self,
+		span: Duration,
+		end: SystemTime,
+		delta: Totals,
+		connections: Connections,
+	) {
 		let label = IntervalLabel {
-			interval: self.interval,
+			interval: span,
 			end,
 		};
 		self.logger.log_no_header(format_args!(
@@ -859,15 +897,23 @@ mod tests {
 		counters.request(Duration::from_micros(150));
 		counters.send_error();
 		let interval = Duration::from_millis(5);
-		let thread = StatLog::new(logger(&dir), &counters, interval).spawn();
-		while lines(&dir).len() < 2 * 3 + SUMMARY_EVERY as usize {
-			thread::sleep(Duration::from_millis(1));
-		}
-		// The counters' owners go away; the thread exits at its next
-		// interval.
-		drop(counters);
-		thread.join().unwrap();
+		let stats = StatLog::new(logger(&dir), &counters, interval);
+		// By a clock that each sleep moves on as far. After the seventh,
+		// the counters' owners go away, and the thread ends.
+		let clock = std::rc::Rc::new(std::cell::Cell::new(SystemTime::now()));
+		let (moved, mut owner, mut sleeps) = (clock.clone(), Some(counters), 0);
+		stats.run_on(
+			move || clock.get(),
+			move |d| {
+				sleeps += 1;
+				moved.set(moved.get() + d);
+				if sleeps == SUMMARY_EVERY + 1 {
+					drop(owner.take());
+				}
+			},
+		);
 		let lines = lines(&dir);
+		assert_eq!(lines.len(), 2 * 3 + SUMMARY_EVERY as usize);
 		let header = Header {
 			uptime: Duration::ZERO,
 		}
@@ -902,6 +948,81 @@ mod tests {
 		let _ = fs::remove_dir_all(dir);
 	}
 
+	/// The thread itself: it writes lines until the counters' owners go,
+	/// and then ends. (However late it's woken: a line then covers all the
+	/// intervals since the last.)
+	#[test]
+	fn the_thread_writes_until_its_counters_go() {
+		let dir = temp_dir("stats_thread_ends");
+		let counters = Arc::new(Counters::default());
+		let interval = Duration::from_millis(5);
+		let thread = StatLog::new(logger(&dir), &counters, interval).spawn();
+		while lines(&dir).len() < 5 {
+			thread::sleep(Duration::from_millis(1));
+		}
+		drop(counters);
+		thread.join().unwrap();
+		let lines = lines(&dir);
+		assert!(lines[0].starts_with("Uptime: 0:00:00"));
+		for line in &lines[3..] {
+			let ms: u128 = line.split("ms ending ").next().unwrap().parse().unwrap();
+			assert!(ms > 0 && ms.is_multiple_of(5), "{line}");
+		}
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn time_asleep_is_counted_and_a_clock_set_back_gone_on_from() {
+		use std::cell::Cell;
+		use std::rc::Rc;
+		let dir = temp_dir("stats_asleep");
+		let interval = Duration::from_secs(10);
+		let mut owner = Some(Arc::new(Counters::default()));
+		let stats = StatLog::new(logger(&dir), owner.as_ref().unwrap(), interval);
+		// 00:00:00 UTC. Each sleep moves the clock on as far, and some
+		// besides.
+		let clock = Rc::new(Cell::new(UNIX_EPOCH + Duration::from_secs(1_798_070_400)));
+		let (moved, mut sleeps) = (Rc::clone(&clock), 0);
+		let sleep = move |d: Duration| {
+			sleeps += 1;
+			let mut at = moved.get() + d;
+			match sleeps {
+				// Asleep for an hour and 3 s, in the third interval.
+				3 => at += Duration::from_secs(3603),
+				// Then set back by 15 s.
+				4 => at -= Duration::from_secs(15),
+				// The counters' owners go: the thread ends.
+				9 => drop(owner.take()),
+				_ => {}
+			}
+			moved.set(at);
+		};
+		stats.run_on(move || clock.get(), sleep);
+		let labels: Vec<String> = lines(&dir)
+			.iter()
+			.filter(|l| l.contains(" ending ") || l.starts_with("Uptime"))
+			.map(|l| l[..LABEL_WIDTH].trim_end().to_string())
+			.collect();
+		assert_eq!(
+			labels,
+			[
+				"Uptime: 0:00:00",
+				"10s ending 00:00:10:",
+				"10s ending 00:00:20:",
+				// The hour asleep: one line, and the uptime counts it.
+				"3610s ending 01:00:30:",
+				"Uptime: 1:00:30",
+				// Set back to 01:00:25: on from the last line, at 01:00:35.
+				"10s ending 01:00:35:",
+				"10s ending 01:00:45:",
+				"10s ending 01:00:55:",
+				"Uptime: 1:01:00",
+				"10s ending 01:01:05:",
+			]
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
 	#[test]
 	fn writing_lines_does_not_allocate() {
 		let dir = temp_dir("stats_no_alloc");
@@ -913,7 +1034,8 @@ mod tests {
 				counters.request(Duration::from_micros(i));
 				counters.inbound_connected();
 				let (totals, connections) = stats.read().unwrap();
-				stats.interval_line(SystemTime::now(), totals, connections);
+				let span = Duration::from_secs(10 + 3600 * i);
+				stats.interval_line(span, SystemTime::now(), totals, connections);
 				stats.summary(Duration::from_secs(i), totals, connections);
 			}
 		});

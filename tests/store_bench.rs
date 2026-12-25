@@ -10,7 +10,9 @@
 //! if not set, and 180 million in CI, about as many as Bitcoin has. Each takes
 //! about 70 bytes of disk, under `target/tmp`, removed after.
 //! `TABMINER_BENCH_READERS` says how many threads read pages ahead (see
-//! `read_ahead`); 0 is without.
+//! `read_ahead`); 0 is without. `TABMINER_BENCH_PASTS` says how many pasts
+//! (see `past`) are kept while the blocks are taken, as a node that serves
+//! the state at a sync point does: 2 if not set, the most.
 //!
 //! Every result is a line `BENCH <what>: <value>`. Times differ from machine
 //! to machine and run to run, so none fails the test; what does is a state
@@ -29,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tabminer::page_file::Disk;
+use tabminer::past::PASTS;
 use tabminer::state::{self, MAX_BODY, READERS, State, StateChange, Verified};
 use tabminer::state_tree::{OUTPUT, Output};
 
@@ -409,6 +412,8 @@ fn setting(name: &str, default: usize) -> usize {
 fn store_at_scale() {
 	let outputs = setting("TABMINER_BENCH_OUTPUTS", 2_000_000) as u64;
 	let readers = setting("TABMINER_BENCH_READERS", READERS);
+	let pasts = setting("TABMINER_BENCH_PASTS", PASTS);
+	assert!(pasts <= PASTS);
 	// What a block of payments has, each with one input and two outputs, and
 	// the most any block can spend: it has to have an output.
 	let payments = BLOCK / (INPUT + 2 * OUTPUT);
@@ -425,6 +430,7 @@ fn store_at_scale() {
 	let path = path.0.as_path();
 	report("outputs", outputs);
 	report("threads reading ahead", readers);
+	report("pasts", pasts);
 
 	let mut chain = Chain::new(outputs, payments.2, 50);
 	state::create(path).unwrap();
@@ -435,6 +441,12 @@ fn store_at_scale() {
 		.unwrap();
 	report("build", format!("{:.1?}", start.elapsed()));
 	report("file when built", megabytes(state.space().1));
+	// Each at a block, with some spent since the first: so the blocks
+	// measured add to pasts that have much in them already.
+	for _ in 0..pasts {
+		chain.apply(&mut state, payments);
+		state.begin_past().unwrap();
+	}
 
 	for (what, count, size) in [
 		("recent payments", 10, recent),
