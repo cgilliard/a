@@ -368,31 +368,36 @@ impl<D: Disk> State<D> {
 		Ok(self)
 	}
 
-	/// For benchmarks: makes a state of `count` outputs at once, in place of
-	/// the blocks that would have. The `i`th is at `position(i)`, which has to
-	/// go up, and is one of `outputs`. Only for a new state.
+	/// For benchmarks and dev networks: makes a state of `count` outputs at
+	/// once, in place of the blocks that would have. The `i`th is `output(i)`
+	/// at `position(i)`, which has to go up. Only for a new state. Allocates.
 	pub fn fill(
 		&mut self,
 		count: u64,
 		position: impl Fn(u64) -> u64,
-		outputs: &[Output],
+		output: impl Fn(u64) -> Output,
 	) -> Result<(), Error> {
 		assert!(self.now.blocks == 0 && self.now.next == 0 && self.now.aside.is_none());
+		let mut outputs = Vec::with_capacity(MAX_CHANGES);
 		let mut from = 0;
 		while from < count {
 			let to = count.min(from + MAX_CHANGES as u64);
+			outputs.clear();
+			outputs.extend((from..to).map(&output));
 			self.edits.clear();
 			self.edits.extend((from..to).map(|i| Edit {
 				position: position(i),
-				change: Change::Add((i % outputs.len() as u64) as u32),
+				change: Change::Add((i - from) as u32),
 			}));
 			let mut now = self.now;
 			let mut txn = self.file.begin()?;
-			now.tree =
-				self.tree
-					.update(&mut txn, &now.tree, &self.edits, outputs, &mut |_, _, _| {
-						Ok(())
-					})?;
+			now.tree = self.tree.update(
+				&mut txn,
+				&now.tree,
+				&self.edits,
+				&outputs,
+				&mut |_, _, _| Ok(()),
+			)?;
 			now.next = position(to - 1) + 1;
 			txn.commit(&now.to_bytes())?;
 			self.now = now;
@@ -461,8 +466,8 @@ impl<D: Disk> State<D> {
 		Ok(())
 	}
 
-	/// For tests: sync points `every` blocks apart.
-	#[cfg(test)]
+	/// For tests and dev networks: sync points `every` blocks apart.
+	#[cfg(any(test, feature = "dev"))]
 	pub(crate) fn with_sync_points(mut self, every: u64) -> Self {
 		self.every = every;
 		self
@@ -1544,7 +1549,9 @@ pub(crate) mod tests {
 		let outputs = [output(1), output(2), output(3)];
 		let model: Model = (0..500).map(|i| (i * 7, outputs[i as usize % 3])).collect();
 		let mut state = open(&path).unwrap();
-		state.fill(500, |i| i * 7, &outputs).unwrap();
+		state
+			.fill(500, |i| i * 7, |i| outputs[i as usize % outputs.len()])
+			.unwrap();
 		assert_eq!((state.next_position(), state.blocks()), (499 * 7 + 1, 0));
 		assert_eq!(state.hash(), hash_of(&model));
 		assert_eq!(state.check(true).unwrap(), 500);
@@ -1610,7 +1617,9 @@ pub(crate) mod tests {
 		let mut state = load(SimDisk::new(), 8);
 		let outputs: Vec<Output> = (0..7).map(output).collect();
 		let position = |i: u64| i * 3001 + i * i % 17;
-		state.fill(3000, position, &outputs).unwrap();
+		state
+			.fill(3000, position, |i| outputs[i as usize % outputs.len()])
+			.unwrap();
 		let model: Model = (0..3000)
 			.map(|i| (position(i), outputs[i as usize % 7]))
 			.collect();
@@ -1661,7 +1670,9 @@ pub(crate) mod tests {
 			..1024 => i,
 			_ => 1024 + (i - 1024) * 4999 + ((i / 2000) << 34),
 		};
-		state.fill(3000, position, &outputs).unwrap();
+		state
+			.fill(3000, position, |i| outputs[i as usize % outputs.len()])
+			.unwrap();
 		let model: Model = (0..3000)
 			.map(|i| (position(i), outputs[i as usize % 7]))
 			.collect();

@@ -14,6 +14,8 @@ fn main() -> ExitCode {
 	};
 	if config.help {
 		println!("{}", NodeConfig::USAGE);
+		#[cfg(feature = "dev")]
+		println!("\n{}", tabminer::dev::USAGE);
 		return ExitCode::SUCCESS;
 	}
 	if config.version {

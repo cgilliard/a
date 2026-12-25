@@ -24,6 +24,8 @@ pub mod commit;
 pub mod compression;
 pub mod config;
 pub mod cookie;
+#[cfg(any(test, feature = "dev"))]
+pub mod dev;
 pub mod domain;
 pub mod error;
 pub mod fetch;

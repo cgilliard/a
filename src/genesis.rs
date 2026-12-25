@@ -76,6 +76,11 @@ pub struct Genesis {
 	pub nonce: Hash,
 	pub schedule: Schedule,
 	pub work: Params,
+	/// What the chain begins with: the position the first new output takes,
+	/// and the state's hash. Nothing, on the main network; a dev network
+	/// may begin with many outputs (see `dev`).
+	pub next: u64,
+	pub state: Hash,
 }
 
 /// The network, from all of the above: a block every ten minutes, and a
@@ -88,17 +93,20 @@ pub fn genesis() -> Genesis {
 		nonce: NONCE,
 		schedule: Schedule::main(first, first),
 		work: WORK,
+		next: 0,
+		state: empty_hash(),
 	}
 }
 
 impl Genesis {
-	/// How far the chain has come at its first header: nothing made, and
-	/// no header before. Where every chain's proof begins.
+	/// How far the chain has come at its first header: what it begins with
+	/// (on the main network, nothing), and no header before. Where every
+	/// chain's proof begins.
 	pub fn reach(&self) -> Reach {
 		Reach {
 			height: 0,
-			next: 0,
-			state: empty_hash(),
+			next: self.next,
+			state: self.state,
 			tip: [0; 32],
 		}
 	}
@@ -110,7 +118,7 @@ impl Genesis {
 			height: 0,
 			time: self.began,
 			body: body_of(&[], &[]),
-			state: empty_hash(),
+			state: self.state,
 			statement: self.reach().hash(),
 			aux: self.named,
 			mix: [0; 32],
@@ -225,6 +233,7 @@ mod tests {
 		);
 		assert_eq!((header.before, header.state), ([0; 32], empty_hash()));
 		assert_eq!(header.statement, genesis.reach().hash());
+		assert_eq!(genesis.reach().next, 0);
 		let first = Target::of_zeros(INITIAL_DIFFICULTY_ZEROS);
 		assert_eq!(genesis.schedule.after(TIMESTAMP, 0, TIMESTAMP), first);
 		let rules = genesis.rules();
@@ -232,16 +241,28 @@ mod tests {
 		assert_eq!((rules.began, rules.work), (TIMESTAMP, WORK));
 		// Each changed: another identity. (Its first header's work isn't
 		// done: only what it's done on is held to.)
-		let mut others = [genesis; 4];
+		let mut others = [genesis; 6];
 		others[0].began += 1;
 		others[1].named[0] ^= 1;
 		others[2].nonce[31] ^= 1;
 		others[3].work.steps += 1;
+		others[4].next += 1;
+		others[5].state[0] ^= 1;
 		for other in others {
 			assert_ne!(other.identity(), genesis.identity());
 		}
-		for other in &others[..3] {
+		for other in others.iter().filter(|o| o.work == genesis.work) {
 			assert_ne!(other.unworked().id(), genesis.unworked().id());
+		}
+		// What it begins with is in the first header, and where proofs begin.
+		let (header, reach) = (others[5].unworked(), others[5].reach());
+		assert_eq!(
+			(header.state, reach.state),
+			(others[5].state, others[5].state)
+		);
+		assert_eq!(others[4].reach().next, 1);
+		for other in &others[4..] {
+			assert_ne!(other.rules().begin, genesis.rules().begin);
 		}
 		// But not the first target: that's a rule of the nodes, and in no
 		// header and no proof.

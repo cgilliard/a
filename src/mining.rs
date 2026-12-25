@@ -26,7 +26,7 @@ use crate::block_proof::{Circuits, PART_ROOMS, Proving, ROOT_ROOM};
 use crate::chained::{Chain, Chained, Chaining, MAIN as MAIN_NAMES, main_nodes};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
-use crate::genesis::genesis;
+use crate::genesis::Genesis;
 use crate::header::{Header, MEDIAN};
 use crate::logger::Logger;
 use crate::mine::{AtTip, Making, Miner, Provers, search};
@@ -226,6 +226,9 @@ impl Default for Exchange {
 /// come from, and what it calls when it has handed a block in.
 pub struct Mining {
 	to: Address,
+	/// The network mined, and the height to mine to, if not on and on.
+	genesis: Genesis,
+	last: Option<u32>,
 	logger: Logger,
 	rng: Rng,
 	exchange: Arc<Exchange>,
@@ -233,10 +236,12 @@ pub struct Mining {
 }
 
 impl Mining {
-	/// Mining for `to`, logging to `logger`, its jobs from `exchange`; it
-	/// calls `handed_in` after it hands a block in.
+	/// Mining for `to` on the network `genesis` (to the height `last`, if
+	/// it's given), logging to `logger`, its jobs from `exchange`; it calls
+	/// `handed_in` after it hands a block in.
 	pub fn new(
 		to: Address,
+		(genesis, last): (Genesis, Option<u32>),
 		logger: Logger,
 		rng: Rng,
 		exchange: Arc<Exchange>,
@@ -244,6 +249,8 @@ impl Mining {
 	) -> Self {
 		Self {
 			to,
+			genesis,
+			last,
 			logger,
 			rng,
 			exchange,
@@ -272,7 +279,7 @@ impl Mining {
 		let workers = thread::available_parallelism()
 			.map_or(1, |n| n.get())
 			.saturating_sub(1);
-		let genesis = genesis();
+		let genesis = self.genesis;
 		let threads = par::start(workers.clamp(1, 63));
 		logger.log(format_args!(
 			"Mining: making the provers, on {} threads...",
@@ -298,8 +305,19 @@ impl Mining {
 		let mut job = Job::new();
 		let mut bytes = Vec::with_capacity(block_bytes::MOST);
 		let exchange = &self.exchange;
+		let mut done = false;
 		loop {
 			exchange.take(&mut job);
+			if !to_mine(&job, self.last) {
+				if !done {
+					done = true;
+					let last = self.last.unwrap_or_default();
+					logger.log(format_args!(
+						"Mining: at the height {last}, the last to mine"
+					));
+				}
+				continue;
+			}
 			let to = (self.to, &mut self.rng);
 			let made = mine_on(
 				&job,
@@ -317,6 +335,12 @@ impl Mining {
 			}
 		}
 	}
+}
+
+/// Whether a block is to be mined on the tip of `job`: always, unless only
+/// to the height `last`, and that's reached.
+fn to_mine(job: &Job, last: Option<u32>) -> bool {
+	last.is_none_or(|last| job.tip().header.height < last)
 }
 
 /// What mining proves with: the provers, or in the unit tests something
@@ -439,7 +463,7 @@ pub(crate) mod tests {
 	use crate::block_proof::tests::{LITTLE, PARTS, SMALL, circuits};
 	use crate::chained::SET;
 	use crate::chained::tests::small;
-	use crate::genesis::Genesis;
+	use crate::genesis::{Genesis, genesis};
 	use crate::header::AHEAD;
 	use crate::network::DEV;
 	use crate::node::Nodes;
@@ -598,6 +622,14 @@ pub(crate) mod tests {
 		let error = Error::new(Code::BlockNotProven).to_string();
 		assert_eq!(refused.unwrap_err(), error);
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn mining_goes_to_the_last_height_only() {
+		let mut job = Job::new();
+		job.header.height = 4;
+		assert!(to_mine(&job, None) && to_mine(&job, Some(5)));
+		assert!(!to_mine(&job, Some(4)) && !to_mine(&job, Some(3)));
 	}
 
 	#[test]

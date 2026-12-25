@@ -3,7 +3,6 @@ use crate::chain::{ChainThread, Parts, Queue};
 use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::cookie::Cookies;
 use crate::error::{Code, Error};
-use crate::genesis::genesis;
 use crate::keeper::Sizes;
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::mining::{Exchange, Hex, Mining};
@@ -233,9 +232,16 @@ impl Server {
 		);
 		// The chain is opened now: one that can't be is a node that can't
 		// start.
-		let genesis = genesis();
+		#[cfg(any(test, feature = "dev"))]
+		let mut logger = logger;
+		#[cfg(any(test, feature = "dev"))]
+		let genesis = config.dev.begin(&mut logger);
+		#[cfg(not(any(test, feature = "dev")))]
+		let genesis = crate::genesis::genesis();
 		let rules = genesis.rules();
 		let chain_store = store::open(&paths.state_dir, &genesis.first(), &rules)?;
+		#[cfg(any(test, feature = "dev"))]
+		let chain_store = config.dev.ready(chain_store, &mut logger)?;
 		let sync = sync_file::open(&paths.state_dir)?;
 		let exchange = config.mine.map(|_| Arc::new(Exchange::new()));
 		// Unit tests start many servers: each with as little room as there
@@ -268,7 +274,13 @@ impl Server {
 				let logger = logger.try_clone()?;
 				let queue = chain.clone();
 				let handed_in = Box::new(move || queue.mined());
-				Some(Mining::new(to, logger, Rng::new()?, exchange, handed_in))
+				#[cfg(any(test, feature = "dev"))]
+				let last = config.dev.blocks;
+				#[cfg(not(any(test, feature = "dev")))]
+				let last = None;
+				let rng = Rng::new()?;
+				let network = (genesis, last);
+				Some(Mining::new(to, network, logger, rng, exchange, handed_in))
 			}
 			_ => None,
 		};
@@ -1460,6 +1472,38 @@ mod tests {
 		let mut config = test_config(&dir, false);
 		config.data_dir = None;
 		assert_eq!(bind_err(&config), Code::DataDirUnknown);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_dev_network_begins_with_its_first_outputs_written_once() {
+		let dir = temp_dir("startup_dev");
+		let mut config = test_config(&dir, false);
+		config.dev = crate::dev::Dev {
+			network: true,
+			fill: Some(300),
+			sync_every: Some(2),
+			..crate::dev::Dev::default()
+		};
+		for _ in 0..2 {
+			spawn(Server::bind(&config).unwrap()).stop();
+		}
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		let count = |line: &str| log.lines().filter(|l| l.contains(line)).count();
+		let root = crate::dev::root(300);
+		let said = format!(
+			"Dev network: 300 first outputs, the next position 1496, the root {}",
+			crate::mining::Hex(&root)
+		);
+		assert_eq!(count(&said), 2, "{log}");
+		assert_eq!(
+			count("Dev network: wrote its 300 first outputs"),
+			1,
+			"{log}"
+		);
+		let state = crate::state::open(&dir.join("state").join("state.dat")).unwrap();
+		assert_eq!((state.hash(), state.next_position()), (root, 1496));
+		drop(state);
 		let _ = fs::remove_dir_all(dir);
 	}
 

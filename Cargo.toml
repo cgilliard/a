@@ -5,6 +5,16 @@ edition = "2024"
 
 # A panic on any thread stops the node (see `src/panic_log.rs`). Cargo ignores
 # this for tests, which need to catch panics.
+[features]
+# The dev network, for trying the node at the size of a chain that has run
+# for years (src/dev.rs): none of it is built without this.
+dev = []
+
+# The node at that size, measured (tests/scale.rs): of the dev network.
+[[test]]
+name = "scale"
+required-features = ["dev"]
+
 [profile.dev]
 panic = "abort"
 

@@ -316,6 +316,50 @@ pub fn exists(path: &Path) -> bool {
 	std::fs::symlink_metadata(path).is_ok()
 }
 
+// Another process's memory, for the tests that measure nodes.
+
+/// How much memory the process `pid` has resident now, in bytes, and the
+/// most it has had, if the OS says: macOS doesn't of another process, so
+/// whoever asks keeps the most it's seen. `None` if it can't be told, as
+/// of a process that's gone. Allocates.
+pub fn memory_of(pid: u32) -> Option<(u64, Option<u64>)> {
+	#[cfg(unix)]
+	{
+		if cfg!(target_os = "macos") {
+			let pid = pid.to_string();
+			let ps = std::process::Command::new("ps");
+			let out = { ps }.args(["-o", "rss=", "-p", &pid]).output().ok()?;
+			Some((kilobytes(&String::from_utf8_lossy(&out.stdout))?, None))
+		} else {
+			let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+			status_memory(&status)
+		}
+	}
+	#[cfg(windows)]
+	{
+		windows::memory_of(pid)
+	}
+}
+
+/// Of Linux's `/proc/<pid>/status`: what's resident (`VmRSS`), and the
+/// most that was (`VmHWM`).
+// Windows says it otherwise; tested everywhere all the same.
+#[cfg_attr(windows, allow(dead_code))]
+fn status_memory(status: &str) -> Option<(u64, Option<u64>)> {
+	let field = |name: &str| {
+		let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+		kilobytes(line.trim_end().strip_suffix("kB")?)
+	};
+	Some((field("VmRSS:")?, Some(field("VmHWM:")?)))
+}
+
+/// Kilobytes, as a number of them written: in bytes.
+// Windows says it otherwise; tested everywhere all the same.
+#[cfg_attr(windows, allow(dead_code))]
+fn kilobytes(written: &str) -> Option<u64> {
+	written.trim().parse::<u64>().ok()?.checked_mul(1024)
+}
+
 // UDP receive quirks, for the server's reader.
 
 /// Whether a failed receive is really a report about an *earlier send*:
@@ -401,6 +445,49 @@ mod windows {
 		fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
 		fn DeleteFileW(name: *const u16) -> i32;
 		fn GetFileAttributesW(name: *const u16) -> u32;
+		fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+		fn CloseHandle(handle: *mut c_void) -> i32;
+		fn K32GetProcessMemoryInfo(
+			process: *mut c_void,
+			counters: *mut MemoryCounters,
+			size: u32,
+		) -> i32;
+	}
+
+	/// PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ: what reading a
+	/// process's memory counters needs.
+	const QUERY_MEMORY: u32 = 0x1000 | 0x0010;
+
+	/// PROCESS_MEMORY_COUNTERS.
+	#[repr(C)]
+	#[derive(Default)]
+	struct MemoryCounters {
+		size: u32,
+		page_faults: u32,
+		peak_working_set: usize,
+		working_set: usize,
+		pools: [usize; 4],
+		pagefile: usize,
+		peak_pagefile: usize,
+	}
+
+	pub fn memory_of(pid: u32) -> Option<(u64, Option<u64>)> {
+		// SAFETY: any process id may be asked for; a null handle is failure.
+		let process = unsafe { OpenProcess(QUERY_MEMORY, 0, pid) };
+		if process.is_null() {
+			return None;
+		}
+		let mut counters = MemoryCounters {
+			size: size_of::<MemoryCounters>() as u32,
+			..MemoryCounters::default()
+		};
+		// SAFETY: `process` is a handle we opened, and `counters` is the
+		// structure, as long as it says.
+		let read = unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.size) };
+		// SAFETY: `process` is ours, closed once.
+		unsafe { CloseHandle(process) };
+		let (now, peak) = (counters.working_set, counters.peak_working_set);
+		(read != 0).then_some((now as u64, Some(peak as u64)))
 	}
 
 	#[link(name = "bcrypt")]
@@ -706,6 +793,28 @@ mod tests {
 		remove_file(&renamed).unwrap();
 		assert!(!exists(&renamed));
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_processes_memory_is_told() {
+		let (now, peak) = memory_of(std::process::id()).unwrap();
+		assert!(now > 1 << 20, "{now}");
+		assert!(peak.is_none_or(|peak| peak >= now), "{peak:?} {now}");
+		assert_eq!(memory_of(u32::MAX), None);
+		// What each OS says, read.
+		let status = "Name:\tx\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\nThreads:\t1\n";
+		assert_eq!(status_memory(status), Some((1 << 20, Some(2 << 20))));
+		assert_eq!(status_memory("VmRSS:\t1 kB\n"), None);
+		assert_eq!(status_memory("VmRSS:\t1 MB\nVmHWM:\t1 kB\n"), None);
+		assert_eq!(kilobytes("  4321\n"), Some(4321 * 1024));
+		assert_eq!(
+			(
+				kilobytes(""),
+				kilobytes("x"),
+				kilobytes(&u64::MAX.to_string())
+			),
+			(None, None, None)
+		);
 	}
 
 	#[test]

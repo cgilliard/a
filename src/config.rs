@@ -141,6 +141,9 @@ pub struct NodeConfig {
 	pub version: bool,
 	/// The config files read (`@<file>`), in order. For the startup log.
 	pub config_files: Vec<PathBuf>,
+	/// What it's told of the dev network (dev builds only: see `dev`).
+	#[cfg(any(test, feature = "dev"))]
+	pub dev: crate::dev::Dev,
 }
 
 impl Default for NodeConfig {
@@ -173,6 +176,8 @@ impl Default for NodeConfig {
 			help: false,
 			version: false,
 			config_files: Vec::new(),
+			#[cfg(any(test, feature = "dev"))]
+			dev: crate::dev::Dev::default(),
 		}
 	}
 }
@@ -204,6 +209,9 @@ enum Opt {
 	FetchRooms,
 	FetchPeers,
 	ServeRate,
+	/// Dev builds only: see `dev`.
+	#[cfg(any(test, feature = "dev"))]
+	Dev(crate::dev::Opt),
 }
 
 impl Opt {
@@ -295,10 +303,16 @@ const fn log(name: LogName, option: LogOption) -> Opt {
 
 /// The option `arg` names, with its long name.
 fn find_option(arg: &str) -> Option<(&'static str, Opt)> {
-	OPTIONS
+	let found = OPTIONS
 		.iter()
 		.find(|&&(long, short, _)| arg == long || short == Some(arg))
-		.map(|&(long, _, opt)| (long, opt))
+		.map(|&(long, _, opt)| (long, opt));
+	#[cfg(any(test, feature = "dev"))]
+	let found = found.or_else(|| {
+		let dev = crate::dev::OPTIONS.iter().find(|(long, _)| arg == *long);
+		dev.map(|&(long, opt)| (long, Opt::Dev(opt)))
+	});
+	found
 }
 
 /// Where in a config file an error was found: the file, and the line
@@ -518,6 +532,8 @@ options:
 		if config.fetch_peers.is_some_and(|n| n > config.max_peers) {
 			return Err(Error::new(Code::FetchPeersOverMaxPeers).into());
 		}
+		#[cfg(any(test, feature = "dev"))]
+		config.dev.check(config.mine.is_some())?;
 		Ok(config)
 	}
 
@@ -687,6 +703,8 @@ options:
 				let rate = parse_size(value).filter(|&rate| rate > 0);
 				self.serve_rate = Some(rate.ok_or_else(|| Error::new(Code::InvalidSize(flag)))?);
 			}
+			#[cfg(any(test, feature = "dev"))]
+			Opt::Dev(opt) => self.dev.set(flag, opt, value)?,
 		}
 		Ok(())
 	}
@@ -2126,6 +2144,33 @@ mod tests {
 				c.seed_names(),
 				["a.example:1", "b.example:2", "c.example:3"]
 			);
+			let _ = fs::remove_dir_all(dir);
+		}
+
+		#[test]
+		fn the_dev_network_is_told_as_any_option() {
+			let dir = temp_dir("config_file_dev");
+			let a = write(&dir, "a.conf", "--network dev\n--debug-sync-every 2\n");
+			let mine = ["--mine", &"ab".repeat(32)];
+			let c = parse_err(&[&a, "--debug-fill-outputs", "100", "--blocks", "6"]);
+			assert_eq!(c, Code::BlocksWithoutMine);
+			let c = parse(&[
+				&a,
+				"--debug-fill-outputs",
+				"100",
+				"--blocks",
+				"6",
+				mine[0],
+				mine[1],
+			]);
+			let dev = c.unwrap().dev;
+			let fields = (dev.network, dev.fill, dev.sync_every, dev.blocks);
+			assert_eq!(fields, (true, Some(100), Some(2), Some(6)));
+			// Not but on it.
+			let off = parse_err(&["--debug-genesis-outputs", "1"]);
+			assert_eq!(off, Code::NotDevNetwork("--debug-genesis-outputs"));
+			assert_eq!(parse_err(&["--network", "test"]), Code::InvalidNetwork);
+			assert_eq!(parse(&[]).unwrap().dev, crate::dev::Dev::default());
 			let _ = fs::remove_dir_all(dir);
 		}
 

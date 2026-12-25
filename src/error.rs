@@ -174,6 +174,19 @@ pub enum Code {
 	InvalidFetchPeers,
 	/// `--fetch-peers` is more than `--max-peers`.
 	FetchPeersOverMaxPeers,
+	/// `--network` isn't `main` or `dev` (dev builds only).
+	InvalidNetwork,
+	/// This option is only for a dev network (`--network dev`).
+	NotDevNetwork(&'static str),
+	/// This option expects a whole number in its range (dev builds only).
+	InvalidDevNumber(&'static str),
+	/// `--debug-fill-outputs` and `--debug-genesis-outputs` were both given.
+	FillAndGenesisOutputs,
+	/// `--blocks` without `--mine`.
+	BlocksWithoutMine,
+	/// The dev network's first state was left half made, as the node was
+	/// stopped while making it.
+	DevStateHalfMade,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
 	/// This option expects a duration, like `1h`.
@@ -355,6 +368,16 @@ impl fmt::Display for Code {
 			Code::FetchPeersOverMaxPeers => {
 				f.write_str("--fetch-peers can't be more than --max-peers")
 			}
+			Code::InvalidNetwork => f.write_str("--network expects main or dev"),
+			Code::NotDevNetwork(option) => write!(f, "{option} is only for --network dev"),
+			Code::InvalidDevNumber(option) => write!(f, "{option} expects a number in its range"),
+			Code::FillAndGenesisOutputs => {
+				f.write_str("--debug-fill-outputs and --debug-genesis-outputs can't both be given")
+			}
+			Code::BlocksWithoutMine => f.write_str("--blocks needs --mine"),
+			Code::DevStateHalfMade => f.write_str(
+				"the dev network's first state was left half made; start again from an empty data directory",
+			),
 			Code::InvalidSize(option) => {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
@@ -657,6 +680,24 @@ mod tests {
 				Code::FetchPeersOverMaxPeers,
 				"--fetch-peers can't be more than --max-peers",
 			),
+			(Code::InvalidNetwork, "--network expects main or dev"),
+			(
+				Code::NotDevNetwork("--blocks"),
+				"--blocks is only for --network dev",
+			),
+			(
+				Code::InvalidDevNumber("--blocks"),
+				"--blocks expects a number in its range",
+			),
+			(
+				Code::FillAndGenesisOutputs,
+				"--debug-fill-outputs and --debug-genesis-outputs can't both be given",
+			),
+			(Code::BlocksWithoutMine, "--blocks needs --mine"),
+			(
+				Code::DevStateHalfMade,
+				"the dev network's first state was left half made; start again from an empty data directory",
+			),
 			(
 				Code::InvalidSize("--main-log-max-size"),
 				"--main-log-max-size expects a size like 512K, 10M or 1G",
@@ -926,6 +967,12 @@ mod tests {
 				| Code::InvalidFetchRooms
 				| Code::InvalidFetchPeers
 				| Code::FetchPeersOverMaxPeers
+				| Code::InvalidNetwork
+				| Code::NotDevNetwork(_)
+				| Code::InvalidDevNumber(_)
+				| Code::FillAndGenesisOutputs
+				| Code::BlocksWithoutMine
+				| Code::DevStateHalfMade
 				| Code::InvalidSize(_)
 				| Code::InvalidDuration(_)
 				| Code::DataDirUnknown

@@ -137,7 +137,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --lib slow_store -- --ignored
+      - run: cargo test --locked --lib -- --ignored slow_store dev::tests::slow
 
   # How long the chain's storage takes at the size of Bitcoin's: opening it,
   # and full blocks. The results are on the run's summary page, and kept as an
@@ -174,6 +174,35 @@ jobs:
           name: storage-bench
           path: bench.txt
 
+  # A new node takes the state from another at a sync point, on the dev
+  # network (src/dev.rs), by the chain's real proof, and then the blocks
+  # after it: two nodes, each its own process. At 2 million outputs here;
+  # scale.yml runs it at 180 million every night. The server mines, which
+  # takes about 5 GB of memory.
+  full-sync:
+    name: full sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TABMINER_SCALE_OUTPUTS: 2000000
+      TABMINER_SCALE_MINUTES: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - shell: bash
+        run: |
+          cargo test --release --locked --features dev --test scale -- \
+            --ignored --nocapture | tee scale.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep '^SCALE ' scale.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: lint (fmt + clippy)
     runs-on: ubuntu-latest
@@ -190,6 +219,9 @@ jobs:
         # Run even if formatting failed, so one push reports both.
         if: success() || failure()
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Clippy of a dev build (warnings are errors)
+        if: success() || failure()
+        run: cargo clippy --all-targets --locked --features dev -- -D warnings
 
   coverage:
     name: coverage

@@ -419,8 +419,8 @@ impl<D: Disk> Store<D> {
 		self.reorg
 	}
 
-	/// For tests: sync points `every` blocks apart.
-	#[cfg(test)]
+	/// For tests and dev networks: sync points `every` blocks apart.
+	#[cfg(any(test, feature = "dev"))]
 	pub(crate) fn with_sync_points(self, every: u64) -> Self {
 		Self {
 			state: self.state.with_sync_points(every),

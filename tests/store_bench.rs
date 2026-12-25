@@ -437,7 +437,11 @@ fn store_at_scale() {
 	let mut state = open(path, readers);
 	let start = Instant::now();
 	state
-		.fill(outputs, |i| position(i, outputs), &chain.new)
+		.fill(
+			outputs,
+			|i| position(i, outputs),
+			|i| chain.new[i as usize % chain.new.len()],
+		)
 		.unwrap();
 	report("build", format!("{:.1?}", start.elapsed()));
 	report("file when built", megabytes(state.space().1));

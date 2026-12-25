@@ -758,7 +758,9 @@ mod tests {
 	/// `count` outputs, the `i`th at `i`, filled in at once.
 	fn filled(state: &mut State<SimDisk>, count: u64) -> Expected {
 		let outputs: Vec<Output> = (0..count).map(output).collect();
-		state.fill(count, |i| i, &outputs).unwrap();
+		state
+			.fill(count, |i| i, |i| outputs[i as usize % outputs.len()])
+			.unwrap();
 		Expected {
 			next: count,
 			model: (0..count).map(|i| (i, output(i))).collect(),

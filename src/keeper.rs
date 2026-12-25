@@ -495,6 +495,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		self.kept(header, None)
 	}
 
+	/// Whether our state isn't our tip's, so no block can go onto it: as
+	/// in a node of a dev network that has only the root of the first state
+	/// (see `dev`), until it takes a state at a sync point.
+	fn stateless(&self) -> bool {
+		self.store.state().hash() != self.store.tip().state
+	}
+
 	/// The height of the last block that's both the store's and of the
 	/// chain we go by: the next to fetch is after it.
 	fn base(&mut self) -> u32 {
@@ -524,7 +531,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		}
 		let header = tip.header;
 		let height = header.height;
-		if self.taking.is_on() || self.parts_too_deep() {
+		if self.taking.is_on() || self.parts_too_deep() || self.stateless() {
 			return;
 		}
 		if height > self.base()
@@ -589,12 +596,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	}
 
 	/// The blocks of our chain after the store's, as many as can be held:
-	/// none while a state is taken, nor of a chain refused.
+	/// none while a state is taken, nor of a chain refused, nor onto a
+	/// state that isn't our tip's.
 	fn want_blocks(&mut self, fetch: &mut Fetch) {
 		let Some(top) = self.sync.tip() else {
 			return;
 		};
-		if self.taking.is_on() || self.parts_too_deep() {
+		if self.taking.is_on() || self.parts_too_deep() || self.stateless() {
 			return;
 		}
 		let base = self.base();
@@ -811,6 +819,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acti
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::genesis::Genesis;
 	use crate::mine::Miner;
 	use crate::mining::tests::{Quick, begins};
 	use crate::mining::{Proves, mine_on, now};
@@ -907,6 +916,7 @@ mod tests {
 		sent: Sent,
 		dir: PathBuf,
 		wake: Micros,
+		rules: Rules,
 	}
 
 	impl Node {
@@ -931,11 +941,37 @@ mod tests {
 		}
 
 		fn of(dir: PathBuf, proof: Proof, every: Option<u64>) -> Self {
-			let begins = begins();
+			Self::begun(dir, proof, every, (begins(), None))
+		}
+
+		/// A node of a chain that begins with `outputs` outputs, as a dev
+		/// network may, its sync points 4 blocks apart: with them written,
+		/// or only their root.
+		fn first(name: &str, outputs: u64, written: bool) -> Self {
+			let begins = Genesis {
+				next: crate::dev::next(outputs),
+				state: crate::dev::root(outputs),
+				..begins()
+			};
+			let fill = written.then_some(outputs);
+			Self::begun(temp_dir(name), any(), Some(4), (begins, fill))
+		}
+
+		/// A node of the chain that begins as `begins` does, with the first
+		/// outputs of a dev network written if `fill` says how many.
+		fn begun(
+			dir: PathBuf,
+			proof: Proof,
+			every: Option<u64>,
+			(begins, fill): (Genesis, Option<u64>),
+		) -> Self {
 			let rules = begins.rules();
 			let mut store = store::open(&dir, &begins.first(), &rules).unwrap();
 			if let Some(every) = every {
 				store = store.with_sync_points(every);
+			}
+			if let Some(outputs) = fill {
+				crate::dev::fill(store.state_mut(), outputs).unwrap();
 			}
 			let sync = sync_file::open(&dir).unwrap();
 			let keeper = Keeper::new((store, sync), (rules, proof), SIZES, [7; 32]).unwrap();
@@ -944,13 +980,14 @@ mod tests {
 				sent: Sent::new(),
 				dir,
 				wake: 0,
+				rules,
 			}
 		}
 
 		/// Mines `blocks` blocks after its tip, as the miner does, each
 		/// handed in: their ids.
 		fn mine(&mut self, blocks: u32) -> Vec<Hash> {
-			let rules = begins().rules();
+			let rules = self.rules;
 			let mut quick = Quick::new(false);
 			let mut chained = quick.chained();
 			let mut miner = Miner::new(DEV, 1024);
@@ -1160,6 +1197,51 @@ mod tests {
 		let b = Node::of(dir, any(), Some(4));
 		assert_eq!(*b.keeper.tip(), tip);
 		assert!(!b.keeper.syncing());
+	}
+
+	/// Of a chain that begins with outputs, as a dev network may, a node
+	/// with only their root takes no block till it's taken the state at a
+	/// point; and then the blocks after it.
+	#[test]
+	fn a_node_with_only_the_first_root_takes_the_state() {
+		let mut a = Node::first("keeper-first-a", 3_000, true);
+		assert!(!a.keeper.world.stateless());
+		a.mine(5);
+		let b = Node::first("keeper-first-b", 3_000, false);
+		assert!(b.keeper.world.stateless());
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		// Too short a chain for a point it can take: it waits, asking for
+		// no block.
+		net.run(|net| net.nodes[1].keeper.world.sync.tip() == Some(5));
+		// Nor of one it's told of.
+		for mine in [0, 1] {
+			net.nodes[0].mine(mine);
+			for _ in 0..1000 {
+				net.step();
+				let world = &net.nodes[1].keeper.world;
+				assert!(world.asked.is_empty() && !world.taking.is_on());
+			}
+		}
+		assert_eq!(net.nodes[1].keeper.tip().height, 0);
+		net.nodes[0].mine(3);
+		net.run(|net| {
+			let world = &net.nodes[1].keeper.world;
+			assert!(!world.stateless() || world.asked.is_empty());
+			net.synced(1, 0)
+		});
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Took the state at 4 "), "{:?}", b.sent.lines);
+		for height in 1..=4 {
+			assert!(!b.logged(&format!("Took block {height} ")), "{height}");
+		}
+		assert!(b.logged("Took block 5 ") && b.logged("Took block 9 "));
+		assert!(!b.keeper.world.stateless());
+		assert_eq!(
+			b.keeper.store().state().hash(),
+			a.keeper.store().state().hash()
+		);
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
 	}
 
 	/// A node behind on the same chain takes the state from what it has:

@@ -1708,6 +1708,51 @@ tip, is let go. While a chain is synced there's no job, and no mining.
 A block this node made that isn't one is a bug: it's logged, and mining
 stops. So does a tip whose block's proof isn't one.
 
+### The dev network, for trying the node at scale
+
+**Implemented** (`src/dev.rs`), only in builds with the `dev` cargo feature
+(and the crate's own tests): a build without it has none of this, and a node
+of the main network is held to everything it always was. A node is of the
+dev network only when told `--network dev`; the options below are refused
+otherwise.
+
+- **Its first header** differs from the main network's: it began at the
+  start of 2025, its target is the easiest there is, and it may begin with a
+  state of many outputs, its root and next position in the first header and
+  in where every chain's proof begins (`Reach`). Everything else is the main
+  network's: the work, and the network blocks are proven of, so the proofs'
+  names are too, and **blocks are proven for real**. No node of either takes
+  a block of the other.
+- **The first outputs** (`--debug-fill-outputs <n>` or
+  `--debug-genesis-outputs <n>`) are made from their numbers alone, one every
+  5 positions (about as many pieces as a chain of as many outputs has), the
+  same in every node told the same `<n>`. With `--debug-fill-outputs`, the
+  node writes them to its state as it starts, once (a node stopped while
+  writing them won't start again: its state is half made). With
+  `--debug-genesis-outputs`, it works out only their root, a piece and a
+  list at a time as the state is sent, never holding them; it then takes the
+  state from a peer at a sync point (see [State download](#state-download)).
+  Both log the root, and how long it took.
+- **A node whose state isn't its tip's** (one with only the root) asks for
+  no block, and takes none it's told of, until it's taken a state: no block
+  could go onto it. Only the dev network has such a node.
+- `--debug-sync-every <k>`: sync points `k` blocks apart (1 to 144), so a
+  state is taken after a few blocks rather than 288. Every node of a dev
+  network is to be told the same.
+- `--blocks <h>`, with `--mine`: mine to the height `h`, and no further.
+
+**The full sync test** (`tests/scale.rs`, `a_fresh_node_takes_a_large_state`)
+runs two nodes, each its own process, at 127.0.0.1: one writes the first
+outputs and mines 6 blocks, its sync points 2 apart; then a new node, with
+only the root, takes the state at 4 from it, by the chain's proof, and the
+blocks 5 and 6. It fails if the new node takes another state, or a block
+below the point, or doesn't reach the tip, or goes over a memory bound
+(`TABMINER_SCALE_MEMORY_MOST`, 1,000 MB). It reports, as `SCALE` lines, how
+long writing the state, the root, mining, taking the state and syncing took,
+each node's disk, and the most memory each had (`platform::memory_of`). CI
+runs it at 2 million outputs for every push, and every night on every
+platform at 180 million (`scale.yml`).
+
 ### State download
 
 **Implemented** (the chain thread's part: `src/keeper/take.rs`, with the
@@ -2676,6 +2721,7 @@ and correctness comes from always being able to recover from that.
 | SPHINCS+ signatures (FIPS 205, 128s) with BLAKE3, tested with SHAKE256 against NIST's vectors; signing tests in a CI job of their own | done, not used yet |
 | Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; the real state, with its hashes and undo records; every night on all platforms at 100 million | done |
 | Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
+| The dev network (`dev`, the `dev` feature): a first header of many outputs, written or only their root, sync points closer, mining to a height; and the full sync test (`tests/scale.rs`), a new node taking a state from another by the real proof, in CI at 2 million outputs and every night at 180 million on every platform | done |
 | Reading pages ahead (`read_ahead`) | done, used by `state` |
 | Transactions (`transaction`), what a block's do together (`block_body`), new coins (`coins`), and the networks' nonces (`network`): see [Transactions](transactions.md) | done, not used yet |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
