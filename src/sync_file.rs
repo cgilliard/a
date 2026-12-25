@@ -597,7 +597,10 @@ mod tests {
 		assert_has(&file, &theirs, 1, &rules);
 		assert!(!platform::exists(&dir.join(NEW_FILE)));
 		assert!(!platform::exists(&dir.join(TMP_FILE)));
-		// As it was, opened again, and going on from the store's tip.
+		// As it was, opened again, and going on from the store's tip. (The
+		// first closed: Windows won't replace a file that's open, as the
+		// chain of more work below does.)
+		drop(file);
 		let mut file = open(&dir).unwrap();
 		file.check(&store).unwrap();
 		assert_has(&file, &theirs, 1, &rules);
