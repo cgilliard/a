@@ -205,7 +205,9 @@ mod tests {
 	}
 
 	#[test]
-	fn what_the_first_header_comes_to() {
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_what_the_first_header_comes_to() {
 		// What's here for the first header's work is what it comes to, of
 		// the network as nodes have it, and of that network alone.
 		let genesis = genesis();

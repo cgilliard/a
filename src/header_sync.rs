@@ -1030,12 +1030,14 @@ pub(crate) mod tests {
 	#[test]
 	fn a_chain_that_breaks_its_rules_isnt_one() {
 		let rules = easy();
-		assert_eq!(synced_to(chain_of(3_000, 1, &rules), rules), (true, vec![]));
+		// Made once: each chain below is of its first headers.
+		let all = chain_of(3_000, 1, &rules);
+		assert_eq!(synced_to(all.clone(), rules), (true, vec![]));
 		// A header whose time is no later than the middle of the eleven
 		// before: low, near the top, and near the bottom.
 		for at in [2_000, 2_995, 3_000, 5, 1] {
-			let mut theirs = chain_of(at - 1, 1, &rules);
-			let mut header = chain_of(at, 1, &rules)[at as usize];
+			let mut theirs = all[..at as usize].to_vec();
+			let mut header = all[at as usize];
 			// The middle of the eleven below, or of all below near genesis.
 			let middle = (at as usize).saturating_sub(6).max(at as usize / 2);
 			header.time = theirs[middle].time;
@@ -1048,7 +1050,7 @@ pub(crate) mod tests {
 			assert_eq!(synced_to(theirs, rules), (false, vec![0, 5]), "{at}");
 		}
 		// A header whose height isn't its place.
-		let mut theirs = chain_of(1_999, 1, &rules);
+		let mut theirs = all[..2_000].to_vec();
 		let mut header = theirs[1_999];
 		header.before = theirs[1_998].id();
 		header.height = 7;

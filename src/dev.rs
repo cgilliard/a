@@ -39,6 +39,7 @@ use crate::state_tree::{Output, Record, StateTree};
 use crate::state_unit::{HEIGHTS, LIST, PIECE, PIECE_OUTPUTS};
 use crate::store::Store;
 use crate::target::{Schedule, Target};
+use crate::work::Params;
 use std::time::Instant;
 
 /// When the dev network began: the start of 2025. A chain of it is well
@@ -51,6 +52,14 @@ pub const NAMED: Hash = *b"tabminer: a dev network, no main";
 /// The first outputs are one every this many positions: as many pieces of
 /// the state as a chain with as many outputs would have, about.
 pub const SPACING: u64 = 5;
+
+/// Its work: the main network's, but in the crate's own tests, which have
+/// quicker work compiled in (its first header's would take most of a second
+/// each time a node starts).
+#[cfg(not(test))]
+const WORK: Params = genesis::WORK;
+#[cfg(test)]
+const WORK: Params = crate::block_proof::tests::SMALL;
 
 /// The most first outputs: their positions are below 2^41.
 pub const MOST_OUTPUTS: u64 = 1 << 38;
@@ -212,6 +221,7 @@ pub fn of(outputs: u64) -> Genesis {
 		began: BEGAN,
 		named: NAMED,
 		schedule: Schedule::main(Target::MOST, Target::MOST),
+		work: WORK,
 		next: next(outputs),
 		state: root(outputs),
 		..genesis::genesis()
@@ -408,7 +418,7 @@ mod tests {
 		let empty = dev.genesis();
 		assert_eq!((empty.next, empty.state), (0, empty_hash()));
 		assert_eq!((empty.began, empty.named), (BEGAN, NAMED));
-		assert_eq!((empty.nonce, empty.work), (main.nonce, main.work));
+		assert_eq!((empty.nonce, empty.work), (main.nonce, WORK));
 		assert_ne!(empty.identity(), main.identity());
 		assert_eq!(empty.schedule.after(BEGAN, 0, BEGAN), Target::MOST);
 		// Of first outputs: those in the first header, and where proofs begin.

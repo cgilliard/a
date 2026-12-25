@@ -1613,18 +1613,33 @@ pub(crate) mod tests {
 	/// blocks undone past a point, and others taken in their place.
 	#[test]
 	fn a_past_has_the_hashes_of_many_parts() {
+		let most = past_of_many_parts(600);
+		// Parts of each height.
+		assert!(most > 100, "{most}");
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_store_a_past_has_the_hashes_of_more_parts() {
+		let most = past_of_many_parts(3000);
+		assert!(most > 1000, "{most}");
+	}
+
+	/// With `count` outputs: the most parts a past had.
+	fn past_of_many_parts(count: u64) -> usize {
 		let mut rng = FuzzRng::new(5);
 		let mut state = load(SimDisk::new(), 8);
 		let outputs: Vec<Output> = (0..7).map(output).collect();
 		let position = |i: u64| i * 3001 + i * i % 17;
 		state
-			.fill(3000, position, |i| outputs[i as usize % outputs.len()])
+			.fill(count, position, |i| outputs[i as usize % outputs.len()])
 			.unwrap();
-		let model: Model = (0..3000)
+		let model: Model = (0..count)
 			.map(|i| (position(i), outputs[i as usize % 7]))
 			.collect();
 		let filled = Expected {
-			next: position(2999) + 1,
+			next: position(count - 1) + 1,
 			model,
 		};
 		let mut history = vec![filled];
@@ -1651,11 +1666,10 @@ pub(crate) mod tests {
 				assert_pasts(&state, &history, &heights);
 			}
 		}
-		// Parts of each height.
-		assert!(most > 100, "{most}");
 		state.check(true).unwrap();
 		let state = load(state.file.into_disk(), 8);
 		assert_pasts(&state, &history, &heights);
+		most
 	}
 
 	/// Units of every kind, of a state with outputs in many of them: full

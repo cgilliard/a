@@ -2170,8 +2170,10 @@ pub(crate) mod tests {
 	/// other's pages.
 	#[test]
 	fn two_trees_can_share_their_pages() {
-		let all: usize = (0..2).map(|seed| share(seed, 20)).sum();
-		assert!(all > 4, "{all}");
+		// Each changed (the second every fourth round), and the first freed
+		// in batches. More rounds of more seeds are `slow_state_trees_…`.
+		let batches = share(0, 4);
+		assert!(batches > 4, "{batches}");
 	}
 
 	#[test]

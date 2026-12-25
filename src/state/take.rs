@@ -806,9 +806,21 @@ mod tests {
 	/// is freed.
 	#[test]
 	fn a_large_state_shares_its_pages() {
+		shares_its_pages(8);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_store_a_larger_state_shares_its_pages() {
+		shares_its_pages(40);
+	}
+
+	/// With a state of `size` pieces.
+	fn shares_its_pages(size: u64) {
 		let mut rng = FuzzRng::new(9);
 		let mut state = load(SimDisk::new(), 4);
-		let start = filled(&mut state, 40 * PIECE_OUTPUTS as u64);
+		let start = filled(&mut state, size * PIECE_OUTPUTS as u64);
 		let mut ours = vec![spending_few(&start, &mut rng)];
 		while ours.len() < 8 {
 			ours.push(spending_few(&ours.last().unwrap().1, &mut rng));
