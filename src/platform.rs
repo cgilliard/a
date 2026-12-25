@@ -199,6 +199,10 @@ pub const FILE_BLOCK: usize = if cfg!(target_os = "macos") {
 
 /// Opens the file at `path`, which must exist, for reading and writing.
 pub fn open_read_write(path: &Path) -> io::Result<File> {
+	#[cfg(windows)]
+	if let Some(file) = windows::open_read_write(path) {
+		return Ok(file);
+	}
 	std::fs::OpenOptions::new()
 		.read(true)
 		.write(true)
@@ -290,6 +294,18 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 	std::fs::rename(from, to)
 }
 
+/// Removes the file `path`, like `fs::remove_file`. One that isn't there
+/// fails with `ErrorKind::NotFound`, without allocating.
+pub fn remove_file(path: &Path) -> io::Result<()> {
+	#[cfg(windows)]
+	match windows::remove_file(path) {
+		Some(true) => return Ok(()),
+		Some(false) => return Err(io::ErrorKind::NotFound.into()),
+		None => {}
+	}
+	std::fs::remove_file(path)
+}
+
 /// Whether something (a file, directory, or symlink, even a broken one)
 /// already has the name `path`.
 pub fn exists(path: &Path) -> bool {
@@ -362,9 +378,13 @@ mod windows {
 	// handles it.
 	const GENERIC_WRITE: u32 = 0x4000_0000;
 	const CREATE_ALWAYS: u32 = 2;
+	// For opening a file that's there to read and write, as std does.
+	const GENERIC_READ: u32 = 0x8000_0000;
+	const OPEN_EXISTING: u32 = 3;
 	const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
 	const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 	const ERROR_FILE_NOT_FOUND: i32 = 2;
+	const ERROR_PATH_NOT_FOUND: i32 = 3;
 	const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
 	#[link(name = "kernel32")]
@@ -379,6 +399,7 @@ mod windows {
 			template: *mut c_void,
 		) -> *mut c_void;
 		fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+		fn DeleteFileW(name: *const u16) -> i32;
 		fn GetFileAttributesW(name: *const u16) -> u32;
 	}
 
@@ -419,6 +440,23 @@ mod windows {
 
 	pub fn create(path: &Path) -> Option<File> {
 		create_file(path, GENERIC_WRITE, CREATE_ALWAYS)
+	}
+
+	pub fn open_read_write(path: &Path) -> Option<File> {
+		create_file(path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING)
+	}
+
+	/// Whether it was removed (`false`: there was nothing to remove).
+	pub fn remove_file(path: &Path) -> Option<bool> {
+		let name = wide(path)?;
+		// SAFETY: `name` is NUL-terminated.
+		if unsafe { DeleteFileW(name.as_ptr()) } != 0 {
+			return Some(true);
+		}
+		match io::Error::last_os_error().raw_os_error() {
+			Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Some(false),
+			_ => None,
+		}
 	}
 
 	fn create_file(path: &Path, access: u32, disposition: u32) -> Option<File> {
@@ -664,6 +702,43 @@ mod tests {
 		rename(&long, &renamed).unwrap();
 		assert!(!exists(&long));
 		assert!(exists(&renamed));
+		open_read_write(&renamed).unwrap().write_all(b"y").unwrap();
+		remove_file(&renamed).unwrap();
+		assert!(!exists(&renamed));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn files_are_opened_and_removed_as_std_does() {
+		let dir = temp_dir("platform_remove");
+		let a = dir.join("a.dat");
+		// Not there: neither opened nor removed.
+		let kind = |e: io::Error| e.kind();
+		assert_eq!(
+			open_read_write(&a).map_err(kind).err(),
+			Some(io::ErrorKind::NotFound)
+		);
+		assert_eq!(
+			remove_file(&a).map_err(kind).err(),
+			Some(io::ErrorKind::NotFound)
+		);
+		let missing = dir.join("none").join("a.dat");
+		assert_eq!(
+			remove_file(&missing).map_err(kind).err(),
+			Some(io::ErrorKind::NotFound)
+		);
+		// There: read and written, wherever; then removed.
+		fs::write(&a, b"abcd").unwrap();
+		let file = open_read_write(&a).unwrap();
+		write_all_at(&file, b"XY", 1).unwrap();
+		let mut read = [0; 4];
+		read_exact_at(&file, &mut read, 0).unwrap();
+		assert_eq!(&read, b"aXYd");
+		drop(file);
+		remove_file(&a).unwrap();
+		assert!(!exists(&a));
+		// A directory isn't a file to remove.
+		assert!(remove_file(&dir).is_err());
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -681,6 +756,9 @@ mod tests {
 				rename(&b, &a).unwrap();
 				drop(create(&b).unwrap());
 				rename(&b, &a).unwrap();
+				drop(open_read_write(&a).unwrap());
+				remove_file(&a).unwrap();
+				assert!(remove_file(&a).is_err());
 			}
 		});
 		assert_eq!(n, 0);

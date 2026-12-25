@@ -39,7 +39,7 @@ use crate::page_file::{Disk, io_error};
 use crate::platform;
 use crate::store::Store;
 use crate::target::Work;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +123,7 @@ fn problem(path: &Path, problem: StoreFileProblem) -> Error {
 }
 
 fn remove(path: &Path) -> Result<(), Error> {
-	match fs::remove_file(path) {
+	match platform::remove_file(path) {
 		Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(path, &e)),
 		_ => Ok(()),
 	}
@@ -514,6 +514,7 @@ mod tests {
 	use crate::packet::BATCH;
 	use crate::store::{self, tests as stored};
 	use crate::test_support::{allocations_during, temp_dir};
+	use std::fs;
 
 	/// A store with only the first header of header sync's tests' chains,
 	/// and what's by it.
