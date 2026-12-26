@@ -1195,7 +1195,23 @@ ours: once our tip is on the chain synced, taking its blocks, it parts at
 our tip, so a chain longer than a reorg is deep is gone over to however far
 it goes. (A chain synced while it parted within the horizon is let go if our
 tip moves off it, so it can't come to part below the horizon later; if it
-did, it would be refused and forgotten the same way.) One
+did, it would be refused and forgotten the same way. A block of it that
+comes whole all the same, after ours moved on, is let go: no more is
+undone than can be.)
+
+**A block that doesn't do what its header says** is refused, and the
+chain through it. The chain's proof states how far the chain comes (the
+height, the next position, the state, the header before), not the body
+that takes it there, so whoever mines a block can pair a proof that holds
+with a body that doesn't lead to the state its header says (or spends what
+isn't there). It's only found as the block is applied. The body is the
+header's (its `body` hash), so every copy is the same: the header is
+false, not whoever sent it. So nobody is banned; the header and the
+chain's tip are refused as above (kept with those, so a `TIP` of either is
+known at once, and a chain through the header is refused as its headers
+come), the chain is let go, and the block isn't asked for again. (Until
+2026-12-26 this stopped the chain thread: one block's work could stop
+every node that took it.) One
 that parts within
 it but below the oldest block we can undo (a node that has taken the state
 lately) is gone over to by taking the state at a point of it (see
@@ -1319,9 +1335,11 @@ address and port, as every node there is at one address). What isn't there
 is answered `NO_BLOCK` at once.
 
 - **A few hosts at once** (8), in the order they began to ask; each until
-  it has had a share (a block's parts, 1,463) while others wait, and then
-  it goes to the back; or until it has nothing more, and a second after, as
-  it may ask for what follows. So where many ask for the same new block, a
+  it has had a share (a block's parts, 1,463) or two seconds (`TURN`)
+  while others wait, and then it goes to the back; or until it has nothing
+  more, and a second after, as it may ask for what follows. (With only the
+  share, a few hosts asking a part a second, as slow as a node asks, held
+  every turn for 24 minutes each.) So where many ask for the same new block, a
   few have it soon and can send it on, where all would else have it late
   and together.
 - **At the pace asked:** a host served sends its first job's parts at the
@@ -1449,7 +1467,17 @@ that's proven, every header is held to the one above it as it comes.
    last `TIP`'s.
 2. **Its block,** for the chain's proof in it (about 4 ms): the work of
    every header below the tip was done. The proof doesn't hold them to their
-   targets or times; that's left to the headers.
+   targets or times; that's left to the headers. A tip is cheap to make
+   (any height, any work claimed, one header's work at the easiest
+   target), so one whose block doesn't come mustn't hold header sync up:
+   once nobody connected claims it, it's let go; and if its block hasn't
+   come in 60 s (`ANCHOR_WAIT`), it's let go and those who claimed it are
+   doubted. A claim of a peer not doubted goes first, whatever the work a
+   doubted one claims, both in which tip is synced and in which of the
+   four kept gives up its room. Nobody is banned for it (our own way may
+   have been down), and a peer is no longer doubted once a tip it claims
+   has a block that holds. A block sent that doesn't hold bans its sender,
+   as any does.
 3. **Batches of 2,048 headers**, from the top down: the batch with the tip's
    `before` first, the heights from a multiple of 2,048 up to the next or
    the tip. Each is fetched as a block is (`fetch.rs`): from every connected

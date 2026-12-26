@@ -24,8 +24,11 @@
 //!
 //! A block refused at any of the first five changes nothing, and nothing
 //! is kept of it. One that the state refuses after them leaves the state as
-//! it was: but as its proof holds, this node and the proof disagree about
-//! what the block does, and whoever takes it is to say so loudly.
+//! it was, and is refused too ([`Refused::Change`]): the chain's proof
+//! states how far the chain comes, not the body that's to take it there,
+//! so whoever mines a block can pair a proof that holds with a body that
+//! doesn't do what it says. The body is the header's, so every copy of the
+//! block is the same: it's the header that's false, not whoever sent it.
 //!
 //! A proof is checked once, when its block is taken, and not again: not
 //! when a branch is put back, nor when the block is read from the store.
@@ -77,6 +80,21 @@ pub enum Refused {
 	Statement,
 	/// The chain's proof with it isn't one of the chain to it.
 	Proof,
+	/// What it does to the state isn't what its header says: it spends
+	/// what isn't there, or out of order, or the state after it isn't the
+	/// one the header says ([`crate::state::State::apply`]).
+	Change,
+}
+
+/// Whether `error`, from applying a block that was checked, is the block's
+/// doing: [`Refused::Change`]. Any other is the node's, as a read or write
+/// that failed.
+pub fn is_false_change(error: &crate::error::Error) -> bool {
+	use crate::error::Code;
+	matches!(
+		error.code(),
+		Code::SpentOutOfOrder | Code::OutputMissing(_) | Code::StateHashWrong
+	)
 }
 
 /// A block that was checked: its header, and what it does to the state,

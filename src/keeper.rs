@@ -761,6 +761,30 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		holds
 	}
 
+	/// The block `bytes`, of our chain, doesn't do what its header says
+	/// (`Refused::Change`): the header is refused, as is the chain through
+	/// it, which is let go.
+	fn refuse_false(&mut self, bytes: &[u8], out: &mut impl Out) {
+		let Some(block) = block_bytes::read(bytes, &mut self.spent) else {
+			return;
+		};
+		let header = block.header;
+		out.log(format_args!(
+			"Refused block {} {}: it doesn't do what its header says, so neither it nor a chain through it is taken",
+			header.height,
+			Hex(&header.id())
+		));
+		self.headers.refuse_false(&header);
+		if let Some(best) = self.sync.tip() {
+			let tip = self.sync.header(best);
+			if let Some(tip) = self.kept(tip, None) {
+				self.headers.refuse_false(&tip);
+			}
+		}
+		let forgot = self.sync.forget();
+		self.kept(forgot, ());
+	}
+
 	/// Takes the blocks held that go on from the store's tip, in turn.
 	fn take_held(&mut self, out: &mut impl Out) {
 		loop {
@@ -770,6 +794,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			let Some(h) = held else {
 				return;
 			};
+			// Not if the chain it's of was let go as it was held.
+			let id = self.held[h].id;
+			if self.ours(next).is_none_or(|ours| ours.id() != id) {
+				return;
+			}
 			let bytes = std::mem::take(&mut self.held[h].bytes);
 			let taken = self.take_next(&bytes, out);
 			self.held[h].bytes = bytes;
@@ -786,6 +815,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	fn take_next(&mut self, bytes: &[u8], out: &mut impl Out) -> bool {
 		let base = self.base();
 		let undo = self.store.tip().height - base;
+		if undo as usize > self.store.state().undoable() {
+			// Parts deeper than can be undone now (`parts_too_deep`): let
+			// go, as the chain is.
+			return true;
+		}
 		for _ in 0..undo {
 			let undone = self.store.undo();
 			if !self.kept(undone.map(|()| true), false) {
@@ -800,6 +834,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let taken = self.take(bytes, true);
 		match self.kept(taken, Ok((Header::default(), 0))) {
 			Ok((header, _)) if header.height == 0 => true,
+			Err(Refused::Change) => {
+				// Its header is false, and the chain through it: it's let go,
+				// and not fetched again. (Not its sender's doing: every copy
+				// of the block is the same.)
+				self.refuse_false(bytes, out);
+				true
+			}
 			Ok((header, _)) => {
 				out.log(format_args!(
 					"Took block {} {} ({} bytes)",
@@ -841,7 +882,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			Err(refused) => return Ok(Err(refused)),
 		};
 		let (header, outputs) = (checked.header, checked.outputs.len());
-		self.store.extend(&header, bytes, checked.change)?;
+		match self.store.extend(&header, bytes, checked.change) {
+			Err(e) if block_check::is_false_change(&e) => return Ok(Err(Refused::Change)),
+			extended => extended?,
+		}
 		self.sync.check(&self.store)?;
 		self.refresh_tip()?;
 		self.moves += 1;
@@ -1841,6 +1885,42 @@ mod tests {
 		assert!(!b.dir.join("sync.dat").exists());
 	}
 
+	#[test]
+	fn a_block_of_a_chain_that_parts_too_deep_is_let_go() {
+		// Of a chain that parts below what can be undone, come whole all the
+		// same (it was asked for before ours moved on, say): let go, and the
+		// node goes on, its own chain as it was.
+		let mut a = Node::new("keeper-deep-theirs");
+		a.mine(6);
+		let mut b = Node::reorging(temp_dir("keeper-deep-ours"), 3);
+		b.mine(5);
+		let theirs = a.chain();
+		let tip = theirs[6];
+		let headers: Vec<u8> = theirs[1..6].iter().flat_map(Header::to_bytes).collect();
+		let work = a.keeper.world.store.work();
+		let sync = &mut b.keeper.world.sync;
+		sync.keep(&tip.id(), 1, &headers).unwrap();
+		sync.synced(&tip, 1, work).unwrap();
+		let mut bytes = vec![0; block_bytes::MOST];
+		let len = a
+			.keeper
+			.world
+			.store
+			.block(1, &mut bytes)
+			.unwrap()
+			.unwrap()
+			.len();
+		bytes.truncate(len);
+		let ours = b.chain();
+		let mut acting = Acting {
+			world: &mut b.keeper.world,
+			out: &mut b.sent,
+		};
+		assert!(fetch::Net::whole(&mut acting, &theirs[1].id(), &bytes));
+		b.keeper.world.after().unwrap();
+		assert_eq!(b.chain(), ours);
+	}
+
 	/// A chain header sync refused for parting below the horizon is logged,
 	/// once.
 	#[test]
@@ -2111,6 +2191,83 @@ mod tests {
 		let b = &net.nodes[1];
 		assert_eq!(b.sent.bans, [0]);
 		assert_eq!(b.keeper.tip().height, 1);
+	}
+
+	#[test]
+	fn a_block_that_doesnt_do_what_its_header_says_is_refused_and_its_chain_let_go() {
+		// Its proof holds, as a miner's can, since a proof states how far
+		// the chain comes and not the body: but the state after it isn't
+		// the one its header says. Every copy is the same, so nobody is
+		// banned; the chain through it is refused, and the node goes on.
+		let mut a = Node::new("keeper-false-change");
+		a.mine(1);
+		let mut net = Net::new(vec![a, Node::new("keeper-takes-false")]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let a = &mut net.nodes[0];
+		a.mine(1);
+		let mut bytes = vec![0; block_bytes::MOST];
+		let len = a
+			.keeper
+			.world
+			.store
+			.block(2, &mut bytes)
+			.unwrap()
+			.unwrap()
+			.len();
+		bytes.truncate(len);
+		// Another state, said and stated, and the work done again.
+		let before = a.chain()[1];
+		let rules = a.rules;
+		let mut header = Header::from_bytes(bytes[..crate::header::BYTES].try_into().unwrap());
+		header.state = [9; 32];
+		let next = a.keeper.store().state().next_position();
+		let reach = crate::reach::Reach {
+			height: 2,
+			next,
+			state: header.state,
+			tip: header.before,
+		};
+		header.statement = reach.hash();
+		let target = (rules.schedule).after(rules.began, before.height, before.time);
+		for n in 0u64.. {
+			header.nonce[..8].copy_from_slice(&n.to_le_bytes());
+			let worked = crate::work::work(&rules.work, 2, &header.work(), &header.nonce);
+			if target.met(&worked.result) {
+				header.mix = worked.mix;
+				break;
+			}
+		}
+		bytes[..crate::header::BYTES].copy_from_slice(&header.to_bytes());
+		let id = header.id();
+		// Told of, as the header after its tip.
+		let b = &mut net.nodes[1];
+		let work = b.keeper.world.store.work();
+		b.keeper.world.sync.extend(&header, work).unwrap();
+		let mut acting = Acting {
+			world: &mut b.keeper.world,
+			out: &mut b.sent,
+		};
+		assert!(fetch::Net::whole(&mut acting, &id, &bytes));
+		b.keeper.world.after().unwrap();
+		assert_eq!(b.keeper.tip().height, 1);
+		assert_eq!(b.keeper.world.sync.tip(), None);
+		assert!(b.logged("Refused block 2 "));
+		// Told of again, it's known: not taken as the header after ours.
+		let tip = Tip {
+			header,
+			len: bytes.len(),
+			next: next + 1,
+			work: u64::MAX,
+			hashes: &[],
+		};
+		let world = &mut b.keeper.world;
+		let told = world.with_ours(|headers, ours| headers.tip(1, &tip, now(), ours));
+		assert_eq!(told, Told::Known);
+		// And the chain that holds is followed.
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].chain(), net.nodes[0].chain());
+		assert!(net.nodes[1].sent.bans.is_empty());
 	}
 
 	#[test]

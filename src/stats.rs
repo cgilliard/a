@@ -310,9 +310,12 @@ fn up(count: &AtomicUsize) {
 	count.store(count.load(Relaxed) + 1, Relaxed);
 }
 
-/// Takes one from a peer-table count, like `up`.
+/// Takes one from a peer-table count, like `up`: never below none, as a
+/// count gone wrong would else wrap, and the table look full for good.
 fn down(count: &AtomicUsize) {
-	count.store(count.load(Relaxed) - 1, Relaxed);
+	let n = count.load(Relaxed);
+	debug_assert!(n > 0, "a count taken from below none");
+	count.store(n.saturating_sub(1), Relaxed);
 }
 
 fn nanos(d: Duration) -> u64 {

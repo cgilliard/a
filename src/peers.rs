@@ -905,6 +905,11 @@ impl Peers {
 		if self.bans.is_banned(&from, now) {
 			return dropped("banned");
 		}
+		// No node's challenge: an answer to it would look like an
+		// introduction of ours.
+		if id == NO_ECHO {
+			return dropped("no challenge");
+		}
 		if echo == NO_ECHO {
 			let Some(peer) = self.map.get_mut(&from) else {
 				// A stranger: answer with a cookie, and remember nothing.
@@ -2288,6 +2293,17 @@ mod tests {
 		}
 		assert_eq!(b.counts(), (0, 0, 0));
 		assert_eq!(b.map.len(), 0);
+	}
+
+	#[test]
+	fn a_hello_with_no_challenge_is_dropped() {
+		let now = Instant::now();
+		let mut b = table(&[], now);
+		let cookie = Cookie::Answer([3; 16]);
+		assert_eq!(
+			b.on_hello(A, NO_ECHO, NO_ECHO, cookie, now),
+			dropped("no challenge")
+		);
 	}
 
 	#[test]

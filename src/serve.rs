@@ -5,9 +5,11 @@
 //! Each ask is a job, which waits in a line for its host (an address, as
 //! two nodes may be behind one). Not every host that waits is served at
 //! once, but a few ([`AT_ONCE`]), in the order they began to ask; each
-//! until it has had a share ([`SHARE`], a block's parts) while others
-//! wait, and then it goes to the back; or until it has nothing more, and a
-//! moment after ([`HOLD`]), as it may ask for what follows. So where many
+//! until it has had a share ([`SHARE`], a block's parts) or a turn's time
+//! ([`TURN`]) while others wait, and then it goes to the back; or until it
+//! has nothing more, and a moment after ([`HOLD`]), as it may ask for what
+//! follows. (So a host that asks to be sent slowly holds a turn for no
+//! longer than one that asks quickly.) So where many
 //! ask for the same block at once, a few have it soon and can send it on,
 //! where all would else have it late and together. A host served sends
 //! its first job's parts at the job's pace: its rate, a burst at a time.
@@ -47,6 +49,10 @@ pub const JOBS_EACH: usize = crate::fetch::ASKS_EACH;
 /// How many parts a host is sent in its turn before it goes to the back,
 /// if others wait: a block's worth, at the most a block has.
 pub const SHARE: u32 = block_bytes::MOST.div_ceil(packet::PART_SIZE) as u32;
+/// How long a host's turn lasts at the most, if others wait: so one that
+/// asks to be sent slowly can't keep a turn for long. (A block, its
+/// `SHARE`, goes in well under it over a fast way.)
+pub const TURN: Micros = 2 * SECOND;
 /// How long a host whose line is done keeps its turn.
 pub const HOLD: Micros = SECOND;
 /// How far sending may fall behind and still catch up: past a thread
@@ -157,8 +163,9 @@ struct Line {
 	/// When it began to wait for its turn, if it waits.
 	place: Option<u64>,
 	serving: bool,
-	/// Parts sent in its turn.
+	/// Parts sent in its turn, and when it began.
 	sent: u32,
+	began: Micros,
 	/// Since when it has had nothing to send, in its turn.
 	idle_since: Option<Micros>,
 	/// When its next burst is due.
@@ -211,6 +218,7 @@ impl Serve {
 					place: None,
 					serving: false,
 					sent: 0,
+					began: 0,
 					idle_since: None,
 					next_at: 0,
 					slot: None,
@@ -385,7 +393,7 @@ impl Serve {
 					line.host = None;
 					self.release(l);
 				}
-			} else if waits && line.sent >= SHARE {
+			} else if waits && (line.sent >= SHARE || now >= line.began + TURN) {
 				line.serving = false;
 				line.place = Some(self.places);
 				self.places += 1;
@@ -401,7 +409,7 @@ impl Serve {
 				break;
 			};
 			let line = &mut self.lines[l];
-			(line.place, line.serving, line.sent) = (None, true, 0);
+			(line.place, line.serving, line.sent, line.began) = (None, true, 0, now);
 			(line.idle_since, line.next_at) = (None, now);
 			serving += 1;
 		}
@@ -450,8 +458,17 @@ impl Serve {
 		let due = due.map(|line| match line.jobs.is_empty() {
 			// (The time it was idle from is set as it's seen to be.)
 			true => line.idle_since.map_or(0, |since| since + HOLD),
-			false if self.cap.is_some() => line.next_at.max(self.cap_at),
-			false => line.next_at,
+			false => {
+				let next = match self.cap {
+					Some(_) => line.next_at.max(self.cap_at),
+					None => line.next_at,
+				};
+				// Its turn ends, if others wait.
+				match waits {
+					true => next.min(line.began + TURN),
+					false => next,
+				}
+			}
 		});
 		due.min()
 	}
@@ -856,6 +873,35 @@ mod tests {
 		assert_eq!(of(&sent, 0), expected.collect::<Vec<_>>());
 		// The block it was cut off in was read again: 3, 1, 2, 1.
 		assert_eq!(kept.reads, 4);
+	}
+
+	#[test]
+	fn a_host_that_asks_slowly_goes_to_the_back_in_time() {
+		let len = 40 * packet::PART_SIZE;
+		let mut kept = kept(1, len);
+		let sizes = Sizes {
+			at_once: 1,
+			..SIZES
+		};
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		let what = block(1);
+		// A part a second, the slowest a node asks: a share would take 24
+		// minutes.
+		let slow = ask(&what, &[(0, 40)], packet::PART_SIZE as u32, 1);
+		serve
+			.ask((0, host(1)), [1; 16], &slow, 0, &mut kept, &mut sent)
+			.unwrap();
+		let fast = ask(&what, &[(0, 10)], 1 << 30, 64);
+		serve
+			.ask((1, host(2)), [2; 16], &fast, 0, &mut kept, &mut sent)
+			.unwrap();
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		let first = |peer: usize| sent.packets.iter().find(|(_, p, _)| *p == peer).unwrap().0;
+		// The slow one's turn ends at `TURN`, though it has sent a few.
+		assert_eq!(first(1), TURN);
+		assert_eq!(of(&sent, 1).len(), 10);
+		assert_eq!(of(&sent, 0).len(), 40);
 	}
 
 	#[test]

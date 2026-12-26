@@ -108,6 +108,8 @@ const _: () = assert!(UNIT_CHUNKS <= POOL_CHUNKS && POOL_CHUNKS < NOBODY as usiz
 // have; the last is held to the unit's most bytes as it comes.
 const _: () = assert!((UNIT_PARTS - 1) * PART_SIZE <= state_unit::MOST);
 const _: () = assert!(UNIT_CHUNKS * CHUNK >= state_unit::MOST);
+// A room's sections are bits of a `u64` (`verified`, `whole_from_one`).
+const _: () = assert!(packet::MAX_SECTIONS <= u64::BITS as usize);
 /// What a unit of unknown length is first taken to be, in parts, till
 /// some are seen: about a piece as the scale test's are.
 const FIRST_UNIT_PARTS: usize = 10;

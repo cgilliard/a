@@ -84,13 +84,18 @@ pub enum Told {
 
 /// Chains to sync that are kept: more are refused, but for more work.
 const CANDIDATES: usize = 4;
-/// Tips of chains refused for parting from ours below the horizon, kept: a
-/// tip of one of them, or a chain that goes on from one, is refused at once.
+/// Tips of chains refused for parting from ours below the horizon, and
+/// headers found false (whose blocks don't do what they say), kept: one of
+/// them, or a chain that goes on from one, is refused at once.
 const REFUSED: usize = 8;
 /// Headers kept of the last linked: one, and the eleven below it.
 const WINDOW: usize = MEDIAN + 1;
 /// No claim.
 const NONE: u64 = u64::MAX;
+/// How long a tip's block is fetched for, in seconds, before its claimants
+/// are doubted: well over what the most a block may be takes over a slow
+/// way.
+pub const ANCHOR_WAIT: u64 = 60;
 
 /// A tip to sync to, and what each peer claimed its chain's work is.
 struct Candidate {
@@ -131,8 +136,12 @@ pub struct HeaderSync {
 	ahead: u32,
 	candidates: Vec<Candidate>,
 	stage: Stage,
-	/// The candidate being synced.
+	/// The candidate being synced, and when its block began to be fetched.
 	target: usize,
+	anchored_at: u64,
+	/// The peers whose claims are doubted: they claimed a tip whose block
+	/// didn't come in time. A claim of a peer not doubted goes first.
+	doubted: Vec<bool>,
 	/// Its tip's id, while being synced or to be forgotten.
 	syncing: Option<Hash>,
 	forget: Option<Hash>,
@@ -173,6 +182,8 @@ impl HeaderSync {
 			candidates: (0..CANDIDATES).map(|_| Candidate::new(peers)).collect(),
 			stage: Stage::Idle,
 			target: 0,
+			anchored_at: 0,
+			doubted: vec![false; peers],
 			syncing: None,
 			forget: None,
 			frontier: 0,
@@ -216,6 +227,17 @@ impl HeaderSync {
 		}
 	}
 
+	/// The header `header` is false, as is any chain through it: refused
+	/// from now on, as a chain that parts too deep is, but not told of
+	/// ([`HeaderSync::refused`]).
+	pub fn refuse_false(&mut self, header: &Header) {
+		let id = header.id();
+		if !self.is_refused(&id) {
+			self.refused[self.refusals % REFUSED] = id;
+			self.refusals += 1;
+		}
+	}
+
 	fn is_refused(&self, id: &Hash) -> bool {
 		self.refusals > 0 && self.refused.contains(id)
 	}
@@ -241,6 +263,9 @@ impl HeaderSync {
 		if height == 0 || chain.ours(height).is_some_and(|ours| ours.id() == id) {
 			return Told::Known;
 		}
+		if self.is_refused(&id) {
+			return Told::Known;
+		}
 		let top = chain.height();
 		if Self::after_ours(&header, chain) {
 			return self.extend(peer, &header, chain);
@@ -248,7 +273,7 @@ impl HeaderSync {
 		let Some(claimed) = Work::of_rounded(tip.work) else {
 			return self.false_(peer);
 		};
-		if claimed <= chain.work_to(top) || self.is_refused(&id) {
+		if claimed <= chain.work_to(top) {
 			return Told::Known;
 		}
 		let c = match self.candidates.iter().position(|c| c.live && c.id == id) {
@@ -264,7 +289,7 @@ impl HeaderSync {
 				if reach.hash() != header.statement || header.worked(&self.rules.work).is_none() {
 					return self.false_(peer);
 				}
-				let Some(c) = self.room_for(tip.work) else {
+				let Some(c) = self.room_for(peer, tip.work) else {
 					return Told::Known;
 				};
 				let candidate = &mut self.candidates[c];
@@ -324,15 +349,28 @@ impl HeaderSync {
 
 	/// A slot for a tip claimed to be of `work`: a free one, or that of the
 	/// least claimed, not being synced, if this is more.
-	fn room_for(&self, work: u64) -> Option<usize> {
+	fn room_for(&self, peer: usize, work: u64) -> Option<usize> {
 		if let Some(c) = self.candidates.iter().position(|c| !c.live) {
 			return Some(c);
 		}
 		let busy = self.stage != Stage::Idle;
+		let rank = (if self.doubted[peer] { 0 } else { work }, work);
 		(0..CANDIDATES)
 			.filter(|&c| !(busy && c == self.target))
-			.min_by_key(|&c| self.candidates[c].best)
-			.filter(|&c| self.candidates[c].best < work)
+			.min_by_key(|&c| self.rank(c))
+			.filter(|&c| self.rank(c) < rank)
+	}
+
+	/// What a candidate's claims come to, to choose by: the most claimed by
+	/// a peer not doubted (0 if none), then the most claimed.
+	fn rank(&self, c: usize) -> (u64, u64) {
+		let candidate = &self.candidates[c];
+		let trusted = (candidate.claims.iter().zip(&self.doubted))
+			.filter(|&(&claim, &doubted)| claim != NONE && !doubted)
+			.map(|(&claim, _)| claim)
+			.max()
+			.unwrap_or(0);
+		(trusted, candidate.best)
 	}
 
 	fn unclaim(&mut self, c: usize, peer: usize) {
@@ -358,12 +396,28 @@ impl HeaderSync {
 			fetch.forget_headers(&tip);
 			fetch.forget(&tip);
 		}
+		if self.stage == Stage::Anchoring {
+			let candidate = &self.candidates[self.target];
+			if candidate.best == 0 {
+				// Nobody claims it now: let go, for another.
+				chain.dropped(&candidate.id);
+				self.end();
+			} else if now >= self.anchored_at + ANCHOR_WAIT {
+				// Its block didn't come: those who claimed it are doubted,
+				// so a claim of another goes first.
+				for (doubted, &claim) in self.doubted.iter_mut().zip(&candidate.claims) {
+					*doubted |= claim != NONE;
+				}
+				chain.dropped(&candidate.id);
+				self.end();
+			}
+		}
 		while self.stage == Stage::Idle {
 			let top = chain.height();
 			let ours = chain.work_to(top).rounded();
 			let best = (0..CANDIDATES)
 				.filter(|&c| self.candidates[c].live && self.candidates[c].best > ours)
-				.max_by_key(|&c| self.candidates[c].best);
+				.max_by_key(|&c| self.rank(c));
 			let Some(c) = best else {
 				return;
 			};
@@ -379,6 +433,7 @@ impl HeaderSync {
 				continue;
 			}
 			self.stage = Stage::Anchoring;
+			self.anchored_at = now;
 			self.syncing = Some(self.candidates[c].id);
 		}
 		let candidate = &self.candidates[self.target];
@@ -423,6 +478,14 @@ impl HeaderSync {
 			return Some(false);
 		}
 		self.stage = Stage::Syncing;
+		// Whoever claimed it told the truth so far.
+		for (doubted, &claim) in self
+			.doubted
+			.iter_mut()
+			.zip(&self.candidates[self.target].claims)
+		{
+			*doubted &= claim == NONE;
+		}
 		self.frontier = header.height;
 		self.expected = header.before;
 		self.window[header.height as usize % WINDOW] = header;
@@ -474,7 +537,12 @@ impl HeaderSync {
 			self.expected = header.before;
 			self.window[h as usize % WINDOW] = header;
 			self.linked = h;
-			if h + MEDIAN as u32 <= height && !self.hold(h + MEDIAN as u32, chain) {
+			let above = h
+				.checked_add(MEDIAN as u32)
+				.filter(|&above| above <= height);
+			if let Some(above) = above
+				&& !self.hold(above, chain)
+			{
 				self.fail(chain);
 				return Batch::Held;
 			}
@@ -530,7 +598,7 @@ impl HeaderSync {
 	/// rules are, and then the chain is ours if it's of more work.
 	fn finish(&mut self, fork: u32, chain: &mut impl Chain) {
 		let tip = self.candidates[self.target].header;
-		let last = (fork + MEDIAN as u32 - 1).min(tip.height);
+		let last = fork.saturating_add(MEDIAN as u32 - 1).min(tip.height);
 		for height in fork + 1..=last {
 			if !self.hold(height, chain) {
 				self.fail(chain);
@@ -1128,6 +1196,80 @@ pub(crate) mod tests {
 		assert!(run.chain.synced.is_empty());
 		assert_eq!(run.chain.ours, theirs);
 		assert_eq!(run.sync.bans().collect::<Vec<_>>(), [1]);
+	}
+
+	#[test]
+	fn a_tip_whose_block_doesnt_come_gives_way() {
+		// Tips of any height and work are cheap to make: a header's work is
+		// held to the target only once it's known what it follows.
+		let rules = easy();
+		let mut run = Run::new(&[genesis()], chain_of(100, 1, &rules), rules);
+		let truth = run.true_work();
+		let fakes = [9, 8, 7].map(|seed| chain_of(10, seed, &rules));
+		let mut claim = truth;
+		let mut fake = |run: &mut Run, peer: usize, k: usize| {
+			claim = claim.with(&truth);
+			let tip = tip_of(&fakes[k], 10, claim);
+			assert_eq!(run.sync.tip(peer, &tip, NOW, &mut run.chain), Told::Synced);
+			fakes[k][10].id()
+		};
+		let poll = |run: &mut Run, now: u64| run.sync.poll(now, &mut run.fetch, &mut run.chain);
+		// Peer 5 claims one, then another: the first, claimed by nobody now,
+		// gives way.
+		let first = fake(&mut run, 5, 0);
+		poll(&mut run, NOW);
+		assert_eq!(run.sync.syncing(), Some(first));
+		let second = fake(&mut run, 5, 1);
+		poll(&mut run, NOW);
+		assert_eq!(run.chain.dropped, [first]);
+		assert_eq!(run.sync.syncing(), Some(second));
+		// The true chain, of less work than claimed, waits; till the block
+		// of the second hasn't come in time.
+		assert_eq!(run.told(3, truth), Told::Synced);
+		poll(&mut run, NOW + ANCHOR_WAIT - 1);
+		assert_eq!(run.sync.syncing(), Some(second));
+		poll(&mut run, NOW + ANCHOR_WAIT);
+		assert_eq!(run.chain.dropped, [first, second]);
+		assert_eq!(run.sync.syncing(), Some(run.tip_id()));
+		// Peer 5 is doubted: a chain it claims goes after one claimed by a
+		// peer that isn't, though it's claimed to be of more work.
+		fake(&mut run, 5, 2);
+		let other = chain_of(100, 2, &rules);
+		let tip = tip_of(&other, 100, truth);
+		assert_eq!(run.sync.tip(4, &tip, NOW, &mut run.chain), Told::Synced);
+		run.sync.disconnect(3);
+		poll(&mut run, NOW + ANCHOR_WAIT);
+		assert_eq!(run.sync.syncing(), Some(other[100].id()));
+		// Nobody is banned for a block that didn't come.
+		assert_eq!(run.sync.bans().count(), 0);
+		// Peer 5 claims a tip whose block holds: it isn't doubted now.
+		assert!(run.sync.doubted[5]);
+		assert_eq!(run.sync.tip(5, &tip, NOW, &mut run.chain), Told::Synced);
+		run.chain.proven.push(other[100].statement);
+		let block = block_of(&other[100], GOOD);
+		let held = run.sync.block(&other[100].id(), &block, &mut run.chain);
+		assert_eq!(held, Some(true));
+		assert!(!run.sync.doubted[5]);
+	}
+
+	#[test]
+	fn a_claim_of_a_peer_doubted_gives_up_its_room_first() {
+		let rules = easy();
+		let mut run = Run::new(&[genesis()], chain_of(100, 1, &rules), rules);
+		let truth = run.true_work();
+		run.sync.doubted[5] = true;
+		// As many as are kept, of more work than the truth: the most by
+		// the peer doubted.
+		let mut claim = truth;
+		for (k, peer) in [1, 2, 3, 5].into_iter().enumerate() {
+			claim = claim.with(&truth);
+			let tip = tip_of(&chain_of(10, 9 - k as u8, &rules), 10, claim);
+			assert_eq!(run.sync.tip(peer, &tip, NOW, &mut run.chain), Told::Synced);
+		}
+		// The truth, by a peer not doubted, takes the room of its claim.
+		assert_eq!(run.told(4, truth), Told::Synced);
+		let ids: Vec<Hash> = run.sync.candidates.iter().map(|c| c.id).collect();
+		assert_eq!(ids[3], run.tip_id());
 	}
 
 	/// Syncs to `theirs` from genesis, told by peers 0 and 5: whether it was

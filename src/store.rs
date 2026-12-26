@@ -435,9 +435,14 @@ impl<D: Disk> Store<D> {
 
 	/// The horizon: the lowest height a chain may part from ours at, its
 	/// header there ours, `reorg` below our tip. A chain that parts below
-	/// it is refused.
+	/// it is refused. Never below the last final header: with blocks undone
+	/// (as a reorg goes), `reorg` below the tip may be under it, where no
+	/// block can be undone to, nor a state swapped in.
 	pub fn horizon(&self) -> u32 {
-		self.tip.height.saturating_sub(self.reorg)
+		self.tip
+			.height
+			.saturating_sub(self.reorg)
+			.max(self.blocks.low())
 	}
 
 	/// For tests and dev networks: sync points `every` blocks apart.
@@ -1041,6 +1046,21 @@ pub(crate) mod tests {
 		assert_eq!(store.batch(&ids(&chain, 12), 0, &mut out).unwrap(), None);
 		let batch = store.batch(&ids(&chain, 11), 0, &mut out).unwrap();
 		assert_eq!(batch, Some(&bytes(&chain, 11)[..]));
+	}
+
+	#[test]
+	fn the_horizon_is_never_below_the_last_final_header() {
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		for _ in 0..12 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		assert_eq!(store.horizon(), 12 - REORG as u32);
+		// Undone, `reorg` below the tip is under the last final header.
+		store.undo().unwrap();
+		store.undo().unwrap();
+		assert_eq!(store.blocks.low(), 12 - REORG as u32);
+		assert_eq!(store.horizon(), store.blocks.low());
 	}
 
 	#[test]
