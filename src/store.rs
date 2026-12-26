@@ -625,7 +625,10 @@ impl<D: Disk> Store<D> {
 		// Those below the lowest of `recent` are final, so in the file.
 		let in_file = (lowest.saturating_sub(first) as usize).min(lines.len());
 		let (finals, recent) = lines.split_at_mut(in_file);
-		self.headers.read_run(first, finals.as_flattened_mut())?;
+		// None from the file, for a batch above its last header.
+		if !finals.is_empty() {
+			self.headers.read_run(first, finals.as_flattened_mut())?;
+		}
 		for (at, line) in recent.iter_mut().enumerate() {
 			let height = first + (in_file + at) as u32;
 			*line = self.recent[self.place(height)].to_bytes();
@@ -1038,6 +1041,33 @@ pub(crate) mod tests {
 		assert_eq!(store.batch(&ids(&chain, 12), 0, &mut out).unwrap(), None);
 		let batch = store.batch(&ids(&chain, 11), 0, &mut out).unwrap();
 		assert_eq!(batch, Some(&bytes(&chain, 11)[..]));
+	}
+
+	#[test]
+	fn a_batch_above_the_final_headers_is_from_memory() {
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		let mut out = vec![0; packet::BATCH as usize * header::BYTES];
+		// The tip a header past a batch: the next batch's headers are all
+		// in memory, above the file's last.
+		for _ in 0..=packet::BATCH {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		let tip = chain.headers.last().unwrap().id();
+		assert!(store.headers.len() < u64::from(packet::BATCH));
+		let bytes = |from: usize, to: usize| -> Vec<u8> {
+			chain.headers[from..to]
+				.iter()
+				.flat_map(Header::to_bytes)
+				.collect()
+		};
+		let to = chain.headers.len() - 1;
+		let next = packet::BATCH as usize;
+		let batch = store.batch(&tip, packet::BATCH, &mut out).unwrap();
+		assert_eq!(batch, Some(&bytes(next, to)[..]));
+		// And the one below, from the file and from memory.
+		let batch = store.batch(&tip, 0, &mut out).unwrap();
+		assert_eq!(batch, Some(&bytes(0, next)[..]));
 	}
 
 	#[test]
