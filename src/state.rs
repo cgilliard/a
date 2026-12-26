@@ -265,7 +265,12 @@ pub fn create(path: &Path) -> Result<(), Error> {
 
 /// Opens the state at `path`, as of the last block applied.
 pub fn open(path: &Path) -> Result<State<File>, Error> {
-	let state = State::load(page_file::open(path, MAGIC)?, MAX_REORG)?;
+	open_with(path, MAX_REORG)
+}
+
+/// The same, able to undo `reorg` blocks: `MAX_REORG` but in tests.
+pub(crate) fn open_with(path: &Path, reorg: usize) -> Result<State<File>, Error> {
+	let state = State::load(page_file::open(path, MAGIC)?, reorg)?;
 	state.with_readers(path, READERS)
 }
 

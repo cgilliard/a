@@ -207,7 +207,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		);
 		let serving = serve::Sizes {
 			hosts: sizes.peers,
-			jobs_each: 32,
+			jobs_each: serve::JOBS_EACH,
 			at_once: sizes.serving,
 		};
 		let room = || {
@@ -877,8 +877,14 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acti
 		(self.world).with_ours(|sync, ours| sync.batch(tip, first, headers, ours))
 	}
 
-	fn unit(&mut self, point: &Hash, unit: crate::state_unit::Unit, bytes: &[u8]) -> bool {
-		self.world.unit_came(point, unit, bytes)
+	fn unit(
+		&mut self,
+		point: &Hash,
+		unit: crate::state_unit::Unit,
+		bytes: &[u8],
+		from: Option<fetch::Who>,
+	) -> Batch {
+		self.world.unit_came(point, unit, bytes, from)
 	}
 }
 
@@ -1041,6 +1047,22 @@ mod tests {
 			}
 			let sync = sync_file::open(&dir).unwrap();
 			let keeper = Keeper::new((store, sync), (rules, proof), SIZES, [7; 32]).unwrap();
+			Self {
+				keeper,
+				sent: Sent::new(),
+				dir,
+				wake: 0,
+				rules,
+			}
+		}
+
+		/// The node of the store in `dir`, reopened as one whose reorgs are at
+		/// most `reorg` deep.
+		fn reorging(dir: PathBuf, reorg: usize) -> Self {
+			let rules = begins().rules();
+			let store = store::open_reorging(&dir, &begins().first(), &rules, reorg).unwrap();
+			let sync = sync_file::open(&dir).unwrap();
+			let keeper = Keeper::new((store, sync), (rules, any()), SIZES, [7; 32]).unwrap();
 			Self {
 				keeper,
 				sent: Sent::new(),
@@ -1406,10 +1428,13 @@ mod tests {
 		let (unit, _) = world.taking.asked()[0];
 		assert_eq!(unit, Unit::TOP);
 		for bytes in [&[0; 8][..], &[0; 9], &[1; 72]] {
-			assert!(!world.unit_came(&point.id(), unit, bytes));
+			assert_eq!(
+				world.unit_came(&point.id(), unit, bytes, None),
+				Batch::False(0)
+			);
 		}
 		// Not asked for: let go.
-		assert!(world.unit_came(&[9; 32], unit, &[0; 9]));
+		assert_eq!(world.unit_came(&[9; 32], unit, &[0; 9], None), Batch::Held);
 		assert_eq!(world.taking.asked().len(), 1);
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let b = net.nodes.pop().unwrap();
@@ -1468,13 +1493,27 @@ mod tests {
 		let (waiting, put) = world.taking.batched();
 		assert_eq!(waiting, 0);
 		assert_ne!(root(world), before);
-		// A full batch is put as the next comes.
-		for k in 2..=2 + take::BATCH as u64 {
+		// A full batch: a piece that comes is told to wait, till the batch
+		// is put, as it's polled.
+		for k in 2..2 + take::BATCH as u64 {
 			world
 				.piece_came(piece(k), &[(k << 30, [k as u8; 56])])
 				.unwrap();
 		}
-		assert_eq!(world.taking.batched(), (1, put + take::BATCH as u64));
+		assert_eq!(world.taking.batched(), (take::BATCH, put));
+		let next = piece(0);
+		let records = [(next.base(), [7; 56])];
+		let hash = world.taking.tree().records_hash(next.base(), 10, &records);
+		world.taking.ask(next, hash);
+		let mut bytes = vec![1, 0, 0, 0];
+		bytes.extend_from_slice(&[7; 56]);
+		let point = world.taking.point().unwrap().id();
+		let came = |world: &mut World<_, _>| world.unit_came(&point, next, &bytes, None);
+		assert_eq!(came(world), Batch::Wait);
+		poll(world, since + take::BATCH_WAIT);
+		assert_eq!(world.taking.batched(), (0, put + take::BATCH as u64));
+		assert_eq!(came(world), Batch::Held);
+		assert_eq!(world.taking.batched().0, 1);
 		// Nothing more asked: put at once.
 		world.taking.forget_asked();
 		poll(world, since + take::BATCH_WAIT);
@@ -1483,6 +1522,45 @@ mod tests {
 		world.piece_came(piece(9), &[(9 << 30, [9; 56])]).unwrap();
 		world.taking.stop(&mut keeper.fetch);
 		assert_eq!(world.taking.batched(), (0, 0));
+	}
+
+	/// A piece read whole but not of its hash is found false as its batch
+	/// is checked: it's not put, it's fetched again, and its sender is
+	/// banned. One from no one in particular bans no one.
+	#[test]
+	fn a_false_piece_is_fetched_again_and_its_sender_banned() {
+		let mut a = Node::spaced("keeper-false-piece-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-false-piece-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| {
+			let world = &net.nodes[1].keeper.world;
+			world.store.state().taking().is_some() && !world.taking.asked().is_empty()
+		});
+		let node = &mut net.nodes[1];
+		let (keeper, sent) = (&mut node.keeper, &mut node.sent);
+		let world = &mut keeper.world;
+		let fetch = &mut keeper.fetch;
+		let point = world.taking.point().unwrap().id();
+		let root = world.store.state().taking().unwrap().1;
+		let piece = Unit::new(10, 0).unwrap();
+		let mut bytes = vec![1, 0, 0, 0];
+		bytes.extend_from_slice(&[7; 56]);
+		let (put, todo) = (world.taking.batched().1, world.taking.todo().len());
+		for (from, banned) in [(None, vec![]), (Some(fetch.who_of(0)), vec![0])] {
+			world.taking.ask(piece, [3; 32]);
+			assert_eq!(world.unit_came(&point, piece, &bytes, from), Batch::Held);
+			assert_eq!(world.taking.batched().0, 1);
+			world.taking.forget_asked();
+			world.take_state(fetch, sent);
+			assert_eq!(world.taking.batched(), (0, put));
+			assert_eq!(world.store.state().taking().unwrap().1, root);
+			// Asked again, as the same poll goes on.
+			assert_eq!(world.taking.todo().len(), todo);
+			assert!(world.taking.asked().contains(&(piece, [3; 32])));
+			assert_eq!(sent.bans, banned);
+		}
 	}
 
 	/// What's taken where the point has nothing (as after a fork, or a
@@ -1606,11 +1684,13 @@ mod tests {
 		keeper.fetch.forget_units(&point);
 		keeper.world.taking.forget_asked();
 		keeper.world.taking.todo().clear();
-		let pieces = fetch::UNIT_ROOMS as u8 + 1;
+		let pieces = fetch::UNIT_ROOMS as u64 + 1;
 		const { assert!(fetch::UNIT_ROOMS > SIZES.rooms) };
 		for k in 1..=pieces {
-			let piece = Unit::new(10, u64::from(k)).unwrap();
-			keeper.world.taking.todo().push((piece, [k; 32]));
+			let piece = Unit::new(10, k).unwrap();
+			let mut hash = [0; 32];
+			hash[..8].copy_from_slice(&k.to_le_bytes());
+			keeper.world.taking.todo().push((piece, hash));
 		}
 		keeper.world.take_state(&mut keeper.fetch, &mut sent);
 		assert_eq!(keeper.world.taking.asked().len(), fetch::UNIT_ROOMS);
@@ -1734,6 +1814,31 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		assert!(net.nodes[1].keeper.job(&mut job).unwrap());
 		assert_eq!(job.header, *net.nodes[0].keeper.tip());
+	}
+
+	/// A chain synced is gone over to however far it goes: taking more of
+	/// its blocks than a reorg is deep doesn't make it part too deep.
+	#[test]
+	fn a_chain_longer_than_a_reorg_is_synced() {
+		let mut a = Node::new("keeper-long");
+		a.mine(10);
+		// Reorgs 3 deep, its tip at 0: the chain parts from 1.
+		let b = Node::reorging(temp_dir("keeper-short"), 3);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		// More than 3 of its blocks taken, the chain goes on: it's synced on.
+		net.run(|net| net.nodes[1].keeper.tip().height >= 6);
+		assert!(net.nodes[1].keeper.syncing());
+		net.nodes[0].mine(5);
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].keeper.tip().height, 15);
+		// And followed once synced.
+		net.nodes[0].mine(5);
+		net.run(|net| net.synced(1, 0));
+		let b = &net.nodes[1];
+		assert_eq!(b.keeper.tip().height, 20);
+		assert!(!b.logged("Refused"), "{:?}", b.sent.lines);
+		assert!(!b.dir.join("sync.dat").exists());
 	}
 
 	/// A chain header sync refused for parting below the horizon is logged,

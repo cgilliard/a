@@ -41,8 +41,9 @@ use std::net::{IpAddr, SocketAddr};
 
 /// How many hosts are served at once, at the most.
 pub const AT_ONCE: usize = 8;
-/// How many jobs of one host wait, at the most.
-pub const JOBS_EACH: usize = 32;
+/// How many jobs of one host wait, at the most: as many asks as a peer
+/// has out of it at once.
+pub const JOBS_EACH: usize = crate::fetch::ASKS_EACH;
 /// How many parts a host is sent in its turn before it goes to the back,
 /// if others wait: a block's worth, at the most a block has.
 pub const SHARE: u32 = block_bytes::MOST.div_ceil(packet::PART_SIZE) as u32;

@@ -276,11 +276,8 @@ impl Mining {
 	fn mine(&mut self) -> Result<(), Error> {
 		let begun = Instant::now();
 		let logger = &mut self.logger;
-		let workers = thread::available_parallelism()
-			.map_or(1, |n| n.get())
-			.saturating_sub(1);
 		let genesis = self.genesis;
-		let threads = par::start(workers.clamp(1, 63));
+		let threads = par::start_all();
 		logger.log(format_args!(
 			"Mining: making the provers, on {} threads...",
 			threads + 1

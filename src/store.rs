@@ -59,6 +59,26 @@ pub const STATE_FILE: &str = "state.dat";
 /// follow `rules`. A chain that begins elsewhere is another network's:
 /// [`StoreFileProblem::OtherNetwork`].
 pub fn open(dir: &Path, first: &Header, rules: &Rules) -> Result<Store<File>, Error> {
+	open_with(dir, (first, rules), MAX_REORG)
+}
+
+/// The same, as a node whose reorgs are at most `reorg` deep: for tests of
+/// what a short window does sooner.
+#[cfg(test)]
+pub(crate) fn open_reorging(
+	dir: &Path,
+	first: &Header,
+	rules: &Rules,
+	reorg: usize,
+) -> Result<Store<File>, Error> {
+	open_with(dir, (first, rules), reorg)
+}
+
+fn open_with(
+	dir: &Path,
+	(first, rules): (&Header, &Rules),
+	reorg: usize,
+) -> Result<Store<File>, Error> {
 	let paths = [HEADERS_FILE, BLOCKS_FILE, STATE_FILE].map(|name| dir.join(name));
 	let [headers_path, blocks_path, state_path] = &paths;
 	// The state is made last: until it's there, the others are a chain
@@ -88,7 +108,7 @@ pub fn open(dir: &Path, first: &Header, rules: &Rules) -> Result<Store<File>, Er
 		}
 		state::create(state_path)?;
 	}
-	let state = state::open(state_path)?;
+	let state = state::open_with(state_path, reorg)?;
 	// A state swapped in at a sync point, with the rest not yet made: from
 	// `sync.dat`.
 	let height = u32::try_from(state.blocks()).unwrap_or(u32::MAX);
@@ -98,13 +118,7 @@ pub fn open(dir: &Path, first: &Header, rules: &Rules) -> Result<Store<File>, Er
 		false => Some(crate::sync_file::open(dir)?),
 	};
 	let along = sync.as_ref().map(|sync| sync as &dyn Along);
-	Store::new(
-		(headers, blocks, state),
-		(first, rules),
-		MAX_REORG,
-		dir,
-		along,
-	)
+	Store::new((headers, blocks, state), (first, rules), reorg, dir, along)
 }
 
 /// Whether `past` serves the unit `unit` of the state at the sync point

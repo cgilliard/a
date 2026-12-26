@@ -1190,8 +1190,12 @@ it as its headers go below the horizon, so nothing below is fetched; it
 logs it once, and bans nobody, as its peers may be honest nodes on the
 other side of a split. The last 8 tips refused are kept: a tip of one of
 them is known at once, and a chain that goes on from one is refused as its
-headers reach that tip. (A chain synced when it was within the horizon,
-our tip having gone on since, is refused and forgotten the same way.) One
+headers reach that tip. Where a chain parts from ours is where it leaves
+ours: once our tip is on the chain synced, taking its blocks, it parts at
+our tip, so a chain longer than a reorg is deep is gone over to however far
+it goes. (A chain synced while it parted within the horizon is let go if our
+tip moves off it, so it can't come to part below the horizon later; if it
+did, it would be refused and forgotten the same way.) One
 that parts within
 it but below the oldest block we can undo (a node that has taken the state
 lately) is gone over to by taking the state at a point of it (see
@@ -1226,7 +1230,9 @@ lately) is gone over to by taking the state at a point of it (see
 - **Up to three asks are out to a peer:** the next goes out while what's
   still to come from it would take two round trips, one for the ask to get
   there and one in case an ask is lost, so a way doesn't stand idle
-  between asks, nor when an ask is lost.
+  between asks, nor when an ask is lost. Those are for blocks and batches
+  of headers; asks for units of the state are counted apart, up to 64 (see
+  "State download"), so neither kind waits for the other's.
 - **A peer that's done takes over:** a peer with room for an ask, and
   nothing left that nobody has been asked for, asks for the second half of
   what's missing of the slowest ask (by how fast its parts are coming), if
@@ -1323,8 +1329,11 @@ is answered `NO_BLOCK` at once.
   late) catches up 50 ms at the most, so it never bursts into a way after
   a pause. With `--serve-rate`, what's sent in all is held to it too, the
   hosts served sending in turn.
-- **Bounded:** 32 jobs a host; an ask past that isn't answered, and is
-  asked again as lost parts are. No place is kept by coming first: an ask
+- **Bounded:** 67 jobs a host, as many asks as a peer has out at once
+  (3 for blocks and 64 for units: `fetch::ASKS_EACH`); an ask past that
+  isn't answered, and is asked again as lost parts are. (With fewer, a
+  peer far away asking for many small units had asks dropped, each one
+  lost doubling its wait: a 4-second stall in the simulator.) No place is kept by coming first: an ask
   of a node that has fewer waiting than another of its host, by more than
   one, takes the place of that one's newest.
 - **Memory:** a job is the ask, about 100 bytes; the parts are cut as
@@ -1909,13 +1918,29 @@ lists that as open.)
 - Top-down: the top, then, depth-first, each part where what's taken
   differs from the list. A list is asked one at a time, so
   what's yet to fetch is at most the rest of the top's, a list's and a
-  list's again (8,320 hashes, made at startup); pieces 16 at once, in
-  rooms for units of their own (`fetch::UNIT_ROOMS`, 128 KB each, 2 MB in
-  all), beside the blocks'. A part empty at the point is emptied in what's taken,
-  a batch a commit, a few each time the chain thread is polled.
-- Rooms are made at startup: units are at most 128 KB, so a few dozen take
-  a few MB. Nothing allocates while a state is taken (tested from the top
-  to the blocks after).
+  list's again (8,320 hashes, made at startup); pieces up to 256 at once,
+  in rooms for units of their own (`fetch::UNIT_ROOMS`), beside the
+  blocks'. A part empty at the point is emptied in what's taken, a batch a
+  commit, a few each time the chain thread is polled.
+- **Many small units at once, bounded by bytes.** A piece is about 12 KB
+  as the scale test's are (205 outputs), 59 KB at the most; a list 128 KB.
+  So a unit's room holds no bytes of its own: they're in a pool of 8 MiB
+  shared by the rooms, in chunks of 4 parts, taken as its parts are asked
+  and given back as its length is known and as it's done. A unit whose
+  length isn't known is first asked for as many parts as units have been
+  coming in, and a half more; the rest, if any, next. Up to 64 asks for
+  units are out to a peer, the window (two round trips of what's to come,
+  as for blocks) saying how many; a unit waits for its room in the pool if
+  there isn't any. In the simulator, 1,024 pieces of 12 KB over ways of
+  100 Mbit/s: from one peer 50 ms away, 17.6 s with three asks a peer and
+  16 rooms of 128 KB (each ask counted as a whole unit's most), 1.8 s now;
+  100 ms away, 34.7 s and 2.7 s; from eight, 3.5 s and 0.58 s, and 6.6 s
+  and 1.3 s. (The first second or so is the rate rising, as for a block.)
+  At 256 rooms and a 100 ms way, that's up to about 2,500 pieces a
+  second, more than the chain thread puts.
+- Rooms and the pool are made at startup: 8 MiB, and under 1 KB a room.
+  Nothing allocates while a state is taken (tested from the top to the
+  blocks after).
 - While a state is taken, no blocks are fetched nor `TIP`s' blocks taken,
   and mining is off (the node is syncing). If the point goes on (the best
   header passes the next multiple of 144 plus 144), the units asked are
@@ -1933,12 +1958,23 @@ ours, not with the state's size.
   being taken at the point (its height, block id and next position). It
   begins as the live tree: the same root, every page shared. The page file
   never changes a page in place, so nothing is copied.
-- **A batch of pieces a commit.** Checked pieces wait, and are put in the
-  taken tree together in one commit, which writes only the pages they
-  change: up to 32, or what's come once nothing more is asked, or after the
-  first has waited 100 ms. So the disk syncs a batch's, not a piece's: at
-  180M outputs there are 878,907 pieces, and a commit is two syncs. A power
-  cut loses at most that batch, which is fetched again.
+- **A batch of pieces a commit.** Pieces wait, and are put in the taken
+  tree together in one commit, which writes only the pages they change: up
+  to 32, or what's come once nothing more is asked, or after the first has
+  waited 100 ms. So the disk syncs a batch's, not a piece's: at 180M
+  outputs there are 878,907 pieces, and a commit is two syncs. A power cut
+  loses at most that batch, which is fetched again. One that comes while
+  the batch is full waits in its room, and is taken once the batch is put.
+- **Pieces are checked a batch at a time, on the prover's threads**
+  (`par`, started as the state is taken if not for mining). As a piece
+  comes it's only read (laid out as a piece is, in order, below the next
+  position), and its room freed. As the batch is put, every piece's hash is
+  worked out at once, one piece a part; one that isn't its list's isn't
+  put, but fetched again, and the connection that sent it all, if one did,
+  is banned. Measured (`tests/scale.rs`, 20M outputs): checking was about
+  38% of the chain thread's work in taking a state, and putting the pieces
+  the rest; the chain thread was the limit, at about 1,500 pieces a
+  second.
 - **One rule for both trees:** a change to either never frees a page the
   other still has. A tree's layout depends only on its outputs, so a shared
   page is the one at the same place in both, and that's one look down a

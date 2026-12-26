@@ -17,8 +17,10 @@
 //!   at a time, so what's yet to fetch is at most the rest of the top's, a
 //!   list's and a list's again; pieces several at once, put a batch a
 //!   commit (`BATCH`). A part empty at the point is emptied, a batch a
-//!   commit. Each unit is checked as it comes;
-//!   one that isn't bans its sender, and is asked of another.
+//!   commit. Each list is checked as it comes, and each piece read; the
+//!   pieces' hashes are checked a batch at once, on the prover's threads
+//!   (`par`), as it's put. One that isn't bans its sender, and is asked
+//!   again.
 //! - **The swap,** when nothing's left and what's taken is the point's
 //!   state: then block sync goes on from the point.
 //!
@@ -27,18 +29,19 @@
 use super::{Out, World};
 use crate::domain::Hash;
 use crate::error::Error;
-use crate::fetch::{Fetch, MILLI, Micros};
+use crate::fetch::{Batch, Fetch, MILLI, Micros, Who};
 use crate::header::Header;
 use crate::mining::Hex;
 use crate::page_file::Disk;
+use crate::par;
 use crate::state::Point;
 use crate::state_tree::{Record, StateTree};
 use crate::state_unit::{self, LIST, PIECE_OUTPUTS, Unit};
 use crate::touch;
 
 /// Parts yet to fetch, at the most: the rest of the top's, of a list's, and
-/// of a list's again.
-const TODO: usize = 128 + 2 * LIST;
+/// of a list's again; and a batch's pieces, found false, to fetch again.
+const TODO: usize = 128 + 2 * LIST + BATCH;
 /// Commits emptying parts, at most, each time it's polled.
 pub(super) const CLEARS: usize = 4;
 /// Pieces checked are put in the state a batch a commit, so the disk syncs
@@ -100,9 +103,11 @@ pub(super) struct Taking {
 	most: usize,
 	/// How many pieces have been put in.
 	pieces: u64,
-	/// Pieces checked, to put in the next commit: each its unit and its
-	/// records' range in `batched`.
+	/// Pieces read, to check and put in the next commit: each its unit and
+	/// its records' range in `batched`; and in `checks`, the hash they must
+	/// have, and who sent it if one did.
 	batch: Vec<(Unit, std::ops::Range<usize>)>,
+	checks: Vec<(Hash, Option<Who>)>,
 	batched: Vec<Record>,
 	/// When the batch's first came.
 	batch_since: Option<Micros>,
@@ -122,6 +127,7 @@ impl Taking {
 			most,
 			pieces: 0,
 			batch: Vec::with_capacity(BATCH),
+			checks: Vec::with_capacity(BATCH),
 			batched: Vec::with_capacity(BATCH * PIECE_OUTPUTS),
 			batch_since: None,
 			tree: StateTree::new(),
@@ -162,6 +168,23 @@ impl Taking {
 		self.asked.clear();
 	}
 
+	/// `unit` is asked, of hash `hash`.
+	#[cfg(test)]
+	pub(super) fn ask(&mut self, unit: Unit, hash: Hash) {
+		self.asked.push((unit, hash));
+	}
+
+	#[cfg(test)]
+	pub(super) fn tree(&self) -> &StateTree {
+		&self.tree
+	}
+
+	/// The point's header, once taking it has begun.
+	#[cfg(test)]
+	pub(super) fn point(&self) -> Option<Header> {
+		self.point.map(|(header, _)| header)
+	}
+
 	/// The parts yet to fetch or empty, the last first.
 	#[cfg(test)]
 	pub(super) fn todo(&mut self) -> &mut Vec<(Unit, Hash)> {
@@ -177,6 +200,7 @@ impl Taking {
 		self.asked.clear();
 		self.pieces = 0;
 		self.batch.clear();
+		self.checks.clear();
 		self.batched.clear();
 		self.batch_since = None;
 	}
@@ -185,10 +209,17 @@ impl Taking {
 impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// Whether the chain synced parts from ours more than the horizon below
 	/// our tip: it's refused.
-	pub(super) fn parts_too_deep(&self) -> bool {
+	pub(super) fn parts_too_deep(&mut self) -> bool {
 		let Some(from) = self.sync.from() else {
 			return false;
 		};
+		// Once our tip is on it (its blocks taken, from `from` up), it parts
+		// from ours at our tip, however far above `from` that is.
+		let ours = *self.store.tip();
+		let on = self.sync.header(ours.height);
+		if ours.height >= from && self.kept(on, None) == Some(ours) {
+			return false;
+		}
 		too_deep(from, self.store.horizon())
 	}
 
@@ -199,7 +230,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			return None;
 		};
 		if self.parts_too_deep() {
-			// Synced when it didn't (our tip has gone on since): it goes.
+			// Not to be: `SyncFile::check` lets a chain go once our tip moves
+			// off it, and header sync refuses one that parts too deep. If it
+			// did, it goes.
 			let tip = self.sync.header(best);
 			if let Some(tip) = self.kept(tip, None) {
 				self.headers.refuse(&tip);
@@ -260,6 +293,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				header.height,
 				Hex(&header.id())
 			));
+			// Its pieces are checked on the prover's threads.
+			par::start_all();
 			self.taking.point = Some((header, None));
 		}
 		let id = header.id();
@@ -278,8 +313,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let due = t
 			.batch_since
 			.is_some_and(|since| self.now >= since + BATCH_WAIT);
-		if !t.batch.is_empty() && (t.asked.is_empty() || due) {
-			let put = self.put_batch();
+		let full = t.batch.len() == BATCH;
+		if !t.batch.is_empty() && (t.asked.is_empty() || due || full) {
+			let put = self.put_batch(fetch, out);
 			self.kept(put, ());
 		}
 		let mut clears = 0;
@@ -362,14 +398,24 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 
 	/// The unit `unit` of the state at `point` came whole, `bytes`: whether
 	/// it's the one. One no longer asked for is let go.
-	pub(super) fn unit_came(&mut self, point: &Hash, unit: Unit, bytes: &[u8]) -> bool {
+	pub(super) fn unit_came(
+		&mut self,
+		point: &Hash,
+		unit: Unit,
+		bytes: &[u8],
+		from: Option<Who>,
+	) -> Batch {
 		let Some((header, next)) = self.taking.point else {
-			return true;
+			return Batch::Held;
 		};
 		let asked = self.taking.asked.iter().position(|(u, _)| *u == unit);
 		let (Some(at), true) = (asked, header.id() == *point) else {
-			return true;
+			return Batch::Held;
 		};
+		if unit.below().is_none() && self.taking.batch.len() == BATCH {
+			// Told again once the batch is put.
+			return Batch::Wait;
+		}
 		let hash = self.taking.asked[at].1;
 		let taken = match (unit.below(), next) {
 			(Some(_), None) => self.took_top(&header, bytes),
@@ -380,50 +426,80 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			}
 			(None, Some(next)) => {
 				let t = &mut self.taking;
-				let held =
-					state_unit::take_piece(&t.tree, unit, next, &hash, bytes, &mut t.records);
-				held.then(|| self.batch(unit))
+				let read = state_unit::read_piece(unit, next, bytes, &mut t.records);
+				read.then(|| self.batch(unit, hash, from))
 			}
 			(None, None) => unreachable!("a piece before the top"),
 		};
 		let Some(result) = taken else {
-			return false;
+			return Batch::False(0);
 		};
 		self.taking.asked.swap_remove(at);
 		self.kept(result, ());
-		true
+		Batch::Held
 	}
 
-	/// The piece `unit` came, its records checked (in `self.taking.records`):
-	/// it's put with the next batch, and the batch now if it's full.
-	fn batch(&mut self, unit: Unit) -> Result<(), Error> {
-		if self.taking.batch.len() == BATCH {
-			self.put_batch()?;
-		}
+	/// The piece `unit` came, its records read (in `self.taking.records`),
+	/// from `from`: it's checked and put with the next batch, which has room
+	/// for it (see `unit_came`).
+	fn batch(&mut self, unit: Unit, hash: Hash, from: Option<Who>) -> Result<(), Error> {
 		let t = &mut self.taking;
-		let from = t.batched.len();
+		assert!(t.batch.len() < BATCH, "room in the batch");
+		let start = t.batched.len();
 		t.batched.extend_from_slice(&t.records);
-		t.batch.push((unit, from..t.batched.len()));
+		t.batch.push((unit, start..t.batched.len()));
+		t.checks.push((hash, from));
 		t.batch_since.get_or_insert(self.now);
 		Ok(())
 	}
 
-	/// The piece `unit` came, `records` as checked: batched as one that came.
+	/// The piece `unit` came from nobody in particular, `records` as read:
+	/// batched as one that came.
 	#[cfg(test)]
 	pub(super) fn piece_came(&mut self, unit: Unit, records: &[Record]) -> Result<(), Error> {
+		let hash = (self.taking.tree).records_hash(unit.base(), state_unit::PIECE, records);
 		self.taking.records.clear();
 		self.taking.records.extend_from_slice(records);
-		self.batch(unit)
+		self.batch(unit, hash, None)
 	}
 
-	/// The pieces of the batch are put in the state, in one commit.
-	fn put_batch(&mut self) -> Result<(), Error> {
+	/// The pieces of the batch are checked, at once on the prover's threads
+	/// (`par`), and those that hold put in the state, in one commit. One
+	/// that doesn't is fetched again, and whoever sent it banned.
+	fn put_batch(&mut self, fetch: &mut Fetch, out: &mut impl Out) -> Result<(), Error> {
 		let t = &mut self.taking;
+		let mut holds = [false; BATCH];
+		let (tree, batch, checks, batched) = (&t.tree, &t.batch, &t.checks, &t.batched);
+		par::fill(&mut holds[..batch.len()], 1, |k| {
+			let ((unit, records), (hash, _)) = (&batch[k], &checks[k]);
+			state_unit::piece_holds(tree, *unit, hash, &batched[records.clone()])
+		});
+		// Those that don't hold: fetched again, their senders banned.
+		let mut banned = [0; BATCH];
+		let mut bans = 0;
+		for k in (0..t.batch.len()).rev() {
+			if holds[k] {
+				continue;
+			}
+			let (unit, _) = t.batch.swap_remove(k);
+			let (hash, from) = t.checks.swap_remove(k);
+			if t.todo.len() < t.todo.capacity() {
+				t.todo.push((unit, hash));
+			}
+			if let Some(peer) = from.and_then(|from| fetch.ban_sender(from)) {
+				banned[bans] = peer;
+				bans += 1;
+			}
+		}
 		self.store.state_mut().put_pieces(&t.batch, &t.batched)?;
 		t.pieces += t.batch.len() as u64;
 		t.batch.clear();
+		t.checks.clear();
 		t.batched.clear();
 		t.batch_since = None;
+		for &peer in &banned[..bans] {
+			self.ban(peer, out);
+		}
 		Ok(())
 	}
 

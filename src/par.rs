@@ -3,11 +3,12 @@
 //!
 //! # The threads
 //!
-//! They're the prover's own, started once ([`start`]) when a node begins
-//! to mine, and they never run otherwise: between pieces of work each
-//! waits, parked, for the next. A node that doesn't mine never starts
-//! them, and does all its work on the thread it's on, as it does before
-//! they're started. Starting them allocates; handing them work doesn't,
+//! They're the prover's own, started once ([`start_all`]) when a node
+//! begins to mine, or to take a state (whose pieces are checked on them),
+//! and they never run otherwise: between pieces of work each waits,
+//! parked, for the next. A node that does neither never starts them, and
+//! does all its work on the thread it's on, as it does before they're
+//! started. Starting them allocates; handing them work doesn't,
 //! and takes no lock: a worker is given its part through an atomic slot of
 //! its own and woken, and the caller, which does a part itself, is woken
 //! when the last is done.
@@ -93,6 +94,24 @@ pub fn start(workers: usize) -> usize {
 		}
 	});
 	pool.workers.len()
+}
+
+/// Starts the prover's threads, if they're not started yet, one for each
+/// of the machine's cores but the caller's (at least one, at most what
+/// work is divided among): as mining begins, and as a state is taken, whose
+/// pieces are checked on them. Returns how many there are. Allocates the
+/// first time only. (In tests, as many as the tests start.)
+pub fn start_all() -> usize {
+	if let Some(pool) = POOL.get() {
+		return pool.workers.len();
+	}
+	#[cfg(test)]
+	return start(tests::WORKERS);
+	#[cfg(not(test))]
+	{
+		let cores = thread::available_parallelism().map_or(1, |n| n.get());
+		start(cores.saturating_sub(1).clamp(1, MOST - 1))
+	}
 }
 
 /// How many threads work is divided among, the caller's with them: one

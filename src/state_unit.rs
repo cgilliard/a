@@ -258,6 +258,14 @@ pub fn take_piece(
 	bytes: &[u8],
 	records: &mut Vec<Record>,
 ) -> bool {
+	read_piece(unit, next, bytes, records) && piece_holds(tree, unit, hash, records)
+}
+
+/// The first half of `take_piece`: the outputs `bytes` say the piece `unit`
+/// has, by position, to `records`, if they're laid out as a piece's are
+/// (in order, below `next`). Whether they're its is `piece_holds`. Cheap:
+/// the hashing is all in the second half.
+pub fn read_piece(unit: Unit, next: u64, bytes: &[u8], records: &mut Vec<Record>) -> bool {
 	assert!(unit.below().is_none(), "a piece");
 	records.clear();
 	let Some((count, rest)) = bytes.split_first_chunk::<COUNT>() else {
@@ -279,7 +287,13 @@ pub fn take_piece(
 		}
 		records.push((position, output.try_into().unwrap()));
 	}
-	tree.records_hash(base, PIECE, records) == *hash
+	true
+}
+
+/// The second half of `take_piece`: whether `records`, as `read_piece`
+/// read them, are the piece `unit` of hash `hash`.
+pub fn piece_holds(tree: &StateTree, unit: Unit, hash: &Hash, records: &[Record]) -> bool {
+	tree.records_hash(unit.base(), PIECE, records) == *hash
 }
 
 #[cfg(test)]
