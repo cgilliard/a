@@ -1018,9 +1018,15 @@ fn ipv4_value(value: &str, invalid: Code, ipv6: Code) -> Result<SocketAddrV4, Er
 /// A `--mine` value: an address, as 64 digits of base sixteen, the first
 /// two the first byte.
 fn address_value(value: &str) -> Result<Address, Error> {
-	let invalid = || Error::new(Code::InvalidMineAddress);
 	let digits = value.as_bytes();
-	if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+	let all_digits = digits.iter().all(u8::is_ascii_hexdigit);
+	let invalid = || {
+		Error::new(Code::InvalidMineAddress {
+			given: u32::try_from(value.chars().count()).unwrap_or(u32::MAX),
+			digits: all_digits,
+		})
+	};
+	if digits.len() != 64 || !all_digits {
 		return Err(invalid());
 	}
 	let mut address = [0; 32];
@@ -1314,18 +1320,21 @@ mod tests {
 		(address[0], address[1], address[31]) = (0, 0xff, 0xa1);
 		assert_eq!(parse(&["--mine", &digits]).unwrap().mine, Some(address));
 		assert_eq!(parse_err(&["--mine"]), Code::MissingValue("--mine"));
+		// Saying how many characters it got, and if they weren't all
+		// digits. (é is one character, two bytes.)
 		let wrong = [
-			"7".repeat(63),
-			"7".repeat(65),
-			format!("{}g", "7".repeat(63)),
-			format!("+{}", "7".repeat(63)),
-			format!("{}é", "7".repeat(62)),
-			String::new(),
+			("7".repeat(63), 63, true),
+			("7".repeat(65), 65, true),
+			("7".repeat(32), 32, true),
+			(format!("{}g", "7".repeat(63)), 64, false),
+			(format!("+{}", "7".repeat(63)), 64, false),
+			(format!("{}é", "7".repeat(62)), 63, false),
+			(String::new(), 0, true),
 		];
-		for value in wrong {
+		for (value, given, digits) in wrong {
 			assert_eq!(
 				parse_err(&["--mine", &value]),
-				Code::InvalidMineAddress,
+				Code::InvalidMineAddress { given, digits },
 				"{value}"
 			);
 		}

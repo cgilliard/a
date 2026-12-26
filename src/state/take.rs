@@ -3,7 +3,7 @@
 //!
 //! The state being taken is a second tree in the same file. It begins as the
 //! live tree, with the same root, so every page is shared and nothing is
-//! copied. Each checked piece is put in it in a commit of its own, and the
+//! copied. Checked pieces are put in it a batch a commit, and the
 //! live chain goes on meanwhile: neither tree frees a page the other has
 //! (see `state_tree::Beside`). What's left to take is where its hashes
 //! differ from the lists'.
@@ -38,6 +38,7 @@ use crate::state_tree::{
 };
 use crate::state_unit::{PIECE_OUTPUTS, Unit, UnitRoom};
 use crate::touch;
+use std::ops::Range;
 
 /// Trees that can be going at once: a live one and its pasts' after a swap.
 const GOING: usize = 1 + 2 * PASTS;
@@ -277,47 +278,64 @@ impl<D: Disk> State<D> {
 	/// checked them), in the state taken, in place of what it has there. In a
 	/// commit of its own. Allocates nothing.
 	pub fn put_piece(&mut self, unit: Unit, records: &[Record]) -> Result<(), Error> {
-		assert!(unit.below().is_none(), "a piece");
+		self.put_pieces(&[(unit, 0..records.len())], records)
+	}
+
+	/// Puts each piece of `pieces`, its records the range of `records` it
+	/// gives (as `state_unit::take_piece` checked them), in the state taken,
+	/// in place of what it has there: all in one commit, so a disk's syncs
+	/// are a batch's, not a piece's. No piece twice. Allocates nothing.
+	pub fn put_pieces(
+		&mut self,
+		pieces: &[(Unit, Range<usize>)],
+		records: &[Record],
+	) -> Result<(), Error> {
 		let (point, mut root) = self.aside.taking.expect("a state being taken");
-		let base = unit.base();
-		let held = &mut self.taking.held;
-		held.clear();
-		let piece = base..base + PIECE_OUTPUTS as u64;
-		self.tree.range(&self.file, &root, piece, held)?;
 		let mut now = self.now;
 		let mut txn = self.file.begin()?;
 		let mut ignore = |_: &mut Transaction<D>, _, _: &Output| Ok(());
-		// What it has that isn't so goes, and then what it hasn't comes.
-		let held = self.taking.held.as_slice();
-		for (from, to, add) in [(held, records, false), (records, held, true)] {
-			self.edits.clear();
-			self.taking.outputs.clear();
-			for record in from {
-				if to
-					.binary_search_by_key(&record.0, |r| r.0)
-					.is_ok_and(|i| to[i] == *record)
-				{
-					continue;
+		for (k, (unit, range)) in pieces.iter().enumerate() {
+			assert!(unit.below().is_none(), "a piece");
+			assert!(pieces[..k].iter().all(|(u, _)| u != unit), "once");
+			let records = &records[range.clone()];
+			let base = unit.base();
+			let held = &mut self.taking.held;
+			held.clear();
+			let piece = base..base + PIECE_OUTPUTS as u64;
+			// What the batch put before it is seen: but it's of other places.
+			self.tree.range(&txn, &root, piece, held)?;
+			// What it has that isn't so goes, and then what it hasn't comes.
+			let held = self.taking.held.as_slice();
+			for (from, to, add) in [(held, records, false), (records, held, true)] {
+				self.edits.clear();
+				self.taking.outputs.clear();
+				for record in from {
+					if to
+						.binary_search_by_key(&record.0, |r| r.0)
+						.is_ok_and(|i| to[i] == *record)
+					{
+						continue;
+					}
+					let change = match add {
+						true => Change::Add(self.taking.outputs.len() as u32),
+						false => Change::Remove,
+					};
+					self.edits.push(Edit {
+						position: record.0,
+						change,
+					});
+					self.taking.outputs.push(record.1);
 				}
-				let change = match add {
-					true => Change::Add(self.taking.outputs.len() as u32),
-					false => Change::Remove,
-				};
-				self.edits.push(Edit {
-					position: record.0,
-					change,
-				});
-				self.taking.outputs.push(record.1);
-			}
-			if !self.edits.is_empty() {
-				let outputs = &self.taking.outputs;
-				root = self.tree.update_beside(
-					&mut txn,
-					(&root, live(&now)),
-					&self.edits,
-					outputs,
-					&mut ignore,
-				)?;
+				if !self.edits.is_empty() {
+					let outputs = &self.taking.outputs;
+					root = self.tree.update_beside(
+						&mut txn,
+						(&root, live(&now)),
+						&self.edits,
+						outputs,
+						&mut ignore,
+					)?;
+				}
 			}
 		}
 		let mut aside = self.aside;
@@ -901,6 +919,17 @@ mod tests {
 		let mut allocated = 0;
 		let (point, want) = (point_of(&at, 6), hash_of(&at.model));
 		allocated += allocations_during(|| state.take(point).unwrap());
+		// A batch of the first pieces, in one commit, as a node puts them.
+		let (mut records, mut batch) = (Vec::new(), Vec::new());
+		for index in 0..3 {
+			let unit = Unit::new(10, index).unwrap();
+			let from = records.len();
+			let piece = unit.base()..unit.base() + PIECE_OUTPUTS as u64;
+			records.extend(at.model.range(piece).map(|(p, o)| (*p, *o)));
+			batch.push((unit, from..records.len()));
+		}
+		assert!(!records.is_empty());
+		allocated += allocations_during(|| state.put_pieces(&batch, &records).unwrap());
 		take_from(&mut state, &at, &mut |_| {}, &mut allocated);
 		allocated += allocations_during(|| assert!(state.swap(&want).unwrap()));
 		allocated += allocations_during(|| while state.tidy().unwrap() {});
@@ -961,6 +990,70 @@ mod tests {
 		assert!(steps > 3, "{steps}");
 		assert_is(&mut state, &at, 6);
 		state.check(true).unwrap();
+	}
+
+	/// Pieces put in one commit come to what each put in its own does; and
+	/// a power cut at any moment of that commit leaves
+	/// all of them or none.
+	#[test]
+	fn pieces_put_together_are_as_each_alone_and_all_or_none() {
+		let mut rng = FuzzRng::new(8);
+		let mut state = load(SimDisk::new(), 4);
+		let ours = chain(&Expected::default(), 2, &mut rng);
+		for (block, _) in &ours {
+			state.apply(block.verified()).unwrap();
+		}
+		state.take(point_of(&ours[1].1, 2)).unwrap();
+		// Three pieces, the first where the state has outputs.
+		let (mut records, mut batch) = (Vec::new(), Vec::new());
+		for (k, index) in [0u64, 2, 5].into_iter().enumerate() {
+			let unit = Unit::new(10, index).unwrap();
+			let from = records.len();
+			for j in 0..3 + 7 * k as u64 {
+				records.push((unit.base() + 5 * j, [rng.next() as u8; OUTPUT]));
+			}
+			batch.push((unit, from..records.len()));
+		}
+		let before = state.taking().unwrap().1;
+		let disk = state.into_disk();
+		let mut alone = load(disk.clone(), 4);
+		for (unit, range) in &batch {
+			alone.put_piece(*unit, &records[range.clone()]).unwrap();
+		}
+		let after = alone.taking().unwrap().1;
+		assert_ne!(before, after);
+		let mut together = load(disk.clone(), 4);
+		together.put_pieces(&batch, &records).unwrap();
+		assert_eq!(together.taking().unwrap().1, after);
+		together.check(true).unwrap();
+		for cut in 0.. {
+			let mut cut_state = load(disk.clone().with(Fault::PowerCut(cut)), 4);
+			if cut_state.put_pieces(&batch, &records).is_ok() {
+				assert!(cut > 2, "{cut}");
+				break;
+			}
+			let mut again = load(cut_state.into_disk().after_power_cut(&mut rng, 2, true), 4);
+			again.check(true).unwrap();
+			let root = again.taking().unwrap().1;
+			assert!(root == before || root == after, "{cut}");
+		}
+	}
+
+	#[test]
+	#[should_panic = "once"]
+	fn a_piece_is_put_once_a_commit() {
+		let mut rng = FuzzRng::new(9);
+		let mut state = load(SimDisk::new(), 4);
+		let ours = chain(&Expected::default(), 2, &mut rng);
+		for (block, _) in &ours {
+			state.apply(block.verified()).unwrap();
+		}
+		state.take(point_of(&ours[1].1, 2)).unwrap();
+		let unit = Unit::new(10, 1).unwrap();
+		let records = [(unit.base(), [1; OUTPUT])];
+		state
+			.put_pieces(&[(unit, 0..1), (unit, 0..1)], &records)
+			.unwrap();
 	}
 
 	/// One step of taking `at`, or of freeing after: whether all's done.

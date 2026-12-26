@@ -5,6 +5,7 @@ pub mod address_book;
 pub mod alg;
 pub mod argument;
 pub mod ask;
+pub mod bans;
 pub mod blake3;
 pub mod block;
 pub mod block_body;

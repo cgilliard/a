@@ -36,7 +36,8 @@
 //!   asked for again.
 //! - A unit of the state at a sync point (`state_unit`) is fetched as a
 //!   block with no list is: of one peer at a time, the least busy, each
-//!   that answers `NO_STATE` not asked again for it. It's checked whole,
+//!   that answers `NO_STATE` not asked again for it, in a room for units
+//!   ([`UNIT_ROOMS`]) apart from the blocks'. It's checked whole,
 //!   through [`Net::unit`]: one that isn't bans the peer that sent it all,
 //!   and it's asked of another.
 
@@ -48,7 +49,7 @@ use crate::packet::{
 	MAX_RUNS, MAX_SECTIONS, PART_SIZE, Run, SECTION_PARTS, SECTION_SIZE, SectionHash, Tip,
 };
 use crate::serve;
-use crate::state_unit::Unit;
+use crate::state_unit::{self, Unit};
 use crate::touch;
 use std::ops::Range;
 
@@ -75,6 +76,14 @@ const ROOMS_A_BLOCK: usize = 2;
 const NOBODY: u16 = u16::MAX;
 /// A room for a block with no list.
 const NO_LIST: u8 = u8::MAX;
+/// Rooms for units of the state, besides the blocks': each of a unit's
+/// most bytes (`state_unit::MOST`, 128 KiB), so 2 MiB in all, about one
+/// block's room. As many units are asked at once.
+pub const UNIT_ROOMS: usize = 16;
+// A unit's parts but the last fit its room, as many as a `STATE` may have;
+// the last is held to the room's length as it comes.
+const _: () = assert!((packet::STATE_PARTS as usize - 1) * PART_SIZE <= state_unit::MOST);
+
 /// How a unit of the state is asked for: its kind, with its height, and its
 /// index (below 2^31, as a piece's are at the most).
 fn state_ask(unit: Unit) -> (Asked, u32) {
@@ -547,11 +556,12 @@ struct Room {
 }
 
 impl Room {
-	fn new() -> Self {
+	/// A room of `most` bytes.
+	fn new(most: usize) -> Self {
 		// Written all over now, so the memory is the node's from the start.
-		let mut bytes = Vec::with_capacity(block_bytes::MOST);
+		let mut bytes = Vec::with_capacity(most);
 		touch::vec(&mut bytes, 0);
-		bytes.resize(block_bytes::MOST, 0);
+		bytes.resize(most, 0);
 		let mut doubt = Vec::with_capacity(SECTION_SIZE);
 		touch::vec(&mut doubt, 0);
 		doubt.resize(SECTION_SIZE, 0);
@@ -695,7 +705,10 @@ impl Fetch {
 			sizes.peers < usize::from(NOBODY) && sizes.wants < usize::from(NOBODY),
 			"too many to tell apart"
 		);
-		assert!(sizes.rooms < usize::from(NOBODY), "too many rooms");
+		assert!(
+			sizes.rooms + UNIT_ROOMS < usize::from(NOBODY),
+			"too many rooms"
+		);
 		let words = sizes.peers.div_ceil(64);
 		Self {
 			sizes,
@@ -703,7 +716,9 @@ impl Fetch {
 			peers: vec![Peer::OFF; sizes.peers],
 			asks: vec![Ask::NONE; sizes.peers * ASKS],
 			wants: vec![Want::NONE; sizes.wants],
-			rooms: (0..sizes.rooms).map(|_| Room::new()).collect(),
+			rooms: ((0..sizes.rooms).map(|_| Room::new(block_bytes::MOST)))
+				.chain((0..UNIT_ROOMS).map(|_| Room::new(state_unit::MOST)))
+				.collect(),
 			refused: vec![0; sizes.wants * words],
 			order: 0,
 			next_ask: 0,
@@ -874,14 +889,15 @@ impl Fetch {
 		let seq = usize::from(header.seq);
 		let room = &mut self.rooms[r];
 		if room.count == 0 {
-			// A block with no list: its first part says how many.
+			// A block with no list: its first part says how many. (They fit
+			// its room: see `UNIT_ROOMS`.)
 			room.count = header.count;
 		} else if header.count != room.count {
 			return false;
 		}
 		if header.seq + 1 == header.count {
 			let len = seq * room.size + bytes.len();
-			if len > block_bytes::MOST || (room.len != 0 && len != room.len) {
+			if len > room.bytes.len() || (room.len != 0 && len != room.len) {
 				return false;
 			}
 			room.len = len;
@@ -1218,8 +1234,13 @@ impl Fetch {
 				if has >= ROOMS_A_BLOCK || taken[..has].contains(&target) {
 					continue;
 				}
-				let Some(r) = self.rooms.iter().position(|room| !room.live) else {
-					return;
+				// A unit of the state in a room for units, anything else in
+				// a block's.
+				let units = matches!(self.wants[w].asked, Asked::State(_));
+				let blocks = self.sizes.rooms;
+				let free = |r: &usize| !self.rooms[*r].live && (*r >= blocks) == units;
+				let Some(r) = (0..self.rooms.len()).find(free) else {
+					break;
 				};
 				let want = &self.wants[w];
 				let len = match target {
@@ -1865,6 +1886,8 @@ mod tests {
 		Part(u16),
 		/// Sends every part false.
 		Every,
+		/// Sends the last part of a unit 200 bytes longer.
+		Long,
 	}
 
 	/// A peer: its ways, the block it serves, what it's sending.
@@ -1951,6 +1974,9 @@ mod tests {
 				*self.parts_sent += 1;
 				if self.lie == Lie::Part(header.seq) || self.lie == Lie::Every {
 					*packet.last_mut().unwrap() ^= 0xFF;
+				}
+				if self.lie == Lie::Long && header.seq + 1 == header.count {
+					packet.extend([0; 200]);
 				}
 			}
 			if let Some(at) = self.from.carry(self.now, packet.len(), self.rng) {
@@ -2423,7 +2449,8 @@ mod tests {
 	/// A sim of `peers` peers over `way`, each with `units`, and all of
 	/// them wanted.
 	fn units_from(peers: usize, way: &Way, units: &[(Hash, Unit, Vec<u8>)]) -> Sim {
-		let mut sim = Sim::new(SIZES);
+		let wants = SIZES.wants.max(units.len() + 1);
+		let mut sim = Sim::new(Sizes { wants, ..SIZES });
 		sim.world.true_units = units.to_vec();
 		for _ in 0..peers {
 			let peer = sim.peer(way.clone(), way.clone(), None);
@@ -2466,6 +2493,67 @@ mod tests {
 		sim.fetch.forget_units(&[8; 32]);
 		assert!(!sim.fetch.wanted_unit(&[8; 32], truth[0].1));
 		assert!(sim.fetch.wanted_unit(&[9; 32], truth[0].1));
+	}
+
+	/// Units have rooms of their own, as many as `UNIT_ROOMS`, beside the
+	/// blocks': neither takes the other's.
+	#[test]
+	fn units_and_blocks_have_rooms_apart() {
+		let truth = units(&[3_000; UNIT_ROOMS + 2]);
+		let mut sim = units_from(1, &Way::new(mbit(100), 10 * MILLI, 0), &truth);
+		assert!(sim.fetch.want(&[5; 32], 7));
+		sim.fetch.give_rooms();
+		let blocks = SIZES.rooms;
+		let fetch = &sim.fetch;
+		let unit = |r: usize| {
+			matches!(
+				fetch.wants[usize::from(fetch.rooms[r].want)].asked,
+				Asked::State(_)
+			)
+		};
+		assert_eq!(fetch.rooms.len(), blocks + UNIT_ROOMS);
+		assert!(
+			fetch.rooms[..blocks]
+				.iter()
+				.all(|room| room.bytes.len() == block_bytes::MOST)
+		);
+		assert!(
+			fetch.rooms[blocks..]
+				.iter()
+				.all(|room| room.bytes.len() == state_unit::MOST)
+		);
+		let live: Vec<usize> = (0..fetch.rooms.len())
+			.filter(|&r| fetch.rooms[r].live)
+			.collect();
+		assert_eq!(live.len(), 1 + UNIT_ROOMS, "{live:?}");
+		assert!(live.iter().all(|&r| unit(r) == (r >= blocks)), "{live:?}");
+	}
+
+	/// Over a long way, many units are out at once, of many peers: as
+	/// many as there are rooms for units (here more than four), so a
+	/// state isn't held to a round trip a unit or two.
+	#[test]
+	fn units_are_fetched_many_at_once_over_a_long_way() {
+		let way = Way::new(mbit(1_000), 50 * MILLI, 0);
+		let truth = units(&[60_000; 64]);
+		let mut sim = units_from(8, &way, &truth);
+		let at = units_held(&mut sim, truth.len(), 60 * SECOND).expect("the units came");
+		// 749 ms with 16 rooms; 1,155 with 4.
+		assert!(at < 950 * MILLI, "{at}");
+		assert_eq!(sim.allocations, 0, "fetching allocated");
+	}
+
+	/// A unit longer than a unit is, from a peer, is let go: never put
+	/// past its room.
+	#[test]
+	fn a_unit_longer_than_its_room_is_let_go() {
+		let way = Way::new(mbit(100), 10 * MILLI, 0);
+		let truth = units(&[state_unit::MOST]);
+		let mut sim = units_from(1, &way, &truth);
+		sim.nodes[0].lie = Lie::Long;
+		assert!(units_held(&mut sim, 1, 3 * SECOND).is_none());
+		assert!(sim.nodes[0].parts_sent > 0);
+		assert_eq!(sim.allocations, 0, "fetching allocated");
 	}
 
 	/// A peer that doesn't serve the point answers `NO_STATE`, and isn't

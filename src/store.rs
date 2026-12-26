@@ -419,6 +419,13 @@ impl<D: Disk> Store<D> {
 		self.reorg
 	}
 
+	/// The horizon: the lowest height a chain may part from ours at, its
+	/// header there ours, `reorg` below our tip. A chain that parts below
+	/// it is refused.
+	pub fn horizon(&self) -> u32 {
+		self.tip.height.saturating_sub(self.reorg)
+	}
+
 	/// For tests and dev networks: sync points `every` blocks apart.
 	#[cfg(any(test, feature = "dev"))]
 	pub(crate) fn with_sync_points(self, every: u64) -> Self {
@@ -942,9 +949,11 @@ pub(crate) mod tests {
 		let mut chain = Chain::new();
 		let mut store = on(fresh()).unwrap();
 		assert_is(&mut store, &chain);
-		for _ in 0..12 {
+		for height in 1..=12u32 {
 			chain.extend(&mut store, 0).unwrap();
 			assert_is(&mut store, &chain);
+			// Where a chain may part from ours, at the lowest: REORG below.
+			assert_eq!(store.horizon(), height.saturating_sub(REORG as u32));
 		}
 		// The final headers, all but the last REORG.
 		assert_eq!((store.headers.len(), store.blocks.low()), (10, 9));

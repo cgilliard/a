@@ -181,6 +181,10 @@ pub enum Type {
 	GetState = 15,
 	/// A part of a unit of the state: as a `BLOCK_FRAGMENT` is of a block.
 	State = 16,
+	/// "Goodbye": the sender dropped the connection on purpose (it let go
+	/// of a seed, say, or banned us), so the slot can be freed at once.
+	/// Header only, carrying the receiver's challenge. Never answered.
+	Goodbye = 17,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -206,6 +210,7 @@ impl Type {
 			14 => Type::Headers,
 			15 => Type::GetState,
 			16 => Type::State,
+			17 => Type::Goodbye,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -246,6 +251,7 @@ impl fmt::Display for Type {
 			Type::Headers => "HEADERS",
 			Type::GetState => "GET_STATE",
 			Type::State => "STATE",
+			Type::Goodbye => "GOODBYE",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -984,6 +990,7 @@ mod tests {
 			(Type::Headers, 14),
 			(Type::GetState, 15),
 			(Type::State, 16),
+			(Type::Goodbye, 17),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -1012,7 +1019,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 17, 200] {
+		for unknown in [0, 18, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -1045,6 +1052,7 @@ mod tests {
 			Type::NoBlock,
 			Type::GetHeaders,
 			Type::GetState,
+			Type::Goodbye,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -1090,6 +1098,7 @@ mod tests {
 			Type::Headers,
 			Type::GetState,
 			Type::State,
+			Type::Goodbye,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -1110,6 +1119,7 @@ mod tests {
 				"HEADERS",
 				"GET_STATE",
 				"STATE",
+				"GOODBYE",
 				"TEST_STOP"
 			]
 		);

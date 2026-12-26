@@ -47,6 +47,13 @@ mod take;
 /// How often our tip is told to every peer, besides when it moves.
 pub const TIPS_EVERY: Micros = 30 * SECOND;
 
+/// How often, at most, a peer that tells us a tip of less work than ours is
+/// told ours back. A node catching up tells its tip after each block it
+/// takes, so a `TIP` of ours it lost (UDP drops them in bursts while blocks
+/// come fast) comes again within this, not at the next block or
+/// `TIPS_EVERY`.
+pub const ANSWER_EVERY: Micros = SECOND;
+
 /// How soon to be polled again while there's more to do at once in taking
 /// a state: a batch freed, or parts emptied.
 const BUSY: Micros = 10 * fetch::MILLI;
@@ -101,6 +108,10 @@ struct Peer {
 	host: Host,
 	ours: [u8; 16],
 	theirs: [u8; 16],
+	/// When it was last told our tip for telling one of less work.
+	answered: Option<Micros>,
+	/// It told one since, so it's told ours again once `ANSWER_EVERY` is up.
+	owed: bool,
 }
 
 impl Peer {
@@ -110,6 +121,8 @@ impl Peer {
 		host: (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
 		ours: [0; 16],
 		theirs: [0; 16],
+		answered: None,
+		owed: false,
 	};
 }
 
@@ -182,7 +195,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		sizes: Sizes,
 		key: [u8; 32],
 	) -> Result<Self, Error> {
-		let wants = 2 * sizes.rooms + AHEAD as usize + 8;
+		let wants = 2 * sizes.rooms + AHEAD as usize + 8 + fetch::UNIT_ROOMS;
 		let fetch = Fetch::new(
 			fetch::Sizes {
 				rooms: sizes.rooms,
@@ -238,7 +251,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			now: 0,
 			secs: 0,
 			failed: None,
-			taking: take::Taking::new(sizes.rooms),
+			taking: take::Taking::new(fetch::UNIT_ROOMS),
 			spent,
 			block: vec![0; block_bytes::MOST],
 			packet: [0; MAX_PACKET_SIZE],
@@ -285,6 +298,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			host,
 			ours: link.ours,
 			theirs: link.theirs,
+			answered: None,
+			owed: false,
 		};
 		self.fetch.connect(peer, link.theirs, link.outbound, rtt);
 		self.world.tell(peer, out);
@@ -384,6 +399,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			world.told_at = Some(now);
 		}
 		wake = wake.min(world.told_at.map_or(now, |at| at + TIPS_EVERY));
+		if let Some(at) = world.answer_owed(out) {
+			wake = wake.min(at);
+		}
 		if let Some(at) = world.serve.wake() {
 			wake = wake.min(at);
 		}
@@ -529,6 +547,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		if !matches!(told, Told::Known | Told::Extended) {
 			return;
 		}
+		match tip.work < self.tip.work {
+			true => self.answer(peer, out),
+			false => self.peers[peer].owed = false,
+		}
 		let header = tip.header;
 		let height = header.height;
 		if self.taking.is_on() || self.parts_too_deep() || self.stateless() {
@@ -556,6 +578,20 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		while let Some(peer) = self.headers.next_ban() {
 			fetch.disconnect(peer);
 			self.ban(peer, out);
+		}
+		self.log_refused(out);
+	}
+
+	/// The chain header sync last refused for parting from ours below the
+	/// horizon, if it's not yet logged.
+	fn log_refused(&mut self, out: &mut impl Out) {
+		if let Some(tip) = self.headers.refused() {
+			out.log(format_args!(
+				"Refused the chain to {} {}: it parts from ours more than {} blocks below our tip",
+				tip.height,
+				Hex(&tip.id()),
+				self.store.reorg()
+			));
 		}
 	}
 
@@ -640,6 +676,36 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		tip.next = self.store.state().next_position();
 		tip.work = self.store.work().rounded();
 		Ok(())
+	}
+
+	/// Tells `peer`, whose tip has less work than ours, of ours: or, if it
+	/// was told within `ANSWER_EVERY`, owes it that till then.
+	fn answer(&mut self, peer: usize, out: &mut impl Out) {
+		let now = self.now;
+		let to = &mut self.peers[peer];
+		if to.answered.is_some_and(|at| now < at + ANSWER_EVERY) {
+			to.owed = true;
+			return;
+		}
+		(to.answered, to.owed) = (Some(now), false);
+		self.tell(peer, out);
+	}
+
+	/// The peers owed our tip whose time has come are told it. Returns when
+	/// the next is due, if one's owed.
+	fn answer_owed(&mut self, out: &mut impl Out) -> Option<Micros> {
+		let mut next = None::<Micros>;
+		for peer in 0..self.peers.len() {
+			let to = self.peers[peer];
+			let Some(at) = to.answered.filter(|_| to.owed) else {
+				continue;
+			};
+			match self.now >= at + ANSWER_EVERY {
+				true => self.answer(peer, out),
+				false => next = Some(next.map_or(at, |next| next.min(at))),
+			}
+		}
+		next.map(|at| at + ANSWER_EVERY)
 	}
 
 	/// Tells `peer` of our tip, if it's connected and there's one to tell.
@@ -1366,6 +1432,59 @@ mod tests {
 		assert_eq!(b.keeper.tip().height, 0);
 	}
 
+	/// Pieces checked wait, to be put a batch a commit: till the batch is
+	/// full, nothing more is asked, or the first has waited `BATCH_WAIT`.
+	#[test]
+	fn pieces_are_put_a_batch_a_commit() {
+		let mut a = Node::spaced("keeper-batch-a", 4);
+		a.mine(22);
+		let b = Node::spaced("keeper-batch-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		// The top in, and something still asked.
+		net.run(|net| {
+			let world = &net.nodes[1].keeper.world;
+			world.store.state().taking().is_some() && !world.taking.asked().is_empty()
+		});
+		let node = &mut net.nodes[1];
+		let (keeper, sent) = (&mut node.keeper, &mut node.sent);
+		let since = net.now;
+		let world = &mut keeper.world;
+		let root = |world: &World<_, _>| world.store.state().taking().unwrap().1;
+		let before = root(world);
+		let piece = |k: u64| Unit::new(10, k << 20).unwrap();
+		let fetch = &mut keeper.fetch;
+		let mut poll = |world: &mut World<_, _>, at: Micros| {
+			world.now = at;
+			world.take_state(fetch, sent)
+		};
+		world.now = since;
+		world.piece_came(piece(1), &[(1 << 30, [1; 56])]).unwrap();
+		// Waiting, it's to be polled again soon.
+		assert!(poll(world, since + take::BATCH_WAIT - 1));
+		assert_eq!(world.taking.batched().0, 1);
+		assert_eq!(root(world), before);
+		poll(world, since + take::BATCH_WAIT);
+		let (waiting, put) = world.taking.batched();
+		assert_eq!(waiting, 0);
+		assert_ne!(root(world), before);
+		// A full batch is put as the next comes.
+		for k in 2..=2 + take::BATCH as u64 {
+			world
+				.piece_came(piece(k), &[(k << 30, [k as u8; 56])])
+				.unwrap();
+		}
+		assert_eq!(world.taking.batched(), (1, put + take::BATCH as u64));
+		// Nothing more asked: put at once.
+		world.taking.forget_asked();
+		poll(world, since + take::BATCH_WAIT);
+		assert_eq!(world.taking.batched(), (0, put + 1 + take::BATCH as u64));
+		// What waits goes with what's taken, if that stops.
+		world.piece_came(piece(9), &[(9 << 30, [9; 56])]).unwrap();
+		world.taking.stop(&mut keeper.fetch);
+		assert_eq!(world.taking.batched(), (0, 0));
+	}
+
 	/// What's taken where the point has nothing (as after a fork, or a
 	/// state of a chain that went on further) is emptied, a few parts at a
 	/// time. Here put in after the top's parts were known: so the swap finds
@@ -1483,17 +1602,19 @@ mod tests {
 			keeper.world.taking.todo().last().unwrap().0,
 			Unit::TOP.part(1)
 		);
-		// Pieces, as many as there are rooms.
+		// Pieces, as many as there are rooms for units: not the blocks'.
 		keeper.fetch.forget_units(&point);
 		keeper.world.taking.forget_asked();
 		keeper.world.taking.todo().clear();
-		for k in 1..=3u8 {
+		let pieces = fetch::UNIT_ROOMS as u8 + 1;
+		const { assert!(fetch::UNIT_ROOMS > SIZES.rooms) };
+		for k in 1..=pieces {
 			let piece = Unit::new(10, u64::from(k)).unwrap();
 			keeper.world.taking.todo().push((piece, [k; 32]));
 		}
 		keeper.world.take_state(&mut keeper.fetch, &mut sent);
-		assert_eq!(keeper.world.taking.asked().len(), SIZES.rooms);
-		assert_eq!(keeper.world.taking.todo().len(), 3 - SIZES.rooms);
+		assert_eq!(keeper.world.taking.asked().len(), fetch::UNIT_ROOMS);
+		assert_eq!(keeper.world.taking.todo().len(), 1);
 	}
 
 	/// A node restarted while taking a state goes on with what it took.
@@ -1615,6 +1736,28 @@ mod tests {
 		assert_eq!(job.header, *net.nodes[0].keeper.tip());
 	}
 
+	/// A chain header sync refused for parting below the horizon is logged,
+	/// once.
+	#[test]
+	fn a_chain_refused_is_logged_once() {
+		let mut a = Node::new("keeper-refused");
+		let tip = Header {
+			height: 2_000,
+			..Header::default()
+		};
+		a.keeper.world.headers.refuse(&tip);
+		a.keeper.world.headers.refuse(&tip);
+		for at in [0, SECOND] {
+			a.keeper.poll((at, now()), &mut a.sent).unwrap();
+		}
+		let line = format!(
+			"Refused the chain to 2000 {}: it parts from ours more than 1008",
+			Hex(&tip.id())
+		);
+		let lines = a.sent.lines.iter().filter(|l| l.starts_with(&line)).count();
+		assert_eq!(lines, 1, "{:?}", a.sent.lines);
+	}
+
 	#[test]
 	fn our_tip_is_told_as_a_peer_connects_when_it_moves_and_every_while() {
 		let mut a = Node::new("keeper-tells");
@@ -1651,6 +1794,101 @@ mod tests {
 			.unwrap();
 		assert_eq!(tips(&node.sent), 1);
 		assert!(told <= 1);
+	}
+
+	/// A peer catching up, which lost the `TIP` of a block mined meanwhile,
+	/// is told it again when it tells its own, of less work: at most one a
+	/// second, but the last it tells always answered.
+	#[test]
+	fn a_peer_behind_is_told_our_tip_again() {
+		let is_tip = |packet: &[u8]| packet::Header::parse(packet).unwrap().kind == Type::Tip;
+		let mut a = Node::new("keeper-ahead");
+		a.mine(40);
+		let b = Node::new("keeper-behind");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.tip().height >= 10);
+		// The block's TIP, told as a polls, is lost.
+		net.nodes[0].mine(1);
+		let node = &mut net.nodes[0];
+		node.keeper.poll((net.now, now()), &mut node.sent).unwrap();
+		let lost = node.sent.packets.len();
+		node.sent
+			.packets
+			.retain(|(to, len, bytes)| *to != 1 || !is_tip(&bytes[..*len]));
+		assert_eq!(node.sent.packets.len(), lost - 1);
+		let (mut answers, mut last) = (0, None::<Micros>);
+		let (mut behind, mut level) = (Vec::new(), Vec::new());
+		let took = net.run(|net| {
+			for (to, len, bytes) in &net.nodes[0].sent.packets {
+				if *to == 1 && is_tip(&bytes[..*len]) {
+					assert!(last.is_none_or(|last| net.now >= last + ANSWER_EVERY));
+					(answers, last) = (answers + 1, Some(net.now));
+				}
+			}
+			for (_, len, bytes) in &net.nodes[1].sent.packets {
+				if is_tip(&bytes[..*len]) && behind.is_empty() {
+					behind = bytes[..*len].to_vec();
+				}
+			}
+			net.synced(1, 0)
+		});
+		assert!(answers >= 1 && took <= 2 * ANSWER_EVERY, "{answers} {took}");
+		// Level, once b has told its last, they tell each other nothing more
+		// till TIPS_EVERY: nor is the answer b was owed told it.
+		let settled = net.now + 100 * fetch::MILLI;
+		let mut more = 0;
+		net.run(|net| {
+			for (_, len, bytes) in &net.nodes[1].sent.packets {
+				if is_tip(&bytes[..*len]) {
+					level = bytes[..*len].to_vec();
+				}
+			}
+			for node in &net.nodes {
+				more += node
+					.sent
+					.packets
+					.iter()
+					.filter(|(_, len, bytes)| is_tip(&bytes[..*len]))
+					.count();
+			}
+			net.now >= settled
+		});
+		assert!(more > 0 && !level.is_empty());
+		let before = net.now;
+		net.run(|net| {
+			let tips = net.nodes.iter().flat_map(|node| &node.sent.packets);
+			assert!(
+				!tips
+					.into_iter()
+					.any(|(_, len, bytes)| is_tip(&bytes[..*len]))
+			);
+			net.now >= before + 5 * SECOND
+		});
+		// Told one behind three times in a second, then one level: answered
+		// once, it's owed no more when the second's up.
+		let node = &mut net.nodes[0];
+		let at = net.now;
+		node.keeper
+			.packet(1, &behind, (at, now()), &mut node.sent)
+			.unwrap();
+		let answered = |sent: &Sent| sent.to(1).filter(|packet| is_tip(packet)).count();
+		assert_eq!(answered(&node.sent), 1);
+		// Owed, after the two: it's woken for it.
+		let owed = (at + 2 * fetch::MILLI, now());
+		let mut wake = 0;
+		for packet in [&behind, &behind] {
+			node.keeper.packet(1, packet, owed, &mut node.sent).unwrap();
+			wake = node.keeper.poll(owed, &mut node.sent).unwrap();
+		}
+		assert!(wake <= at + ANSWER_EVERY, "{wake}");
+		node.keeper.packet(1, &level, owed, &mut node.sent).unwrap();
+		assert_eq!(answered(&node.sent), 1);
+		node.sent.packets.clear();
+		node.keeper
+			.poll((at + 2 * ANSWER_EVERY, now()), &mut node.sent)
+			.unwrap();
+		assert_eq!(answered(&node.sent), 0);
 	}
 
 	#[test]

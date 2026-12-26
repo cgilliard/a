@@ -37,6 +37,7 @@
 //! and its node advertises it itself.
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
+use crate::bans::Bans;
 use crate::ip::{is_local, is_unusable, slash_16};
 use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::seeds::MAX_SEED_ADDRESSES;
@@ -558,6 +559,9 @@ pub enum Due {
 		id: [u8; 16],
 		nonce: [u8; NONCE_SIZE],
 	},
+	/// A `GOODBYE` carrying the peer's challenge: we dropped it on purpose
+	/// (see `Peers::ban`, `Peers::drop_seeds`).
+	Goodbye { to: SocketAddrV4, id: [u8; 16] },
 	/// A connected peer not heard from in `DEAD_AFTER` was dropped. A fixed peer is
 	/// introduced to again (a `Hello` follows).
 	Dropped { peer: SocketAddrV4, fixed: bool },
@@ -635,6 +639,12 @@ pub struct Peers {
 	/// came from (never sent back there): at most `ANNOUNCE_QUEUE`. The
 	/// timer takes them a batch at a time (`take_announcements`).
 	announce: Vec<(SocketAddrV4, SocketAddrV4)>,
+	/// Who sent what isn't, and is refused for a while (`ban`).
+	bans: Bans,
+	/// Connections we dropped on purpose (a seed let go, a peer banned):
+	/// each peer and its challenge, to be told with a `GOODBYE` at the
+	/// timer's next pass (`due`). At most `max_entries`.
+	goodbyes: Vec<(SocketAddrV4, [u8; 16])>,
 }
 
 /// Inbound connections per IP address and per /16 network, kept up to date
@@ -746,6 +756,95 @@ impl Peers {
 			shared_at: None,
 			shared_from: 0,
 			announce: Vec::with_capacity(ANNOUNCE_QUEUE),
+			bans: Bans::new(),
+			goodbyes: Vec::with_capacity(max_entries),
+		}
+	}
+
+	/// The peer at `addr` sent what isn't, at `now`: it's banned (see
+	/// `crate::bans`), and dropped if it's in the table. A fixed peer isn't
+	/// introduced to till its ban ends; any other's entry goes. Till then
+	/// its HELLOs are dropped, and it isn't dialed. Returns for how long.
+	pub fn ban(&mut self, addr: SocketAddrV4, now: Instant) -> Duration {
+		let lasts = self.bans.ban(&addr, now);
+		self.say_goodbye(&addr);
+		self.drop_entry(&addr, now);
+		lasts
+	}
+
+	/// A `GOODBYE` is owed to the peer at `addr`, if it's connected: it's
+	/// about to be dropped on purpose.
+	fn say_goodbye(&mut self, addr: &SocketAddrV4) {
+		if let Some(peer) = self.map.get(addr)
+			&& peer.state == State::Connected
+			&& self.goodbyes.len() < self.goodbyes.capacity()
+		{
+			self.goodbyes.push((*addr, peer.their_id));
+		}
+	}
+
+	/// Handles a `GOODBYE`: a connected peer dropped us on purpose. It must
+	/// carry our challenge, which nobody off the path knows, so a forged one
+	/// changes nothing. The connection is dropped at once, as a `RESET` drops
+	/// it (a fixed peer is introduced to again). Never answered. Returns
+	/// whether it was a fixed peer, or why it's dropped.
+	pub fn on_goodbye(
+		&mut self,
+		from: &SocketAddrV4,
+		id: [u8; 16],
+		now: Instant,
+	) -> Result<bool, &'static str> {
+		let peer = match self.map.get(from) {
+			Some(peer) if peer.state == State::Connected => peer,
+			_ => return Err("not connected"),
+		};
+		if id != peer.our_id {
+			return Err("not carrying our challenge");
+		}
+		let fixed = peer.kind == Kind::Fixed;
+		self.drop_entry(from, now);
+		Ok(fixed)
+	}
+
+	/// Whether `addr` is banned at `now`.
+	pub fn is_banned(&self, addr: &SocketAddrV4, now: Instant) -> bool {
+		self.bans.is_banned(addr, now)
+	}
+
+	/// The entry at `addr`, if any, is dropped, as its kind is: a fixed
+	/// peer is introduced to again; a dialed address's entry goes, and the
+	/// dialer picks another; a seed's goes; an inbound peer is removed,
+	/// freeing its place in the limits.
+	fn drop_entry(&mut self, addr: &SocketAddrV4, now: Instant) {
+		let Some(peer) = self.map.get_mut(addr) else {
+			return;
+		};
+		let (stats, book) = (&self.stats, &mut self.book);
+		match (peer.kind, peer.state == State::Connected) {
+			// Starts afresh with no introduction sent yet, so one is due at
+			// once.
+			(Kind::Fixed, true) => move_to(peer, *addr, State::Introducing, now, stats, book),
+			(Kind::Fixed, false) => {}
+			(Kind::Dialed, true) => {
+				ended(peer, addr, now, stats, book);
+				self.map.remove(addr);
+				self.stats.dialed_disconnected();
+			}
+			(Kind::Dialed, false) => {
+				self.map.remove(addr);
+				self.stats.dial_ended();
+			}
+			(Kind::Seed, connected) => {
+				self.map.remove(addr);
+				match connected {
+					true => self.stats.seed_disconnected(),
+					false => self.stats.seed_dial_ended(),
+				}
+			}
+			(Kind::Inbound, _) => {
+				self.map.remove(addr);
+				drop_inbound(&self.stats, &mut self.inbound_counts, *addr.ip());
+			}
 		}
 	}
 
@@ -757,7 +856,7 @@ impl Peers {
 	/// dropped fixed peer and its new introduction, or a `PING`, a
 	/// `GET_PEERS` and our address).
 	pub fn max_due(&self) -> usize {
-		3 * self.max_entries
+		4 * self.max_entries
 	}
 
 	/// The most `PING`s one `due` call can send: one per entry.
@@ -803,6 +902,9 @@ impl Peers {
 		cookie: Cookie,
 		now: Instant,
 	) -> HelloOutcome {
+		if self.bans.is_banned(&from, now) {
+			return dropped("banned");
+		}
 		if echo == NO_ECHO {
 			let Some(peer) = self.map.get_mut(&from) else {
 				// A stranger: answer with a cookie, and remember nothing.
@@ -1003,10 +1105,10 @@ impl Peers {
 
 	/// Handles a `RESET`: a connected peer doesn't know us (it restarted,
 	/// say, or had no room for us), so the connection is gone at its end, or
-	/// never was. It must answer a `PING` of ours that's still waiting, or
-	/// our final HELLO (if the peer hasn't shown yet that it took us), and
-	/// repeat its ID: the peer's challenge, which nobody off the path knows,
-	/// so a forged `RESET` changes nothing.
+	/// never was. It answers something of ours (a `PING`, a `TIP`, our final
+	/// HELLO), and must repeat its ID: the peer's challenge, which nobody off
+	/// the path knows, so a forged `RESET` changes nothing. (One on the path
+	/// could forge one, but could as well drop every packet.)
 	///
 	/// The connection is dropped at once, as if it had gone silent for
 	/// `DEAD_AFTER`. A fixed peer is introduced to again, at the timer's next
@@ -1025,41 +1127,11 @@ impl Peers {
 			_ => return Err("not connected"),
 		};
 		if id != peer.their_id {
-			return Err("not an answer to our PING");
+			return Err("not repeating its challenge");
 		}
-		let undecided = peer.kind.outbound() && !peer.accepted;
-		if peer.waiting_ping.is_none() && !undecided {
-			return Err("no PING waiting for it");
-		}
-		match peer.kind {
-			Kind::Fixed => {
-				// Starts afresh with no introduction sent yet, so one is due
-				// at once.
-				move_to(
-					peer,
-					*from,
-					State::Introducing,
-					now,
-					&self.stats,
-					&mut self.book,
-				);
-				return Ok(true);
-			}
-			Kind::Dialed => {
-				ended(peer, from, now, &self.stats, &mut self.book);
-				self.map.remove(from);
-				self.stats.dialed_disconnected();
-			}
-			Kind::Seed => {
-				self.map.remove(from);
-				self.stats.seed_disconnected();
-			}
-			Kind::Inbound => {
-				self.map.remove(from);
-				drop_inbound(&self.stats, &mut self.inbound_counts, *from.ip());
-			}
-		}
-		Ok(false)
+		let fixed = peer.kind == Kind::Fixed;
+		self.drop_entry(from, now);
+		Ok(fixed)
 	}
 
 	/// The round trips measured to a connected peer, in whole microseconds:
@@ -1096,6 +1168,11 @@ impl Peers {
 	/// `max_pings` of them are enough for any call. If they run out, a `PING`
 	/// waits for the next call.
 	pub fn due(&mut self, now: Instant, out: &mut Vec<Due>, nonces: &mut Vec<[u8; NONCE_SIZE]>) {
+		out.extend(
+			self.goodbyes
+				.drain(..)
+				.map(|(to, id)| Due::Goodbye { to, id }),
+		);
 		let stats = &self.stats;
 		let inbound_counts = &mut self.inbound_counts;
 		let book = &mut self.book;
@@ -1112,7 +1189,10 @@ impl Peers {
 		}
 		let short = stats.accepted() < self.limits.enough_peers;
 		let advertised = self.our_address.filter(|o| o.advertised).map(|o| o.addr);
+		let bans = &self.bans;
 		self.map.retain(|&to, peer| match peer.state {
+			// A fixed peer banned: not introduced to till the ban ends.
+			State::Introducing if bans.is_banned(&to, now) => true,
 			State::Introducing => {
 				let wait = retry_interval(peer.attempts);
 				if peer
@@ -1358,7 +1438,10 @@ impl Peers {
 	fn seed_dialable(&self, addr: &SocketAddrV4, now: Instant) -> bool {
 		let ourselves = (self.self_dialed.iter())
 			.any(|&(a, t)| a == *addr && too_soon(Some(t), now, SELF_DIAL_GAP));
-		!self.map.contains_key(addr) && !self.own.contains(addr) && !ourselves
+		!self.map.contains_key(addr)
+			&& !self.own.contains(addr)
+			&& !ourselves
+			&& !self.bans.is_banned(addr, now)
 	}
 
 	/// The timer's, now and then while there are enough other peers: a
@@ -1399,8 +1482,9 @@ impl Peers {
 	/// has yet to be told our address (see `untold`). A seed is where a new
 	/// node is first heard of, and the one place every newcomer asks: let go
 	/// before it's told, it would know us only if gossip happened to reach
-	/// it. (A connected seed finds out when its next `PING`, or probe, gets a
-	/// `RESET`.) Returns how many were let go.
+	/// it. A connected seed is told with a `GOODBYE` at the timer's next pass,
+	/// so it frees our slot at once (or, if that's lost, when its next `PING`,
+	/// or probe, gets a `RESET`). Returns how many were let go.
 	pub fn drop_seeds(&mut self, wait: bool) -> usize {
 		let mut dropped = 0;
 		for addr in &self.seeds {
@@ -1411,6 +1495,9 @@ impl Peers {
 					}
 					if peer.state == State::Connected {
 						self.stats.seed_disconnected();
+						if self.goodbyes.len() < self.goodbyes.capacity() {
+							self.goodbyes.push((*addr, peer.their_id));
+						}
 					} else {
 						self.stats.seed_dial_ended();
 					}
@@ -1476,10 +1563,11 @@ impl Peers {
 		self.outbound_nets
 			.extend(outbound.map(|(addr, _)| slash_16(*addr.ip())));
 		let nets = &self.outbound_nets;
-		let (map, own, seeds) = (&self.map, &self.own, &self.seeds);
+		let (map, own, seeds, bans) = (&self.map, &self.own, &self.seeds, &self.bans);
 		let ours = self.our_address.map(|o| o.addr);
 		let skip = |addr: &SocketAddrV4| {
 			map.contains_key(addr)
+				|| bans.is_banned(addr, now)
 				|| own.contains(addr)
 				|| ours == Some(*addr)
 				|| seeds.contains(addr)
@@ -2873,11 +2961,10 @@ mod tests {
 		assert_eq!(due(&mut b, t), probe);
 		// A, alive, drops it: B isn't the pinger. No answer.
 		assert_eq!(a.on_ping(&B, A_ID, t), Err("not the pinger"));
-		// A's PING arrives: the probe is moot, so a RESET is no longer
-		// accepted, and the next probe is 40 seconds after this PING.
+		// A's PING arrives: the probe is moot, and the next probe is 40
+		// seconds after this PING.
 		let t = t + secs(10);
 		assert_eq!(b.on_ping(&A, B_ID, t), Ok(PingReply::Pong));
-		assert_eq!(b.on_reset(&A, A_ID, t), Err("no PING waiting for it"));
 		assert_eq!(due(&mut b, t + PROBE_AFTER - secs(1)), []);
 		assert_eq!(due(&mut b, t + PROBE_AFTER), probe);
 	}
@@ -2966,7 +3053,7 @@ mod tests {
 		assert_eq!(a.on_ping(&B, [0xAB; 16], t), Ok(PingReply::Reset));
 		assert_eq!(
 			b.on_reset(&A, [0xAB; 16], t),
-			Err("not an answer to our PING")
+			Err("not repeating its challenge")
 		);
 		assert!(a.is_connected(&B) && b.is_connected(&A));
 	}
@@ -3064,25 +3151,82 @@ mod tests {
 		assert_eq!(due(&mut b, t + secs(1)), []);
 	}
 
+	/// A peer banned is dropped, its place in the limits freed; its HELLOs
+	/// are dropped till the ban ends, an introduction or an answer.
 	#[test]
-	fn a_reset_must_answer_a_ping_waiting_for_it() {
+	fn a_banned_peer_is_dropped_and_its_hellos_till_the_ban_ends() {
+		let now = Instant::now();
+		let mut b = table(&[], now);
+		let a = public(198, 51, 100, 1, 3737);
+		let connected = b.on_hello(a, [9; 16], B_ID, Cookie::Echoed(true), now);
+		assert_eq!(connected.event, HelloEvent::Connected);
+		assert_eq!(b.ban(a, now), crate::bans::STEPS[0]);
+		assert_eq!(b.state(&a), None);
+		assert_eq!(b.counts(), (0, 0, 0));
+		assert_eq!(due(&mut b, now), [Due::Goodbye { to: a, id: [9; 16] }]);
+		assert_eq!(due(&mut b, now), []);
+		assert_eq!(b.inbound_counts.get(*a.ip()), (0, 0));
+		// Of another port, too: an IP is banned.
+		let other = public(198, 51, 100, 1, 3738);
+		let t = now + crate::bans::STEPS[0] - secs(1);
+		for from in [a, other] {
+			let intro = b.on_hello(from, [9; 16], NO_ECHO, Cookie::Answer(B_ID), t);
+			assert_eq!(intro, dropped("banned"));
+			let last = b.on_hello(from, [9; 16], B_ID, Cookie::Echoed(true), t);
+			assert_eq!(last, dropped("banned"));
+		}
+		assert!(b.is_banned(&a, t) && b.state(&a).is_none());
+		let t = now + crate::bans::STEPS[0];
+		let intro = b.on_hello(a, [9; 16], NO_ECHO, Cookie::Answer(B_ID), t);
+		assert_eq!(intro, answered((B_ID, [9; 16])));
+		// Banned again, not connected: no GOODBYE.
+		b.ban(a, t);
+		assert_eq!(due(&mut b, t), []);
+	}
+
+	/// A fixed peer banned is introduced to again only when its ban ends.
+	#[test]
+	fn a_banned_fixed_peer_waits_for_its_ban_to_end() {
 		let now = Instant::now();
 		let mut a = table(&[(B, A_ID)], now);
 		let mut b = table(&[], now);
 		handshake(&mut a, &mut b, now);
-		// No PING sent yet.
-		assert_eq!(a.on_reset(&B, B_ID, now), Err("no PING waiting for it"));
-		let t = now + PING_AFTER;
-		due(&mut a, t);
+		assert_eq!(a.counts(), (0, 1, 0));
+		a.ban(B, now);
+		assert_eq!(a.state(&B), Some(State::Introducing));
+		assert_eq!(a.counts(), (0, 0, 1));
+		// Told once, with its challenge.
+		assert_eq!(due(&mut a, now), [Due::Goodbye { to: B, id: B_ID }]);
+		let ends = now + crate::bans::STEPS[0];
+		for t in [now, now + secs(60), ends - secs(1)] {
+			assert_eq!(due(&mut a, t), [], "{t:?}");
+		}
+		assert_eq!(due(&mut a, ends), [Due::Hello { to: B, id: A_ID }]);
+	}
+
+	#[test]
+	fn a_reset_must_repeat_the_peer_s_challenge() {
+		let now = Instant::now();
+		let mut a = table(&[(B, A_ID)], now);
+		let mut b = table(&[], now);
+		handshake(&mut a, &mut b, now);
 		// Not repeating B's challenge: forged by someone who doesn't know it.
-		assert_eq!(a.on_reset(&B, A_ID, t), Err("not an answer to our PING"));
-		assert_eq!(a.on_reset(&C, B_ID, t), Err("not connected"));
-		// The PING was answered, so nothing is waiting any more.
-		a.on_pong(&B, B_ID, NONCE, t).unwrap();
-		assert_eq!(a.on_reset(&B, B_ID, t), Err("no PING waiting for it"));
-		// The ponger never sends a PING, so it never accepts a RESET.
-		assert_eq!(b.on_reset(&A, A_ID, t), Err("no PING waiting for it"));
+		assert_eq!(
+			a.on_reset(&B, A_ID, now),
+			Err("not repeating its challenge")
+		);
+		assert_eq!(a.on_reset(&C, B_ID, now), Err("not connected"));
+		assert_eq!(
+			b.on_reset(&A, B_ID, now),
+			Err("not repeating its challenge")
+		);
 		assert!(a.is_connected(&B) && b.is_connected(&A));
+		// With no PING waiting (an answer to a TIP, say), a pinger's or a
+		// ponger's: B's from A is an inbound peer's, removed.
+		assert_eq!(b.on_reset(&A, A_ID, now), Ok(false));
+		assert_eq!(b.state(&A), None);
+		assert_eq!(a.on_reset(&B, B_ID, now), Ok(true));
+		assert_eq!(a.state(&B), Some(State::Introducing));
 	}
 
 	#[test]
@@ -3311,6 +3455,22 @@ mod tests {
 			assert_eq!(a.seed_count(), MAX_SEED_ADDRESSES);
 		}
 
+		/// A banned seed isn't dialed till its ban ends; one being dialed
+		/// that's banned is let go.
+		#[test]
+		fn a_banned_seed_isnt_dialed() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.set_seeds(&[seed(1), seed(2)]);
+			a.ban(seed(1), now);
+			assert_eq!(a.dial_seeds(&IDS, now), 1);
+			a.ban(seed(2), now);
+			assert_eq!(a.state(&seed(2)), None);
+			assert_eq!(a.stats.connections().dialing, 0);
+			let ends = now + crate::bans::STEPS[0];
+			assert_eq!(a.dial_seeds(&IDS, ends), 2);
+		}
+
 		#[test]
 		fn every_seed_is_dialed_at_once_while_there_is_room() {
 			let now = Instant::now();
@@ -3404,6 +3564,38 @@ mod tests {
 			assert_eq!((c.outbound, c.dialing), (0, 0));
 			// Nothing left to let go.
 			assert_eq!(a.drop_seeds(false), 0);
+			// The connected one is told, once, and frees our slot at once.
+			let goodbye = due(&mut a, now);
+			assert_eq!(goodbye, [Due::Goodbye { to: B, id: B_ID }]);
+			assert_eq!(due(&mut a, now), []);
+			assert_eq!(b.on_goodbye(&A, B_ID, now), Ok(false));
+			assert_eq!(b.state(&A), None);
+			assert_eq!(b.counts(), (0, 0, 0));
+		}
+
+		/// A `GOODBYE` must come from a connected peer, carrying our
+		/// challenge: a forged one changes nothing. From a fixed peer, we
+		/// introduce ourselves again.
+		#[test]
+		fn a_goodbye_must_carry_our_challenge() {
+			let now = Instant::now();
+			let mut a = table(&[(B, A_ID)], now);
+			let mut b = table(&[], now);
+			handshake(&mut a, &mut b, now);
+			assert_eq!(
+				a.on_goodbye(&B, B_ID, now),
+				Err("not carrying our challenge")
+			);
+			assert_eq!(a.on_goodbye(&C, A_ID, now), Err("not connected"));
+			assert_eq!(
+				b.on_goodbye(&A, A_ID, now),
+				Err("not carrying our challenge")
+			);
+			assert!(a.is_connected(&B) && b.is_connected(&A));
+			assert_eq!(a.on_goodbye(&B, A_ID, now), Ok(true));
+			assert_eq!(a.state(&B), Some(State::Introducing));
+			assert_eq!(a.on_goodbye(&B, A_ID, now), Err("not connected"));
+			assert_eq!(due(&mut a, now), [Due::Hello { to: B, id: A_ID }]);
 		}
 
 		#[test]
@@ -3562,6 +3754,25 @@ mod tests {
 		/// Each in a /16 of its own.
 		fn addr(n: u8) -> SocketAddrV4 {
 			public(20, n, 113, 1, 3737)
+		}
+
+		/// A banned address isn't dialed till its ban ends; one dialed, and
+		/// banned before it answers, is given up on.
+		#[test]
+		fn a_banned_address_isnt_dialed() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.address_book_mut().learned(addr(1), now);
+			assert_eq!(a.ban(addr(1), now), crate::bans::STEPS[0]);
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), None);
+			let ended = now + crate::bans::STEPS[0];
+			assert_eq!(a.dial(&EVERY, DIAL_ID, ended), Some(addr(1)));
+			assert_eq!(a.state(&addr(1)), Some(State::Introducing));
+			a.ban(addr(1), ended);
+			assert_eq!(a.state(&addr(1)), None);
+			assert_eq!(a.stats.connections().dialing, 0);
+			assert_eq!(due(&mut a, ended), []);
+			assert!(a.room_to_dial());
 		}
 
 		#[test]
@@ -4396,6 +4607,7 @@ mod tests {
 							// Not part of restarting.
 							Due::Dropped { .. }
 							| Due::Advertise { .. }
+							| Due::Goodbye { .. }
 							| Due::NotTaken { .. }
 							| Due::GaveUp { .. } => {
 								continue;
@@ -4979,15 +5191,6 @@ mod tests {
 			let entry = a.address_book().get(&honest(1)).unwrap();
 			assert!(!entry.tried && !entry.anchor);
 			assert_eq!((entry.attempts, a.stats.accepted()), (1, 0));
-			// Once a peer has taken us, a RESET must answer a PING.
-			let mut a = node(&[(honest(1), OUR_ID)], now);
-			a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, now);
-			a.settle(&honest(1), now);
-			assert_eq!(a.stats.accepted(), 1);
-			assert_eq!(
-				a.on_reset(&honest(1), challenge(1), now),
-				Err("no PING waiting for it")
-			);
 		}
 
 		/// A new node whose seed gives it 20 honest addresses, all of them

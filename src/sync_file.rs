@@ -383,6 +383,14 @@ impl SyncFile {
 		Ok(())
 	}
 
+	/// The chain synced goes, if there's one: it's refused.
+	pub fn forget(&mut self) -> Result<(), Error> {
+		if self.chain.take().is_some() {
+			remove(&self.paths[0])?;
+		}
+		Ok(())
+	}
+
 	/// Lets the chain go if `store`'s has caught up with it, or doesn't go
 	/// on to it: for after the store's tip moves, and as it's opened.
 	pub fn check<D: Disk>(&mut self, store: &Store<D>) -> Result<(), Error> {
@@ -499,6 +507,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 
 	fn proof(&mut self, proof: &[u8], begin: &Hash, statement: &Hash) -> bool {
 		(self.proof)(proof, begin, statement)
+	}
+
+	fn horizon(&mut self) -> u32 {
+		self.store.horizon()
 	}
 }
 
@@ -740,6 +752,26 @@ mod tests {
 			..Header::default()
 		};
 		file.synced(&tip, 100, Work::default()).unwrap();
+	}
+
+	/// A chain synced that's refused goes, file and all; and the horizon is
+	/// the store's tip less what it can undo.
+	#[test]
+	fn a_chain_synced_is_forgotten() {
+		let rules = easy();
+		let (dir, store, mut file) = fresh("sync-forget");
+		file.forget().unwrap();
+		let theirs = chain_of(100, 1, &rules);
+		assert_eq!(sync_to(&store, &mut file, &theirs), 0, "syncing allocated");
+		assert_eq!(file.tip(), Some(100));
+		assert!(platform::exists(&dir.join(SYNC_FILE)));
+		let mut ours = Ours::new(&store, &mut file, proof_of([0; 32]));
+		assert_eq!(ours.horizon(), 0);
+		file.forget().unwrap();
+		assert_eq!((file.tip(), file.from()), (None, None));
+		assert!(!platform::exists(&dir.join(SYNC_FILE)));
+		assert_eq!(open(&dir).unwrap().tip(), None);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

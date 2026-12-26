@@ -15,8 +15,9 @@
 //!   to the point's header; then, depth-first, each part
 //!   where what's taken differs from what the list says. A list is asked one
 //!   at a time, so what's yet to fetch is at most the rest of the top's, a
-//!   list's and a list's again; pieces several at once. A part empty at the
-//!   point is emptied, a batch a commit. Each unit is checked as it comes;
+//!   list's and a list's again; pieces several at once, put a batch a
+//!   commit (`BATCH`). A part empty at the point is emptied, a batch a
+//!   commit. Each unit is checked as it comes;
 //!   one that isn't bans its sender, and is asked of another.
 //! - **The swap,** when nothing's left and what's taken is the point's
 //!   state: then block sync goes on from the point.
@@ -26,7 +27,7 @@
 use super::{Out, World};
 use crate::domain::Hash;
 use crate::error::Error;
-use crate::fetch::Fetch;
+use crate::fetch::{Fetch, MILLI, Micros};
 use crate::header::Header;
 use crate::mining::Hex;
 use crate::page_file::Disk;
@@ -40,11 +41,17 @@ use crate::touch;
 const TODO: usize = 128 + 2 * LIST;
 /// Commits emptying parts, at most, each time it's polled.
 pub(super) const CLEARS: usize = 4;
+/// Pieces checked are put in the state a batch a commit, so the disk syncs
+/// a batch's, not each piece's: at most this many. (A few in the tests.)
+pub(super) const BATCH: usize = if cfg!(test) { 3 } else { 32 };
+/// How long the first piece of a batch waits, at most, for the rest to
+/// come: on a slow way the state goes on meanwhile.
+pub(super) const BATCH_WAIT: Micros = 100 * MILLI;
 
-/// Whether a chain that's ours below `from` parts from ours, its tip at
-/// `tip`, more than `reorg` blocks below the tip: then it's refused.
-fn too_deep(tip: u32, from: u32, reorg: u32) -> bool {
-	tip - (from - 1) > reorg
+/// Whether a chain that's ours below `from` parts from ours below the
+/// horizon (`Store::horizon`): then it's refused.
+fn too_deep(from: u32, horizon: u32) -> bool {
+	from - 1 < horizon
 }
 
 /// The heights the point is chosen by.
@@ -93,9 +100,12 @@ pub(super) struct Taking {
 	most: usize,
 	/// How many pieces have been put in.
 	pieces: u64,
-	/// The tip of the chain last refused for parting too deep: it's logged
-	/// once.
-	refused: Option<Hash>,
+	/// Pieces checked, to put in the next commit: each its unit and its
+	/// records' range in `batched`.
+	batch: Vec<(Unit, std::ops::Range<usize>)>,
+	batched: Vec<Record>,
+	/// When the batch's first came.
+	batch_since: Option<Micros>,
 	tree: StateTree,
 	hashes: Vec<Hash>,
 	differ: Vec<u64>,
@@ -111,7 +121,9 @@ impl Taking {
 			asked: Vec::with_capacity(most),
 			most,
 			pieces: 0,
-			refused: None,
+			batch: Vec::with_capacity(BATCH),
+			batched: Vec::with_capacity(BATCH * PIECE_OUTPUTS),
+			batch_since: None,
 			tree: StateTree::new(),
 			hashes: Vec::with_capacity(LIST),
 			differ: Vec::with_capacity(LIST),
@@ -122,6 +134,8 @@ impl Taking {
 		touch::vec(&mut taking.hashes, [1; 32]);
 		touch::vec(&mut taking.differ, 1);
 		touch::vec(&mut taking.records, (1, [1; crate::state_tree::OUTPUT]));
+		touch::vec(&mut taking.batch, (Unit::TOP, 1..1));
+		touch::vec(&mut taking.batched, (1, [1; crate::state_tree::OUTPUT]));
 		taking
 	}
 
@@ -134,6 +148,12 @@ impl Taking {
 	#[cfg(test)]
 	pub(super) fn asked(&self) -> &[(Unit, Hash)] {
 		&self.asked
+	}
+
+	/// Pieces waiting in the batch, and how many have been put in.
+	#[cfg(test)]
+	pub(super) fn batched(&self) -> (usize, u64) {
+		(self.batch.len(), self.pieces)
 	}
 
 	/// Nothing's asked.
@@ -149,13 +169,16 @@ impl Taking {
 	}
 
 	/// Nothing's being taken: what was asked is forgotten.
-	fn stop(&mut self, fetch: &mut Fetch) {
+	pub(super) fn stop(&mut self, fetch: &mut Fetch) {
 		if let Some((header, _)) = self.point.take() {
 			fetch.forget_units(&header.id());
 		}
 		self.todo.clear();
 		self.asked.clear();
 		self.pieces = 0;
+		self.batch.clear();
+		self.batched.clear();
+		self.batch_since = None;
 	}
 }
 
@@ -166,7 +189,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let Some(from) = self.sync.from() else {
 			return false;
 		};
-		too_deep(self.store.tip().height, from, self.store.reorg())
+		too_deep(from, self.store.horizon())
 	}
 
 	/// The header of the sync point whose state is to be taken now, if one
@@ -176,18 +199,14 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			return None;
 		};
 		if self.parts_too_deep() {
+			// Synced when it didn't (our tip has gone on since): it goes.
 			let tip = self.sync.header(best);
-			if let Some(tip) = self.kept(tip, None)
-				&& self.taking.refused != Some(tip.id())
-			{
-				self.taking.refused = Some(tip.id());
-				out.log(format_args!(
-					"Refused the chain to {} {}: it parts from ours more than {} blocks below our tip",
-					best,
-					Hex(&tip.id()),
-					self.store.reorg()
-				));
+			if let Some(tip) = self.kept(tip, None) {
+				self.headers.refuse(&tip);
+				self.log_refused(out);
 			}
+			let forgot = self.sync.forget();
+			self.kept(forgot, ());
 			return None;
 		}
 		// Ours to undo: none if our tip is on the chain.
@@ -255,8 +274,16 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			}
 			return more;
 		};
+		let t = &self.taking;
+		let due = t
+			.batch_since
+			.is_some_and(|since| self.now >= since + BATCH_WAIT);
+		if !t.batch.is_empty() && (t.asked.is_empty() || due) {
+			let put = self.put_batch();
+			self.kept(put, ());
+		}
 		let mut clears = 0;
-		let mut more = false;
+		let mut more = !self.taking.batch.is_empty();
 		while let Some(&(unit, hash)) = self.taking.todo.last() {
 			if hash == self.taking.tree.empty(unit.height()) {
 				// Emptied here, nothing fetched: as many rooms or none.
@@ -282,7 +309,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			self.taking.todo.pop();
 			self.taking.asked.push((unit, hash));
 		}
-		if self.taking.todo.is_empty() && self.taking.asked.is_empty() {
+		let t = &self.taking;
+		if t.todo.is_empty() && t.asked.is_empty() && t.batch.is_empty() {
 			self.swap(&header, next, fetch, out);
 			return true;
 		}
@@ -354,10 +382,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				let t = &mut self.taking;
 				let held =
 					state_unit::take_piece(&t.tree, unit, next, &hash, bytes, &mut t.records);
-				held.then(|| {
-					t.pieces += 1;
-					self.store.state_mut().put_piece(unit, &t.records)
-				})
+				held.then(|| self.batch(unit))
 			}
 			(None, None) => unreachable!("a piece before the top"),
 		};
@@ -367,6 +392,39 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		self.taking.asked.swap_remove(at);
 		self.kept(result, ());
 		true
+	}
+
+	/// The piece `unit` came, its records checked (in `self.taking.records`):
+	/// it's put with the next batch, and the batch now if it's full.
+	fn batch(&mut self, unit: Unit) -> Result<(), Error> {
+		if self.taking.batch.len() == BATCH {
+			self.put_batch()?;
+		}
+		let t = &mut self.taking;
+		let from = t.batched.len();
+		t.batched.extend_from_slice(&t.records);
+		t.batch.push((unit, from..t.batched.len()));
+		t.batch_since.get_or_insert(self.now);
+		Ok(())
+	}
+
+	/// The piece `unit` came, `records` as checked: batched as one that came.
+	#[cfg(test)]
+	pub(super) fn piece_came(&mut self, unit: Unit, records: &[Record]) -> Result<(), Error> {
+		self.taking.records.clear();
+		self.taking.records.extend_from_slice(records);
+		self.batch(unit)
+	}
+
+	/// The pieces of the batch are put in the state, in one commit.
+	fn put_batch(&mut self) -> Result<(), Error> {
+		let t = &mut self.taking;
+		self.store.state_mut().put_pieces(&t.batch, &t.batched)?;
+		t.pieces += t.batch.len() as u64;
+		t.batch.clear();
+		t.batched.clear();
+		t.batch_since = None;
+		Ok(())
 	}
 
 	/// The top came: its next position and list, if they're the point's
@@ -465,11 +523,12 @@ mod tests {
 	/// A chain is refused if it parts more than the horizon below our tip.
 	#[test]
 	fn a_chain_that_parts_too_deep_is_refused() {
-		assert!(!too_deep(0, 1, 1_008));
-		assert!(!too_deep(1_008, 1, 1_008));
-		assert!(too_deep(1_009, 1, 1_008));
-		assert!(!too_deep(2_000, 993, 1_008));
-		assert!(too_deep(2_000, 992, 1_008));
+		// Our tip at 0, 1,008, 1,009 and 2,000: the horizon 1,008 below.
+		assert!(!too_deep(1, 0));
+		assert!(!too_deep(1, 0));
+		assert!(too_deep(1, 1));
+		assert!(!too_deep(993, 992));
+		assert!(too_deep(992, 992));
 	}
 
 	/// Points every 4 blocks, as the keeper's tests have them.

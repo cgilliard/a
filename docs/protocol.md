@@ -166,7 +166,7 @@ any state:
 | 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 228 addresses, answering a `GET_PEERS` and repeating its ID, and the address the `GET_PEERS` came from. *(Implemented.)* |
 | 6 | `BLOCK_FRAGMENT` | 1..1,463 | The asker | A part of a block, answering a `GET_BLOCK`; see [Blocks between nodes](#blocks-between-nodes). *(Decided.)* |
 | 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
-| 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` from an address we have no entry for (or to the final HELLO of a stranger we have no room for), header only (22 bytes), repeating the `PING`'s ID; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
+| 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` or a `TIP` from an address we have no entry for (or to the final HELLO of a stranger we have no room for), header only (22 bytes), repeating the ID of what it answers; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
 | 10 | `TIP` | 1, 302 to 1,382 bytes | Sent to each connected peer | The sender's last header, its block's length, the next output's position after it, its chain's work (rounded) and the hashes of the block's sections, carrying the receiver's challenge. *(Decided.)* |
 | 11 | `GET_BLOCK` | 1, 85 to 145 bytes | The asker sends; the responder sends the parts | Asks for runs of parts of a block, carrying the responder's challenge and the pace to send at. *(Decided.)* |
@@ -175,6 +175,7 @@ any state:
 | 14 | `HEADERS` | 1..410 | The asker | A part of a batch: 5 whole headers (the last part fewer), answering a `GET_HEADERS`. *(Decided.)* |
 | 15 | `GET_STATE` | 1, 86 to 146 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's height before its index; see [State download](#state-download). *(Implemented: served.)* |
 | 16 | `STATE` | 1..96 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
+| 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
 Blocks: see [Blocks between nodes](#blocks-between-nodes). **Open**:
@@ -384,17 +385,22 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     that would have told us its new challenge was lost). Header only (22
     bytes, smaller than the 30-byte `PING`), repeating the `PING`'s ID, so
     the sender accepts it only if it's the ID it sent: a forged `PING` gets
-    a `RESET` the real peer ignores. Not to a fixed peer we're introducing ourselves to, since our
+    a `RESET` the real peer ignores. Also in reply to a `TIP` from an
+    address we have no entry for (**Decided** 2026-12-25), repeating its
+    ID, so a peer that tells a restarted node of a block finds out at once.
+    Not to a fixed peer we're introducing ourselves to, since our
     introduction will reconnect us. Nothing is stored, and since anyone can
-    forge a stranger's `PING`, it isn't request-logged. Being smaller than
-    the `PING`, it allows reflection, as introductions do, but not
-    amplification.
-  - **Accepted** only from a connected peer, while one of our `PING`s is
-    waiting, and only repeating its ID: the peer's challenge, which nobody
-    off the path knows, so a forged `RESET` changes nothing.
-    (Until an outbound peer shows it took us, a `RESET` repeating its
-    challenge counts without a `PING`: it's how a node with no room says
-    so. See [Peer exchange](#peer-exchange-get_peers--peers).)
+    forge a stranger's `PING` or `TIP`, it isn't request-logged. Being no
+    bigger than what it answers, it allows reflection, as introductions do,
+    but not amplification.
+  - **Accepted** only from a connected peer, and only repeating its ID: the
+    peer's challenge, which nobody off the path knows, so a forged `RESET`
+    changes nothing. It may answer anything of ours that carries the
+    challenge: a `PING`, a `TIP`, our final HELLO (how a node with no room
+    says so; see [Peer exchange](#peer-exchange-get_peers--peers)). Until
+    2026-12-25 it also had to answer a `PING` still waiting; that added
+    nothing against a forger (one on the path, who sees the challenge, can
+    as well drop every packet), and kept a `TIP`'s `RESET` from counting.
   - **Acted on** by dropping the connection at once, as if it had gone
     silent. A fixed peer is introduced to again at the timer's next tick, so the
     connection is back within a round trip or two. An inbound peer is
@@ -405,7 +411,21 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     [Connecting](#connecting-hello) applies). But the peers that connected
     *to* it would each keep a dead connection for 20 minutes. With `RESET`,
     those that are its pinger find out at their next `PING`, within 25
-    seconds, and the others at their probe, within 40.
+    seconds, and the others at their probe, within 40; and any that sends
+    it a `TIP` meanwhile, at once.
+- **`GOODBYE`: "I dropped you"** (**Decided, implemented** 2026-12-25).
+  A connection we drop on purpose (a seed let go, a peer banned) is told
+  so with a header-only `GOODBYE` carrying its challenge, once, at the
+  timer's next pass, so its slot is freed at once and not when it next
+  hears nothing from us. It's never answered; one that's lost leaves the
+  other side to find out as before (a `RESET` to its next `PING` or probe,
+  within about 40 seconds). It's accepted only from a connected peer, and
+  only carrying our challenge, so a forged one changes nothing; and acted
+  on as a `RESET` is (a fixed peer is introduced to again; an inbound
+  peer's place in the limits is freed). Not sent for a peer dropped for
+  silence (it's gone), or one that never took us (it doesn't hold us).
+  A node doesn't say goodbye when it stops: it's killed (see
+  [Shutdown](#shutdown)).
 - **The ponger's probe** (**Decided, implemented**). A `RESET` only answers
   a `PING`, and the ponger normally sends none, so when the side that forgot
   the connection is the pinger (or the pinger never got our final HELLO),
@@ -758,8 +778,9 @@ find its addresses dead.
 - **As a peer:** a seed that answers is an ordinary outbound connection
   (asked for addresses with `GET_PEERS`, counted in the outbound slots).
   **Once there are enough other outbound connections, every seed is let
-  go**: its entry goes, and the seed finds out when its next `PING` or
-  probe gets a `RESET`. In a small network, with fewer than
+  go**: its entry goes, and the seed is told with a `GOODBYE`, so it
+  frees our slot at once (if that's lost, it finds out when its next
+  `PING` or probe gets a `RESET`). In a small network, with fewer than
   `--enough-peers` others, the seeds stay as peers.
 - **Told our address first:** a connected seed is let go only once it's
   been sent our address ([Our address](#our-address)), or there's nothing
@@ -1094,7 +1115,13 @@ comes, and know who sent one that isn't what the sender said.
 Sent to every connected peer when the tip changes (only after the block was
 checked and applied, so a node never passes on a block it hasn't checked,
 and an honest node's list is always the block's own), when a peer connects,
-and every 30 seconds besides. The receiver checks, cheapest first:
+and every 30 seconds besides. It's also sent back to a peer whose own `TIP`
+claims less work, at most once a second: a node catching up tells its tip
+after each block it takes, so a `TIP` it lost (UDP drops them in bursts
+while blocks come fast) comes again within a second, not at the next block
+or 30 seconds on. One that comes within the second is answered when it's up,
+unless a `TIP` with as much work as ours comes first. The receiver checks,
+cheapest first:
 
 1. the challenge, and that the length is a block's with a hash for each of
    its sections: a compare, which drops forged source addresses before any
@@ -1158,7 +1185,14 @@ of a chain of more work that doesn't go on from our tip: its headers are
 synced first ([Header sync](#header-sync)), then its blocks are fetched,
 forward from where the chains part. A chain that parts from ours more than
 [`MAX_REORG`](#chain-storage) (1,008) back is refused, whatever its work:
-the horizon is a checkpoint (**Decided** 2026-12-24). One that parts within
+the horizon is a checkpoint (**Decided** 2026-12-24). Header sync refuses
+it as its headers go below the horizon, so nothing below is fetched; it
+logs it once, and bans nobody, as its peers may be honest nodes on the
+other side of a split. The last 8 tips refused are kept: a tip of one of
+them is known at once, and a chain that goes on from one is refused as its
+headers reach that tip. (A chain synced when it was within the horizon,
+our tip having gone on since, is refused and forgotten the same way.) One
+that parts within
 it but below the oldest block we can undo (a node that has taken the state
 lately) is gone over to by taking the state at a point of it (see
 [State download](#state-download)).
@@ -1875,8 +1909,9 @@ lists that as open.)
 - Top-down: the top, then, depth-first, each part where what's taken
   differs from the list. A list is asked one at a time, so
   what's yet to fetch is at most the rest of the top's, a list's and a
-  list's again (8,320 hashes, made at startup); pieces as many at once as
-  there are rooms. A part empty at the point is emptied in what's taken,
+  list's again (8,320 hashes, made at startup); pieces 16 at once, in
+  rooms for units of their own (`fetch::UNIT_ROOMS`, 128 KB each, 2 MB in
+  all), beside the blocks'. A part empty at the point is emptied in what's taken,
   a batch a commit, a few each time the chain thread is polled.
 - Rooms are made at startup: units are at most 128 KB, so a few dozen take
   a few MB. Nothing allocates while a state is taken (tested from the top
@@ -1898,9 +1933,12 @@ ours, not with the state's size.
   being taken at the point (its height, block id and next position). It
   begins as the live tree: the same root, every page shared. The page file
   never changes a page in place, so nothing is copied.
-- **A piece at a time.** Each checked piece is put in the taken tree in a
-  commit of its own, which writes only the pages it changes. A power cut
-  loses at most that piece.
+- **A batch of pieces a commit.** Checked pieces wait, and are put in the
+  taken tree together in one commit, which writes only the pages they
+  change: up to 32, or what's come once nothing more is asked, or after the
+  first has waited 100 ms. So the disk syncs a batch's, not a piece's: at
+  180M outputs there are 878,907 pieces, and a commit is two syncs. A power
+  cut loses at most that batch, which is fetched again.
 - **One rule for both trees:** a change to either never frees a page the
   other still has. A tree's layout depends only on its outputs, so a shared
   page is the one at the same place in both, and that's one look down a
@@ -2016,11 +2054,11 @@ server at the reference's pace, less from more.
 3. The units: heights 10, 22 and 34, each from one peer and checked whole.
 4. `NO_STATE` for a point not served, on the `NO_BLOCK` type.
 5. The state is taken in `state.dat`, beside the live state and sharing its
-   pages, a piece a commit, with the live chain going on until one commit
-   swaps them; what goes is freed in bounded batches. No copy of the state,
-   and no long transaction: copying it for a reorg would be a cost that
-   grows with the state, and a long hold on a synced node's store would be
-   a way to attack it.
+   pages, a batch of pieces a commit, with the live chain going on until one
+   commit swaps them; what goes is freed in bounded batches. No copy of the
+   state, and no long transaction: copying it for a reorg would be a cost
+   that grows with the state, and a long hold on a synced node's store would
+   be a way to attack it.
 6. The lists aren't kept on disk: they're asked for again after a restart.
 7. A fork deeper than 1,008 blocks is refused (the horizon is a
    checkpoint): it stops a rewrite of history, and leaves no reason to try
@@ -2055,8 +2093,9 @@ through its own copy of the socket.
 - **A block mined here** is taken as any is, if it's after the tip and
   nothing is synced.
 - **`TIP`s:** of the store's tip, to each peer as it connects, to all when
-  the tip moves, and to all every 30 seconds. None of the first header,
-  which has no block.
+  the tip moves, and to all every 30 seconds; and back to a peer whose `TIP`
+  claims less work, at most once a second (`ANSWER_EVERY`). None of the
+  first header, which has no block.
 - **Its wait** is on the queue, for as long as nothing is due, at most
   250 ms.
 - A read or write of the chain's files that fails stops it, as it can't go
@@ -2251,15 +2290,28 @@ the header: see [Fetching](#fetching).
 
 ### Bans
 
-**Decided.** Bans escalate but are always temporary, capped at 6–24 hours
-(**Open**: the exact cap). "Permanent" means repeatedly hitting the cap.
+**Decided.** Bans escalate but are always temporary, capped at 24 hours
+(**Decided** 2026-12-25). "Permanent" means repeatedly hitting the cap.
+Implemented in `bans`, kept by the peer table (`Peers::ban`):
 
-- **Proposed** schedule: 10 minutes for the first offense. Another offense
-  while the record is active escalates the ban (e.g. 1 h, 6 h, then the cap).
-  The record decays after a period of good behavior.
-- Kept in a fixed-size table that evicts the oldest entries, like the reader's
-  other tables. Not saved to disk, or saved with expiry times.
-- Operators can still ban permanently by hand.
+- **Schedule** (`bans::STEPS`): 10 minutes for the first offense, then 1
+  hour, 6 hours, and 24 hours, the cap. Another offense while the record is
+  kept, until a day after its ban ends (`bans::KEPT`), is the next step;
+  then the record is forgotten, and the next offense is the first again.
+- **Who:** an IP address, any port. On our own machine or network (a local
+  address), the address and its port, as a test network has every node on
+  one IP.
+- **What it does:** the peer is dropped at once, as a `RESET` drops it (a
+  fixed peer goes back to introducing, a dialed address or seed is let
+  go, an inbound peer's place in the limits is freed). Till the ban ends its
+  `HELLO`s are dropped, introductions and answers alike, so it can't
+  connect; it isn't dialed, as an address from the book or a seed; and a
+  fixed peer isn't introduced to. The main log says so: "Banned 1.2.3.4:3737
+  for 10 minutes: it sent what isn't".
+- Kept in a fixed-size table (`bans::BANS`, 1,024 records), made at the
+  start; when it's full, a new ban takes the place of the record forgotten
+  soonest. Not saved to disk: a restart forgets every ban.
+- Operators can still ban permanently by hand (not done yet).
 
 Why not permanent automatic bans:
 
@@ -2664,7 +2716,7 @@ and correctness comes from always being able to recover from that.
   time.
 - **Nothing else needs a clean shutdown.** Log lines are written with one
   unbuffered `write` each, so a kill loses none. UDP has no connections to
-  close; peers just time out. The OS frees the socket and the data
+  close; peers find out from a `RESET` when we're back, or time out. The OS frees the socket and the data
   directory's lock. The peers file is replaced whole, by a rename, so a kill
   leaves the last one written; at most one interval's changes are lost.
 - **Unit tests stop the reader with a `TEST_STOP` packet.** The type and the
@@ -2704,7 +2756,8 @@ and correctness comes from always being able to recover from that.
 | `Server::bind`: UDP socket, precise bind errors (`ListenerAddressInUse`, `ListenerAddressNotAvailable`, `ListenerPermissionDenied`) | done |
 | `Server::run`: blocking reader loop with no timeout; drops packets over 1,400 bytes, received whole into a 64 KiB buffer; checks every header and drops bad ones; ignores Windows' ICMP resets; logs what it receives, sends and drops with `--debug` | done |
 | `PING` answered with `PONG` by the reader, for connected peers only, with no allocation | done |
-| `RESET`: sent for a `PING` from an address with no entry; a connected peer's `RESET` drops the connection, and a fixed peer is introduced to again | done |
+| `RESET`: sent for a `PING` or a `TIP` from an address with no entry; a connected peer's `RESET` drops the connection, and a fixed peer is introduced to again | done |
+| `GOODBYE`: sent once for a connection dropped on purpose (a seed let go, a peer banned); a connected peer's, carrying our challenge, drops the connection | done |
 | `PING` nonce (8 random bytes, from a pool the timer fills before locking) that the `PONG` must repeat; `PING` and `PONG` exactly 30 bytes | done |
 | Round trips recorded from `PONG`s (latest and smallest, pinger only) | done |
 | Ponger's probe: a `PING` when the pinger's is overdue (40 seconds after the last), so a pinger that forgot us answers with a `RESET` | done |
@@ -2772,7 +2825,8 @@ and correctness comes from always being able to recover from that.
 | Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the chain thread (`chain`, `keeper`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the chain thread; state download next |
 | Workers, routing | later |
-| Flood counters, budgets, bans, retransmission | later |
+| Bans: temporary, escalating, of an IP, in the peer table; see [Bans](#bans) | done (`bans`, `peers`) |
+| Flood counters, budgets, retransmission | later |
 | Per-chunk checks, streaming to disk | deferred |
 
 ## Open questions
@@ -2804,8 +2858,8 @@ and correctness comes from always being able to recover from that.
      can't read in-process memory. Options include a periodic stats log line
      or a stats message. Until then, counters exist only in unit tests.
 8. **Flood control**: what is counted per IP, the limits, and table sizes.
-9. **Bans**: first duration, escalation steps, the cap (6 or 24 h), decay
-   period, table size, and whether to save them.
+9. **Bans**: decided and implemented (see [Bans](#bans)). Still open:
+   banning by hand.
 10. **Pong handling**: the reader counts a `PONG` as hearing from the peer,
     checks its nonce, and records its round trip (decided, implemented).
     Open, for eviction: round trips for the peers we're the ponger for.

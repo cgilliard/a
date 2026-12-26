@@ -9,7 +9,7 @@ use crate::mining::{Exchange, Hex, Mining};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
 #[cfg(not(test))]
 use crate::panic_log;
-use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply};
+use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply, State};
 use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
@@ -266,7 +266,6 @@ impl Server {
 			socket: socket.try_clone().map_err(|e| unknown_io_error(&e))?,
 			peers: Arc::downgrade(&peers),
 			logger: logger.try_clone()?,
-			debug: config.debug,
 			exchange: exchange.clone(),
 		});
 		let mining = match (config.mine, exchange) {
@@ -510,13 +509,14 @@ impl Server {
 				packet.len()
 			));
 		}
-		// Strangers may only say HELLO (a PING from one gets a RESET);
+		// Strangers may only say HELLO (a PING or TIP from one gets a RESET);
 		// everything else needs a connection.
 		let handled = match request.header.kind {
 			Type::Hello => self.on_hello(&mut request),
 			Type::Ping => self.on_ping(&mut request),
 			Type::Pong => self.on_pong(&request),
 			Type::Reset => self.on_reset(&request),
+			Type::Goodbye => self.on_goodbye(&request),
 			Type::GetPeers => self.on_get_peers(&mut request),
 			Type::Peers => self.on_peers(&request),
 			Type::Announce => self.on_announce(&request),
@@ -527,7 +527,7 @@ impl Server {
 			| Type::BlockFragment
 			| Type::Headers
 			| Type::State
-			| Type::NoBlock => self.on_chain_packet(&request),
+			| Type::NoBlock => self.on_chain_packet(&mut request),
 			_ => {
 				let connected = self.peers.lock().unwrap().is_connected(&from);
 				Err(if connected {
@@ -666,6 +666,21 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
+	/// A `GOODBYE`: a connected peer dropped us on purpose, so the connection
+	/// is dropped (see `Peers::on_goodbye`). Never answered.
+	fn on_goodbye(&mut self, request: &Request) -> Result<Handled, &'static str> {
+		let (from, id, start) = (request.from, request.header.id, request.start);
+		let fixed = self.peers.lock().unwrap().on_goodbye(&from, id, start)?;
+		self.stats.peer_drop();
+		if self.debug {
+			self.logger.log_all(format_args!(
+				"dropped peer {from}: it said goodbye{}",
+				if fixed { "; introducing again" } else { "" }
+			));
+		}
+		Ok(Handled::Logged)
+	}
+
 	/// A `GET_PEERS`: padded to the largest packet, from a connected peer,
 	/// answered (up to `GET_PEERS_TRIES` times per connection, in case an
 	/// answer is lost) with a `PEERS` of the addresses we share, repeating
@@ -743,9 +758,25 @@ impl Server {
 	}
 
 	/// Of blocks and headers, from a connected peer: to the chain thread.
-	fn on_chain_packet(&mut self, request: &Request) -> Result<Handled, &'static str> {
-		if !self.peers.lock().unwrap().is_connected(&request.from) {
-			return Err("not connected");
+	///
+	/// A `TIP` from an address we have no entry for (we restarted, say) is
+	/// answered as a stranger's `PING` is: with a header-only `RESET`
+	/// repeating its ID, so the sender knows at once that the connection is
+	/// gone at our end, and reconnects. Not from a fixed peer we're
+	/// introducing ourselves to, since our introduction will reconnect us.
+	/// A `RESET` is a header, no bigger than any packet, so reflection
+	/// without amplification; and anyone can forge a `TIP`, so it isn't
+	/// request-logged.
+	fn on_chain_packet(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
+		let state = self.peers.lock().unwrap().state(&request.from);
+		match state {
+			Some(State::Connected) => {}
+			None if request.header.kind == Type::Tip => {
+				let reset = Header::single(Type::Reset, request.header.id).to_bytes();
+				self.reply(request, &reset, Type::Reset);
+				return Ok(Handled::Unlogged);
+			}
+			_ => return Err("not connected"),
 		}
 		self.chain.packet(request.packet, request.from)?;
 		Ok(Handled::Unlogged)
@@ -1985,7 +2016,14 @@ mod tests {
 					peer_addr,
 					Instant::now(),
 				); // not handled yet
-				server.on_packet(&packet(Type::Reset, LOW_ID), peer_addr, Instant::now()); // no PING waiting
+				server.on_packet(&packet(Type::Reset, [7; 16]), peer_addr, Instant::now()); // not its challenge
+				server.on_packet(&packet(Type::Goodbye, [7; 16]), peer_addr, Instant::now()); // not our challenge
+				server.on_packet(
+					&packet(Type::Goodbye, [7; 16]),
+					stranger_addr,
+					Instant::now(),
+				); // not connected
+				server.on_packet(&packet(Type::Tip, [7; 16]), stranger_addr, Instant::now()); // a RESET
 				server.on_packet(&intro, stranger_addr, Instant::now()); // a new handshake, then answered
 				server.on_packet(&good_ping, stranger_addr, Instant::now()); // a stranger: answered with a RESET
 				server.on_packet(b"hello", peer_addr, Instant::now()); // invalid header
@@ -2035,7 +2073,7 @@ mod tests {
 			&bad_count,
 			&packet(Type::Ping, server_id), // no nonce
 			&packet::pong([4; 16], NONCE),
-			&packet(Type::Reset, LOW_ID), // the server sent no PING
+			&packet(Type::Reset, [7; 16]), // not repeating the client's challenge
 			&packet(Type::Hello, [5; 16]),
 			&packet(Type::GetPeers, [6; 16]),
 		] {
@@ -2058,7 +2096,7 @@ mod tests {
 	}
 
 	#[test]
-	fn strangers_may_only_say_hello_and_their_pings_get_a_reset() {
+	fn strangers_may_only_say_hello_and_their_pings_and_tips_get_a_reset() {
 		let dir = temp_dir("strangers");
 		let server = spawn(bind(&dir, false));
 		let stranger = client();
@@ -2068,15 +2106,28 @@ mod tests {
 			Type::Peers,
 			Type::Reset,
 			Type::Announce,
+			Type::GetBlock,
+			Type::GetHeaders,
+			Type::GetState,
+			Type::BlockFragment,
+			Type::Headers,
+			Type::State,
+			Type::NoBlock,
+			Type::Goodbye,
 		] {
 			stranger
 				.send_to(&packet(kind, [1; 16]), server.addr)
 				.unwrap();
 		}
+		stranger
+			.send_to(&packet(Type::Tip, [3; 16]), server.addr)
+			.unwrap();
 		stranger.send_to(&ping([1; 16]), server.addr).unwrap();
-		// Only the PING is answered: with a header-only RESET repeating its
-		// ID. The reader handles packets in order, so a reply to any of the
-		// others would have come first.
+		// Only the TIP and the PING are answered: each with a header-only
+		// RESET repeating its ID. The reader handles packets in order, so a
+		// reply to any of the others would have come first.
+		let (reset, len, _) = next_reply(&stranger);
+		assert_eq!((reset.kind, reset.id, len), (Type::Reset, [3; 16], 22));
 		let (reset, len, _) = next_reply(&stranger);
 		assert_eq!((reset.kind, reset.id, len), (Type::Reset, [1; 16], 22));
 		// Neither the RESET nor the answer to an introduction leaves a trace:
@@ -2125,6 +2176,58 @@ mod tests {
 		peers.settle(&peer_addr, now);
 		drop(peers);
 		server
+	}
+
+	/// A GOODBYE carrying our challenge drops the connection, unanswered; a
+	/// fixed peer is introduced to again. One without it changes nothing.
+	#[test]
+	fn a_goodbye_drops_the_connection() {
+		let dir = temp_dir("goodbye");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let mut server = server_with_fixed_peer(&dir, &peer, now);
+		assert_eq!(next_reply(&peer).0.kind, Type::Hello);
+		let server_id = server.peers.lock().unwrap().our_id(&peer_addr).unwrap();
+		server.on_packet(&packet(Type::Goodbye, HIGH_ID), peer_addr, now);
+		assert!(server.peers.lock().unwrap().is_connected(&peer_addr));
+		server.on_packet(&packet(Type::Goodbye, server_id), peer_addr, now);
+		let state = server.peers.lock().unwrap().state(&peer_addr);
+		assert_eq!(state, Some(State::Introducing));
+		assert_eq!(server.stats.totals().peer_drops, 1);
+		// Neither is answered.
+		peer.set_read_timeout(Some(Duration::from_millis(200)))
+			.unwrap();
+		let mut buf = [0u8; 64];
+		assert!(peer.recv_from(&mut buf).is_err());
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A TIP from a fixed peer we're introducing ourselves to isn't answered
+	/// with a RESET: our introduction will reconnect us. From an address with
+	/// no entry, it is; and from a connected peer, it's the chain thread's.
+	#[test]
+	fn a_tip_gets_a_reset_only_from_an_address_with_no_entry() {
+		let dir = temp_dir("tip_reset");
+		let peer = client();
+		let peer_addr = address_of(&peer);
+		let now = Instant::now();
+		let config = NodeConfig {
+			peers: vec![peer_addr.to_string()],
+			..test_config(&dir, false)
+		};
+		let mut server = Server::bind(&config).unwrap();
+		server.on_packet(&packet(Type::Tip, [3; 16]), peer_addr, now);
+		// Its introduction is answered, and is the first reply it gets.
+		server.on_packet(&packet::hello([4; 16], NO_ECHO), peer_addr, now);
+		assert_eq!(next_reply(&peer).0.kind, Type::Hello);
+		let stranger = client();
+		let stranger_addr = address_of(&stranger);
+		server.on_packet(&packet(Type::Tip, [5; 16]), stranger_addr, now);
+		let (reset, len, _) = next_reply(&stranger);
+		assert_eq!((reset.kind, reset.id, len), (Type::Reset, [5; 16], 22));
+		assert_eq!(server.peers.lock().unwrap().state(&stranger_addr), None);
+		let _ = fs::remove_dir_all(dir);
 	}
 
 	/// The timer's side of sending `peer` a PING at `at`, with `NONCE`: the

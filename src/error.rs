@@ -157,8 +157,12 @@ pub enum Code {
 	InvalidPeerAddress,
 	PeerIsIpv6,
 	InvalidExternalAddress,
-	/// `--mine`'s value isn't an address.
-	InvalidMineAddress,
+	/// `--mine`'s value isn't an address: how many characters it was, and
+	/// whether each was a digit of base sixteen.
+	InvalidMineAddress {
+		given: u32,
+		digits: bool,
+	},
 	ExternalIsIpv6,
 	InvalidMaxPeers,
 	InvalidMaxOutboundPeers,
@@ -335,8 +339,12 @@ impl fmt::Display for Code {
 			Code::InvalidExternalAddress => {
 				f.write_str("--external expects an address like 203.0.113.5:3737")
 			}
-			Code::InvalidMineAddress => {
-				f.write_str("--mine expects an address: 64 digits of base sixteen")
+			Code::InvalidMineAddress { given, digits } => {
+				f.write_str("--mine expects an address: 64 digits of base sixteen")?;
+				match digits {
+					true => write!(f, " (got {given})"),
+					false => write!(f, " (got {given} characters, not all digits)"),
+				}
 			}
 			Code::ExternalIsIpv6 => f.write_str("--external must be IPv4; IPv6 isn't supported"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
@@ -629,8 +637,18 @@ mod tests {
 				"--external expects an address like 203.0.113.5:3737",
 			),
 			(
-				Code::InvalidMineAddress,
-				"--mine expects an address: 64 digits of base sixteen",
+				Code::InvalidMineAddress {
+					given: 32,
+					digits: true,
+				},
+				"--mine expects an address: 64 digits of base sixteen (got 32)",
+			),
+			(
+				Code::InvalidMineAddress {
+					given: 64,
+					digits: false,
+				},
+				"--mine expects an address: 64 digits of base sixteen (got 64 characters, not all digits)",
 			),
 			(
 				Code::ExternalIsIpv6,
@@ -954,7 +972,7 @@ mod tests {
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
 				| Code::InvalidExternalAddress
-				| Code::InvalidMineAddress
+				| Code::InvalidMineAddress { .. }
 				| Code::ExternalIsIpv6
 				| Code::InvalidMaxPeers
 				| Code::InvalidMaxOutboundPeers

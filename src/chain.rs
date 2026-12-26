@@ -107,7 +107,6 @@ pub struct ChainThread {
 	socket: UdpSocket,
 	peers: Weak<Mutex<Peers>>,
 	logger: Logger,
-	debug: bool,
 	exchange: Option<Arc<Exchange>>,
 }
 
@@ -122,7 +121,6 @@ pub struct Parts {
 	pub socket: UdpSocket,
 	pub peers: Weak<Mutex<Peers>>,
 	pub logger: Logger,
-	pub debug: bool,
 	/// With `--mine`: where the miner's jobs and blocks go.
 	pub exchange: Option<Arc<Exchange>>,
 }
@@ -142,7 +140,6 @@ impl ChainThread {
 			socket: parts.socket,
 			peers: parts.peers,
 			logger: parts.logger,
-			debug: parts.debug,
 			exchange: parts.exchange,
 		};
 		(thread, Queue(send))
@@ -178,8 +175,8 @@ impl ChainThread {
 		let mut wire = Wire {
 			socket: self.socket,
 			addrs: vec![None; peers],
+			peers: self.peers.clone(),
 			logger: self.logger,
-			debug: self.debug,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
 		let mut links = Links::new(peers);
@@ -352,8 +349,9 @@ enum Change {
 struct Wire {
 	socket: UdpSocket,
 	addrs: Vec<Option<SocketAddrV4>>,
+	/// The peer table, where bans are kept.
+	peers: Weak<Mutex<Peers>>,
 	logger: Logger,
-	debug: bool,
 	send_errors: Throttle,
 }
 
@@ -375,12 +373,19 @@ impl serve::Out for Wire {
 
 impl keeper::Out for Wire {
 	fn ban(&mut self, peer: usize) {
-		if self.debug
-			&& let Some(addr) = self.addrs[peer]
-		{
-			self.logger
-				.log(format_args!("banned {addr}: it sent what isn't"));
-		}
+		let (Some(addr), Some(peers)) = (self.addrs[peer], self.peers.upgrade()) else {
+			return;
+		};
+		let lasts = peers.lock().unwrap().ban(addr, Instant::now());
+		let (hours, minutes) = (lasts.as_secs() / 3600, lasts.as_secs() / 60);
+		let (n, unit) = match hours {
+			0 => (minutes, "minutes"),
+			1 => (1, "hour"),
+			_ => (hours, "hours"),
+		};
+		(self.logger).log(format_args!(
+			"Banned {addr} for {n} {unit}: it sent what isn't"
+		));
 	}
 
 	fn log(&mut self, line: std::fmt::Arguments) {
@@ -488,7 +493,6 @@ mod tests {
 			socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
 			peers: Arc::downgrade(&table),
 			logger: Logger::without_stderr(config).unwrap(),
-			debug: false,
 			exchange: Some(Arc::clone(&exchange)),
 		});
 		let running = thread.spawn();
@@ -550,21 +554,41 @@ mod tests {
 			path: Some(dir.join("main.log")),
 			..crate::logger::LogConfig::default()
 		};
+		let limits = crate::config::NodeConfig::default().peer_limits();
+		let stats = Arc::new(crate::stats::Counters::default());
+		let table = Arc::new(Mutex::new(Peers::new(
+			limits,
+			std::iter::empty(),
+			Instant::now(),
+			&stats,
+		)));
 		let mut wire = Wire {
 			socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
 			addrs: vec![None; 2],
+			peers: Arc::downgrade(&table),
 			logger: Logger::without_stderr(config).unwrap(),
-			debug: false,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
 		let peer = link(1, 1);
 		apply(Change::New(1, peer), &mut keeper, &mut wire);
 		assert!(keeper.connected(1) && !keeper.connected(0));
 		assert_eq!(wire.addrs, [None, Some(peer.addr)]);
+		// A ban is the peer table's, and logged: 10 minutes, then an hour.
+		keeper::Out::ban(&mut wire, 1);
+		keeper::Out::ban(&mut wire, 1);
+		keeper::Out::ban(&mut wire, 0);
+		assert!(table.lock().unwrap().is_banned(&peer.addr, Instant::now()));
 		apply(Change::Gone(1), &mut keeper, &mut wire);
 		assert!(!keeper.connected(1));
 		assert_eq!(wire.addrs, [None, None]);
 		drop(keeper);
+		drop(wire);
+		let log = std::fs::read_to_string(dir.join("main.log")).unwrap();
+		let lines: Vec<&str> = log.lines().filter(|l| l.contains("Banned ")).collect();
+		assert_eq!(lines.len(), 2, "{log}");
+		let of = |what: &str| format!("Banned {} for {what}: it sent what isn't", peer.addr);
+		assert!(lines[0].ends_with(&of("10 minutes")), "{log}");
+		assert!(lines[1].ends_with(&of("1 hour")), "{log}");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

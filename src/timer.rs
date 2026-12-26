@@ -38,7 +38,9 @@ use crate::address_book::BookFile;
 use crate::config::CheckIn;
 use crate::error::{Code, Error};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
-use crate::packet::{self, MAX_ANNOUNCED, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type};
+use crate::packet::{
+	self, Header, MAX_ANNOUNCED, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, NONCE_SIZE, Type,
+};
 use crate::panic_log::named_thread;
 use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers, addresses_for};
 use crate::rand::Rng;
@@ -518,6 +520,10 @@ impl Timer {
 				}
 				Due::GetPeers { to, id } => {
 					self.send(&packet::get_peers(id), Type::GetPeers, to);
+				}
+				Due::Goodbye { to, id } => {
+					let goodbye = Header::single(Type::Goodbye, id).to_bytes();
+					self.send(&goodbye, Type::Goodbye, to);
 				}
 				Due::Advertise { to, id, addr } => {
 					let mut packet = [0u8; MAX_PACKET_SIZE];
@@ -1509,6 +1515,11 @@ mod tests {
 		assert!(kinds(&timer, &seed_socket).contains(&Type::Announce));
 		timer.tick(&mut due, first + Duration::from_secs(2));
 		assert_eq!(timer.stats.seeds_active(), 0);
+		// Told in the same tick, with its challenge, so it frees our slot.
+		let goodbye = sent(&timer, &seed_socket);
+		let goodbye = goodbye.iter().map(|p| Header::parse(p).unwrap());
+		let goodbye: Vec<_> = goodbye.map(|h| (h.kind, h.id)).collect();
+		assert_eq!(goodbye, [(Type::Goodbye, [0xEE; 16])]);
 		// Nothing more until the next is due.
 		timer.tick(&mut due, next - Duration::from_millis(1));
 		assert_eq!(timer.stats.seeds_active(), 0);

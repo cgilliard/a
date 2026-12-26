@@ -64,6 +64,9 @@ pub trait Chain {
 	/// Whether `proof`, the chain's proof in a block, is of the chain from
 	/// `begin` to `statement` ([`crate::chained::Checking::received`]).
 	fn proof(&mut self, proof: &[u8], begin: &Hash, statement: &Hash) -> bool;
+	/// The horizon: the lowest height a chain may part from ours at, its
+	/// header there ours. One that parts below it is refused.
+	fn horizon(&mut self) -> u32;
 }
 
 /// What a `TIP` was.
@@ -81,6 +84,9 @@ pub enum Told {
 
 /// Chains to sync that are kept: more are refused, but for more work.
 const CANDIDATES: usize = 4;
+/// Tips of chains refused for parting from ours below the horizon, kept: a
+/// tip of one of them, or a chain that goes on from one, is refused at once.
+const REFUSED: usize = 8;
 /// Headers kept of the last linked: one, and the eleven below it.
 const WINDOW: usize = MEDIAN + 1;
 /// No claim.
@@ -144,6 +150,11 @@ pub struct HeaderSync {
 	now: u64,
 	/// Peers to ban, to be taken.
 	bans: Vec<u16>,
+	/// Tips of chains refused for parting below the horizon, the last at
+	/// `refusals % REFUSED`; and the last refused, to be taken.
+	refused: [Hash; REFUSED],
+	refusals: usize,
+	newly_refused: Option<Header>,
 	/// Room to read a block in.
 	spent: Vec<u64>,
 }
@@ -171,6 +182,9 @@ impl HeaderSync {
 			work: Work::default(),
 			now: 0,
 			bans: Vec::with_capacity(peers),
+			refused: [[0; 32]; REFUSED],
+			refusals: 0,
+			newly_refused: None,
 			spent: Vec::with_capacity(MAX_CHANGES),
 		}
 	}
@@ -183,6 +197,27 @@ impl HeaderSync {
 	/// The next of those, taken.
 	pub fn next_ban(&mut self) -> Option<usize> {
 		self.bans.pop().map(usize::from)
+	}
+
+	/// The tip of the chain last refused for parting from ours below the
+	/// horizon, since last taken: it's for the log.
+	pub fn refused(&mut self) -> Option<Header> {
+		self.newly_refused.take()
+	}
+
+	/// The tip `tip` of a chain that parts from ours below the horizon: it's
+	/// refused from now on.
+	pub fn refuse(&mut self, tip: &Header) {
+		let id = tip.id();
+		if !self.is_refused(&id) {
+			self.refused[self.refusals % REFUSED] = id;
+			self.refusals += 1;
+			self.newly_refused = Some(*tip);
+		}
+	}
+
+	fn is_refused(&self, id: &Hash) -> bool {
+		self.refusals > 0 && self.refused.contains(id)
 	}
 
 	/// The tip being synced to, if any.
@@ -213,7 +248,7 @@ impl HeaderSync {
 		let Some(claimed) = Work::of_rounded(tip.work) else {
 			return self.false_(peer);
 		};
-		if claimed <= chain.work_to(top) {
+		if claimed <= chain.work_to(top) || self.is_refused(&id) {
 			return Told::Known;
 		}
 		let c = match self.candidates.iter().position(|c| c.live && c.id == id) {
@@ -424,6 +459,7 @@ impl HeaderSync {
 			"the batch asked for"
 		);
 		let ours = chain.height();
+		let horizon = chain.horizon();
 		// As it was, for a false header: the batch is told again whole.
 		let was = (self.expected, self.linked, self.work, self.window);
 		for at in (0..lines.len()).rev() {
@@ -450,6 +486,15 @@ impl HeaderSync {
 			if h == 0 {
 				// Of another first header.
 				self.fail(chain);
+				return Batch::Held;
+			}
+			// Not ours, here or above: it parts below the horizon, or goes on
+			// from a chain that did.
+			if h <= horizon || self.is_refused(&header.id()) {
+				let tip = self.candidates[self.target].header;
+				self.refuse(&tip);
+				chain.dropped(&tip.id());
+				self.end();
 				return Batch::Held;
 			}
 		}
@@ -694,6 +739,7 @@ pub(crate) mod tests {
 		pub(crate) extended: usize,
 		/// Statements of chains whose proofs hold.
 		pub(crate) proven: Vec<Hash>,
+		pub(crate) horizon: u32,
 	}
 
 	impl TestChain {
@@ -710,6 +756,7 @@ pub(crate) mod tests {
 				dropped: Vec::with_capacity(8),
 				extended: 0,
 				proven: Vec::with_capacity(8),
+				horizon: 0,
 			}
 		}
 	}
@@ -763,6 +810,10 @@ pub(crate) mod tests {
 
 		fn proof(&mut self, proof: &[u8], begin: &Hash, statement: &Hash) -> bool {
 			proof == GOOD && *begin == self.rules.begin && self.proven.contains(statement)
+		}
+
+		fn horizon(&mut self) -> u32 {
+			self.horizon
 		}
 	}
 
@@ -935,6 +986,73 @@ pub(crate) mod tests {
 		assert_eq!(run.chain.ours, theirs);
 		// Batches below where they part aren't fetched.
 		assert!(!run.fetch.wanted_headers(&tip, 0));
+	}
+
+	/// A chain that parts from ours below the horizon is refused as its
+	/// headers go below it: what's below isn't fetched, nobody's banned, and
+	/// its tip, or the chain gone on from it, is refused at once after.
+	#[test]
+	fn a_chain_that_parts_below_the_horizon_is_refused() {
+		let rules = easy();
+		let ours = chain_of(3_000, 1, &rules);
+		let mut theirs = ours[..=1_000].to_vec();
+		grow(&mut theirs, 4_000, 2, &rules);
+		let mut run = Run::new(&ours, theirs.clone(), rules);
+		run.chain.horizon = 2_000;
+		run.anchored(0);
+		run.batches();
+		let tip = run.tip_id();
+		assert!(run.chain.synced.is_empty());
+		assert_eq!(run.chain.dropped, [tip]);
+		assert_eq!(run.sync.bans().count(), 0);
+		assert_eq!(run.sync.refused().map(|tip| tip.id()), Some(tip));
+		assert_eq!(run.sync.refused(), None);
+		assert_eq!(run.sync.syncing(), None);
+		// Only the batches down to the horizon came.
+		assert!(run.chain.kept.is_empty());
+		run.poll();
+		assert!(!run.fetch.wanted_headers(&tip, 0));
+		// Told again: known.
+		assert_eq!(run.told(1, run.true_work()), Told::Known);
+		// Gone on (to 9,100): synced down only to where it was refused.
+		grow(&mut run.theirs, 4_100, 2, &rules);
+		let tip = run.tip_id();
+		run.chain.proven.push(run.theirs.last().unwrap().statement);
+		run.anchored(2);
+		let batches = |run: &mut Run| -> usize {
+			let mut n = 0;
+			loop {
+				run.poll();
+				let tip = run.tip_id();
+				let Some(first) = (0..=run.top() / BATCH)
+					.rev()
+					.map(|k| k * BATCH)
+					.find(|&first| run.fetch.wanted_headers(&tip, first))
+				else {
+					return n;
+				};
+				assert_eq!(run.batch(first), Batch::Held);
+				run.fetch.forget_headers(&tip);
+				n += 1;
+			}
+		};
+		// The three above our tip, at once; refused in the lowest, at the
+		// tip refused before (5,000), so none below them is fetched.
+		assert_eq!(batches(&mut run), 3);
+		assert_eq!(run.chain.dropped.last(), Some(&tip));
+		assert_eq!(run.sync.refused().map(|tip| tip.height), Some(9_100));
+		assert!(run.chain.synced.is_empty());
+		// One that parts just below the horizon is refused; at it, it's not.
+		for (at, refused) in [(1_999, true), (2_000, false)] {
+			let mut fork = ours[..=at].to_vec();
+			grow(&mut fork, 4_000, 3, &rules);
+			let mut run = Run::new(&ours, fork.clone(), rules);
+			run.chain.horizon = 2_000;
+			run.anchored(0);
+			run.batches();
+			assert_eq!(run.sync.refused().is_some(), refused, "{at}");
+			assert_eq!(run.chain.ours == fork, !refused, "{at}");
+		}
 	}
 
 	#[test]
