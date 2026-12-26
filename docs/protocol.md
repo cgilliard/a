@@ -2514,7 +2514,13 @@ files in `<data dir>/state/`, and a fourth while syncing:
   their blocks, by height and id, on a page file. The heights kept are a
   window of 2,016 from the lowest (down to the horizon, and as far again
   above the tip, for a node catching up), with at most 64 headers at a
-  height, of all branches; a header past that isn't kept. So its memory is
+  height, of all branches. One more, and the oldest goes with its block,
+  in the same commit: a header put is always of the chain the store goes
+  on to, which has no other at that height, so what goes is another
+  branch's, fetched again if it's ever wanted. (Until 2026-12-26 a header
+  past 64 wasn't kept, and the chain thread stopped: a miner of most of the
+  work going back and forth between branches could fill a height.) So its
+  memory is
   fixed, about 50 KB, however long the chain or many its branches. The root
   record has the lowest height, and a list page with each height's page;
   a height's page has its headers, each with a reference to its block's
@@ -2845,7 +2851,7 @@ and correctness comes from always being able to recover from that.
 | State tree (`state_tree`): the state's hash, and changing it; tested against the definition, and with a fuzz test in the fuzz job | done, not used yet |
 | Applying and undoing blocks (`state`), tested with a power cut at every write and sync, and with a fuzz test in the fuzz job | done, not used yet |
 | `headers.dat` (`headers`): the final headers at fixed places, appended and synced; only whole headers count, and the store drops a last one that's wrong after a power cut (tested at every write and sync, torn or not); nothing allocated after opening | done: tested |
-| `blocks.dat` (`blocks`): recent headers of every branch and their blocks, by height and id; a window of 2,016 heights, 64 headers at a height; each change one commit; pruned below a height, its space freed (tested against a model, by fuzzing, at a power cut at every write and sync of each change, and with damaged pages); nothing allocated after opening | done: tested |
+| `blocks.dat` (`blocks`): recent headers of every branch and their blocks, by height and id; a window of 2,016 heights, 64 headers at a height, the oldest let go for one more; each change one commit; pruned below a height, its space freed (tested against a model, by fuzzing, at a power cut at every write and sync of each change, and with damaged pages); nothing allocated after opening | done: tested |
 | `store`: `headers.dat`, `blocks.dat` and `state.dat` kept in step, in that order; the tip in `state.dat`, and the tip before each block in its undo record; put right when opened; undo to the last final header and no further; the miner's chain kept and gone on with at each start | done: tested (power cuts at every write and sync of each file), and run (mined, stopped, started again) |
 | Sync | next |
 | `packet` module: the 22-byte header (big-endian), parsing with checks on length, version, type, `1 ≤ count ≤ max for the type` and `seq < count`; building headers; type names for logs | done |

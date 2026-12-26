@@ -22,7 +22,8 @@
 //!
 //! Each change is one commit, so after a power cut the file is as before it
 //! or after it. The kept heights are a window of [`HEIGHTS`] from the
-//! lowest, and a height has at most [`AT_HEIGHT`] headers: so all this takes
+//! lowest, and a height has at most [`AT_HEIGHT`] headers (one more, and the
+//! oldest goes, with its block: [`Blocks::put`]): so all this takes
 //! of memory is the list and a height's page (about 50 KB), taken when the
 //! file is opened, however long the chain or many its branches.
 
@@ -76,8 +77,6 @@ pub enum Put {
 	Added,
 	/// It was there already.
 	There,
-	/// Its height has [`AT_HEIGHT`] headers already: it isn't kept.
-	Full,
 }
 
 /// A header kept, and whether its block is.
@@ -261,21 +260,29 @@ impl<D: Disk> Blocks<D> {
 
 	/// Keeps `header`, at its height, which must be one that's held
 	/// ([`Blocks::holds`]). It's there for good when this returns
-	/// [`Put::Added`].
+	/// [`Put::Added`]. If the height has [`AT_HEIGHT`] headers already, the
+	/// oldest goes, with its block, in the same commit: a header put is of
+	/// the chain the store goes on to (the one after its tip, or one of a
+	/// state swapped in), which has no other there, so the one that goes is
+	/// another branch's, and fetched again if it's ever wanted. (Else a
+	/// miner of most of the work, going back and forth between branches,
+	/// could leave a height with no room for the chain's.)
 	pub fn put(&mut self, header: &Header) -> Result<Put, Error> {
 		assert!(self.holds(header.height), "a height that's held");
 		let n = self.read_height(header.height)?;
 		if self.find(n, &header.id()).is_some() {
 			return Ok(Put::There);
 		}
-		if n == AT_HEIGHT {
-			return Ok(Put::Full);
-		}
+		let (from, gone) = match n == AT_HEIGHT {
+			true => (1, entry(&self.entries(n)[0]).1),
+			false => (0, None),
+		};
 		self.new.clear();
-		self.new.extend_from_slice(&self.page[..n * ENTRY]);
+		self.new
+			.extend_from_slice(&self.page[from * ENTRY..n * ENTRY]);
 		self.new.extend_from_slice(&header.to_bytes());
 		self.new.extend_from_slice(&NONE);
-		self.write_height(header.height, None)?;
+		self.write_height(header.height, None, gone)?;
 		Ok(Put::Added)
 	}
 
@@ -291,17 +298,29 @@ impl<D: Disk> Blocks<D> {
 		}
 		self.new.clear();
 		self.new.extend_from_slice(&self.page[..n * ENTRY]);
-		self.write_height(height, Some((at, bytes)))?;
+		self.write_height(height, Some((at, bytes)), None)?;
 		Ok(true)
 	}
 
 	/// Writes `self.new` as `height`'s page, with the block, if any, of the
-	/// entry it's for; the list; and commits.
-	fn write_height(&mut self, height: u32, block: Option<(usize, &[u8])>) -> Result<(), Error> {
+	/// entry it's for; frees the block `gone`, if any, of an entry that's
+	/// gone; writes the list; and commits.
+	fn write_height(
+		&mut self,
+		height: u32,
+		block: Option<(usize, &[u8])>,
+		gone: Option<PageRef>,
+	) -> Result<(), Error> {
 		let at = (height - self.low) as usize;
 		let old = self.height_page(height);
 		let old_list = self.list_page;
 		let mut txn = self.file.begin()?;
+		if let Some(list) = gone {
+			for part in read_parts(&txn, list, &mut self.parts)? {
+				txn.free(PageRef::from_bytes(part))?;
+			}
+			txn.free(list)?;
+		}
 		if let Some((entry_at, bytes)) = block {
 			self.parts.clear();
 			for part in bytes.chunks(page_file::MAX_PAGE) {
@@ -486,13 +505,13 @@ pub(crate) mod tests {
 		fn put(&mut self, header: Header) -> Put {
 			let here = self.at.entry(header.height).or_default();
 			if here.iter().any(|(h, _)| *h == header) {
-				Put::There
-			} else if here.len() == AT_HEIGHT {
-				Put::Full
-			} else {
-				here.push((header, None));
-				Put::Added
+				return Put::There;
 			}
+			if here.len() == AT_HEIGHT {
+				here.remove(0);
+			}
+			here.push((header, None));
+			Put::Added
 		}
 
 		fn prune(&mut self, below: u32) {
@@ -632,17 +651,28 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn a_height_holds_so_many() {
+	fn a_height_holds_so_many_and_the_oldest_makes_room() {
 		let mut blocks = load(SimDisk::new());
 		for n in 0..AT_HEIGHT {
-			assert_eq!(blocks.put(&header(3, n as u8)).unwrap(), Put::Added);
+			let header = header(3, n as u8);
+			assert_eq!(blocks.put(&header).unwrap(), Put::Added);
+			let bytes = format!("block {n}").into_bytes();
+			assert!(blocks.put_block(3, &header.id(), &bytes).unwrap());
 		}
-		assert_eq!(blocks.put(&header(3, 200)).unwrap(), Put::Full);
 		assert_eq!(blocks.put(&header(3, 0)).unwrap(), Put::There);
+		// One more: the oldest goes, with its block, and its pages are free.
+		assert_eq!(blocks.put(&header(3, 200)).unwrap(), Put::Added);
+		let mut kept = Vec::new();
+		blocks.at(3, |k| kept.push(k.header)).unwrap();
+		let mut expected: Vec<Header> = (1..AT_HEIGHT).map(|n| header(3, n as u8)).collect();
+		expected.push(header(3, 200));
+		assert_eq!(kept, expected);
+		assert_eq!(blocks.get(3, &header(3, 0).id()).unwrap(), None);
+		let mut buf = [0; 100];
+		let block = blocks.block(3, &header(3, 1).id(), &mut buf).unwrap();
+		assert_eq!(block, Some(&b"block 1"[..]));
+		blocks.check().unwrap();
 		assert_eq!(blocks.put(&header(4, 200)).unwrap(), Put::Added);
-		let mut n = 0;
-		blocks.at(3, |_| n += 1).unwrap();
-		assert_eq!(n, AT_HEIGHT);
 	}
 
 	#[test]

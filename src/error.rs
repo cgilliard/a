@@ -259,8 +259,6 @@ pub enum Code {
 	/// The proof of a block this node made couldn't be: its prover refused
 	/// what its own rules let in, which only a bug does.
 	BlockNotProven,
-	/// A header wasn't kept: `blocks::AT_HEIGHT` are, at its height.
-	HeightFull,
 	/// `--logs-dir` doesn't exist. Unlike the data directory, it isn't
 	/// created.
 	LogsDirNotFound,
@@ -444,9 +442,6 @@ impl fmt::Display for Code {
 			}
 			Code::PastLastBlock(n) => write!(f, "no block can be at height {n}"),
 			Code::BlockNotProven => f.write_str("the block's proof couldn't be made"),
-			Code::HeightFull => {
-				f.write_str("as many headers as are kept at that height are already")
-			}
 			Code::LogsDirNotFound => f.write_str("--logs-dir directory does not exist"),
 			Code::LogsDirNotADirectory => f.write_str("--logs-dir path isn't a directory"),
 			Code::LoggerNotSync => f.write_str(
@@ -894,10 +889,6 @@ mod tests {
 				},
 				"state file 'a.dat': it isn't in step with the chain's other files",
 			),
-			(
-				Code::HeightFull,
-				"as many headers as are kept at that height are already",
-			),
 			(Code::LogsDirNotFound, "--logs-dir directory does not exist"),
 			(
 				Code::LogsDirNotADirectory,
@@ -1017,7 +1008,6 @@ mod tests {
 				| Code::BlockUnbalanced
 				| Code::PastLastBlock(_)
 				| Code::BlockNotProven
-				| Code::HeightFull
 				| Code::StoreFile { .. }
 				| Code::LogsDirNotFound
 				| Code::LogsDirNotADirectory

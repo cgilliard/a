@@ -36,7 +36,7 @@
 //! read of `headers.dat`, 12.4 MB for a year of the chain.
 
 use crate::block_check::Rules;
-use crate::blocks::{self, Blocks, Put};
+use crate::blocks::{self, Blocks};
 use crate::domain::Hash;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::header::{self, Header, MEDIAN};
@@ -542,9 +542,7 @@ impl<D: Disk> Store<D> {
 			let Some(header) = along.along(at)? else {
 				return Err(not_in_step(self));
 			};
-			if self.blocks.put(&header)? == Put::Full {
-				return Err(Error::new(Code::HeightFull));
-			}
+			self.blocks.put(&header)?;
 		}
 		Ok(())
 	}
@@ -727,9 +725,7 @@ impl<D: Disk> Store<D> {
 		);
 		let id = header.id();
 		assert_eq!(change.tip(), id, "the header's change");
-		if self.blocks.put(header)? == Put::Full {
-			return Err(Error::new(Code::HeightFull));
-		}
+		self.blocks.put(header)?;
 		self.blocks.put_block(header.height, &id, bytes)?;
 		self.state.apply(change)?;
 		let work = self.work().with(&self.adds(&self.tip));
