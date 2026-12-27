@@ -43,7 +43,7 @@ use crate::store::Store;
 use crate::sync_file::{Ours, SyncFile};
 use crate::touch;
 use crate::transaction::Transaction;
-use crate::wallet::Wallet;
+use crate::wallet::{Incoming, Wallet};
 
 /// What's served: the store's, and the pool's transactions.
 struct Served<'a, D: Disk, H> {
@@ -386,6 +386,25 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	/// How many transactions the pool holds, and how many bytes.
 	pub fn pool_size(&self) -> (usize, usize) {
 		(self.world.pool.len(), self.world.pool.held())
+	}
+
+	/// What the pool's transactions pay the wallet, if there's one.
+	pub fn unconfirmed(&self) -> Option<Vec<Incoming>> {
+		let world = &self.world;
+		Some(world.wallet.as_ref()?.unconfirmed(world.pool.each()))
+	}
+
+	/// The height synced to, if a chain is being synced past the block
+	/// after our tip: not when only that block is being fetched, as it is
+	/// each time a block is mined.
+	pub fn syncing_to(&self) -> Option<u32> {
+		let world = &self.world;
+		let next = world.store.tip().height + 1;
+		match (world.sync.tip(), world.headers.syncing()) {
+			(Some(tip), _) if tip > next => Some(tip),
+			(_, Some(_)) => Some(world.sync.tip().unwrap_or(next).max(next)),
+			_ => None,
+		}
 	}
 
 	/// The transactions waiting for a block.
@@ -2239,7 +2258,26 @@ mod tests {
 	}
 
 	#[test]
+	fn syncing_is_said_only_of_more_than_the_next_block() {
+		let mut a = Node::new("keeper-syncing-to-a");
+		a.mine(5);
+		let b = Node::new("keeper-syncing-to-b");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.syncing_to() == Some(5));
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].keeper.syncing_to(), None);
+		// The block after the tip, told of and fetched: syncing (nothing's
+		// mined on the old tip), but not said to be.
+		net.nodes[0].mine(1);
+		net.run(|net| net.nodes[1].keeper.syncing());
+		assert_eq!(net.nodes[1].keeper.syncing_to(), None);
+		net.run(|net| net.synced(1, 0));
+	}
+
+	#[test]
 	fn a_wallet_pays_another_and_each_follows_it() {
+		use crate::console;
 		let mut a = Node::new("keeper-wallet-pays-a");
 		let payer = with_wallet(&mut a, 1);
 		a.mine_to(2, payer.addresses()[0]);
@@ -2254,10 +2292,75 @@ mod tests {
 		let (reward, fee) = (wallet.outputs()[0].value(), wallet.row(row).unwrap().fee);
 		// (Both of address 0's are spent together.)
 		assert_eq!(wallet.balance(), (2 * reward, 0));
-		// Passed on, and mined by the other.
+		// Passed on: pending for each, the change and what it pays.
 		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		let lines = |net: &mut Net, node: usize, line: &str| -> Vec<String> {
+			let request = console::Request::Line(line.into());
+			match console::answer(&mut net.nodes[node].keeper, request, now(), 3) {
+				console::Reply::Text(text) => text.lines().map(String::from).collect(),
+				_ => panic!("not text"),
+			}
+		};
+		let change = console::coins(2 * reward - 1_000_000_000 - fee);
+		assert_eq!(
+			lines(&mut net, 0, "outputs").last().unwrap(),
+			&format!("-             pending        0  {change}")
+		);
+		// (Its own change isn't a row: what it sent is.)
+		let rows = lines(&mut net, 0, "txs pending");
+		assert_eq!(rows.len(), 2);
+		assert!(
+			rows[1].starts_with(&format!("{row:<5} sent      0.1 ")),
+			"{rows:?}"
+		);
+		assert!(rows[1].ends_with(" pending"), "{rows:?}");
+		assert_eq!(
+			lines(&mut net, 1, "outputs"),
+			[
+				"position        block  address  value",
+				"-             pending        2  0.1"
+			]
+		);
+		for which in ["txs", "txs pending"] {
+			let rows = lines(&mut net, 1, which);
+			assert_eq!(
+				rows[1],
+				format!("{:<5} received  {:<15} {:<15} pending", "-", "0.1", "")
+			);
+			assert_eq!(rows.len(), 2);
+		}
+		assert_eq!(
+			lines(&mut net, 1, "balance"),
+			[
+				"spendable    0  (in 0 outputs)",
+				"unconfirmed  0.1  (paid to the wallet by payments in the pool, in no block yet)"
+			]
+		);
+		// Mined by the other: what was spent, in block 3, shown with all.
 		net.nodes[1].mine(1);
 		net.run(|net| net.synced(0, 1));
+		let all = lines(&mut net, 0, "outputs all");
+		assert_eq!(
+			all[0],
+			"position        block  address  value           spent"
+		);
+		assert_eq!(all.len(), 4);
+		assert_eq!(
+			all.iter()
+				.filter(|line| line.ends_with("  in block 3"))
+				.count(),
+			2
+		);
+		let plain = lines(&mut net, 0, "outputs");
+		assert_eq!(plain.len(), 2);
+		assert!(
+			plain[1].ends_with(&format!("      3        0  {change}")),
+			"{plain:?}"
+		);
+		assert_eq!(lines(&mut net, 0, "outputs x"), ["outputs [all]"]);
+		let rows = lines(&mut net, 1, "txs");
+		assert_eq!(rows.len(), 2);
+		assert!(rows[1].ends_with(" in block 3"), "{rows:?}");
 		let wallet = net.nodes[0].keeper.wallet().unwrap();
 		assert_eq!(wallet.row(row).unwrap().stage, Stage::Confirmed(3));
 		let left = 2 * reward - 1_000_000_000 - fee;
@@ -2427,13 +2530,9 @@ mod tests {
 			"{status}"
 		);
 		assert!(status.contains("The pool holds 0 transactions"), "{status}");
-		assert!(
-			status.contains(&format!(
-				"The wallet holds {} coins",
-				console::coins(2 * reward)
-			)),
-			"{status}"
-		);
+		let holds = format!("\nThe wallet: {} spendable", console::coins(2 * reward));
+		assert!(status.ends_with(&holds), "{status}");
+		assert!(!status.contains("syncing"), "{status}");
 		assert_eq!(
 			text(&mut a, "pool"),
 			"The pool holds 0 transactions, 0 bytes"
@@ -2448,7 +2547,10 @@ mod tests {
 		}
 		assert_eq!(
 			text(&mut a, "balance"),
-			format!("{} coins", console::coins(2 * reward))
+			format!(
+				"spendable    {}  (in 2 outputs)",
+				console::coins(2 * reward)
+			)
 		);
 		assert_eq!(text(&mut a, "outputs").lines().count(), 3);
 		let rows = text(&mut a, "txs");
@@ -2470,7 +2572,7 @@ mod tests {
 			panic!("nothing to sign");
 		};
 		assert!(
-			asked.starts_with(&format!("Pay 1.5 to {to}, memo 7, with a fee of ")),
+			asked.starts_with(&format!("Pay 1.5 to {to}, memo 7, fee: ")),
 			"{asked}"
 		);
 		assert_eq!(
@@ -2490,8 +2592,22 @@ mod tests {
 		assert!(sent.starts_with("Sent, as row 2: "), "{sent}");
 		let again = console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3);
 		assert!(matches!(again, Reply::Text(text) if text == "The pool refused it: Known"));
-		assert!(text(&mut a, "balance").contains(", 0 of them to be spent now"));
-		assert!(text(&mut a, "txs pending").contains("in the pool"));
+		// Both of address 0's spent, the change coming: in no block yet.
+		let fee = a.keeper.wallet().unwrap().row(2).unwrap().fee;
+		let change = 2 * reward - console::units("1.5").unwrap() - fee;
+		let (change, all) = (console::coins(change), console::coins(2 * reward));
+		assert_eq!(
+			text(&mut a, "balance"),
+			format!(
+				"spendable    0  (in 0 outputs)\n\
+				 unconfirmed  {change}  (paid to the wallet by payments in the pool, in no block yet)\n\
+				 locked       {all}  (spent by the wallet's payments in the pool, in no block yet)"
+			)
+		);
+		let status = text(&mut a, "status");
+		let holds = format!("\nThe wallet: 0 spendable, {change} unconfirmed, {all} locked");
+		assert!(status.ends_with(&holds), "{status}");
+		assert!(text(&mut a, "txs pending").ends_with(" pending"));
 		assert!(text(&mut a, "status").contains("The pool holds 1 transactions"));
 		// Paid more for, then cancelled; and given again.
 		let sign = |a: &mut Node, line: &str| {

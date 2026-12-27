@@ -3,7 +3,6 @@ use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
 use crate::platform;
 use crate::seeds::DEFAULT_SEEDS;
-use crate::transaction::Address;
 use crate::units::{parse_duration, parse_size};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -123,9 +122,9 @@ pub struct NodeConfig {
 	/// `--peers-write-interval`: how often the address book is written to
 	/// the peers file, if it changed.
 	pub peers_write_interval: Duration,
-	/// `--mine`: the address blocks this node mines pay, if it mines: one
-	/// given, or the wallet's first. For trying the node out: see `mining`.
-	pub mine: Option<Mine>,
+	/// `--no-mine`: the node doesn't mine. Else it mines blocks paying its
+	/// wallet's first address: see `mining`.
+	pub no_mine: bool,
 	/// `--no-wallet`: the node has no wallet.
 	pub no_wallet: bool,
 	/// `--restore`: the wallet is made again from its 12 words, asked for at
@@ -185,7 +184,7 @@ impl Default for NodeConfig {
 			stat_log: LogOptions::default(),
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
 			peers_write_interval: Self::DEFAULT_PEERS_WRITE_INTERVAL,
-			mine: None,
+			no_mine: false,
 			no_wallet: false,
 			restore: false,
 			password_file: None,
@@ -228,7 +227,7 @@ enum Opt {
 	DisableRequestLog,
 	StatLogInterval,
 	PeersWriteInterval,
-	Mine,
+	NoMine,
 	FetchRooms,
 	FetchPeers,
 	ServeRate,
@@ -255,23 +254,11 @@ impl Opt {
 				| Opt::Version
 				| Opt::Debug
 				| Opt::DisableRequestLog
+				| Opt::NoMine
 				| Opt::NoWallet
 				| Opt::Restore
 		)
 	}
-
-	/// Whether the value may be left out: `--mine`'s.
-	fn value_optional(self) -> bool {
-		self == Opt::Mine
-	}
-}
-
-/// Where the blocks a node mines pay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mine {
-	/// The wallet's first address.
-	Wallet,
-	To(Address),
 }
 
 /// Which of a log's options a flag sets.
@@ -341,7 +328,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 41] = [
 	),
 	("--stat-log-interval", None, Opt::StatLogInterval),
 	("--peers-write-interval", None, Opt::PeersWriteInterval),
-	("--mine", None, Opt::Mine),
+	("--no-mine", None, Opt::NoMine),
 	("--fetch-rooms", None, Opt::FetchRooms),
 	("--fetch-peers", None, Opt::FetchPeers),
 	("--serve-rate", None, Opt::ServeRate),
@@ -483,9 +470,8 @@ options:
                                   how often the address book is saved to
                                   <data dir>/state/peers.dat, if it changed
                                   (default 1m)
-      --mine [<address>]          mine blocks paying <address> (tab1..., or 64 hex
-                                  digits), or the wallet's first address if none is
-                                  given, for trying the node out: after the tip of
+      --no-mine                   don't mine. Without it the node mines blocks
+                                  paying its wallet's address 0, after the tip of
                                   the chain kept in <data dir>/state/ (needs some
                                   gigabytes)
       --fetch-rooms <n>           blocks fetched at once, 4 MB each (1 to 64,
@@ -588,14 +574,7 @@ options:
 			}
 			let (flag, opt) =
 				find_option(arg).ok_or_else(|| Error::new(Code::UnknownArgument(arg.clone())))?;
-			let given = args.as_slice().first();
-			let value = if opt.value_optional() {
-				// Unless what's next is another option, or a config file.
-				match given.filter(|next| !next.starts_with("--") && !next.starts_with('@')) {
-					Some(_) => value(args.next(), flag)?,
-					None => "",
-				}
-			} else if opt.takes_value() {
+			let value = if opt.takes_value() {
 				value(args.next(), flag)?
 			} else {
 				""
@@ -629,12 +608,12 @@ options:
 			if config.restore {
 				return Err(Error::new(Code::RestoreWithoutWallet).into());
 			}
-			if config.mine == Some(Mine::Wallet) {
+			if !config.no_mine {
 				return Err(Error::new(Code::MineWithoutWallet).into());
 			}
 		}
 		#[cfg(any(test, feature = "dev"))]
-		config.dev.check(config.mine.is_some())?;
+		config.dev.check(!config.no_mine)?;
 		Ok(config)
 	}
 
@@ -691,7 +670,7 @@ options:
 			if matches!(opt, Opt::Help | Opt::Version) {
 				return Err(fail(Code::NotInConfigFile(flag)));
 			}
-			if opt.takes_value() && !opt.value_optional() && rest.is_empty() {
+			if opt.takes_value() && rest.is_empty() {
 				return Err(fail(Code::MissingValue(flag)));
 			}
 			if !opt.takes_value() && !rest.is_empty() {
@@ -792,12 +771,7 @@ options:
 			Opt::PeersWriteInterval => {
 				self.peers_write_interval = duration_value(value, flag)?;
 			}
-			Opt::Mine => {
-				self.mine = Some(match value.is_empty() {
-					true => Mine::Wallet,
-					false => Mine::To(address_value(value)?),
-				});
-			}
+			Opt::NoMine => self.no_mine = true,
 			Opt::NoWallet => self.no_wallet = true,
 			Opt::Restore => self.restore = true,
 			Opt::PasswordFile => self.password_file = Some(PathBuf::from(value)),
@@ -1148,31 +1122,6 @@ fn ipv4_value(value: &str, invalid: Code, ipv6: Code) -> Result<SocketAddrV4, Er
 	})
 }
 
-/// A `--mine` value: an address as it's written (`tab1…`), or as 64 digits
-/// of base sixteen, the first two the first byte.
-fn address_value(value: &str) -> Result<Address, Error> {
-	if let Some(address) = crate::address::decode(value) {
-		return Ok(address);
-	}
-	let digits = value.as_bytes();
-	let all_digits = digits.iter().all(u8::is_ascii_hexdigit);
-	let invalid = || {
-		Error::new(Code::InvalidMineAddress {
-			given: u32::try_from(value.chars().count()).unwrap_or(u32::MAX),
-			digits: all_digits,
-		})
-	};
-	if digits.len() != 64 || !all_digits {
-		return Err(invalid());
-	}
-	let mut address = [0; 32];
-	for (byte, pair) in address.iter_mut().zip(digits.as_chunks::<2>().0) {
-		let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
-		*byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
-	}
-	Ok(address)
-}
-
 /// A `--seed` value: `host:port`, the host a name or an IPv4 address, the
 /// port not 0. Not looked up here: that's done once, at startup.
 /// A `--peer` value: `host:port`, as a seed's is; an IPv6 address says so.
@@ -1454,50 +1403,22 @@ mod tests {
 	}
 
 	#[test]
-	fn mine() {
-		// An address as it's written, or as 64 digits of base sixteen, the
-		// first two the first byte, in either case; anything else isn't one.
-		assert_eq!(parse(&[]).unwrap().mine, None);
-		let digits = format!("00ff{}A1", "7".repeat(58));
-		let mut address = [0x77; 32];
-		(address[0], address[1], address[31]) = (0, 0xff, 0xa1);
-		let to = Some(Mine::To(address));
-		assert_eq!(parse(&["--mine", &digits]).unwrap().mine, to);
-		let written = crate::address::encode(&address);
-		assert_eq!(parse(&["--mine", &written]).unwrap().mine, to);
-		// With none, the wallet's: before another option, or a config file,
-		// or last.
-		assert_eq!(parse(&["--mine"]).unwrap().mine, Some(Mine::Wallet));
-		assert_eq!(parse(&["--mine", ""]).unwrap().mine, Some(Mine::Wallet));
-		let then = parse(&["--mine", "--debug"]).unwrap();
-		assert_eq!((then.mine, then.debug), (Some(Mine::Wallet), true));
+	fn mining() {
+		// By default, to the wallet; not with --no-mine, in a file too.
+		assert!(!parse(&[]).unwrap().no_mine);
+		assert!(parse(&["--no-mine"]).unwrap().no_mine);
 		let dir = temp_dir("config-mine");
 		let file = dir.join("mine.conf");
-		fs::write(&file, "--mine\n").unwrap();
+		fs::write(&file, "--no-mine\n").unwrap();
+		assert!(parse(&[&format!("@{}", file.display())]).unwrap().no_mine);
+		fs::write(&file, "--no-mine x\n").unwrap();
 		let at = format!("@{}", file.display());
-		assert_eq!(parse(&["--mine", &at]).unwrap().mine, Some(Mine::Wallet));
-		assert_eq!(parse(&[&at]).unwrap().mine, Some(Mine::Wallet));
-		fs::write(&file, format!("--mine {written}\n")).unwrap();
-		assert_eq!(parse(&[&at]).unwrap().mine, to);
+		assert_eq!(parse_err(&[&at]), Code::UnexpectedValue("--no-mine"));
 		fs::remove_dir_all(&dir).unwrap();
-		// Saying how many characters it got, and if they weren't all
-		// digits. (é is one character, two bytes.)
-		let wrong = [
-			("7".repeat(63), 63, true),
-			("7".repeat(65), 65, true),
-			("7".repeat(32), 32, true),
-			(format!("{}g", "7".repeat(63)), 64, false),
-			(format!("+{}", "7".repeat(63)), 64, false),
-			(format!("{}é", "7".repeat(62)), 63, false),
-			(format!("{}x", &written[..61]), 62, false),
-		];
-		for (value, given, digits) in wrong {
-			assert_eq!(
-				parse_err(&["--mine", &value]),
-				Code::InvalidMineAddress { given, digits },
-				"{value}"
-			);
-		}
+		assert_eq!(
+			parse_err(&["--mine"]),
+			Code::UnknownArgument("--mine".into())
+		);
 	}
 
 	#[test]
@@ -1520,7 +1441,7 @@ mod tests {
 			(c.password_file, c.max_addresses),
 			(Some(PathBuf::from("/etc/pass")), 100)
 		);
-		assert!(parse(&["--no-wallet"]).unwrap().no_wallet);
+		assert!(parse(&["--no-wallet", "--no-mine"]).unwrap().no_wallet);
 		for n in ["1", "10000"] {
 			assert_eq!(
 				parse(&["--max-addresses", n])
@@ -1545,12 +1466,9 @@ mod tests {
 			parse_err(&["--restore", "--no-wallet"]),
 			Code::RestoreWithoutWallet
 		);
-		assert_eq!(
-			parse_err(&["--no-wallet", "--mine"]),
-			Code::MineWithoutWallet
-		);
-		let mine = parse(&["--no-wallet", "--mine", &"ab".repeat(32)]).unwrap();
-		assert_eq!(mine.mine, Some(Mine::To([0xab; 32])));
+		assert_eq!(parse_err(&["--no-wallet"]), Code::MineWithoutWallet);
+		let relay = parse(&["--no-wallet", "--no-mine"]).unwrap();
+		assert!(relay.no_wallet && relay.no_mine);
 	}
 
 	#[test]
@@ -1760,14 +1678,9 @@ mod tests {
 			.map(|o| o.0)
 			.collect();
 		assert_eq!(log_flags.len(), 9);
-		// Every option that takes a value is here, but --mine's, which may
-		// be left out.
+		// Every option that takes a value is here.
 		let takes_value = OPTIONS.iter().filter(|o| o.2.takes_value()).count();
-		assert_eq!(takes_value, options.len() + log_flags.len() + 1);
-		let optional: Vec<&str> = (OPTIONS.iter().filter(|o| o.2.value_optional()))
-			.map(|o| o.0)
-			.collect();
-		assert_eq!(optional, ["--mine"]);
+		assert_eq!(takes_value, options.len() + log_flags.len());
 		for option in options.into_iter().chain(log_flags) {
 			assert_eq!(parse_err(&[option]), Code::MissingValue(option));
 		}
@@ -2430,18 +2343,16 @@ mod tests {
 		fn the_dev_network_is_told_as_any_option() {
 			let dir = temp_dir("config_file_dev");
 			let a = write(&dir, "a.conf", "--network dev\n--debug-sync-every 2\n");
-			let mine = ["--mine", &"ab".repeat(32)];
-			let c = parse_err(&[&a, "--debug-fill-outputs", "100", "--blocks", "6"]);
-			assert_eq!(c, Code::BlocksWithoutMine);
-			let c = parse(&[
+			let c = parse_err(&[
 				&a,
 				"--debug-fill-outputs",
 				"100",
 				"--blocks",
 				"6",
-				mine[0],
-				mine[1],
+				"--no-mine",
 			]);
+			assert_eq!(c, Code::BlocksWithoutMine);
+			let c = parse(&[&a, "--debug-fill-outputs", "100", "--blocks", "6"]);
 			let dev = c.unwrap().dev;
 			let fields = (dev.network, dev.fill, dev.sync_every, dev.blocks);
 			assert_eq!(fields, (true, Some(100), Some(2), Some(6)));

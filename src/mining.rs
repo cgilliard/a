@@ -1,4 +1,4 @@
-//! Mining in the node (`--mine`): a thread of its own that makes a block
+//! Mining in the node (unless `--no-mine`): a thread of its own that makes a block
 //! after each tip the chain thread gives it ([`Job`]), proves it, does its
 //! work, and hands it back ([`Exchange`]), to be checked and taken as any
 //! block is ([`crate::keeper`]), and sent on as any is.
@@ -411,7 +411,7 @@ impl Mining {
 		logger.log(format_args!(
 			"Mining: ready in {} s; blocks are paid to {}",
 			begun.elapsed().as_secs(),
-			Hex(&self.to)
+			crate::address::encode(&self.to)
 		));
 		let mut provers = Provers {
 			circuits: &circuits,

@@ -353,6 +353,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		Some(&self.bytes[entry.at..entry.at + entry.len])
 	}
 
+	/// The bytes of each transaction held, in no order.
+	pub fn each(&self) -> impl Iterator<Item = &[u8]> {
+		(self.entries.iter())
+			.filter(|entry| entry.len > 0)
+			.map(|entry| &self.bytes[entry.at..entry.at + entry.len])
+	}
+
 	/// Takes the transaction `bytes` are, if it's `asked` for (when that's
 	/// given) and holds to the rules, at `now`, against the state as
 	/// `unspent` has it: its ID, or why not. An `Err` only if the state

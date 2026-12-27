@@ -147,8 +147,9 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   pool's rule above the last. Whichever version is mined, the others are
   let go.
 - **A reorg:** what the wallet held at or above the block undone goes, and
-  what it spent there comes back if the state still has it; what it spent
-  is kept for as many blocks as a reorg can undo. Its payments undone are
+  what it spent there comes back if the state still has it. What it spent
+  is kept for good, for `outputs all`; a restored wallet has none of it, as
+  the state doesn't. Its payments undone are
   given to the pool again.
 - **The pool lets one go** (expired, or pushed out): the wallet marks it
   dropped, and what it spent can be spent again, or the same sent again
@@ -162,13 +163,21 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   [Recovery](#recovery)). Not yet measured at scale.
 - **Options:** `--no-wallet`; `--restore` (asks for the 12 words, never
   writes over a wallet); `--password-file`; `--max-addresses` (1 to 10,000);
-  `--mine` with no address mines to address 0.
+  what's mined pays address 0, unless `--no-mine`.
 - **The prompt's commands:** `help`, `status`, `pool`, `address [N]`,
-  `balance`, `outputs`, `txs [ROW|pending|all]`, `send AMOUNT|all ADDRESS
-  [MEMO] [FEE]`, `bump`, `cancel`, `resend`, `seed`, `password`. A payment
+  `balance`, `outputs [all]`, `txs [ROW|pending|all]`, `send AMOUNT|all ADDRESS
+  [MEMO] [FEE]`, `bump`, `cancel`, `resend`, `seed`, `password`, and
+  `quit` or `exit`, which stops the node at once. A payment
   is asked about, `[y/N]`, before it's signed.
-- **A new wallet's 12 words** are shown on the terminal, never written to a
-  log; `seed` shows them again, with the password. Without a terminal, a new
+- **The balance:** what can be spent; what's `unconfirmed`, paid to the
+  wallet by payments in the pool (others' and its own change), read from
+  the pool when asked, as no block has it yet; and what's `locked`, spent by
+  its own payments in the pool. `outputs` and `txs` show what the pool's
+  payments bring as `pending`, with no position or row until a block has
+  them (its own change in `outputs` only, as it isn't a row). `status` says the node is syncing only when
+  it's behind by more than the block it's fetching.
+- **A new wallet's 12 words** are shown on the terminal once the node is
+  ready, and only if stdout is one; never written to a log; `seed` shows them again, with the password. Without a terminal, a new
   wallet has no password, and one that has one needs `--password-file`.
 - **Not done:** keys aren't wiped from memory after use. If the node is
   stopped while a password is being typed, the terminal is left not

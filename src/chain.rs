@@ -1,6 +1,6 @@
 //! The chain thread: it runs the keeper ([`crate::keeper`]) on the packets
 //! the reader hands it, the peer table's connections, a clock, and its own
-//! copy of the socket; and, with `--mine`, hands the miner its jobs and
+//! copy of the socket; and, when the node mines, hands the miner its jobs and
 //! takes its blocks ([`crate::mining::Exchange`]).
 //!
 //! - **Packets** come by a queue of [`QUEUE`] slots, a packet each, made
@@ -178,7 +178,7 @@ pub struct Parts {
 	pub socket: UdpSocket,
 	pub peers: Weak<Mutex<Peers>>,
 	pub logger: Logger,
-	/// With `--mine`: where the miner's jobs and blocks go.
+	/// When the node mines: where the miner's jobs and blocks go.
 	pub exchange: Option<Arc<Exchange>>,
 	/// The node's wallet, if it has one; and how many of its addresses are
 	/// given out (`--max-addresses`).

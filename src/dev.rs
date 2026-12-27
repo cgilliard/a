@@ -74,7 +74,7 @@ Dev builds only (the dev network, for trying the node at scale):
                                   written to the state as the node starts
       --debug-genesis-outputs <n> the same network, its state taken from a peer
       --debug-sync-every <k>      sync points <k> blocks apart (default 144)
-      --blocks <h>                with --mine, mine to the height <h> only";
+      --blocks <h>                mine to the height <h> only";
 
 /// A dev option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

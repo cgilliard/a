@@ -37,8 +37,6 @@ const EVERY: u32 = 2;
 /// and then the blocks after it.
 const BLOCKS: u32 = 3 * EVERY;
 const POINT: u32 = BLOCKS - EVERY;
-/// Whom the blocks pay.
-const MINER: &str = "abababababababababababababababababababababababababababababababab";
 
 /// A number from the environment.
 fn setting(name: &str, default: u64) -> u64 {
@@ -220,12 +218,8 @@ fn a_fresh_node_takes_a_large_state() {
 	// The node with the state: it writes it, then mines on it.
 	let mut args = dev("--debug-fill-outputs");
 	args.extend(["--listener".into(), listen(0)]);
-	args.extend([
-		"--mine".into(),
-		MINER.into(),
-		"--blocks".into(),
-		BLOCKS.to_string(),
-	]);
+	// (Mining pays its wallet, made as it starts.)
+	args.extend(["--blocks".into(), BLOCKS.to_string()]);
 	let mut server = Node::start("server", dir.0.join("server"), &args);
 	let stop = Arc::new(AtomicBool::new(false));
 	let watching = watch(&[&server], Arc::clone(&stop));
@@ -251,6 +245,8 @@ fn a_fresh_node_takes_a_large_state() {
 	// from the other at the point.
 	let mut args = dev("--debug-genesis-outputs");
 	args.extend(["--listener".into(), listen(1), "--peer".into(), listen(0)]);
+	// Neither mining nor a wallet: what it measures is the sync alone.
+	args.extend(["--no-mine".into(), "--no-wallet".into()]);
 	let started = Instant::now();
 	let mut new = Node::start("new", dir.0.join("new"), &args);
 	let stop = Arc::new(AtomicBool::new(false));

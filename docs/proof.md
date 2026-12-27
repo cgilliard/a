@@ -906,7 +906,7 @@ error type, our tests.
      first header holds the mix its work comes to, so the first block's
      proof shows it as any other header's; it meets no target. Every
      chain's proof begins at how far the chain has come there.
-   - **Mining in the node** (`--mine`, `mining`), for trying it out: a
+   - **Mining in the node** (unless `--no-mine`; `mining`), for trying it out: a
      miner thread on the prover's threads, making blocks from the
      beginning, each taken as any block is before it's applied. The
      block is proven and then its nonce found, not yet side by side.
@@ -914,7 +914,7 @@ error type, our tests.
      *Done. Run at the main network's level on 12 threads: a block every
      20 s or so, proven in 19 to 20 s, 417 to 419 KB, 4.9 GB at the most,
      and ready to mine 8 s after starting. Tested: the beginning's values
-     and what each changes; `--mine`'s address; the loop, three blocks at
+     and what each changes; the address mined to; the loop, three blocks at
      the prover's tests' size, and gone on with after the store is opened
      again (a slow test). The chain is kept in the store (`store`), and
      mining goes on from its tip when the node starts again, its chain's

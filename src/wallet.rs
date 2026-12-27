@@ -317,6 +317,22 @@ impl Sending {
 	}
 }
 
+/// An output paying the wallet, of a transaction in the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Incoming {
+	pub output: Output,
+	/// The number of the wallet's address it pays.
+	pub number: u32,
+	/// Whether it's of one of the wallet's own payments: its change.
+	pub own: bool,
+}
+
+impl Incoming {
+	pub fn value(&self) -> u64 {
+		transaction::value(&self.output)
+	}
+}
+
 /// How much is to be paid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Amount {
@@ -378,7 +394,8 @@ pub struct Wallet {
 	followed: (u64, Hash),
 	/// Its outputs, by position.
 	outputs: Vec<Owned>,
-	/// What blocks that can be undone spent of its, by height.
+	/// What blocks spent of its, by height: kept, to be shown (`outputs
+	/// all`), and given back if a block that spent it is undone.
 	spent: Vec<Spent>,
 	rows: Vec<Row>,
 	next_row: u32,
@@ -467,6 +484,33 @@ impl Wallet {
 		self.index.sort_unstable();
 	}
 
+	/// How many of its outputs its payments in the pool spend.
+	pub fn locked_outputs(&self) -> usize {
+		self.outputs.len() - self.spendable().count()
+	}
+
+	/// What `transactions` (the pool's) pay to the wallet: coming, in no
+	/// block yet, from others and its own change alike.
+	pub fn unconfirmed<'a>(&self, transactions: impl Iterator<Item = &'a [u8]>) -> Vec<Incoming> {
+		let mut coming = Vec::new();
+		for bytes in transactions {
+			let Ok(transaction) = Transaction::read(bytes) else {
+				continue;
+			};
+			let own = (self.pending()).any(|sending| sending.bytes == bytes);
+			for output in transaction.outputs() {
+				if let Some(number) = self.number(transaction::address(output)) {
+					coming.push(Incoming {
+						output: *output,
+						number,
+						own,
+					});
+				}
+			}
+		}
+		coming
+	}
+
 	/// The block it followed last: its height and ID; none if it's to read
 	/// the state.
 	pub fn followed(&self) -> Option<(u64, Hash)> {
@@ -475,6 +519,12 @@ impl Wallet {
 
 	pub fn outputs(&self) -> &[Owned] {
 		&self.outputs
+	}
+
+	/// What blocks spent of its: the height of the block that spent each,
+	/// and the output.
+	pub fn spent(&self) -> impl Iterator<Item = (u64, &Owned)> {
+		self.spent.iter().map(|spent| (spent.height, &spent.owned))
 	}
 
 	pub fn rows(&self) -> &[Row] {
@@ -616,8 +666,6 @@ impl Wallet {
 	/// replaced, once what replaced it last is in a block, or gone.
 	fn forget(&mut self, height: u64, undoable: usize) {
 		let kept = |at: u64| at + undoable as u64 > height;
-		let spent = self.spent.len();
-		self.spent.retain(|spent| kept(spent.height));
 		let sending = self.sending.len();
 		let gone: Vec<usize> = (0..self.sending.len())
 			.filter(|at| {
@@ -635,7 +683,7 @@ impl Wallet {
 		for at in gone.into_iter().rev() {
 			self.sending.remove(at);
 		}
-		self.changed |= spent != self.spent.len() || sending != self.sending.len();
+		self.changed |= sending != self.sending.len();
 	}
 
 	/// What replaced row `number`'s transaction last, if it's kept.
@@ -1649,17 +1697,18 @@ mod tests {
 			(world.wallet.balance(), world.wallet.rows().len()),
 			((0, 0), 0)
 		);
-		// What's spent is forgotten once its block can't be undone.
+		// What's spent is kept, once its block can't be undone too.
 		world.block(&[], &[transaction::output(&a, 7, &[0; 4])]);
 		world.block(&[0], &[]);
-		assert_eq!(world.wallet.spent.len(), 1);
-		// (Of the last five, the block that spent it is the first.)
-		for _ in 0..4 {
+		for _ in 0..8 {
 			world.block(&[], &[]);
 		}
-		assert_eq!(world.wallet.spent.len(), 1);
-		world.block(&[], &[]);
-		assert_eq!(world.wallet.spent.len(), 0);
+		let spent: Vec<(u64, u64)> = world.wallet.spent().map(|(h, o)| (h, o.position)).collect();
+		assert_eq!(spent, [(2, 0)]);
+		// Undoing a block after it gives back nothing.
+		world.undo();
+		assert_eq!(world.wallet.spent().count(), 1);
+		assert_eq!(world.wallet.balance(), (0, 0));
 		// Row numbers aren't used again.
 		world.block(&[], &[transaction::output(&a, 9, &[0; 4])]);
 		let numbers: Vec<u32> = world.wallet.rows().iter().map(|row| row.number).collect();
@@ -2254,6 +2303,31 @@ mod tests {
 		let mut file = Vec::new();
 		world.wallet.encode(&mut file);
 		crate::test_support::fuzz("wallet file", |seed| mutated_file(seed, &file));
+	}
+
+	#[test]
+	fn what_the_pool_pays_the_wallet_is_unconfirmed() {
+		let world = World::new("wallet-unconfirmed");
+		let (a, b) = (world.address(0), world.address(1));
+		let theirs = transaction::output(&[8; 32], 9 * COIN, &[0; 4]);
+		let paying = |outputs: &[Output]| {
+			let draft = Draft::new(&[([8; 32], Input::of(5, &theirs))], outputs).unwrap();
+			draft.as_bytes().to_vec()
+		};
+		let to_us = paying(&[
+			transaction::output(&a, 2 * COIN, &[0; 4]),
+			transaction::output(&[7; 32], COIN, &[0; 4]),
+			transaction::output(&b, 3 * COIN, &[1; 4]),
+		]);
+		let not = paying(&[transaction::output(&[7; 32], 4 * COIN, &[0; 4])]);
+		let pool = [&to_us[..], &not[..], b"not a transaction"];
+		let coming = world.wallet.unconfirmed(pool.into_iter());
+		let seen: Vec<(u32, u64, bool)> = coming
+			.iter()
+			.map(|c| (c.number, c.value(), c.own))
+			.collect();
+		assert_eq!(seen, [(0, 2 * COIN, false), (1, 3 * COIN, false)]);
+		assert!(world.wallet.unconfirmed(std::iter::empty()).is_empty());
 	}
 
 	#[test]

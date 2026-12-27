@@ -1788,7 +1788,9 @@ named on the command line with `@<file>`:
   (`log`). For now nearly everything is debug; later, events like receiving a
   block will be in the second group. At startup the node writes its whole configuration to the main log
   and stderr, then any warnings (e.g. that `--debug` is set) and "Server is
-  ready! [Started in N ms]". On stderr, `WARNING` is red unless the
+  ready! [Started in N ms]": N is all the time from the moment "Server
+  starting up at" gives to that line, whatever it went on, a password typed
+  included. On stderr, `WARNING` is red unless the
   `NO_COLOR` environment variable is set (see <https://no-color.org>); the
   file always gets plain text.
 - **After "Server is ready!", nothing goes to stderr without `--debug`**
@@ -1803,7 +1805,7 @@ named on the command line with `@<file>`:
   gets error lines (a failed send or receive), each kind at most once a
   minute, with a count of the ones held back, and a line when our address
   becomes known or changes (which takes two of the peers we chose
-  agreeing); and with `--mine`, mining's lines (ready, a line a block, and
+  agreeing); and when it mines, mining's lines (ready, a line a block, and
   why it stopped, if it does): a block every 20 s or so. Deleting old archives is left
   to the operator (e.g. a cron job): archive names sort by time, and the
   write rate is bounded.
@@ -1919,7 +1921,7 @@ socket      │   HELLO, PING, PONG: handled here              │◄──►�
 
 Today, beside the reader, the timer, the stat and the request-log
 threads: a **chain thread**, which owns the chain ([Chain
-thread](#chain-thread)); and with `--mine`, a **miner thread**, and the
+thread](#chain-thread)); and unless `--no-mine`, a **miner thread**, and the
 prover's threads it works on (see [Mining, for trying the node
 out](#mining-for-trying-the-node-out)). The workers and the state thread
 drawn above are the plan; the chain thread is the state thread's first
@@ -1927,9 +1929,10 @@ part.
 
 ### Mining, for trying the node out
 
-`--mine [address]` (`tab1…` or 64 hex digits; with none, the wallet's
-address 0) starts a
-miner thread as the node starts. It starts the prover's threads (one fewer
+**Decided (2026-12-27):** a node mines unless `--no-mine`, paying its
+wallet's address 0 (so `--no-wallet` needs `--no-mine`). With `--no-mine`
+there's no miner thread, no prover's threads and none of their memory.
+Mining starts a miner thread as the node starts. It starts the prover's threads (one fewer
 than the machine has, beside its own), makes the provers once (some 8 s,
 and about 4.9 GB at the most), and then makes blocks one after another:
 each with the reward to the address, proven, its nonce found, written, and
@@ -1984,7 +1987,7 @@ otherwise.
 - `--debug-sync-every <k>`: sync points `k` blocks apart (1 to 144), so a
   state is taken after a few blocks rather than 288. Every node of a dev
   network is to be told the same.
-- `--blocks <h>`, with `--mine`: mine to the height `h`, and no further.
+- `--blocks <h>`: mine to the height `h`, and no further (not with `--no-mine`).
 
 **The full sync test** (`tests/scale.rs`, `a_fresh_node_takes_a_large_state`)
 runs two nodes, each its own process, at 127.0.0.1: one writes the first
@@ -2946,6 +2949,7 @@ vectors test. Ours are tested against a second implementation (`src/sphincs_chec
 **Decided: crash-only.** The node has no shutdown path and no signal
 handling: it stops when the process is killed (Ctrl-C, `SIGTERM`, a crash),
 and correctness comes from always being able to recover from that.
+`quit` or `exit` at the prompt is the same: `exit(0)`, at once.
 
 - **A panic stops the whole node,** whichever thread it's on (`panic =
   "abort"` in `Cargo.toml`; `src/panic_log.rs`), after a line in the main log
@@ -3052,7 +3056,7 @@ and correctness comes from always being able to recover from that.
 | `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
 | `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (6 zero bits), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
-| `--mine [address]` and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
+| mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
 | `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the chain thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
 | `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |

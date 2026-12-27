@@ -157,12 +157,6 @@ pub enum Code {
 	InvalidPeerAddress,
 	PeerIsIpv6,
 	InvalidExternalAddress,
-	/// `--mine`'s value isn't an address: how many characters it was, and
-	/// whether each was a digit of base sixteen.
-	InvalidMineAddress {
-		given: u32,
-		digits: bool,
-	},
 	ExternalIsIpv6,
 	InvalidMaxPeers,
 	InvalidMaxOutboundPeers,
@@ -186,7 +180,7 @@ pub enum Code {
 	InvalidDevNumber(&'static str),
 	/// `--debug-fill-outputs` and `--debug-genesis-outputs` were both given.
 	FillAndGenesisOutputs,
-	/// `--blocks` without `--mine`.
+	/// `--blocks` with `--no-mine`.
 	BlocksWithoutMine,
 	/// The dev network's first state was left half made, as the node was
 	/// stopped while making it.
@@ -203,7 +197,7 @@ pub enum Code {
 	InvalidMaxAddresses,
 	/// `--restore` with `--no-wallet`.
 	RestoreWithoutWallet,
-	/// `--mine` with no address, to pay the wallet, with `--no-wallet`.
+	/// `--no-wallet` without `--no-mine`: there's nothing to mine to.
 	MineWithoutWallet,
 	/// This option expects a duration, like `1h`.
 	InvalidDuration(&'static str),
@@ -364,13 +358,6 @@ impl fmt::Display for Code {
 			Code::InvalidExternalAddress => {
 				f.write_str("--external expects an address like 203.0.113.5:3737")
 			}
-			Code::InvalidMineAddress { given, digits } => {
-				f.write_str("--mine expects an address: tab1…, or 64 digits of base sixteen")?;
-				match digits {
-					true => write!(f, " (got {given})"),
-					false => write!(f, " (got {given} characters, not all digits)"),
-				}
-			}
 			Code::ExternalIsIpv6 => f.write_str("--external must be IPv4; IPv6 isn't supported"),
 			Code::InvalidMaxPeers => f.write_str("--max-peers expects a number from 1 to 65535"),
 			Code::InvalidMaxOutboundPeers => {
@@ -407,7 +394,9 @@ impl fmt::Display for Code {
 			Code::FillAndGenesisOutputs => {
 				f.write_str("--debug-fill-outputs and --debug-genesis-outputs can't both be given")
 			}
-			Code::BlocksWithoutMine => f.write_str("--blocks needs --mine"),
+			Code::BlocksWithoutMine => {
+				f.write_str("--blocks is the height mined to: not with --no-mine")
+			}
 			Code::DevStateHalfMade => f.write_str(
 				"the dev network's first state was left half made; start again from an empty data directory",
 			),
@@ -425,7 +414,7 @@ impl fmt::Display for Code {
 				f.write_str("--restore and --no-wallet can't both be given")
 			}
 			Code::MineWithoutWallet => f.write_str(
-				"--mine with no address pays the wallet, and --no-wallet says there's none: give it an address",
+				"what's mined pays the wallet, and --no-wallet says there's none: give --no-mine too",
 			),
 			Code::InvalidDuration(option) => {
 				write!(
@@ -682,20 +671,6 @@ mod tests {
 				"--external expects an address like 203.0.113.5:3737",
 			),
 			(
-				Code::InvalidMineAddress {
-					given: 32,
-					digits: true,
-				},
-				"--mine expects an address: tab1…, or 64 digits of base sixteen (got 32)",
-			),
-			(
-				Code::InvalidMineAddress {
-					given: 64,
-					digits: false,
-				},
-				"--mine expects an address: tab1…, or 64 digits of base sixteen (got 64 characters, not all digits)",
-			),
-			(
 				Code::ExternalIsIpv6,
 				"--external must be IPv4; IPv6 isn't supported",
 			),
@@ -756,7 +731,10 @@ mod tests {
 				Code::FillAndGenesisOutputs,
 				"--debug-fill-outputs and --debug-genesis-outputs can't both be given",
 			),
-			(Code::BlocksWithoutMine, "--blocks needs --mine"),
+			(
+				Code::BlocksWithoutMine,
+				"--blocks is the height mined to: not with --no-mine",
+			),
 			(
 				Code::DevStateHalfMade,
 				"the dev network's first state was left half made; start again from an empty data directory",
@@ -787,7 +765,7 @@ mod tests {
 			),
 			(
 				Code::MineWithoutWallet,
-				"--mine with no address pays the wallet, and --no-wallet says there's none: give it an address",
+				"what's mined pays the wallet, and --no-wallet says there's none: give --no-mine too",
 			),
 			(
 				Code::InvalidMineLeaves,
@@ -1053,7 +1031,6 @@ mod tests {
 				| Code::InvalidPeerAddress
 				| Code::PeerIsIpv6
 				| Code::InvalidExternalAddress
-				| Code::InvalidMineAddress { .. }
 				| Code::ExternalIsIpv6
 				| Code::InvalidMaxPeers
 				| Code::InvalidMaxOutboundPeers

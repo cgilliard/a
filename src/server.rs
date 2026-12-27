@@ -1,7 +1,7 @@
 use crate::address;
 use crate::address_book::{self, BookFile};
 use crate::chain::{ChainThread, Parts, Queue};
-use crate::config::{DataDirLock, Mine, NodeConfig, Paths};
+use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::console::{self, Terminal};
 use crate::cookie::Cookies;
 use crate::error::{Code, Error};
@@ -22,6 +22,7 @@ use crate::stats::{Counters, StatLog};
 use crate::store;
 use crate::sync_file;
 use crate::timer::Timer;
+use crate::transaction::Address;
 use crate::units::{Addresses, Count, Size, Span};
 use crate::wallet::{self, Ask, Wallet};
 use std::fmt;
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 /// Unit tests only: what the reader has done, so tests can tell when packets
 /// have arrived. Nothing in a normal build would read them, so they don't
@@ -103,7 +104,7 @@ pub struct Server {
 	stats: Arc<Counters>,
 	/// Everything the stat thread needs, until `run` starts it.
 	stat_log: Option<StatLog>,
-	/// With `--mine`: everything the miner's thread needs, until `run`
+	/// When the node mines: everything the miner's thread needs, until `run`
 	/// starts it.
 	mining: Option<Mining>,
 	/// Everything the chain thread needs, until `run` starts it.
@@ -111,8 +112,8 @@ pub struct Server {
 	/// The prompt's way to the chain thread, until `run` starts the prompt:
 	/// none in unit tests, whose stdin may be a terminal.
 	prompt: Option<Queue>,
-	/// How long starting waited on what was typed at the terminal.
-	waited: Duration,
+	/// A new wallet's 12 words, shown on the terminal once it's ready.
+	phrase: Option<String>,
 	/// The queue to the chain thread: the packets of blocks and headers go
 	/// there.
 	chain: Queue,
@@ -136,8 +137,8 @@ pub struct Server {
 /// in the data directory, made again from its words with `--restore`, or made
 /// anew. Its password is the first line of `--password-file`, or typed at the
 /// terminal; where there's neither, a new wallet has none. A new wallet's
-/// words are shown at the terminal, where they aren't kept: never in a log.
-/// What's to be logged of it, after the configuration.
+/// words are to be shown at the terminal once the node is ready, where they
+/// aren't kept: never in a log, nor where stdout isn't a terminal.
 fn open_wallet(
 	config: &NodeConfig,
 	paths: &Paths,
@@ -179,28 +180,13 @@ fn open_wallet(
 		let entropy = console::ask_phrase(&mut console::Stdio::new()).ok_or_else(no_terminal)?;
 		let given = password(Ask::New)?;
 		let wallet = wallet::restore::<Signing>(&path, &MAIN, count, &entropy, &given, rng)?;
-		let said = format!(
-			"The wallet was made again from its words, in {}: it reads the state for what it holds",
-			path.display()
-		);
-		return Ok((Some(wallet), Some(said)));
+		return Ok((Some(wallet), None));
 	}
 	let (wallet, phrase) = wallet::open::<Signing>(&path, &MAIN, count, &mut password, rng)?;
-	let mut said = None;
-	if let Some(words) = phrase {
-		use std::io::IsTerminal;
-		said = Some(match !cfg!(test) && io::stdout().is_terminal() {
-			true => {
-				print!("{}", console::shown_phrase(&words));
-				format!("A wallet was made, in {}", path.display())
-			}
-			false => format!(
-				"A wallet was made, in {}: its 12 words aren't shown here, where they could be kept; 'seed' at the prompt shows them",
-				path.display()
-			),
-		});
-	}
-	Ok((Some(wallet), said))
+	// Shown only where it isn't kept: never in a file stdout is sent to.
+	use std::io::IsTerminal;
+	let shown = phrase.filter(|_| !cfg!(test) && io::stdout().is_terminal());
+	Ok((Some(wallet), shown))
 }
 
 impl Server {
@@ -323,14 +309,12 @@ impl Server {
 		#[cfg(any(test, feature = "dev"))]
 		let chain_store = config.dev.ready(chain_store, &mut logger)?;
 		let sync = sync_file::open(&paths.state_dir)?;
-		let typing = Instant::now();
-		let (wallet, wallet_said) = open_wallet(config, &paths)?;
-		let waited = typing.elapsed();
-		let mine_to = match config.mine {
-			Some(Mine::To(address)) => Some(address),
-			Some(Mine::Wallet) => wallet.as_ref().map(|wallet| wallet.addresses()[0]),
-			None => None,
-		};
+		let (wallet, phrase) = open_wallet(config, &paths)?;
+		// What's mined pays the wallet's first address (`--no-wallet` needs
+		// `--no-mine`).
+		let mine_to = (wallet.as_ref())
+			.filter(|_| !config.no_mine)
+			.map(|wallet| wallet.addresses()[0]);
 		let exchange = mine_to.map(|_| Arc::new(Exchange::new()));
 		// Unit tests start many servers: each with as little room as there
 		// can be.
@@ -389,7 +373,7 @@ impl Server {
 			mining,
 			chain_thread: Some(chain_thread),
 			prompt: (!cfg!(test)).then(|| chain.clone()),
-			waited,
+			phrase,
 			chain,
 			requests,
 			send_errors: Throttle::new(ERROR_INTERVAL),
@@ -401,6 +385,7 @@ impl Server {
 		};
 		let startup = Startup {
 			started_at,
+			mine_to,
 			addresses_loaded,
 			peer_names: &peer_names,
 			peer_addrs: &peer_addrs,
@@ -410,9 +395,6 @@ impl Server {
 			seed_problems: &seed_problems,
 		};
 		server.log_startup(config, &paths, &startup);
-		if let Some(said) = wallet_said {
-			server.logger.log_all(said);
-		}
 		Ok(server)
 	}
 
@@ -478,9 +460,11 @@ impl Server {
 			"max_inbound_per_16",
 			&Count(limits.max_inbound_per_16 as u64),
 		);
-		match &config.mine {
-			Some(Mine::To(to)) => setting("mine", &address::encode(to)),
-			Some(Mine::Wallet) => setting("mine", &"the wallet's address 0"),
+		match startup.mine_to {
+			Some(to) => {
+				let to = address::encode(&to);
+				setting("mine", &format_args!("{to} (the wallet's address 0)"));
+			}
 			None => setting("mine", &"no"),
 		}
 		match config.no_wallet {
@@ -536,11 +520,11 @@ impl Server {
 		// goes where" in docs/protocol.md.
 		self.logger.log_all(format_args!(
 			"Server is ready! [Started in {}ms]",
-			self.started
-				.elapsed()
-				.saturating_sub(self.waited)
-				.as_millis()
+			self.started.elapsed().as_millis()
 		));
+		if let Some(words) = self.phrase.take() {
+			print!("{}", console::shown_phrase(&words));
+		}
 		// Both run as long as this server exists; see `timer` and `stats`.
 		if let Some(timer) = self.timer.take() {
 			timer.spawn();
@@ -558,7 +542,11 @@ impl Server {
 			crate::panic_log::named_thread("prompt", move || {
 				let mut terminal = console::Stdio::new();
 				let mut ask = |request| queue.ask(request);
-				console::prompt::<Signing>(&mut terminal, &MAIN, &mut ask);
+				// Quitting is exiting: there's nothing to wait for, as
+				// nothing is lost (see "Shutdown" in docs/protocol.md).
+				if console::prompt::<Signing>(&mut terminal, &MAIN, &mut ask) {
+					std::process::exit(0);
+				}
 			});
 		}
 		let mut buf = [0u8; RECV_BUFFER_SIZE];
@@ -1015,6 +1003,8 @@ impl fmt::Display for OurAddressLine {
 /// What `bind` found at startup, for the startup log.
 struct Startup<'a> {
 	started_at: SystemTime,
+	/// Where what's mined goes, if the node mines.
+	mine_to: Option<Address>,
 	addresses_loaded: usize,
 	peer_names: &'a [&'a str],
 	peer_addrs: &'a [SocketAddrV4],
@@ -1128,9 +1118,10 @@ mod tests {
 			listener: LOCALHOST_ANY_PORT,
 			debug,
 			data_dir: Some(dir.to_path_buf()),
-			// What they log is all of what's tested: the wallet's tests
-			// have one.
+			// What they log is all of what's tested, and mining takes
+			// gigabytes: the wallet's tests have one, and mining's.
 			no_wallet: true,
+			no_mine: true,
 			..NodeConfig::default()
 		}
 	}
@@ -1153,30 +1144,13 @@ mod tests {
 	}
 
 	#[test]
-	fn mining_is_in_the_startup_log() {
-		// With --mine, its address: bound, and not run, so nothing is mined.
-		let dir = temp_dir("server-mine");
-		let config = NodeConfig {
-			mine: Some(Mine::To([0xab; 32])),
-			..test_config(&dir, false)
-		};
-		let server = Server::bind(&config).unwrap();
-		assert!(server.mining.is_some());
-		drop(server);
-		let log = fs::read_to_string(dir.join("main.log")).unwrap();
-		let line = format!("mine:{:20}{}", "", address::encode(&[0xab; 32]));
-		assert!(log.lines().any(|l| l.ends_with(&line)), "{log}");
-		fs::remove_dir_all(&dir).unwrap();
-	}
-
-	#[test]
 	fn a_wallet_is_made_at_startup_and_what_is_mined_pays_it() {
 		// Made where there's none, with no password where there's no
 		// terminal; its words never logged; and opened as it was, after.
 		let dir = temp_dir("server-wallet");
 		let base = || NodeConfig {
 			no_wallet: false,
-			mine: Some(Mine::Wallet),
+			no_mine: false,
 			max_addresses: 3,
 			..test_config(&dir, false)
 		};
@@ -1189,19 +1163,14 @@ mod tests {
 		assert_eq!(made.addresses().len(), 3);
 		assert!(!wallet::locked(made.record()));
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
-		let said = format!(
-			"A wallet was made, in {}: its 12 words aren't shown here",
-			path.display()
-		);
-		assert!(log.contains(&said), "{log}");
+		assert!(!log.contains("wallet was made"), "{log}");
 		let words = crate::phrase::phrase(&wallet::unseal(made.record(), "").unwrap());
 		assert!(!log.contains(&words));
-		let mine = format!("mine:{:20}the wallet's address 0", "");
+		let to = address::encode(&made.addresses()[0]);
+		let mine = format!("mine:{:20}{to} (the wallet's address 0)", "");
 		assert!(log.lines().any(|l| l.ends_with(&mine)), "{log}");
 		let server = Server::bind(&config).unwrap();
 		drop(server);
-		let log = fs::read_to_string(dir.join("main.log")).unwrap();
-		assert_eq!(log.matches("A wallet was made").count(), 1);
 		assert_eq!(
 			Wallet::read(&path, &MAIN).unwrap().unwrap().addresses(),
 			made.addresses()
