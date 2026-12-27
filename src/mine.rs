@@ -214,6 +214,13 @@ impl Paths {
 	}
 }
 
+/// `list`, emptied, of another lifetime: in the same room, as collecting
+/// from a list's own iterator into one of the same layout is.
+fn recycle<'a>(mut list: Vec<Signed<'_>>) -> Vec<Signed<'a>> {
+	list.clear();
+	list.into_iter().map(|_| unreachable!()).collect()
+}
+
 /// What a reward is as a transaction: no signers, and one output.
 const REWARD: usize = 8 + OUTPUT;
 
@@ -231,7 +238,7 @@ fn reward<'a>(bytes: &'a [u8; REWARD], rewards: bool, network: &Network) -> Opti
 pub struct Making {
 	/// Whose the reward is: the new coins and the fees.
 	pub to: Address,
-	/// The reward's memo: so that no two outputs are the same.
+	/// The reward's memo, which the chain doesn't look at.
 	pub memo: Memo,
 	/// When it's made, in seconds: after the middle one of the last
 	/// headers' times.
@@ -256,9 +263,23 @@ pub struct Miner {
 	/// anything to reward.
 	reward: [u8; REWARD],
 	rewards: bool,
+	/// Room for a list of a block's transactions, lent out ([`Miner::list`]).
+	list: Vec<Signed<'static>>,
 }
 
 impl Miner {
+	/// An empty list, with room for a block's transactions, of whatever
+	/// lifetime: to be given back ([`Miner::give_back`]), or the next is
+	/// made. Allocates nothing, if it was given back.
+	pub fn list<'a>(&mut self) -> Vec<Signed<'a>> {
+		recycle(std::mem::take(&mut self.list))
+	}
+
+	/// The list lent, to lend again.
+	pub fn give_back(&mut self, list: Vec<Signed<'_>>) {
+		self.list = recycle(list);
+	}
+
 	/// Room for blocks of `network` of up to `changes` changes: as many as
 	/// the miner chooses to make blocks of. Allocates: made once.
 	pub fn new(network: Network, changes: usize) -> Self {
@@ -268,6 +289,7 @@ impl Miner {
 			paths: Paths::new(changes),
 			reward: [0; REWARD],
 			rewards: false,
+			list: Vec::with_capacity(changes),
 		}
 	}
 
@@ -628,7 +650,7 @@ mod tests {
 	fn making() -> Making {
 		Making {
 			to: A,
-			memo: [4; 16],
+			memo: [4; 4],
 			time: NOW,
 			aux: [6; 32],
 		}
@@ -651,7 +673,7 @@ mod tests {
 			.header(&tip, &stored.state, &[payment], &making())
 			.unwrap();
 		let reward = paid(&A, new_coins(6).unwrap() + 5);
-		let reward = output(&A, crate::transaction::value(&reward), &[4; 16]);
+		let reward = output(&A, crate::transaction::value(&reward), &[4; 4]);
 		let made = [paid(&A, 250), paid(&A, 45), reward];
 		let mut after = model.clone();
 		after.clear();
@@ -886,7 +908,7 @@ mod tests {
 				let time = tip.header.time + 600;
 				let making = Making {
 					to: address,
-					memo: [at as u8; 16],
+					memo: [at as u8; 4],
 					time,
 					aux: [0; 32],
 				};

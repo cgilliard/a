@@ -37,6 +37,19 @@ pub const ERAS: [(u32, u32, u64); 3] = [
 	(EARLY_END + 1, LAST_BLOCK, 7 * COIN),
 ];
 
+/// All the units there will ever be: what all outputs that exist at once
+/// can come to.
+pub const ALL: u64 = {
+	let mut all = 0;
+	let mut era = 0;
+	while era < ERAS.len() {
+		let (first, last, each) = ERAS[era];
+		all += (last - first + 1) as u64 * each;
+		era += 1;
+	}
+	all
+};
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -82,5 +95,6 @@ mod tests {
 			.map(|(blocks, height)| u64::from(*blocks) * new_coins(*height).unwrap())
 			.sum();
 		assert_eq!(all, 735_840_000 * COIN);
+		assert_eq!(ALL, all);
 	}
 }

@@ -1,0 +1,2283 @@
+//! The node's wallet: its keys, what's paid to them, and what it pays.
+//!
+//! # Keys
+//!
+//! A wallet is its phrase ([`crate::phrase`]): 16 bytes of entropy, whose
+//! hash with the network's nonce is its seed. Address `n`, for `n` from 0
+//! to under `--max-addresses`, is the public key of the SPHINCS+ key made
+//! from the seed and `n` ([`key`]). A key signs about 2^30 times safely,
+//! more than a wallet ever does, so nothing is kept of which key signed what,
+//! and a wallet made again from its phrase has all of its keys. Change goes
+//! to address 0.
+//!
+//! # Following the chain
+//!
+//! The chain thread owns the wallet and tells it of each block it takes
+//! ([`Wallet::taken`]) and undoes ([`Wallet::undone`]). An output paid to
+//! one of its addresses is its own; one of its own that a block spends is
+//! spent. What blocks that can still be undone spent is kept, so an undone
+//! block gives it back, and a transaction of its own in an undone block is
+//! given to the pool again: only the wallet can, as blocks don't hold
+//! signatures. When the node takes a state at a sync point, or the wallet
+//! is made again from its phrase, it reads all of the state's outputs
+//! instead ([`Wallet::scan`]): the balance comes back, and not the history.
+//!
+//! An output can be spent from the block after the one that made it, as the
+//! pool takes no transaction that spends one that isn't in a block.
+//!
+//! # Paying
+//!
+//! [`Wallet::plan`] chooses what to spend: the addresses holding the most
+//! first, each spending its outputs together, since a key signs once for
+//! all of its inputs in a transaction. The fee is so much a byte of the
+//! whole transaction. Change less than dust is left to the fee. Whoever
+//! holds the keys signs the plan ([`Keys::sign`]), which takes about a
+//! quarter of a second a key: not on the chain thread. What's spent is held
+//! back while the pool has the transaction. A transaction can be replaced
+//! by one that pays more ([`Wallet::bump`]), or by one that pays all of it
+//! back to the wallet ([`Wallet::cancel`]); the pool takes a replacement
+//! that pays at least the fee it replaces and its own floor besides.
+//!
+//! # The file
+//!
+//! `wallet.dat` in the data directory, written whole to `wallet.dat.tmp`,
+//! synced, and renamed over it ([`Wallet::save`]). In it are the secret,
+//! plain or locked under a password ([`seal`]), and what the wallet holds:
+//! its outputs, what blocks that can be undone spent, the history, and the
+//! transactions not yet beyond undoing. All of it but the secret is plain,
+//! as the chain is. It ends with a hash of the rest, so a file written over
+//! is found to be.
+//!
+//! As the reference has it (`tmp/z/src/wallet.rs`), without slates: a
+//! payment is one transaction that the payer makes and gives to the pool.
+
+use crate::aead;
+use crate::blake3;
+use crate::coins;
+use crate::domain::{self, Domain, Hash};
+use crate::error::{Code, Error};
+use crate::network::Network;
+use crate::phrase::{self, ENTROPY_BYTES};
+use crate::platform;
+use crate::pool::Rules;
+use crate::rand::Rng;
+use crate::scrypt;
+use crate::sphincs::{self, SIGNATURE_SIZE, SecretKey};
+use crate::state_tree::{OUTPUT, Output};
+use crate::transaction::{self, Address, COUNTS, Draft, INPUT, Input, Memo, SIGNER, Transaction};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// The wallet's file, in the data directory.
+pub const FILE: &str = "wallet.dat";
+/// How many addresses a wallet has, unless `--max-addresses` says.
+pub const DEFAULT_ADDRESSES: u32 = 20;
+/// The most `--max-addresses` can be: each is a key made as the node starts.
+pub const MAX_ADDRESSES: u32 = 10_000;
+
+/// What a wallet's keys are made from: the entropy of its phrase.
+pub type Entropy = [u8; ENTROPY_BYTES];
+
+/// What the key that the secret is locked under costs to make from a
+/// password, by scrypt: `2^17` blocks of eight, once, which is 128 MiB held
+/// for about half a second. So each guess at the password costs that much.
+/// (A test's, next to nothing.) Kept with what's locked, so it can change.
+const COST: (u32, u32, u32) = if cfg!(test) { (4, 1, 1) } else { (17, 8, 1) };
+/// The most a file may say its key costs: a gibibyte held, and no more
+/// times over than a few. A file that says more isn't opened by doing so.
+const COST_MOST: u64 = 1 << 30;
+const TIMES_MOST: u32 = 4;
+/// What's before the sealed entropy of a locked secret: its kind, the cost,
+/// the salt and the nonce.
+const LOCKED_HEAD: usize = 1 + 3 + 16 + aead::NONCE_LEN;
+
+/// What [`open`] asks a password for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+	/// A wallet being made: none, for none.
+	New,
+	/// A wallet that has one.
+	Unlock,
+}
+
+/// The secret as it's kept: the entropy plain, or locked under `password`.
+///
+/// ```text
+/// 0 | entropy (16)                                         no password
+/// 2 | log n | r | p | salt (16) | nonce (12) | sealed (16 + 16)
+/// ```
+///
+/// Sealed with ChaCha20-Poly1305 under the key scrypt makes of the password
+/// and the salt, at the cost the three numbers say; what's before the
+/// sealed bytes is sealed with them.
+pub fn seal(entropy: &Entropy, password: &str, rng: &mut Rng) -> Vec<u8> {
+	if password.is_empty() {
+		return [&[0][..], entropy].concat();
+	}
+	let (salt, nonce): ([u8; 16], [u8; aead::NONCE_LEN]) = (rng.bytes(), rng.bytes());
+	let (log_n, r, p) = COST;
+	let mut out = vec![2, log_n as u8, r as u8, p as u8];
+	out.extend(salt);
+	out.extend(nonce);
+	let key = password_key(password, &salt, COST);
+	let sealed = aead::seal(&key, &nonce, &out, entropy);
+	out.extend(sealed);
+	out
+}
+
+fn password_key(password: &str, salt: &[u8], cost: (u32, u32, u32)) -> [u8; 32] {
+	let key = scrypt::scrypt(password.as_bytes(), salt, cost, 32);
+	key.try_into().expect("32 bytes")
+}
+
+/// Whether the secret `record` is locked.
+pub fn locked(record: &[u8]) -> bool {
+	record.first() == Some(&2)
+}
+
+/// The entropy the secret `record` is, opened with `password` if it's
+/// locked.
+pub fn unseal(record: &[u8], password: &str) -> Result<Entropy, Error> {
+	let corrupt = || Error::new(Code::WalletCorrupt);
+	let plain = match record.first() {
+		Some(0) => record[1..].to_vec(),
+		Some(2) if record.len() > LOCKED_HEAD => {
+			let cost = (record[1].into(), record[2].into(), record[3].into());
+			// Not at whatever cost a file says: one written over could have
+			// the node hold more than it has, or work for ever.
+			let held = scrypt::memory(cost.0, cost.1, cost.2);
+			let sound = cost.0 >= 1 && cost.1 >= 1 && (1..=TIMES_MOST).contains(&cost.2);
+			if !sound || held.is_none_or(|held| held > COST_MOST) {
+				return Err(corrupt());
+			}
+			let nonce = record[20..LOCKED_HEAD].try_into().expect("a nonce");
+			let key = password_key(password, &record[4..20], cost);
+			let head = &record[..LOCKED_HEAD];
+			aead::open(&key, &nonce, head, &record[LOCKED_HEAD..])
+				.ok_or_else(|| Error::new(Code::WalletPassword))?
+		}
+		_ => return Err(corrupt()),
+	};
+	plain.try_into().map_err(|_| corrupt())
+}
+
+/// The key of address `number`, of the wallet whose seed is `seed`.
+pub fn key<H: sphincs::Params>(seed: &Hash, number: u32) -> SecretKey<H> {
+	let half =
+		|which: u8| domain::hash(Domain::WalletKey, &[seed, &number.to_le_bytes(), &[which]]);
+	let (first, second) = (half(0), half(1));
+	let (secret, prf) = first.split_at(16);
+	SecretKey::from_seeds(
+		secret.try_into().unwrap(),
+		prf.try_into().unwrap(),
+		second[..16].try_into().unwrap(),
+	)
+}
+
+/// Some of the wallet's keys, made from its entropy as they're needed: making
+/// one takes about a quarter as long as signing. Whoever signs holds them,
+/// and not for longer than that.
+pub struct Keys<H: sphincs::Params = sphincs::Blake3> {
+	entropy: Entropy,
+	keys: Vec<(u32, SecretKey<H>)>,
+}
+
+impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Keys<H> {
+	/// The first `count` keys of the wallet of `entropy` on `network`.
+	pub fn new(entropy: &Entropy, network: &Network, count: u32) -> Self {
+		Self::of(entropy, network, 0..count)
+	}
+
+	/// The keys of the addresses `numbers`.
+	pub fn of(
+		entropy: &Entropy,
+		network: &Network,
+		numbers: impl IntoIterator<Item = u32>,
+	) -> Self {
+		let seed = phrase::seed(entropy, network);
+		Self {
+			entropy: *entropy,
+			keys: numbers.into_iter().map(|n| (n, key(&seed, n))).collect(),
+		}
+	}
+
+	/// Their addresses, in the order they were made.
+	pub fn addresses(&self) -> Vec<Address> {
+		self.keys
+			.iter()
+			.map(|(_, key)| key.public_key().to_bytes())
+			.collect()
+	}
+
+	/// The phrase.
+	pub fn phrase(&self) -> String {
+		phrase::phrase(&self.entropy)
+	}
+
+	pub fn entropy(&self) -> &Entropy {
+		&self.entropy
+	}
+
+	/// `plan` signed by each of its signers, whose keys these are: the
+	/// transaction's bytes.
+	pub fn sign(&self, plan: &Plan, network: &Network) -> Vec<u8> {
+		let mut draft = plan.draft.clone();
+		for signer in &plan.signers {
+			let (_, key) = self
+				.keys
+				.iter()
+				.find(|(n, _)| n == signer)
+				.expect("a signer's key");
+			assert!(draft.sign(network, key), "a signer of the plan's");
+		}
+		draft.as_bytes().to_vec()
+	}
+}
+
+/// An output of the wallet's, unspent in the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owned {
+	pub position: u64,
+	pub output: Output,
+	/// The block that made it: 0 if it was found by reading the state.
+	pub height: u64,
+}
+
+impl Owned {
+	pub fn value(&self) -> u64 {
+		transaction::value(&self.output)
+	}
+}
+
+/// One of the wallet's, spent by the block at `height`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spent {
+	height: u64,
+	owned: Owned,
+}
+
+/// What a row of the history is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+	/// A payment the wallet made: to an address, or all of it back to itself
+	/// to cancel one.
+	Sent = 0,
+	/// An output paid to it, by another's transaction or a block's reward.
+	Received = 1,
+}
+
+/// Where a row's transaction is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+	/// The pool has it.
+	Pending,
+	/// In the block at this height.
+	Confirmed(u64),
+	/// Another of the wallet's took its place: this row's.
+	Replaced(u32),
+	/// Not in the pool, nor in a block: what it spent is the wallet's again.
+	Dropped,
+}
+
+/// A row of the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+	/// Never changes, nor is another row's.
+	pub number: u32,
+	pub kind: Kind,
+	/// What was paid, but for the fee and change.
+	pub amount: u64,
+	pub fee: u64,
+	/// To whom it was paid, and the memo.
+	pub to: Address,
+	pub memo: Memo,
+	/// For one sent, the transaction's ID; for one received, the output's
+	/// hash.
+	pub id: Hash,
+	pub stage: Stage,
+	/// When it was made: seconds since 1970.
+	pub secs: u64,
+}
+
+/// A transaction of the wallet's, kept as long as the pool has it or it's in
+/// a block that can be undone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sending {
+	row: u32,
+	/// The block it's in, if any.
+	height: Option<u64>,
+	bytes: Vec<u8>,
+}
+
+impl Sending {
+	fn transaction(&self) -> Transaction<'_> {
+		Transaction::read(&self.bytes).expect("checked when kept")
+	}
+}
+
+/// How much is to be paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Amount {
+	Units(u64),
+	/// All that can be spent, less the fee.
+	All,
+}
+
+/// Why a payment can't be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unpaid {
+	/// There's not enough that can be spent: this much, and this much was
+	/// needed (with the fee).
+	Short { have: u64, need: u64 },
+	/// What would be paid is less than dust.
+	Dust,
+	/// It would need more inputs than a transaction can hold.
+	TooMany,
+	/// There's no such row, or it's not one that can be changed: not the
+	/// wallet's payment, or not in the pool.
+	NoRow,
+	/// The fee asked for is no more than the one it would replace.
+	FeeTooLow,
+}
+
+/// A transaction chosen, for its signers to sign.
+#[derive(Clone, Debug)]
+pub struct Plan {
+	pub draft: Draft,
+	/// The numbers of the addresses that sign it.
+	pub signers: Vec<u32>,
+	pub to: Address,
+	pub memo: Memo,
+	pub amount: u64,
+	pub fee: u64,
+	/// The row it replaces, if any; and whether it does so to pay all of it
+	/// back to the wallet.
+	pub replaces: Option<u32>,
+	pub cancels: bool,
+}
+
+/// How many bytes a transaction of these counts is.
+pub const fn bytes(signers: usize, inputs: usize, outputs: usize) -> usize {
+	COUNTS + signers * (SIGNER + SIGNATURE_SIZE) + inputs * INPUT + outputs * OUTPUT
+}
+
+/// The wallet, as the chain thread holds it.
+pub struct Wallet {
+	/// Its file, and the one it's written to first.
+	path: PathBuf,
+	tmp: PathBuf,
+	network: Network,
+	/// The secret, as kept: never opened here.
+	record: Vec<u8>,
+	addresses: Vec<Address>,
+	index: Vec<(Address, u32)>,
+	/// The last block followed, and its ID. A zero ID: the wallet is to read
+	/// the state.
+	followed: (u64, Hash),
+	/// Its outputs, by position.
+	outputs: Vec<Owned>,
+	/// What blocks that can be undone spent of its, by height.
+	spent: Vec<Spent>,
+	rows: Vec<Row>,
+	next_row: u32,
+	sending: Vec<Sending>,
+	/// Whether there's what the file doesn't have, but for the block
+	/// followed last; and that block, as the file has it.
+	changed: bool,
+	saved_followed: (u64, Hash),
+	/// Made just now, from new entropy: nothing's been paid to it.
+	fresh: bool,
+	buf: Vec<u8>,
+}
+
+/// What the file begins with.
+const MAGIC: &[u8; 16] = b"tabminer wallet\n";
+const VERSION: u32 = 1;
+/// What a row is, in the file.
+const ROW: usize = 4 + 1 + 1 + 8 + 8 + 8 + 32 + 4 + 32 + 8;
+const OWNED: usize = 8 + 8 + OUTPUT;
+
+impl Wallet {
+	/// A new wallet, of `record` (see [`seal`]) and `addresses`, at `path`:
+	/// not written yet.
+	pub fn new(path: &Path, network: &Network, record: Vec<u8>, addresses: Vec<Address>) -> Self {
+		let mut wallet = Self {
+			path: path.into(),
+			tmp: tmp(path),
+			network: *network,
+			record,
+			addresses,
+			index: Vec::new(),
+			followed: (0, [0; 32]),
+			outputs: Vec::new(),
+			spent: Vec::new(),
+			rows: Vec::new(),
+			next_row: 0,
+			sending: Vec::new(),
+			changed: true,
+			saved_followed: (0, [0; 32]),
+			fresh: false,
+			buf: Vec::new(),
+		};
+		wallet.reindex();
+		wallet
+	}
+
+	/// The wallet in `path`, if there's one. A file left from a write cut
+	/// short is removed first.
+	pub fn read(path: &Path, network: &Network) -> Result<Option<Self>, Error> {
+		let _ = fs::remove_file(tmp(path));
+		let bytes = match fs::read(path) {
+			Ok(bytes) => bytes,
+			Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+			Err(e) => return Err(io_error(&e)),
+		};
+		let mut wallet = Self::new(path, network, Vec::new(), Vec::new());
+		wallet.decode(&bytes)?;
+		wallet.changed = false;
+		wallet.saved_followed = wallet.followed;
+		Ok(Some(wallet))
+	}
+
+	/// The secret, as kept.
+	pub fn record(&self) -> &[u8] {
+		&self.record
+	}
+
+	/// Its secret, locked again: as it is when its password is set.
+	pub fn set_record(&mut self, record: Vec<u8>) {
+		self.record = record;
+		self.changed = true;
+	}
+
+	pub fn addresses(&self) -> &[Address] {
+		&self.addresses
+	}
+
+	/// The number of the address `address` if it's one of the wallet's.
+	pub fn number(&self, address: &Address) -> Option<u32> {
+		number_in(&self.index, address)
+	}
+
+	/// Its addresses sorted, with their numbers, for [`Wallet::number`].
+	fn reindex(&mut self) {
+		self.index = (self.addresses.iter().copied()).zip(0..).collect();
+		self.index.sort_unstable();
+	}
+
+	/// The block it followed last: its height and ID; none if it's to read
+	/// the state.
+	pub fn followed(&self) -> Option<(u64, Hash)> {
+		(self.followed.1 != [0; 32]).then_some(self.followed)
+	}
+
+	pub fn outputs(&self) -> &[Owned] {
+		&self.outputs
+	}
+
+	pub fn rows(&self) -> &[Row] {
+		&self.rows
+	}
+
+	pub fn row(&self, number: u32) -> Option<&Row> {
+		self.rows.iter().find(|row| row.number == number)
+	}
+
+	/// What it holds: all of it, and what of that can be spent now (not held
+	/// back for a transaction in the pool).
+	pub fn balance(&self) -> (u64, u64) {
+		let all = self.outputs.iter().map(Owned::value).sum();
+		let free = self.spendable().map(Owned::value).sum();
+		(all, free)
+	}
+
+	/// Whether `position` is spent by a transaction of its in the pool.
+	fn held_back(&self, position: u64) -> bool {
+		self.pending()
+			.any(|sending| sending.transaction().positions().any(|p| p == position))
+	}
+
+	/// Its transactions in the pool.
+	fn pending(&self) -> impl Iterator<Item = &Sending> {
+		let stage = |sending: &&Sending| self.row(sending.row).map(|row| row.stage);
+		self.sending
+			.iter()
+			.filter(move |sending| stage(sending) == Some(Stage::Pending))
+	}
+
+	fn spendable(&self) -> impl Iterator<Item = &Owned> {
+		self.outputs
+			.iter()
+			.filter(|owned| !self.held_back(owned.position))
+	}
+
+	/// The block at `height` with the ID `id` was taken: it spent `spent`, in
+	/// order, and made `outputs`, the first at the position `first`. Spends
+	/// that can be undone are those of the last `undoable` blocks. Allocates
+	/// nothing unless the block pays or spends the wallet's.
+	pub fn taken(
+		&mut self,
+		(height, id): (u64, &Hash),
+		spent: &[u64],
+		(first, outputs): (u64, &[Output]),
+		undoable: usize,
+		secs: u64,
+	) {
+		self.followed = (height, *id);
+		// Its transactions in the block: each that spends what the block
+		// does, and makes what it does.
+		for at in 0..self.sending.len() {
+			if self.sending[at].height.is_some() {
+				continue;
+			}
+			let transaction = self.sending[at].transaction();
+			let in_it = transaction
+				.positions()
+				.any(|p| spent.binary_search(&p).is_ok())
+				&& transaction
+					.outputs()
+					.iter()
+					.all(|output| outputs.contains(output));
+			if !in_it {
+				continue;
+			}
+			let positions: Vec<u64> = transaction.positions().collect();
+			let row = self.sending[at].row;
+			self.sending[at].height = Some(height);
+			self.set_stage(row, Stage::Confirmed(height));
+			// Any other that spent the same is replaced, if it wasn't.
+			for other in 0..self.sending.len() {
+				let theirs = &self.sending[other];
+				let overlaps = || {
+					theirs
+						.transaction()
+						.positions()
+						.any(|p| positions.contains(&p))
+				};
+				let number = theirs.row;
+				let replaced = matches!(
+					self.row(number),
+					Some(Row {
+						stage: Stage::Replaced(_),
+						..
+					})
+				);
+				if other != at && theirs.height.is_none() && !replaced && overlaps() {
+					self.set_stage(number, Stage::Replaced(row));
+				}
+			}
+			self.changed = true;
+		}
+		for &position in spent {
+			if let Ok(at) = self
+				.outputs
+				.binary_search_by_key(&position, |owned| owned.position)
+			{
+				let owned = self.outputs.remove(at);
+				self.spent.push(Spent { height, owned });
+				self.changed = true;
+			}
+		}
+		for (k, output) in outputs.iter().enumerate() {
+			if self.number(transaction::address(output)).is_none() {
+				continue;
+			}
+			let owned = Owned {
+				position: first + k as u64,
+				output: *output,
+				height,
+			};
+			self.outputs.push(owned);
+			// A row, but for what its own transactions made.
+			let ours = (self.sending.iter()).any(|sending| {
+				sending.height == Some(height) && sending.transaction().outputs().contains(output)
+			});
+			if !ours {
+				self.add_row(Row {
+					number: 0,
+					kind: Kind::Received,
+					amount: owned.value(),
+					fee: 0,
+					to: *transaction::address(output),
+					memo: transaction::memo(output),
+					id: domain::hash(Domain::Output, &[output]),
+					stage: Stage::Confirmed(height),
+					secs,
+				});
+			}
+			self.changed = true;
+		}
+		self.forget(height, undoable);
+	}
+
+	/// Lets go of what no block that can be undone is of; and of what was
+	/// replaced, once what replaced it last is in a block, or gone.
+	fn forget(&mut self, height: u64, undoable: usize) {
+		let kept = |at: u64| at + undoable as u64 > height;
+		let spent = self.spent.len();
+		self.spent.retain(|spent| kept(spent.height));
+		let sending = self.sending.len();
+		let gone: Vec<usize> = (0..self.sending.len())
+			.filter(|at| {
+				let sending = &self.sending[*at];
+				match (sending.height, self.row(sending.row).map(|row| row.stage)) {
+					(Some(at), _) => !kept(at),
+					(None, Some(Stage::Replaced(_))) => {
+						(self.last(sending.row)).is_none_or(|last| last.height.is_some())
+					}
+					(None, Some(Stage::Pending)) => false,
+					(None, _) => true,
+				}
+			})
+			.collect();
+		for at in gone.into_iter().rev() {
+			self.sending.remove(at);
+		}
+		self.changed |= spent != self.spent.len() || sending != self.sending.len();
+	}
+
+	/// What replaced row `number`'s transaction last, if it's kept.
+	fn last(&self, mut number: u32) -> Option<&Sending> {
+		for _ in 0..=self.sending.len() {
+			match self.row(number)?.stage {
+				Stage::Replaced(by) => number = by,
+				_ => return self.sending.iter().find(|s| s.row == number),
+			}
+		}
+		None
+	}
+
+	/// The block at the tip was undone: the tip is now the block at `height`
+	/// with the ID `id`, and the state's next position `next`. `unspent`
+	/// says what of the state's is unspent. The wallet's transactions that
+	/// were in it: to be given to the pool again.
+	pub fn undone(
+		&mut self,
+		(height, id): (u64, &Hash),
+		next: u64,
+		mut unspent: impl FnMut(u64) -> Result<Option<Output>, Error>,
+	) -> Result<Vec<Vec<u8>>, Error> {
+		self.followed = (height, *id);
+		let gone: Vec<Owned> = self
+			.outputs
+			.iter()
+			.filter(|o| o.position >= next)
+			.copied()
+			.collect();
+		self.outputs.retain(|owned| owned.position < next);
+		for owned in gone {
+			let hash = domain::hash(Domain::Output, &[&owned.output]);
+			(self.rows).retain(|row| !(row.kind == Kind::Received && row.id == hash));
+		}
+		let mut back = Vec::new();
+		for at in (0..self.spent.len()).rev() {
+			if self.spent[at].height <= height {
+				continue;
+			}
+			let spent = self.spent.remove(at);
+			if unspent(spent.owned.position)? == Some(spent.owned.output) {
+				back.push(spent.owned);
+			}
+		}
+		for owned in back {
+			let at = self
+				.outputs
+				.partition_point(|o| o.position < owned.position);
+			self.outputs.insert(at, owned);
+		}
+		let mut again = Vec::new();
+		for at in 0..self.sending.len() {
+			if self.sending[at].height.is_none_or(|at| at <= height) {
+				continue;
+			}
+			self.sending[at].height = None;
+			let row = self.sending[at].row;
+			self.set_stage(row, Stage::Pending);
+			again.push(self.sending[at].bytes.clone());
+		}
+		self.changed = true;
+		Ok(again)
+	}
+
+	/// The node began from a state, whose last block is at `height` with the
+	/// ID `id`: what the wallet holds is what `outputs` gives, each unspent
+	/// output of the state with its position, in order. Its transactions
+	/// not in the state are let go.
+	pub fn scan(&mut self, at: (u64, &Hash), outputs: impl IntoIterator<Item = (u64, Output)>) {
+		let read = |each: &mut dyn FnMut(&(u64, Output)) -> bool| {
+			for output in outputs {
+				each(&output);
+			}
+			Ok(())
+		};
+		self.scan_with(at, read).expect("nothing to fail");
+	}
+
+	/// The same, of the outputs that `read` gives to what it's given: as the
+	/// state reads them. Allocates nothing but for what's the wallet's.
+	pub fn scan_with(
+		&mut self,
+		(height, id): (u64, &Hash),
+		read: impl FnOnce(&mut dyn FnMut(&(u64, Output)) -> bool) -> Result<(), Error>,
+	) -> Result<(), Error> {
+		self.followed = (height, *id);
+		self.fresh = false;
+		self.outputs.clear();
+		self.spent.clear();
+		let (index, outputs) = (&self.index, &mut self.outputs);
+		read(&mut |(position, output)| {
+			if number_in(index, transaction::address(output)).is_some() {
+				outputs.push(Owned {
+					position: *position,
+					output: *output,
+					height: 0,
+				});
+			}
+			true
+		})?;
+		let stale: Vec<u32> = self.pending().map(|sending| sending.row).collect();
+		for row in stale {
+			self.set_stage(row, Stage::Dropped);
+		}
+		self.sending.clear();
+		self.changed = true;
+		Ok(())
+	}
+
+	/// Those of its transactions in the pool that `held` says the pool no
+	/// longer holds: dropped, and what they spent the wallet's again.
+	pub fn dropped(&mut self, mut held: impl FnMut(&Hash) -> bool) {
+		let network = self.network;
+		let gone: Vec<u32> = self
+			.pending()
+			.filter(|sending| !held(&sending.transaction().commitment(&network)))
+			.map(|sending| sending.row)
+			.collect();
+		for row in gone {
+			self.set_stage(row, Stage::Dropped);
+		}
+	}
+
+	fn set_stage(&mut self, number: u32, stage: Stage) {
+		if let Some(row) = self.rows.iter_mut().find(|row| row.number == number) {
+			self.changed |= row.stage != stage;
+			row.stage = stage;
+		}
+	}
+
+	fn add_row(&mut self, mut row: Row) -> u32 {
+		row.number = self.next_row;
+		self.next_row += 1;
+		self.rows.push(row);
+		self.changed = true;
+		row.number
+	}
+
+	/// A payment of `amount` to `to` with `memo`, paying `rate` units a byte:
+	/// what's to be signed.
+	pub fn plan(
+		&self,
+		to: &Address,
+		memo: &Memo,
+		amount: Amount,
+		rate: u64,
+		rules: &Rules,
+	) -> Result<Plan, Unpaid> {
+		let mut free: Vec<(u32, Owned)> = (self.spendable())
+			.map(|owned| {
+				(
+					self.number(transaction::address(&owned.output)).unwrap(),
+					*owned,
+				)
+			})
+			.collect();
+		// By address, those holding the most first; in each, the most first.
+		let total = |number: u32| -> u128 {
+			let of = free.iter().filter(|(n, _)| *n == number);
+			of.map(|(_, owned)| u128::from(owned.value())).sum()
+		};
+		let totals: Vec<(u32, u128)> = (0..self.addresses.len() as u32)
+			.map(|n| (n, total(n)))
+			.collect();
+		let total_of = |n: u32| totals[n as usize].1;
+		free.sort_by(|(a, x), (b, y)| {
+			total_of(*b)
+				.cmp(&total_of(*a))
+				.then(a.cmp(b))
+				.then(y.value().cmp(&x.value()))
+				.then(x.position.cmp(&y.position))
+		});
+		let mut chosen: Vec<(u32, Owned)> = Vec::new();
+		let mut signers = 0;
+		let mut have: u128 = 0;
+		let fee =
+			|signers, inputs, outputs| rate.saturating_mul(bytes(signers, inputs, outputs) as u64);
+		for (number, owned) in free {
+			let new_signer = chosen.iter().all(|(n, _)| *n != number);
+			let more = signers + usize::from(new_signer);
+			if bytes(more, chosen.len() + 1, 2) > rules.max_tx {
+				continue;
+			}
+			// Whether it's enough without this one.
+			if let Amount::Units(amount) = amount
+				&& !chosen.is_empty()
+				&& have >= u128::from(amount) + u128::from(fee(signers, chosen.len(), 1))
+				&& new_signer
+			{
+				break;
+			}
+			signers = more;
+			have += u128::from(owned.value());
+			chosen.push((number, owned));
+		}
+		let have = u64::try_from(have).unwrap_or(u64::MAX);
+		let (inputs, payee_and_change) = (chosen.len(), fee(signers, chosen.len(), 2));
+		let (amount, fee, change) = match amount {
+			Amount::All => {
+				let fee = fee(signers, inputs, 1);
+				let amount = have.checked_sub(fee).filter(|amount| *amount > 0);
+				let Some(amount) = amount else {
+					return Err(Unpaid::Short {
+						have,
+						need: fee.max(1),
+					});
+				};
+				(amount, fee, 0)
+			}
+			Amount::Units(amount) => {
+				// (With nothing to spend: what one input would cost.)
+				let alone = fee(signers.max(1), inputs.max(1), 1);
+				let need = amount.saturating_add(alone);
+				if inputs == 0 || have < need {
+					// Any left out were for want of room.
+					return Err(match self.spendable().count() > inputs {
+						true => Unpaid::TooMany,
+						false => Unpaid::Short { have, need },
+					});
+				}
+				match have.checked_sub(amount.saturating_add(payee_and_change)) {
+					Some(change) if change >= rules.dust => (amount, payee_and_change, change),
+					// What's left is less than dust: to the fee.
+					_ => (amount, have - amount, 0),
+				}
+			}
+		};
+		if amount < rules.dust {
+			return Err(Unpaid::Dust);
+		}
+		let mut outputs = vec![transaction::output(to, amount, memo)];
+		if change > 0 {
+			outputs.push(transaction::output(&self.addresses[0], change, &[0; 4]));
+		}
+		self.planned(&chosen, outputs, fee, None, (to, memo, amount))
+	}
+
+	fn planned(
+		&self,
+		chosen: &[(u32, Owned)],
+		outputs: Vec<Output>,
+		fee: u64,
+		replaces: Option<u32>,
+		(to, memo, amount): (&Address, &Memo, u64),
+	) -> Result<Plan, Unpaid> {
+		let inputs: Vec<(Address, Input)> = (chosen.iter())
+			.map(|(n, owned)| {
+				(
+					self.addresses[*n as usize],
+					Input::of(owned.position, &owned.output),
+				)
+			})
+			.collect();
+		let draft = Draft::new(&inputs, &outputs).expect("a transaction");
+		let mut signers: Vec<u32> = chosen.iter().map(|(n, _)| *n).collect();
+		signers.sort_unstable();
+		signers.dedup();
+		Ok(Plan {
+			draft,
+			signers,
+			to: *to,
+			memo: *memo,
+			amount,
+			fee,
+			replaces,
+			cancels: false,
+		})
+	}
+
+	/// The transaction of the row `number`, still in the pool, paying more:
+	/// `rate` units a byte, at least the floor more than it does.
+	pub fn bump(&self, number: u32, rate: u64, rules: &Rules) -> Result<Plan, Unpaid> {
+		self.replace(number, rate, rules, false)
+	}
+
+	/// The transaction of the row `number`, still in the pool, replaced by
+	/// one that pays all of it back to address 0, at `rate` units a byte.
+	pub fn cancel(&self, number: u32, rate: u64, rules: &Rules) -> Result<Plan, Unpaid> {
+		self.replace(number, rate, rules, true)
+	}
+
+	fn replace(&self, number: u32, rate: u64, rules: &Rules, cancel: bool) -> Result<Plan, Unpaid> {
+		let row = self
+			.row(number)
+			.filter(|row| row.kind == Kind::Sent && row.stage == Stage::Pending);
+		let row = row.ok_or(Unpaid::NoRow)?;
+		let sending = self
+			.sending
+			.iter()
+			.find(|s| s.row == number)
+			.ok_or(Unpaid::NoRow)?;
+		let transaction = sending.transaction();
+		let chosen: Vec<(u32, Owned)> = transaction
+			.spends()
+			.map(|(position, output)| {
+				let number = self.number(transaction::address(&output)).expect("its own");
+				let owned = Owned {
+					position,
+					output,
+					height: 0,
+				};
+				(number, owned)
+			})
+			.collect();
+		let have: u64 = chosen.iter().map(|(_, owned)| owned.value()).sum();
+		let signers = transaction.signers().count();
+		let old_fee = transaction.fee().unwrap_or(0);
+		let (to, memo) = match cancel {
+			true => (self.addresses[0], [0; 4]),
+			false => (row.to, row.memo),
+		};
+		let count = if cancel {
+			1
+		} else {
+			transaction.outputs().len()
+		};
+		let length = bytes(signers, chosen.len(), count) as u64;
+		// The pool's rule: the fee it replaces, and its own floor besides.
+		let fee = rate
+			.saturating_mul(length)
+			.max(old_fee.saturating_add(rules.min_fee * length));
+		if fee <= old_fee {
+			return Err(Unpaid::FeeTooLow);
+		}
+		let mut outputs = Vec::new();
+		let amount = match cancel {
+			true => {
+				let amount = have.checked_sub(fee).filter(|a| *a >= rules.dust);
+				let amount = amount.ok_or(Unpaid::Short {
+					have,
+					need: fee + rules.dust,
+				})?;
+				outputs.push(transaction::output(&to, amount, &memo));
+				amount
+			}
+			false => {
+				// What's more comes from the change, the last output if it's
+				// one of the wallet's.
+				let more = fee - old_fee;
+				let mut kept: Vec<Output> = transaction.outputs().to_vec();
+				let change = (kept.len() > 1).then(|| kept.len() - 1);
+				let Some(change) = change else {
+					return Err(Unpaid::Short {
+						have: 0,
+						need: more,
+					});
+				};
+				let value = transaction::value(&kept[change]);
+				let left = value.checked_sub(more).filter(|left| *left >= rules.dust);
+				let left = left.ok_or(Unpaid::Short {
+					have: value,
+					need: more + rules.dust,
+				})?;
+				kept[change] = transaction::output(&self.addresses[0], left, &[0; 4]);
+				outputs = kept;
+				row.amount
+			}
+		};
+		let mut plan = self.planned(&chosen, outputs, fee, Some(number), (&to, &memo, amount))?;
+		plan.cancels = cancel;
+		Ok(plan)
+	}
+
+	/// `plan`, signed as `bytes`, was taken by the pool: a row for it, and
+	/// what it spends held back. Its row's number.
+	pub fn sent(&mut self, plan: &Plan, bytes: Vec<u8>, secs: u64) -> u32 {
+		let id = Transaction::read(&bytes)
+			.expect("taken by the pool")
+			.commitment(&self.network);
+		let number = self.add_row(Row {
+			number: 0,
+			kind: Kind::Sent,
+			amount: plan.amount,
+			fee: plan.fee,
+			to: plan.to,
+			memo: plan.memo,
+			id,
+			stage: Stage::Pending,
+			secs,
+		});
+		if let Some(replaced) = plan.replaces {
+			self.set_stage(replaced, Stage::Replaced(number));
+		}
+		self.sending.push(Sending {
+			row: number,
+			height: None,
+			bytes,
+		});
+		number
+	}
+
+	/// The bytes of its transactions the pool's to have: as the node starts,
+	/// with a pool that has none.
+	pub fn pending_bytes(&self) -> impl Iterator<Item = &[u8]> {
+		self.pending().map(|sending| &sending.bytes[..])
+	}
+
+	/// The bytes of the transaction of row `number`, if it's kept: to give
+	/// to the pool again.
+	pub fn bytes_of(&self, number: u32) -> Option<&[u8]> {
+		let sending = self.sending.iter().find(|s| s.row == number)?;
+		Some(&sending.bytes)
+	}
+
+	/// Row `number` given to the pool again, and taken.
+	pub fn resent(&mut self, number: u32) {
+		self.set_stage(number, Stage::Pending);
+	}
+
+	/// Whether there's what the file doesn't have, but for the block
+	/// followed last.
+	pub fn changed(&self) -> bool {
+		self.changed
+	}
+
+	/// Whether it's followed another block since its file was written.
+	pub fn moved(&self) -> bool {
+		self.followed != self.saved_followed
+	}
+
+	/// Whether it was made just now from new entropy, so nothing's been paid
+	/// to it, and it needn't read the state.
+	pub fn fresh(&self) -> bool {
+		self.fresh
+	}
+
+	/// Writes it to its file: whole, to the file beside it, synced, then
+	/// renamed over it.
+	pub fn save(&mut self) -> Result<(), Error> {
+		let mut buf = std::mem::take(&mut self.buf);
+		self.encode(&mut buf);
+		let written =
+			write_synced(&self.tmp, &buf).and_then(|()| platform::rename(&self.tmp, &self.path));
+		self.buf = buf;
+		if let Err(e) = written {
+			let _ = fs::remove_file(&self.tmp);
+			return Err(io_error(&e));
+		}
+		self.changed = false;
+		self.saved_followed = self.followed;
+		Ok(())
+	}
+
+	fn encode(&self, out: &mut Vec<u8>) {
+		out.clear();
+		out.extend(MAGIC);
+		out.extend(VERSION.to_le_bytes());
+		out.extend(self.network.nonce);
+		out.extend((self.record.len() as u16).to_le_bytes());
+		out.extend(&self.record);
+		out.extend((self.addresses.len() as u32).to_le_bytes());
+		for address in &self.addresses {
+			out.extend(address);
+		}
+		out.extend(self.followed.0.to_le_bytes());
+		out.extend(self.followed.1);
+		out.extend(self.next_row.to_le_bytes());
+		let owned = |out: &mut Vec<u8>, owned: &Owned| {
+			out.extend(owned.position.to_le_bytes());
+			out.extend(owned.height.to_le_bytes());
+			out.extend(owned.output);
+		};
+		out.extend((self.outputs.len() as u32).to_le_bytes());
+		for o in &self.outputs {
+			owned(out, o);
+		}
+		out.extend((self.spent.len() as u32).to_le_bytes());
+		for spent in &self.spent {
+			out.extend(spent.height.to_le_bytes());
+			owned(out, &spent.owned);
+		}
+		out.extend((self.rows.len() as u32).to_le_bytes());
+		for row in &self.rows {
+			out.extend(row.number.to_le_bytes());
+			out.push(row.kind as u8);
+			let (stage, value) = match row.stage {
+				Stage::Pending => (0, 0),
+				Stage::Confirmed(height) => (1, height),
+				Stage::Replaced(by) => (2, u64::from(by)),
+				Stage::Dropped => (3, 0),
+			};
+			out.push(stage);
+			out.extend(value.to_le_bytes());
+			out.extend(row.amount.to_le_bytes());
+			out.extend(row.fee.to_le_bytes());
+			out.extend(row.to);
+			out.extend(row.memo);
+			out.extend(row.id);
+			out.extend(row.secs.to_le_bytes());
+		}
+		out.extend((self.sending.len() as u32).to_le_bytes());
+		for sending in &self.sending {
+			out.extend(sending.row.to_le_bytes());
+			out.extend(sending.height.unwrap_or(u64::MAX).to_le_bytes());
+			out.extend((sending.bytes.len() as u32).to_le_bytes());
+			out.extend(&sending.bytes);
+		}
+		let check = blake3::hash(out);
+		out.extend(check);
+	}
+
+	fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
+		let corrupt = || Error::new(Code::WalletCorrupt);
+		let (body, check) = bytes
+			.split_at_checked(bytes.len().wrapping_sub(32))
+			.ok_or_else(corrupt)?;
+		if blake3::hash(body) != check {
+			return Err(corrupt());
+		}
+		let mut r = Reader(body);
+		if r.take(16)? != MAGIC || r.u32()? != VERSION {
+			return Err(corrupt());
+		}
+		if r.take(32)? != self.network.nonce {
+			return Err(Error::new(Code::WalletOtherNetwork));
+		}
+		let record = r.u16()? as usize;
+		self.record = r.take(record)?.to_vec();
+		for _ in 0..r.count(32)? {
+			self.addresses.push(r.array()?);
+		}
+		// Address 0 is where change and what's mined go.
+		if self.addresses.is_empty() {
+			return Err(corrupt());
+		}
+		self.reindex();
+		self.followed = (r.height()?, r.array()?);
+		self.next_row = Some(r.u32()?)
+			.filter(|n| *n < u32::MAX)
+			.ok_or_else(corrupt)?;
+		// Each the wallet's.
+		let index = &self.index;
+		let owned = |r: &mut Reader| -> Result<Owned, Error> {
+			let owned = Owned {
+				position: r.position()?,
+				height: r.height()?,
+				output: r.array()?,
+			};
+			match number_in(index, transaction::address(&owned.output)) {
+				Some(_) => Ok(owned),
+				None => Err(corrupt()),
+			}
+		};
+		for _ in 0..r.count(OWNED)? {
+			self.outputs.push(owned(&mut r)?);
+		}
+		// No more than there are, so no sum of them overflows.
+		let all = (self.outputs.iter()).try_fold(0u64, |all, owned| all.checked_add(owned.value()));
+		if !self.outputs.is_sorted_by(|a, b| a.position < b.position)
+			|| !all.is_some_and(|all| all <= coins::ALL)
+		{
+			return Err(corrupt());
+		}
+		for _ in 0..r.count(8 + OWNED)? {
+			let height = r.height()?;
+			self.spent.push(Spent {
+				height,
+				owned: owned(&mut r)?,
+			});
+		}
+		for _ in 0..r.count(ROW)? {
+			let number = r.u32()?;
+			let kind = match r.u8()? {
+				0 => Kind::Sent,
+				1 => Kind::Received,
+				_ => return Err(corrupt()),
+			};
+			let (stage, value) = (r.u8()?, r.u64()?);
+			let stage = match stage {
+				0 => Stage::Pending,
+				1 => Stage::Confirmed(Some(value).filter(|h| *h <= LAST).ok_or_else(corrupt)?),
+				2 => Stage::Replaced(u32::try_from(value).map_err(|_| corrupt())?),
+				3 => Stage::Dropped,
+				_ => return Err(corrupt()),
+			};
+			if number >= self.next_row {
+				return Err(corrupt());
+			}
+			self.rows.push(Row {
+				number,
+				kind,
+				stage,
+				amount: r.u64()?,
+				fee: r.u64()?,
+				to: r.array()?,
+				memo: r.array()?,
+				id: r.array()?,
+				secs: r.u64()?,
+			});
+		}
+		for _ in 0..r.count(4 + 8 + 4)? {
+			let row = r.u32()?;
+			let height = match r.u64()? {
+				u64::MAX => None,
+				height if height <= LAST => Some(height),
+				_ => return Err(corrupt()),
+			};
+			let length = r.u32()? as usize;
+			let bytes = r.take(length)?.to_vec();
+			// Of a row, spending only what's the wallet's, and no more than
+			// there is.
+			if self.row(row).is_none() || !self.its_own(&bytes) {
+				return Err(corrupt());
+			}
+			self.sending.push(Sending { row, height, bytes });
+		}
+		match r.0.is_empty() {
+			true => Ok(()),
+			false => Err(corrupt()),
+		}
+	}
+}
+
+impl Wallet {
+	/// Whether `bytes` are a transaction spending only what's the wallet's,
+	/// and of no more units than there will ever be.
+	fn its_own(&self, bytes: &[u8]) -> bool {
+		let Ok(transaction) = Transaction::read(bytes) else {
+			return false;
+		};
+		let ours =
+			|(_, output): (u64, Output)| self.number(transaction::address(&output)).is_some();
+		let spent = transaction.spends().map(|(_, output)| output);
+		let mut values = spent.chain(transaction.outputs().iter().copied());
+		let all = values.try_fold(0u64, |all, output| {
+			all.checked_add(transaction::value(&output))
+		});
+		transaction.spends().all(ours) && all.is_some_and(|all| all <= coins::ALL)
+	}
+}
+
+/// The last block's height.
+const LAST: u64 = coins::LAST_BLOCK as u64;
+
+/// Reads a wallet's file, any shortfall in it a corrupt file.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+	/// A position in the state, of as many bytes as an input has for it.
+	fn position(&mut self) -> Result<u64, Error> {
+		let position = self.u64()?;
+		match position >> (8 * transaction::POSITION) {
+			0 => Ok(position),
+			_ => Err(Error::new(Code::WalletCorrupt)),
+		}
+	}
+
+	/// A block's height, which no block's is above.
+	fn height(&mut self) -> Result<u64, Error> {
+		let height = self.u64()?;
+		match height <= LAST {
+			true => Ok(height),
+			false => Err(Error::new(Code::WalletCorrupt)),
+		}
+	}
+
+	fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+		let (taken, rest) = self
+			.0
+			.split_at_checked(n)
+			.ok_or_else(|| Error::new(Code::WalletCorrupt))?;
+		self.0 = rest;
+		Ok(taken)
+	}
+
+	fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+		Ok(self.take(N)?.try_into().unwrap())
+	}
+
+	fn u8(&mut self) -> Result<u8, Error> {
+		Ok(self.take(1)?[0])
+	}
+
+	fn u16(&mut self) -> Result<u16, Error> {
+		Ok(u16::from_le_bytes(self.array()?))
+	}
+
+	fn u32(&mut self) -> Result<u32, Error> {
+		Ok(u32::from_le_bytes(self.array()?))
+	}
+
+	fn u64(&mut self) -> Result<u64, Error> {
+		Ok(u64::from_le_bytes(self.array()?))
+	}
+
+	/// A count of things at least `each` bytes long: no more than there's
+	/// room for, so a count written over allocates nothing much.
+	fn count(&mut self, each: usize) -> Result<usize, Error> {
+		let count = self.u32()? as usize;
+		match count <= self.0.len() / each {
+			true => Ok(count),
+			false => Err(Error::new(Code::WalletCorrupt)),
+		}
+	}
+}
+
+fn number_in(index: &[(Address, u32)], address: &Address) -> Option<u32> {
+	let at = index.binary_search_by(|(ours, _)| ours.cmp(address)).ok()?;
+	Some(index[at].1)
+}
+
+fn tmp(path: &Path) -> PathBuf {
+	let mut tmp = path.as_os_str().to_owned();
+	tmp.push(".tmp");
+	tmp.into()
+}
+
+fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
+	let mut file = platform::create(path)?;
+	file.write_all(contents)?;
+	file.sync_all()
+}
+
+fn io_error(e: &io::Error) -> Error {
+	Error::new(Code::UnknownIOError {
+		kind: e.kind(),
+		errno: e.raw_os_error(),
+	})
+}
+
+/// The wallet at `path` on `network`, with at least `count` addresses; or a
+/// new one, written, with its phrase to be shown. `password` is asked for a
+/// new wallet's, and for an old one's only if it's to have more addresses
+/// than it has: the keys of the addresses it has aren't made again.
+pub fn open<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	path: &Path,
+	network: &Network,
+	count: u32,
+	password: &mut dyn FnMut(Ask) -> Result<String, Error>,
+	rng: &mut Rng,
+) -> Result<(Wallet, Option<String>), Error> {
+	if let Some(mut wallet) = Wallet::read(path, network)? {
+		let has = wallet.addresses.len() as u32;
+		if count > has {
+			let password = match locked(wallet.record()) {
+				true => password(Ask::Unlock)?,
+				false => String::new(),
+			};
+			let entropy = unseal(wallet.record(), &password)?;
+			let more = Keys::<H>::of(&entropy, network, has..count).addresses();
+			wallet.addresses.extend(more);
+			wallet.reindex();
+			wallet.changed = true;
+			wallet.save()?;
+		}
+		return Ok((wallet, None));
+	}
+	let entropy: Entropy = rng.bytes();
+	let mut wallet = made::<H>(path, network, count, &entropy, &password(Ask::New)?, rng)?;
+	wallet.fresh = true;
+	Ok((wallet, Some(phrase::phrase(&entropy))))
+}
+
+/// The wallet of `entropy`, made again at `path`, where there's none: it's
+/// to read the state for what it holds.
+pub fn restore<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	path: &Path,
+	network: &Network,
+	count: u32,
+	entropy: &Entropy,
+	password: &str,
+	rng: &mut Rng,
+) -> Result<Wallet, Error> {
+	if platform::exists(path) {
+		return Err(Error::new(Code::WalletExists));
+	}
+	made::<H>(path, network, count, entropy, password, rng)
+}
+
+fn made<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	path: &Path,
+	network: &Network,
+	count: u32,
+	entropy: &Entropy,
+	password: &str,
+	rng: &mut Rng,
+) -> Result<Wallet, Error> {
+	let addresses = Keys::<H>::new(entropy, network, count).addresses();
+	let mut wallet = Wallet::new(path, network, seal(entropy, password, rng), addresses);
+	wallet.save()?;
+	Ok(wallet)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::network::{DEV, MAIN};
+	use crate::pool::{Pool, Refusal};
+	use crate::sphincs::tests::Quick;
+	use crate::test_support::{FuzzRng, allocations_during, temp_dir};
+	use std::collections::BTreeMap;
+
+	const TO: Address = [9; 32];
+	const RULES: Rules = Rules::DEFAULT;
+	const COIN: u64 = 10_000_000_000;
+
+	/// A wallet and its keys, a pool, and a state that is a map of the
+	/// unspent outputs, blocks made of what's given.
+	struct World {
+		wallet: Wallet,
+		keys: Keys<Quick>,
+		pool: Pool<Quick>,
+		state: BTreeMap<u64, Output>,
+		next: u64,
+		height: u64,
+		/// Each block's spent outputs, and the next position before it.
+		blocks: Vec<(Vec<(u64, Output)>, u64)>,
+	}
+
+	impl World {
+		fn new(name: &str) -> Self {
+			let dir = temp_dir(name);
+			let keys = Keys::<Quick>::new(&[3; 16], &DEV, 4);
+			let path = dir.join(FILE);
+			let wallet = Wallet::new(
+				&path,
+				&DEV,
+				seal(&[3; 16], "", &mut rng()),
+				keys.addresses(),
+			);
+			Self {
+				wallet,
+				keys,
+				pool: Pool::new(DEV, RULES, 1 << 20),
+				state: BTreeMap::new(),
+				next: 0,
+				height: 0,
+				blocks: Vec::new(),
+			}
+		}
+
+		fn address(&self, n: usize) -> Address {
+			self.wallet.addresses()[n]
+		}
+
+		/// A block that spends `spent` and makes `outputs`.
+		fn block(&mut self, spent: &[u64], outputs: &[Output]) {
+			let mut spent = spent.to_vec();
+			spent.sort_unstable();
+			let gone = spent
+				.iter()
+				.map(|p| (*p, self.state.remove(p).unwrap()))
+				.collect();
+			self.blocks.push((gone, self.next));
+			let first = self.next;
+			for output in outputs {
+				self.state.insert(self.next, *output);
+				self.next += 1;
+			}
+			self.height += 1;
+			let id = [self.height as u8; 32];
+			self.wallet
+				.taken((self.height, &id), &spent, (first, outputs), 5, 0);
+			self.pool.taken(spent.iter().copied());
+		}
+
+		/// A block of what the pool holds, as a miner makes it.
+		fn mine(&mut self) {
+			let mut best = Vec::new();
+			self.pool.best(&mut best);
+			let (mut spent, mut outputs) = (Vec::new(), Vec::new());
+			for id in &best {
+				let bytes = self.pool.get(id).unwrap();
+				let transaction = Transaction::read(bytes).unwrap();
+				spent.extend(transaction.positions());
+				outputs.extend_from_slice(transaction.outputs());
+			}
+			self.block(&spent, &outputs);
+		}
+
+		fn undo(&mut self) -> Vec<Vec<u8>> {
+			let (gone, next) = self.blocks.pop().unwrap();
+			self.state.retain(|p, _| *p < next);
+			self.state.extend(gone);
+			self.next = next;
+			self.height -= 1;
+			let id = [self.height as u8; 32];
+			let state = &self.state;
+			let again = (self.wallet)
+				.undone((self.height, &id), next, |p| Ok(state.get(&p).copied()))
+				.unwrap();
+			let mut unspent = |p| Ok(state.get(&p).copied());
+			self.pool.undone(next, 0, &mut unspent).unwrap();
+			again
+		}
+
+		/// `plan` signed, given to the pool, and kept by the wallet.
+		fn send(&mut self, plan: &Plan) -> Result<u32, Refusal> {
+			let bytes = self.keys.sign(plan, &DEV);
+			let state = &self.state;
+			let mut unspent = |p| Ok(state.get(&p).copied());
+			self.pool.offer(&bytes, None, 0, &mut unspent).unwrap()?;
+			Ok(self.wallet.sent(plan, bytes, 0))
+		}
+
+		fn offer(&mut self, bytes: &[u8]) -> Result<Hash, Refusal> {
+			let state = &self.state;
+			let mut unspent = |p| Ok(state.get(&p).copied());
+			self.pool.offer(bytes, None, 0, &mut unspent).unwrap()
+		}
+
+		fn pay(&self, amount: u64) -> Result<Plan, Unpaid> {
+			self.wallet
+				.plan(&TO, &[1, 2, 3, 4], Amount::Units(amount), 30, &RULES)
+		}
+	}
+
+	fn rng() -> Rng {
+		Rng::new().unwrap()
+	}
+
+	#[test]
+	fn a_secret_is_kept_plain_or_locked() {
+		let mut rng = rng();
+		let entropy = [7; 16];
+		let plain = seal(&entropy, "", &mut rng);
+		assert_eq!((plain.len(), locked(&plain)), (17, false));
+		assert_eq!(unseal(&plain, "").unwrap(), entropy);
+		assert_eq!(unseal(&plain, "anything").unwrap(), entropy);
+		let sealed = seal(&entropy, "a password", &mut rng);
+		assert_eq!((sealed.len(), locked(&sealed)), (LOCKED_HEAD + 32, true));
+		assert_eq!(&sealed[1..4], &[4, 1, 1]);
+		assert_eq!(unseal(&sealed, "a password").unwrap(), entropy);
+		let code = |record: &[u8], password| unseal(record, password).unwrap_err().code().clone();
+		assert_eq!(code(&sealed, "another"), Code::WalletPassword);
+		// Each locking is salted anew.
+		assert_ne!(seal(&entropy, "a password", &mut rng), sealed);
+		// Anything changed in it, or a cost no wallet is made with.
+		for at in 0..sealed.len() {
+			let mut wrong = sealed.clone();
+			wrong[at] ^= 1;
+			let told = code(&wrong, "a password");
+			assert!(
+				matches!(told, Code::WalletPassword | Code::WalletCorrupt),
+				"{at}"
+			);
+		}
+		for cost in [
+			[0, 1, 1],
+			[4, 0, 1],
+			[4, 1, 0],
+			[4, 1, 5],
+			[31, 8, 1],
+			[64, 1, 1],
+		] {
+			let mut wrong = sealed.clone();
+			wrong[1..4].copy_from_slice(&cost);
+			assert_eq!(code(&wrong, "a password"), Code::WalletCorrupt, "{cost:?}");
+		}
+		for record in [
+			&[][..],
+			&[0, 1, 2],
+			&[2; LOCKED_HEAD],
+			&[1; 17],
+			&plain[..16],
+		] {
+			assert_eq!(code(record, ""), Code::WalletCorrupt);
+		}
+	}
+
+	#[test]
+	fn keys_are_of_the_seed_and_their_number() {
+		let keys = Keys::<Quick>::new(&[1; 16], &DEV, 3);
+		let addresses = keys.addresses();
+		assert_eq!(addresses, Keys::<Quick>::new(&[1; 16], &DEV, 3).addresses());
+		assert_eq!(
+			addresses[..2],
+			Keys::<Quick>::new(&[1; 16], &DEV, 2).addresses()[..]
+		);
+		assert_ne!(addresses[0], addresses[1]);
+		assert_ne!(addresses, Keys::<Quick>::new(&[2; 16], &DEV, 3).addresses());
+		assert_ne!(
+			addresses,
+			Keys::<Quick>::new(&[1; 16], &MAIN, 3).addresses()
+		);
+		assert_eq!(phrase::entropy(&keys.phrase()), Ok([1; 16]));
+		assert_eq!(keys.entropy(), &[1; 16]);
+	}
+
+	#[test]
+	fn a_wallet_follows_what_is_paid_to_it_and_spent() {
+		let mut world = World::new("wallet-follows");
+		let (a, b) = (world.address(0), world.address(1));
+		world.block(
+			&[],
+			&[
+				transaction::output(&TO, 5, &[0; 4]),
+				transaction::output(&a, 7, &[1; 4]),
+			],
+		);
+		assert_eq!(world.wallet.followed(), Some((1, [1; 32])));
+		assert_eq!(world.wallet.outputs().len(), 1);
+		assert_eq!(world.wallet.outputs()[0].position, 1);
+		assert_eq!(world.wallet.outputs()[0].height, 1);
+		let row = world.wallet.rows()[0];
+		assert_eq!(
+			(row.kind, row.amount, row.memo, row.stage),
+			(Kind::Received, 7, [1; 4], Stage::Confirmed(1))
+		);
+		world.block(&[1, 0], &[transaction::output(&b, 3, &[0; 4])]);
+		assert_eq!(world.wallet.balance(), (3, 3));
+		assert_eq!(world.wallet.outputs()[0].position, 2);
+		// Undone: what it spent is back, what it made gone, with its row.
+		assert!(world.undo().is_empty());
+		assert_eq!(world.wallet.balance(), (7, 7));
+		assert_eq!(world.wallet.rows().len(), 1);
+		assert_eq!(world.wallet.followed(), Some((1, [1; 32])));
+		assert!(world.undo().is_empty());
+		assert_eq!(
+			(world.wallet.balance(), world.wallet.rows().len()),
+			((0, 0), 0)
+		);
+		// What's spent is forgotten once its block can't be undone.
+		world.block(&[], &[transaction::output(&a, 7, &[0; 4])]);
+		world.block(&[0], &[]);
+		assert_eq!(world.wallet.spent.len(), 1);
+		// (Of the last five, the block that spent it is the first.)
+		for _ in 0..4 {
+			world.block(&[], &[]);
+		}
+		assert_eq!(world.wallet.spent.len(), 1);
+		world.block(&[], &[]);
+		assert_eq!(world.wallet.spent.len(), 0);
+		// Row numbers aren't used again.
+		world.block(&[], &[transaction::output(&a, 9, &[0; 4])]);
+		let numbers: Vec<u32> = world.wallet.rows().iter().map(|row| row.number).collect();
+		assert_eq!(numbers, [2, 3]);
+		world.undo();
+		world.block(&[], &[transaction::output(&a, 9, &[0; 4])]);
+		let numbers: Vec<u32> = world.wallet.rows().iter().map(|row| row.number).collect();
+		assert_eq!(numbers, [2, 4]);
+	}
+
+	#[test]
+	fn following_a_block_not_of_the_wallet_allocates_nothing() {
+		let mut world = World::new("wallet-no-allocation");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, 7, &[0; 4])]);
+		let outputs = [transaction::output(&TO, 5, &[0; 4]); 64];
+		let spent: Vec<u64> = (100..200).collect();
+		let allocated = allocations_during(|| {
+			world
+				.wallet
+				.taken((2, &[2; 32]), &spent, (1, &outputs), 5, 0);
+		});
+		assert_eq!(allocated, 0);
+	}
+
+	#[test]
+	fn a_payment_is_made_taken_and_mined() {
+		let mut world = World::new("wallet-pays");
+		let (a, b) = (world.address(0), world.address(1));
+		world.block(
+			&[],
+			&[
+				transaction::output(&a, COIN, &[0; 4]),
+				transaction::output(&b, 3 * COIN, &[0; 4]),
+				transaction::output(&b, COIN, &[0; 4]),
+			],
+		);
+		// From the address with the most, all of its outputs: one signer.
+		let plan = world.pay(2 * COIN).unwrap();
+		assert_eq!(plan.signers, [1]);
+		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
+		assert_eq!(transaction.positions().collect::<Vec<_>>(), [1, 2]);
+		let length = bytes(1, 2, 2) as u64;
+		assert_eq!((plan.fee, plan.amount), (30 * length, 2 * COIN));
+		let outputs = transaction.outputs();
+		assert_eq!(
+			outputs[0],
+			transaction::output(&TO, 2 * COIN, &[1, 2, 3, 4])
+		);
+		assert_eq!(
+			outputs[1],
+			transaction::output(&a, 2 * COIN - plan.fee, &[0; 4])
+		);
+		let row = world.send(&plan).unwrap();
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
+		// What it spends is held back.
+		assert_eq!(world.wallet.balance(), (5 * COIN, COIN));
+		assert_eq!(
+			world.pay(2 * COIN).unwrap_err(),
+			Unpaid::Short {
+				have: COIN,
+				need: 2 * COIN + 30 * bytes(1, 1, 1) as u64
+			}
+		);
+		world.mine();
+		let stage = world.wallet.row(row).unwrap().stage;
+		assert_eq!(stage, Stage::Confirmed(2));
+		// Its change isn't a payment to it: three received, and one sent.
+		assert_eq!(world.wallet.rows().len(), 4);
+		assert_eq!(
+			world.wallet.balance(),
+			(3 * COIN - plan.fee, 3 * COIN - plan.fee)
+		);
+		// Undone, it's given to the pool again; and mined again.
+		let again = world.undo();
+		assert_eq!(again.len(), 1);
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
+		assert_eq!(world.wallet.balance(), (5 * COIN, COIN));
+		// (The pool had it on its shelf: the wallet's is for when it's let
+		// go of it.)
+		assert_eq!(world.pool.len(), 1);
+		assert_eq!(world.offer(&again[0]), Err(Refusal::Known));
+		world.mine();
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Confirmed(2));
+		// Kept until it can't be undone.
+		for _ in 0..5 {
+			world.block(&[], &[]);
+		}
+		assert!(world.wallet.sending.is_empty());
+	}
+
+	#[test]
+	fn the_file_is_what_the_wallet_holds_and_a_damaged_one_is_found() {
+		let mut world = World::new("wallet-file");
+		let (a, b) = (world.address(0), world.address(1));
+		world.block(
+			&[],
+			&[
+				transaction::output(&a, 3 * COIN, &[0; 4]),
+				transaction::output(&b, COIN, &[5; 4]),
+			],
+		);
+		world.block(&[0], &[transaction::output(&a, 2 * COIN, &[0; 4])]);
+		let plan = world.pay(COIN / 2).unwrap();
+		let row = world.send(&plan).unwrap();
+		assert!(world.wallet.changed());
+		world.wallet.save().unwrap();
+		assert!(!world.wallet.changed());
+		let path = world.wallet.path.clone();
+		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
+		let wallet = &world.wallet;
+		assert_eq!(read.addresses(), &world.keys.addresses()[..]);
+		assert_eq!(
+			(read.followed, read.next_row),
+			(wallet.followed, wallet.next_row)
+		);
+		assert_eq!(
+			(&read.outputs, &read.spent, &read.rows),
+			(&wallet.outputs, &wallet.spent, &wallet.rows)
+		);
+		assert_eq!(
+			(&read.sending, &read.record),
+			(&wallet.sending, &wallet.record)
+		);
+		assert_eq!(read.row(row).unwrap().stage, Stage::Pending);
+		assert!(!read.changed());
+		// Each stage, as kept.
+		for stage in [Stage::Confirmed(7), Stage::Replaced(3), Stage::Dropped] {
+			world.wallet.set_stage(row, stage);
+			world.wallet.save().unwrap();
+			let read = Wallet::read(&path, &DEV).unwrap().unwrap();
+			assert_eq!(read.row(row).unwrap().stage, stage);
+		}
+		// Not of another network; nor any byte other than it was; nor what's
+		// cut short, or left of a write cut short.
+		assert_eq!(
+			*Wallet::read(&path, &MAIN).err().unwrap().code(),
+			Code::WalletOtherNetwork
+		);
+		let bytes = fs::read(&path).unwrap();
+		for at in (0..bytes.len()).step_by(7) {
+			let mut wrong = bytes.clone();
+			wrong[at] ^= 0x10;
+			fs::write(&path, &wrong).unwrap();
+			assert_eq!(
+				*Wallet::read(&path, &DEV).err().unwrap().code(),
+				Code::WalletCorrupt,
+				"{at}"
+			);
+		}
+		for length in [0, 31, 32, 100, bytes.len() - 1] {
+			fs::write(&path, &bytes[..length]).unwrap();
+			assert_eq!(
+				*Wallet::read(&path, &DEV).err().unwrap().code(),
+				Code::WalletCorrupt
+			);
+		}
+		fs::write(&path, &bytes).unwrap();
+		// Nor, though its check holds, one of no addresses, or paying what
+		// isn't the wallet's.
+		let refused = |wallet: &Wallet| {
+			let mut file = Vec::new();
+			wallet.encode(&mut file);
+			let mut read = Wallet::new(Path::new("unwritten"), &DEV, Vec::new(), Vec::new());
+			read.decode(&file).err().unwrap().code().clone()
+		};
+		let none = Wallet::new(&path, &DEV, world.wallet.record.clone(), Vec::new());
+		assert_eq!(refused(&none), Code::WalletCorrupt);
+		let theirs = transaction::output(&[8; 32], COIN, &[0; 4]);
+		let draft = Draft::new(&[([8; 32], Input::of(9, &theirs))], &[theirs]).unwrap();
+		let mut foreign = Wallet::read(&path, &DEV).unwrap().unwrap();
+		foreign.sending[0].bytes = draft.as_bytes().to_vec();
+		assert_eq!(refused(&foreign), Code::WalletCorrupt);
+		fs::write(tmp(&path), b"half").unwrap();
+		assert!(Wallet::read(&path, &DEV).unwrap().is_some());
+		assert!(!tmp(&path).exists());
+		fs::remove_file(&path).unwrap();
+		assert!(Wallet::read(&path, &DEV).unwrap().is_none());
+		// A body whose hash holds and that's no wallet's.
+		let mut body = bytes[..bytes.len() - 32].to_vec();
+		body.push(0);
+		let check = blake3::hash(&body);
+		fs::write(&path, [&body[..], &check].concat()).unwrap();
+		assert_eq!(
+			*Wallet::read(&path, &DEV).err().unwrap().code(),
+			Code::WalletCorrupt
+		);
+		fs::remove_dir_all(path.parent().unwrap()).unwrap();
+	}
+
+	#[test]
+	fn a_wallet_is_made_opened_and_made_again_from_its_phrase() {
+		let dir = temp_dir("wallet-open");
+		let path = dir.join(FILE);
+		let mut rng = rng();
+		let asked = std::cell::RefCell::new(Vec::new());
+		let mut password = |ask| {
+			asked.borrow_mut().push(ask);
+			Ok(String::from("a password"))
+		};
+		let (wallet, phrase) = open::<Quick>(&path, &DEV, 3, &mut password, &mut rng).unwrap();
+		let entropy = phrase::entropy(&phrase.unwrap()).unwrap();
+		let keys = Keys::<Quick>::new(&entropy, &DEV, 3);
+		assert_eq!(
+			(wallet.addresses(), wallet.followed()),
+			(&keys.addresses()[..], None)
+		);
+		assert!(locked(wallet.record()) && !wallet.changed() && wallet.fresh());
+		assert_eq!(unseal(wallet.record(), "a password").unwrap(), entropy);
+		// Opened again: its addresses as kept, and no password asked.
+		let (again, none) = open::<Quick>(&path, &DEV, 3, &mut password, &mut rng).unwrap();
+		assert_eq!(
+			(again.addresses(), none, again.fresh()),
+			(wallet.addresses(), None, false)
+		);
+		let (fewer, _) = open::<Quick>(&path, &DEV, 2, &mut password, &mut rng).unwrap();
+		assert_eq!(fewer.addresses(), wallet.addresses());
+		// With more: they're made, with the password, and kept.
+		let (more, _) = open::<Quick>(&path, &DEV, 5, &mut password, &mut rng).unwrap();
+		assert_eq!(
+			more.addresses(),
+			&Keys::<Quick>::new(&entropy, &DEV, 5).addresses()[..]
+		);
+		assert_eq!(*asked.borrow(), [Ask::New, Ask::Unlock]);
+		let (kept, _) = open::<Quick>(&path, &DEV, 5, &mut password, &mut rng).unwrap();
+		assert_eq!(kept.addresses().len(), 5);
+		let mut wrong = |_| Ok(String::from("another"));
+		let told = open::<Quick>(&path, &DEV, 6, &mut wrong, &mut rng)
+			.err()
+			.unwrap();
+		assert_eq!(*told.code(), Code::WalletPassword);
+		let mut fails = |_| Err(Error::new(Code::WalletNoTerminal));
+		let told = open::<Quick>(&path, &DEV, 6, &mut fails, &mut rng)
+			.err()
+			.unwrap();
+		assert_eq!(*told.code(), Code::WalletNoTerminal);
+		// Made again: not over one that's there; the same keys where there's
+		// none, with no password.
+		let told = restore::<Quick>(&path, &DEV, 3, &entropy, "", &mut rng)
+			.err()
+			.unwrap();
+		assert_eq!(*told.code(), Code::WalletExists);
+		fs::remove_file(&path).unwrap();
+		let made = restore::<Quick>(&path, &DEV, 3, &entropy, "", &mut rng).unwrap();
+		assert_eq!(
+			(made.addresses(), locked(made.record())),
+			(wallet.addresses(), false)
+		);
+		assert!(!made.fresh() && made.followed().is_none());
+		let mut never = |_| -> Result<String, Error> { panic!("no password asked") };
+		assert!(open::<Quick>(&path, &DEV, 4, &mut never, &mut rng).is_ok());
+		// Keys of some of its addresses, as signing makes them.
+		let some = Keys::<Quick>::of(&entropy, &DEV, [3, 1]);
+		assert_eq!(
+			some.addresses(),
+			[keys_of(&entropy, 3), keys_of(&entropy, 1)]
+		);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	fn keys_of(entropy: &Entropy, number: u32) -> Address {
+		Keys::<Quick>::new(entropy, &DEV, number + 1).addresses()[number as usize]
+	}
+
+	#[test]
+	fn what_is_paid_is_as_much_as_there_is_and_no_dust() {
+		let mut world = World::new("wallet-amounts");
+		let (a, b, c) = (world.address(0), world.address(1), world.address(2));
+		world.block(
+			&[],
+			&[
+				transaction::output(&a, COIN, &[0; 4]),
+				transaction::output(&b, COIN, &[0; 4]),
+				transaction::output(&c, COIN / 2, &[0; 4]),
+			],
+		);
+		// From two addresses, the larger first, when one isn't enough.
+		let plan = world.pay(3 * COIN / 2).unwrap();
+		assert_eq!(plan.signers, [0, 1]);
+		// All of it: three signers, one output and no change.
+		let all = world
+			.wallet
+			.plan(&TO, &[0; 4], Amount::All, 30, &RULES)
+			.unwrap();
+		let length = bytes(3, 3, 1) as u64;
+		assert_eq!(
+			(all.signers.len(), all.fee, all.amount),
+			(3, 30 * length, 5 * COIN / 2 - 30 * length)
+		);
+		assert_eq!(
+			Transaction::read(all.draft.as_bytes())
+				.unwrap()
+				.outputs()
+				.len(),
+			1
+		);
+		world.send(&all).unwrap();
+		// Change less than dust goes to the fee: what's paid is what's asked.
+		let mut world = World::new("wallet-dust");
+		let a = world.address(0);
+		let fee = 30 * bytes(1, 1, 2) as u64;
+		world.block(
+			&[],
+			&[transaction::output(
+				&a,
+				COIN + fee + RULES.dust - 1,
+				&[0; 4],
+			)],
+		);
+		let plan = world.pay(COIN).unwrap();
+		assert_eq!((plan.amount, plan.fee), (COIN, fee + RULES.dust - 1));
+		assert_eq!(
+			Transaction::read(plan.draft.as_bytes())
+				.unwrap()
+				.outputs()
+				.len(),
+			1
+		);
+		world.send(&plan).unwrap();
+		assert_eq!(
+			world.pay(RULES.dust - 1).unwrap_err(),
+			Unpaid::Short {
+				have: 0,
+				need: RULES.dust - 1 + 30 * bytes(1, 1, 1) as u64
+			}
+		);
+		let mut world = World::new("wallet-dust-2");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		assert_eq!(world.pay(RULES.dust - 1).unwrap_err(), Unpaid::Dust);
+		assert_eq!(
+			world.pay(COIN).unwrap_err(),
+			Unpaid::Short {
+				have: COIN,
+				need: COIN + 30 * bytes(1, 1, 1) as u64
+			}
+		);
+		let small = Amount::All;
+		world.block(
+			&[0],
+			&[transaction::output(
+				&a,
+				30 * bytes(1, 1, 1) as u64 + 1,
+				&[0; 4],
+			)],
+		);
+		assert_eq!(
+			world
+				.wallet
+				.plan(&TO, &[0; 4], small, 30, &RULES)
+				.unwrap_err(),
+			Unpaid::Dust
+		);
+		world.block(
+			&[1],
+			&[transaction::output(&a, 30 * bytes(1, 1, 1) as u64, &[0; 4])],
+		);
+		let short = world
+			.wallet
+			.plan(&TO, &[0; 4], small, 30, &RULES)
+			.unwrap_err();
+		assert!(matches!(short, Unpaid::Short { .. }));
+		// More inputs than a transaction holds.
+		let mut world = World::new("wallet-many");
+		let a = world.address(0);
+		let room = (RULES.max_tx - bytes(1, 0, 2)) / INPUT;
+		let many = vec![transaction::output(&a, RULES.dust, &[0; 4]); room + 10];
+		world.block(&[], &many);
+		let need = RULES.dust * (room as u64 + 5);
+		assert_eq!(world.pay(need).unwrap_err(), Unpaid::TooMany);
+		let all = world
+			.wallet
+			.plan(&TO, &[0; 4], Amount::All, 30, &RULES)
+			.unwrap();
+		assert_eq!(
+			Transaction::read(all.draft.as_bytes())
+				.unwrap()
+				.positions()
+				.len(),
+			room
+		);
+		assert!(all.draft.as_bytes().len() <= RULES.max_tx);
+		world.send(&all).unwrap();
+	}
+
+	#[test]
+	fn a_payment_is_replaced_by_one_paying_more_or_none() {
+		let mut world = World::new("wallet-replace");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let first = world.send(&world.pay(COIN / 4).unwrap()).unwrap();
+		// Not by one paying too little more, nor of a row that isn't one.
+		assert_eq!(
+			world.wallet.bump(first, 30, &RULES).unwrap().fee,
+			30 * 2 * bytes(1, 1, 2) as u64 - 5 * bytes(1, 1, 2) as u64
+		);
+		assert_eq!(
+			world.wallet.bump(99, 60, &RULES).unwrap_err(),
+			Unpaid::NoRow
+		);
+		let bumped = world.wallet.bump(first, 100, &RULES).unwrap();
+		assert_eq!(
+			(bumped.fee, bumped.amount, bumped.replaces),
+			(100 * bytes(1, 1, 2) as u64, COIN / 4, Some(first))
+		);
+		let second = world.send(&bumped).unwrap();
+		assert_eq!(
+			world.wallet.row(first).unwrap().stage,
+			Stage::Replaced(second)
+		);
+		assert_eq!(
+			world.wallet.bump(first, 200, &RULES).unwrap_err(),
+			Unpaid::NoRow
+		);
+		assert_eq!(world.pool.len(), 1);
+		// Cancelled: all of it back, less the fee.
+		let cancel = world.wallet.cancel(second, 0, &RULES).unwrap();
+		let length = bytes(1, 1, 1) as u64;
+		assert_eq!(cancel.fee, 100 * bytes(1, 1, 2) as u64 + 25 * length);
+		assert_eq!((cancel.to, cancel.amount), (a, COIN - cancel.fee));
+		let third = world.send(&cancel).unwrap();
+		world.mine();
+		let stage = |n| world.wallet.row(n).unwrap().stage;
+		assert_eq!(
+			(stage(first), stage(second), stage(third)),
+			(
+				Stage::Replaced(second),
+				Stage::Replaced(third),
+				Stage::Confirmed(2)
+			)
+		);
+		assert_eq!(
+			world.wallet.balance(),
+			(COIN - cancel.fee, COIN - cancel.fee)
+		);
+		// What was replaced is let go; what's mined is kept while its block
+		// can be undone.
+		assert_eq!(world.wallet.sending.len(), 1);
+		for _ in 0..5 {
+			world.block(&[], &[]);
+		}
+		assert!(world.wallet.sending.is_empty());
+	}
+
+	#[test]
+	fn a_version_replaced_may_be_the_one_mined() {
+		let mut world = World::new("wallet-old-mined");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let plan = world.pay(COIN / 4).unwrap();
+		let first = world.send(&plan).unwrap();
+		let old = world.wallet.bytes_of(first).unwrap().to_vec();
+		let second = world
+			.send(&world.wallet.bump(first, 100, &RULES).unwrap())
+			.unwrap();
+		// A miner that had the first mines it.
+		let transaction = Transaction::read(&old).unwrap();
+		let spent: Vec<u64> = transaction.positions().collect();
+		let outputs = transaction.outputs().to_vec();
+		world.block(&spent, &outputs);
+		let stage = |n| world.wallet.row(n).unwrap().stage;
+		assert_eq!(
+			(stage(first), stage(second)),
+			(Stage::Confirmed(2), Stage::Replaced(first))
+		);
+		assert_eq!(world.wallet.balance().0, COIN - plan.fee - COIN / 4);
+		assert_eq!(world.pool.len(), 0);
+	}
+
+	#[test]
+	fn a_payment_the_pool_lets_go_is_dropped_and_can_be_sent_again() {
+		let mut world = World::new("wallet-dropped");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let row = world.send(&world.pay(COIN / 4).unwrap()).unwrap();
+		world.wallet.dropped(|_| true);
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
+		world.pool.clear();
+		let pool = &world.pool;
+		world.wallet.dropped(|id| pool.get(id).is_some());
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Dropped);
+		assert_eq!(world.wallet.balance(), (COIN, COIN));
+		// Sent again, it's pending; the next block lets go of none that is.
+		let bytes = world.wallet.bytes_of(row).unwrap().to_vec();
+		world.offer(&bytes).unwrap();
+		world.wallet.resent(row);
+		assert_eq!(world.wallet.balance(), (COIN, 0));
+		world.mine();
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Confirmed(2));
+		// One dropped is let go after the next block.
+		let other = world.send(&world.pay(COIN / 8).unwrap()).unwrap();
+		world.pool.clear();
+		let pool = &world.pool;
+		world.wallet.dropped(|id| pool.get(id).is_some());
+		world.block(&[], &[]);
+		assert!(world.wallet.bytes_of(other).is_none());
+		assert!(world.wallet.bytes_of(row).is_some());
+	}
+
+	/// A wallet's file with bytes changed, cut or added, sealed with its
+	/// check again or not: refused, or a wallet that can be used and written
+	/// as it was read. Never a panic.
+	fn mutated_file(seed: u64, file: &[u8]) {
+		let mut r = FuzzRng::new(seed);
+		let mut file = file.to_vec();
+		for _ in 0..1 + r.below(4) {
+			if file.is_empty() {
+				break;
+			}
+			let i = r.below(file.len());
+			match r.below(6) {
+				0 => file.truncate(i),
+				1 => file.insert(i, r.next() as u8),
+				2 => file.iter_mut().skip(i).take(8).for_each(|b| *b = 0xFF),
+				3 => file.iter_mut().skip(i).take(8).for_each(|b| *b = 0),
+				_ => file[i] = r.next() as u8,
+			}
+		}
+		if file.len() >= 32 && !r.one_in(8) {
+			let body = file.len() - 32;
+			let check = blake3::hash(&file[..body]);
+			file[body..].copy_from_slice(&check);
+		}
+		let mut wallet = Wallet::new(Path::new("unwritten"), &DEV, Vec::new(), Vec::new());
+		if wallet.decode(&file).is_err() {
+			return;
+		}
+		// What it writes is read as it is, though the bytes it was read from
+		// may have held what's not kept (a pending row's height, say).
+		let mut again = Vec::new();
+		wallet.encode(&mut again);
+		let mut read = Wallet::new(Path::new("unwritten"), &DEV, Vec::new(), Vec::new());
+		read.decode(&again).unwrap();
+		let mut written = Vec::new();
+		read.encode(&mut written);
+		assert_eq!(written, again);
+		let _ = wallet.balance();
+		let to = [r.next() as u8; 32];
+		let rules = Rules::DEFAULT;
+		let _ = wallet.plan(&to, &[0; 4], Amount::All, 25, &rules);
+		let _ = wallet.plan(
+			&to,
+			&[0; 4],
+			Amount::Units(r.next() >> r.below(64)),
+			25,
+			&rules,
+		);
+		for row in 0..wallet.next_row.min(8) {
+			let _ = wallet.bump(row, 100, &rules);
+			let _ = wallet.cancel(row, 100, &rules);
+			let _ = wallet.bytes_of(row);
+		}
+		let at = wallet.followed.0.saturating_add(1);
+		let paid = transaction::output(&to, 1, &[0; 4]);
+		let spent: Vec<u64> = wallet
+			.outputs
+			.iter()
+			.map(|owned| owned.position)
+			.take(2)
+			.collect();
+		wallet.taken((at, &[1; 32]), &spent, (u64::MAX / 2, &[paid]), 5, 1);
+		wallet.dropped(|_| r.one_in(2));
+		let _ = wallet.undone((at - 1, &[2; 32]), at, |_| Ok(None));
+		let _ = wallet.balance();
+	}
+
+	#[test]
+	fn a_damaged_file_is_refused_or_read_as_it_is() {
+		let mut world = World::new("wallet-mutated");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, 3 * COIN, &[0; 4])]);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let plan = world.pay(COIN / 2).unwrap();
+		world.send(&plan).unwrap();
+		let mut file = Vec::new();
+		world.wallet.encode(&mut file);
+		for seed in 0..300 {
+			mutated_file(seed, &file);
+		}
+	}
+
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
+	fn fuzz_wallet_file() {
+		let mut world = World::new("wallet-fuzz");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, 3 * COIN, &[0; 4])]);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let plan = world.pay(COIN / 2).unwrap();
+		world.send(&plan).unwrap();
+		let mut file = Vec::new();
+		world.wallet.encode(&mut file);
+		crate::test_support::fuzz("wallet file", |seed| mutated_file(seed, &file));
+	}
+
+	#[test]
+	fn a_wallet_reads_the_state_for_what_it_holds() {
+		let mut world = World::new("wallet-scan");
+		let (a, b) = (world.address(0), world.address(1));
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let row = world.send(&world.pay(COIN / 4).unwrap()).unwrap();
+		let state = [
+			(4, transaction::output(&TO, 1, &[0; 4])),
+			(7, transaction::output(&b, 2, &[0; 4])),
+			(9, transaction::output(&a, 3, &[0; 4])),
+		];
+		world.wallet.scan((30, &[30; 32]), state);
+		assert_eq!(world.wallet.followed(), Some((30, [30; 32])));
+		let held: Vec<(u64, u64)> = world
+			.wallet
+			.outputs()
+			.iter()
+			.map(|o| (o.position, o.value()))
+			.collect();
+		assert_eq!(held, [(7, 2), (9, 3)]);
+		assert_eq!(world.wallet.balance(), (5, 5));
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Dropped);
+		assert!(world.wallet.sending.is_empty() && world.wallet.spent.is_empty());
+	}
+}

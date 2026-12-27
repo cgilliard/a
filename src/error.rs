@@ -193,6 +193,18 @@ pub enum Code {
 	DevStateHalfMade,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
+	/// `--pool-size` isn't from 1M to 64G.
+	InvalidPoolSize,
+	/// `--max-tx` isn't from the smallest transaction relayed to 64K.
+	InvalidMaxTx,
+	/// This option expects a whole number of units (`--min-fee`, `--dust`).
+	InvalidUnits(&'static str),
+	InvalidMineLeaves,
+	InvalidMaxAddresses,
+	/// `--restore` with `--no-wallet`.
+	RestoreWithoutWallet,
+	/// `--mine` with no address, to pay the wallet, with `--no-wallet`.
+	MineWithoutWallet,
 	/// This option expects a duration, like `1h`.
 	InvalidDuration(&'static str),
 	/// There's no default data directory: no home directory, or on Windows
@@ -286,6 +298,21 @@ pub enum Code {
 	/// The OS's random number source reported a failure with this status (on
 	/// Windows, `BCryptGenRandom`'s NTSTATUS).
 	EntropySourceFailed(i32),
+	/// The wallet's file isn't a wallet: cut short, written over, or of a
+	/// cost to open that no wallet is made with.
+	WalletCorrupt,
+	/// The password doesn't open the wallet.
+	WalletPassword,
+	/// The wallet is of another network than the node's.
+	WalletOtherNetwork,
+	/// `--password-file` names no file.
+	PasswordFileNotFound,
+	/// `--restore` was given, and there's a wallet already: it's never
+	/// written over.
+	WalletExists,
+	/// The wallet has a password, and there's no terminal to type it at nor
+	/// `--password-file`.
+	WalletNoTerminal,
 	/// An I/O failure we didn't map to a specific code. Seeing this means the
 	/// mapping should probably get a new, more precise code.
 	UnknownIOError {
@@ -338,7 +365,7 @@ impl fmt::Display for Code {
 				f.write_str("--external expects an address like 203.0.113.5:3737")
 			}
 			Code::InvalidMineAddress { given, digits } => {
-				f.write_str("--mine expects an address: 64 digits of base sixteen")?;
+				f.write_str("--mine expects an address: tab1…, or 64 digits of base sixteen")?;
 				match digits {
 					true => write!(f, " (got {given})"),
 					false => write!(f, " (got {given} characters, not all digits)"),
@@ -387,6 +414,19 @@ impl fmt::Display for Code {
 			Code::InvalidSize(option) => {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
+			Code::InvalidPoolSize => f.write_str("--pool-size expects a size from 1M to 64G"),
+			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6314 to 64K"),
+			Code::InvalidUnits(option) => write!(f, "{option} expects a whole number of units"),
+			Code::InvalidMineLeaves => f.write_str("--mine-leaves expects a number from 1 to 16"),
+			Code::InvalidMaxAddresses => {
+				f.write_str("--max-addresses expects a number from 1 to 10000")
+			}
+			Code::RestoreWithoutWallet => {
+				f.write_str("--restore and --no-wallet can't both be given")
+			}
+			Code::MineWithoutWallet => f.write_str(
+				"--mine with no address pays the wallet, and --no-wallet says there's none: give it an address",
+			),
 			Code::InvalidDuration(option) => {
 				write!(
 					f,
@@ -472,6 +512,16 @@ impl fmt::Display for Code {
 				f,
 				"OS random number source failed with status {:#010X}",
 				*status as u32
+			),
+			Code::WalletCorrupt => f.write_str("the wallet's file is damaged"),
+			Code::WalletPassword => f.write_str("that is not the wallet's password"),
+			Code::WalletOtherNetwork => f.write_str("the wallet is of another network"),
+			Code::PasswordFileNotFound => f.write_str("--password-file names no file"),
+			Code::WalletExists => {
+				f.write_str("there's a wallet already; --restore never writes over one")
+			}
+			Code::WalletNoTerminal => f.write_str(
+				"the wallet has a password, and there's no terminal to type it at; give --password-file",
 			),
 			Code::UnknownIOError {
 				errno: Some(errno), ..
@@ -636,14 +686,14 @@ mod tests {
 					given: 32,
 					digits: true,
 				},
-				"--mine expects an address: 64 digits of base sixteen (got 32)",
+				"--mine expects an address: tab1…, or 64 digits of base sixteen (got 32)",
 			),
 			(
 				Code::InvalidMineAddress {
 					given: 64,
 					digits: false,
 				},
-				"--mine expects an address: 64 digits of base sixteen (got 64 characters, not all digits)",
+				"--mine expects an address: tab1…, or 64 digits of base sixteen (got 64 characters, not all digits)",
 			),
 			(
 				Code::ExternalIsIpv6,
@@ -714,6 +764,34 @@ mod tests {
 			(
 				Code::InvalidSize("--main-log-max-size"),
 				"--main-log-max-size expects a size like 512K, 10M or 1G",
+			),
+			(
+				Code::InvalidPoolSize,
+				"--pool-size expects a size from 1M to 64G",
+			),
+			(
+				Code::InvalidMaxTx,
+				"--max-tx expects a size from 6314 to 64K",
+			),
+			(
+				Code::InvalidUnits("--dust"),
+				"--dust expects a whole number of units",
+			),
+			(
+				Code::InvalidMaxAddresses,
+				"--max-addresses expects a number from 1 to 10000",
+			),
+			(
+				Code::RestoreWithoutWallet,
+				"--restore and --no-wallet can't both be given",
+			),
+			(
+				Code::MineWithoutWallet,
+				"--mine with no address pays the wallet, and --no-wallet says there's none: give it an address",
+			),
+			(
+				Code::InvalidMineLeaves,
+				"--mine-leaves expects a number from 1 to 16",
 			),
 			(
 				Code::InvalidDuration("--stat-log-max-age"),
@@ -939,6 +1017,18 @@ mod tests {
 				Code::EntropySourceFailed(0xC000_000D_u32 as i32),
 				"OS random number source failed with status 0xC000000D",
 			),
+			(Code::WalletCorrupt, "the wallet's file is damaged"),
+			(Code::WalletPassword, "that is not the wallet's password"),
+			(Code::WalletOtherNetwork, "the wallet is of another network"),
+			(Code::PasswordFileNotFound, "--password-file names no file"),
+			(
+				Code::WalletExists,
+				"there's a wallet already; --restore never writes over one",
+			),
+			(
+				Code::WalletNoTerminal,
+				"the wallet has a password, and there's no terminal to type it at; give --password-file",
+			),
 		];
 		for (code, message) in cases {
 			// Stops compiling when a code is added, as a reminder to list it
@@ -983,6 +1073,13 @@ mod tests {
 				| Code::BlocksWithoutMine
 				| Code::DevStateHalfMade
 				| Code::InvalidSize(_)
+				| Code::InvalidPoolSize
+				| Code::InvalidMaxTx
+				| Code::InvalidUnits(_)
+				| Code::InvalidMineLeaves
+				| Code::InvalidMaxAddresses
+				| Code::RestoreWithoutWallet
+				| Code::MineWithoutWallet
 				| Code::InvalidDuration(_)
 				| Code::DataDirUnknown
 				| Code::DataDirNotADirectory
@@ -1022,6 +1119,12 @@ mod tests {
 				| Code::EntropySourceNotFound
 				| Code::EntropySourcePermissionDenied
 				| Code::EntropySourceFailed(_)
+				| Code::WalletCorrupt
+				| Code::WalletPassword
+				| Code::WalletOtherNetwork
+				| Code::PasswordFileNotFound
+				| Code::WalletExists
+				| Code::WalletNoTerminal
 				| Code::UnknownIOError { .. } => {}
 			}
 			assert_eq!(code.to_string(), message);

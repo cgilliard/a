@@ -133,27 +133,26 @@ mod at {
 		pub const POSITION: usize = OWN;
 		pub const VALUE: usize = OWN + 2;
 		pub const MEMO: usize = OWN + 4;
-		pub const BELOW: usize = OWN + 8;
-		pub const LEAF: usize = OWN + 10;
-		pub const BODY: usize = OWN + 18;
-		pub const SPENT: usize = OWN + 26;
-		pub const FREE: usize = OWN + 30;
+		pub const BELOW: usize = OWN + 5;
+		pub const LEAF: usize = OWN + 7;
+		pub const BODY: usize = OWN + 15;
+		pub const SPENT: usize = OWN + 23;
+		pub const FREE: usize = OWN + 27;
 	}
 
-	/// An output's: its address, value and memo; one less than its
-	/// value; its leaf; the body after it; the next position then; and
-	/// what's made then.
+	/// An output's: its address, value and memo (the word after the
+	/// value's two); one less than its value; its leaf; the body after it;
+	/// the next position then; and what's made then.
 	pub mod output {
 		use super::OWN;
 		pub const ADDRESS: usize = OWN;
 		pub const VALUE: usize = OWN + 8;
-		pub const MEMO: usize = OWN + 10;
-		pub const LESS: usize = OWN + 14;
-		pub const LEAF: usize = OWN + 16;
-		pub const BODY: usize = OWN + 24;
-		pub const NEXT: usize = OWN + 32;
-		pub const MADE: usize = OWN + 34;
-		pub const FREE: usize = OWN + 38;
+		pub const LESS: usize = OWN + 11;
+		pub const LEAF: usize = OWN + 13;
+		pub const BODY: usize = OWN + 21;
+		pub const NEXT: usize = OWN + 29;
+		pub const MADE: usize = OWN + 31;
+		pub const FREE: usize = OWN + 35;
 	}
 
 	/// The most a kind has.
@@ -436,26 +435,21 @@ fn input<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	// The leaf: the key, the value and the memo.
 	let leaf = words(LEAF, 8);
 	let key = regs[reg::KEY..reg::KEY + 8].split_at(4);
-	let block = [
-		Some(key.0),
-		Some(key.1),
-		Some(words(VALUE, 4)),
-		Some(words(MEMO + 2, 2)),
-	];
+	let block = [Some(key.0), Some(key.1), Some(words(VALUE, 3)), None];
 	hash(c, bus, &k.on, (Domain::Output, OUTPUT as u32), block, leaf);
 	// What's taken into the body: the position's six bytes, the value and
 	// the memo, two bytes on in each word from where they are.
 	let low_half = c.constant(0xffff);
-	let halves: [(C::V, C::V); 6] = std::array::from_fn(|at| {
+	let halves: [(C::V, C::V); 3] = std::array::from_fn(|at| {
 		let turned = c.rotr(&free[VALUE + at], 16);
 		let low = c.and(&turned, &low_half);
 		(c.xor(&turned, &low), low)
 	});
-	let taken: [C::V; 8] = std::array::from_fn(|at| {
+	let taken: [C::V; 5] = std::array::from_fn(|at| {
 		let word = match at {
 			0 => position[0].clone(),
 			1 => c.xor(&position[1], &halves[0].0),
-			7 => halves[5].1.clone(),
+			4 => halves[2].1.clone(),
 			_ => c.xor(&halves[at - 2].1, &halves[at - 1].0),
 		};
 		c.checkpoint(&word)
@@ -510,8 +504,8 @@ fn output<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	let block = [
 		Some(address.0),
 		Some(address.1),
-		Some(words(VALUE, 4)),
-		Some(words(MEMO + 2, 2)),
+		Some(words(VALUE, 3)),
+		None,
 	];
 	hash(c, bus, &k.on, (Domain::Output, OUTPUT as u32), block, leaf);
 	let before = regs[reg::BODY..reg::BODY + 8].split_at(4);
@@ -840,7 +834,7 @@ fn input_row(
 	let below = before.first.wrapping_sub(input.position).wrapping_sub(1);
 	free[POSITION..][..2].copy_from_slice(&wide::<2>(input.position.into()));
 	free[VALUE..][..2].copy_from_slice(&wide::<2>(input.value.into()));
-	free[MEMO..][..4].copy_from_slice(&block_of(&input.memo)[..4]);
+	free[MEMO] = u32::from_le_bytes(input.memo);
 	free[BELOW..][..2].copy_from_slice(&wide::<2>(below.into()));
 	free[LEAF..][..8].copy_from_slice(&leaf);
 	free[BODY..][..8].copy_from_slice(&body);
@@ -867,7 +861,7 @@ fn output_row(
 	let body = asked.push(call(Domain::NewOutput, block_of(&bytes), 64));
 	let value = crate::transaction::value(output);
 	let block = block_of(output);
-	free[ADDRESS..][..14].copy_from_slice(&block[..14]);
+	free[ADDRESS..][..11].copy_from_slice(&block[..11]);
 	free[LESS..][..2].copy_from_slice(&wide::<2>(value.wrapping_sub(1).into()));
 	free[LEAF..][..8].copy_from_slice(&leaf);
 	free[BODY..][..8].copy_from_slice(&body);
@@ -921,7 +915,7 @@ mod tests {
 	type Unspent = BTreeMap<u64, Output>;
 
 	fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 16])
+		output(address, value, &[9; 4])
 	}
 
 	fn unspent() -> Unspent {
@@ -1121,7 +1115,7 @@ mod tests {
 		});
 		assert_eq!(
 			shapes,
-			[(6, 69, 1, 1), (6, 67, 3, 1), (7, 129, 4, 1), (7, 122, 4, 1)]
+			[(6, 69, 1, 1), (6, 67, 3, 1), (7, 120, 4, 1), (7, 119, 4, 1)]
 		);
 	}
 
@@ -1236,7 +1230,7 @@ mod tests {
 		let input = Input {
 			position: 0xffff_ffff,
 			value: 0xffff_ffff_8000_0000,
-			memo: [4; 16],
+			memo: [4; 4],
 		};
 		items.input(&mut registers, &input, &mut asked).unwrap();
 		for value in [0x8000_0000, 0x8000_0000, 1 << 32] {
@@ -1259,7 +1253,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 1,
-			memo: [4; 16],
+			memo: [4; 4],
 		};
 		let unchanged =
 			|items: &mut Items, registers: &mut Registers, broken: Result<(), Broken>| {
@@ -1317,7 +1311,7 @@ mod tests {
 		let input = |position| Input {
 			position,
 			value: 5,
-			memo: [4; 16],
+			memo: [4; 4],
 		};
 		let holds =
 			|kind, free: &[u32; at::MOST]| table(of(kind), &made(kind, free)).broken().is_none();
@@ -1422,7 +1416,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 1,
-			memo: [4; 16],
+			memo: [4; 4],
 		};
 		let n = allocations_during(|| {
 			let mut registers = Registers::begin(1, 20).unwrap();

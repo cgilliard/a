@@ -123,9 +123,18 @@ pub struct NodeConfig {
 	/// `--peers-write-interval`: how often the address book is written to
 	/// the peers file, if it changed.
 	pub peers_write_interval: Duration,
-	/// `--mine`: the address blocks this node mines pay, if it mines. For
-	/// trying the node out: see `mining`.
-	pub mine: Option<Address>,
+	/// `--mine`: the address blocks this node mines pay, if it mines: one
+	/// given, or the wallet's first. For trying the node out: see `mining`.
+	pub mine: Option<Mine>,
+	/// `--no-wallet`: the node has no wallet.
+	pub no_wallet: bool,
+	/// `--restore`: the wallet is made again from its 12 words, asked for at
+	/// the terminal, where there's none.
+	pub restore: bool,
+	/// `--password-file`: the wallet's password is this file's first line.
+	pub password_file: Option<PathBuf>,
+	/// `--max-addresses`: how many addresses the wallet has.
+	pub max_addresses: u32,
 	/// `--fetch-rooms`: blocks fetched at once, each a room of 2 MB, with
 	/// as many held as they come before the one they go on from.
 	pub fetch_rooms: usize,
@@ -135,6 +144,13 @@ pub struct NodeConfig {
 	/// `--serve-rate`: the most bytes a second sent of blocks and headers,
 	/// in all; `None` for no limit.
 	pub serve_rate: Option<u64>,
+	/// `--pool-size`: the bytes of transactions kept waiting for a block.
+	pub pool_size: usize,
+	/// `--max-tx`, `--min-fee` and `--dust`: what's relayed and kept.
+	pub relay: crate::pool::Rules,
+	/// `--mine-leaves`: the most leaves of a block's proof our miner takes
+	/// on, as it chooses what a block has.
+	pub mine_leaves: usize,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -170,9 +186,16 @@ impl Default for NodeConfig {
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
 			peers_write_interval: Self::DEFAULT_PEERS_WRITE_INTERVAL,
 			mine: None,
+			no_wallet: false,
+			restore: false,
+			password_file: None,
+			max_addresses: crate::wallet::DEFAULT_ADDRESSES,
 			fetch_rooms: Self::DEFAULT_FETCH_ROOMS,
 			fetch_peers: None,
 			serve_rate: None,
+			pool_size: crate::pool::DEFAULT_SIZE,
+			relay: crate::pool::Rules::DEFAULT,
+			mine_leaves: Self::DEFAULT_MINE_LEAVES,
 			help: false,
 			version: false,
 			config_files: Vec::new(),
@@ -209,6 +232,15 @@ enum Opt {
 	FetchRooms,
 	FetchPeers,
 	ServeRate,
+	PoolSize,
+	MaxTx,
+	MinFee,
+	Dust,
+	MineLeaves,
+	NoWallet,
+	Restore,
+	PasswordFile,
+	MaxAddresses,
 	/// Dev builds only: see `dev`.
 	#[cfg(any(test, feature = "dev"))]
 	Dev(crate::dev::Opt),
@@ -219,9 +251,27 @@ impl Opt {
 	fn takes_value(self) -> bool {
 		!matches!(
 			self,
-			Opt::Help | Opt::Version | Opt::Debug | Opt::DisableRequestLog
+			Opt::Help
+				| Opt::Version
+				| Opt::Debug
+				| Opt::DisableRequestLog
+				| Opt::NoWallet
+				| Opt::Restore
 		)
 	}
+
+	/// Whether the value may be left out: `--mine`'s.
+	fn value_optional(self) -> bool {
+		self == Opt::Mine
+	}
+}
+
+/// Where the blocks a node mines pay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mine {
+	/// The wallet's first address.
+	Wallet,
+	To(Address),
 }
 
 /// Which of a log's options a flag sets.
@@ -234,7 +284,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 32] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 41] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -295,6 +345,15 @@ const OPTIONS: [(&str, Option<&str>, Opt); 32] = [
 	("--fetch-rooms", None, Opt::FetchRooms),
 	("--fetch-peers", None, Opt::FetchPeers),
 	("--serve-rate", None, Opt::ServeRate),
+	("--pool-size", None, Opt::PoolSize),
+	("--max-tx", None, Opt::MaxTx),
+	("--min-fee", None, Opt::MinFee),
+	("--dust", None, Opt::Dust),
+	("--mine-leaves", None, Opt::MineLeaves),
+	("--no-wallet", None, Opt::NoWallet),
+	("--restore", None, Opt::Restore),
+	("--password-file", None, Opt::PasswordFile),
+	("--max-addresses", None, Opt::MaxAddresses),
 ];
 
 const fn log(name: LogName, option: LogOption) -> Opt {
@@ -424,15 +483,32 @@ options:
                                   how often the address book is saved to
                                   <data dir>/state/peers.dat, if it changed
                                   (default 1m)
-      --mine <address>            mine blocks paying <address> (64 hex digits), for
-                                  trying the node out: after the tip of the chain
-                                  kept in <data dir>/state/ (needs some gigabytes)
+      --mine [<address>]          mine blocks paying <address> (tab1..., or 64 hex
+                                  digits), or the wallet's first address if none is
+                                  given, for trying the node out: after the tip of
+                                  the chain kept in <data dir>/state/ (needs some
+                                  gigabytes)
       --fetch-rooms <n>           blocks fetched at once, 4 MB each (1 to 64,
                                   default 4)
       --fetch-peers <n>           most peers a block is asked of at once, at most
                                   --max-peers (default 8, or --max-peers if less)
       --serve-rate <size>         most bytes a second sent of blocks and headers,
                                   e.g. 512K or 10M (default: no limit)
+      --pool-size <size>          bytes of transactions kept for a block, 1M to 64G
+                                  (default 128M)
+      --max-tx <size>             largest transaction relayed and kept (6314 to 64K,
+                                  default 64K)
+      --min-fee <units>           least fee relayed, in units a byte, where a coin
+                                  is 10000000000 units (default 25)
+      --dust <units>              least value of an output relayed (default 160000)
+      --mine-leaves <n>           most leaves of a block's proof mined, each some
+                                  seconds to prove (1 to 16, default 4)
+      --no-wallet                 run with no wallet: no keys, no prompt commands
+                                  of the wallet's
+      --restore                   make the wallet again from its 12 words, asked
+                                  for at the terminal, where there's none
+      --password-file <file>      the wallet's password: this file's first line
+      --max-addresses <n>         addresses the wallet has (1 to 10000, default 20)
   -h, --help                      print this help and exit
   -V, --version                   print the version and exit";
 
@@ -470,6 +546,16 @@ options:
 	/// Each room is 2 MB, and as many again are held: 16 MB.
 	pub const DEFAULT_FETCH_ROOMS: usize = 4;
 
+	/// The largest `--max-tx`: 64 KiB, which `GET_TX` and `TX_FRAGMENT`
+	/// carry ([`crate::packet::TX_MOST`]).
+	pub const MAX_MAX_TX: usize = 64 << 10;
+	const _MAX_TX_CARRIED: () = assert!(Self::MAX_MAX_TX <= crate::packet::TX_MOST);
+
+	/// `--mine-leaves`: the root's leaf and three parts. A step by each leaf
+	/// is some seconds of proving.
+	pub const DEFAULT_MINE_LEAVES: usize = 4;
+	pub const MAX_MINE_LEAVES: usize = 16;
+
 	/// The largest `--fetch-rooms`: 256 MB.
 	pub const MAX_FETCH_ROOMS: usize = 64;
 
@@ -502,7 +588,14 @@ options:
 			}
 			let (flag, opt) =
 				find_option(arg).ok_or_else(|| Error::new(Code::UnknownArgument(arg.clone())))?;
-			let value = if opt.takes_value() {
+			let given = args.as_slice().first();
+			let value = if opt.value_optional() {
+				// Unless what's next is another option, or a config file.
+				match given.filter(|next| !next.starts_with("--") && !next.starts_with('@')) {
+					Some(_) => value(args.next(), flag)?,
+					None => "",
+				}
+			} else if opt.takes_value() {
 				value(args.next(), flag)?
 			} else {
 				""
@@ -531,6 +624,14 @@ options:
 		}
 		if config.fetch_peers.is_some_and(|n| n > config.max_peers) {
 			return Err(Error::new(Code::FetchPeersOverMaxPeers).into());
+		}
+		if config.no_wallet {
+			if config.restore {
+				return Err(Error::new(Code::RestoreWithoutWallet).into());
+			}
+			if config.mine == Some(Mine::Wallet) {
+				return Err(Error::new(Code::MineWithoutWallet).into());
+			}
 		}
 		#[cfg(any(test, feature = "dev"))]
 		config.dev.check(config.mine.is_some())?;
@@ -590,7 +691,7 @@ options:
 			if matches!(opt, Opt::Help | Opt::Version) {
 				return Err(fail(Code::NotInConfigFile(flag)));
 			}
-			if opt.takes_value() && rest.is_empty() {
+			if opt.takes_value() && !opt.value_optional() && rest.is_empty() {
 				return Err(fail(Code::MissingValue(flag)));
 			}
 			if !opt.takes_value() && !rest.is_empty() {
@@ -691,7 +792,21 @@ options:
 			Opt::PeersWriteInterval => {
 				self.peers_write_interval = duration_value(value, flag)?;
 			}
-			Opt::Mine => self.mine = Some(address_value(value)?),
+			Opt::Mine => {
+				self.mine = Some(match value.is_empty() {
+					true => Mine::Wallet,
+					false => Mine::To(address_value(value)?),
+				});
+			}
+			Opt::NoWallet => self.no_wallet = true,
+			Opt::Restore => self.restore = true,
+			Opt::PasswordFile => self.password_file = Some(PathBuf::from(value)),
+			Opt::MaxAddresses => {
+				self.max_addresses = match value.parse::<u32>() {
+					Ok(n) if (1..=crate::wallet::MAX_ADDRESSES).contains(&n) => n,
+					_ => return Err(Error::new(Code::InvalidMaxAddresses)),
+				};
+			}
 			Opt::FetchRooms => {
 				self.fetch_rooms = match value.parse::<usize>() {
 					Ok(n) if (1..=Self::MAX_FETCH_ROOMS).contains(&n) => n,
@@ -702,6 +817,24 @@ options:
 			Opt::ServeRate => {
 				let rate = parse_size(value).filter(|&rate| rate > 0);
 				self.serve_rate = Some(rate.ok_or_else(|| Error::new(Code::InvalidSize(flag)))?);
+			}
+			Opt::PoolSize => {
+				let size = parse_size(value).filter(|size| (1 << 20..=64 << 30).contains(size));
+				self.pool_size = size.ok_or_else(|| Error::new(Code::InvalidPoolSize))? as usize;
+			}
+			Opt::MaxTx => {
+				let smallest = crate::pool::SMALLEST as u64;
+				let most = Self::MAX_MAX_TX as u64;
+				let size = parse_size(value).filter(|size| (smallest..=most).contains(size));
+				self.relay.max_tx = size.ok_or_else(|| Error::new(Code::InvalidMaxTx))? as usize;
+			}
+			Opt::MinFee => self.relay.min_fee = units(value, flag)?,
+			Opt::Dust => self.relay.dust = units(value, flag)?,
+			Opt::MineLeaves => {
+				self.mine_leaves = match value.parse::<usize>() {
+					Ok(n) if (1..=Self::MAX_MINE_LEAVES).contains(&n) => n,
+					_ => return Err(Error::new(Code::InvalidMineLeaves)),
+				};
 			}
 			#[cfg(any(test, feature = "dev"))]
 			Opt::Dev(opt) => self.dev.set(flag, opt, value)?,
@@ -1015,9 +1148,12 @@ fn ipv4_value(value: &str, invalid: Code, ipv6: Code) -> Result<SocketAddrV4, Er
 	})
 }
 
-/// A `--mine` value: an address, as 64 digits of base sixteen, the first
-/// two the first byte.
+/// A `--mine` value: an address as it's written (`tab1…`), or as 64 digits
+/// of base sixteen, the first two the first byte.
 fn address_value(value: &str) -> Result<Address, Error> {
+	if let Some(address) = crate::address::decode(value) {
+		return Ok(address);
+	}
 	let digits = value.as_bytes();
 	let all_digits = digits.iter().all(u8::is_ascii_hexdigit);
 	let invalid = || {
@@ -1067,6 +1203,13 @@ impl NodeConfig {
 }
 
 /// A number from `min` to 65,535, or `invalid`.
+/// A whole number of units of a coin.
+fn units(value: &str, flag: &'static str) -> Result<u64, Error> {
+	value
+		.parse::<u64>()
+		.map_err(|_| Error::new(Code::InvalidUnits(flag)))
+}
+
 fn count(value: &str, min: u16, invalid: Code) -> Result<usize, Error> {
 	match value.parse::<u16>() {
 		Ok(n) if n >= min => Ok(usize::from(n)),
@@ -1115,7 +1258,7 @@ fn config_file_error(e: &io::Error) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::test_support::{FuzzRng, fuzz};
+	use crate::test_support::{FuzzRng, fuzz, temp_dir};
 
 	fn parse(args: &[&str]) -> Result<NodeConfig, Error> {
 		parse_at(args).map_err(|e| e.error)
@@ -1312,14 +1455,31 @@ mod tests {
 
 	#[test]
 	fn mine() {
-		// An address as 64 digits of base sixteen, the first two the first
-		// byte, in either case; anything else isn't one.
+		// An address as it's written, or as 64 digits of base sixteen, the
+		// first two the first byte, in either case; anything else isn't one.
 		assert_eq!(parse(&[]).unwrap().mine, None);
 		let digits = format!("00ff{}A1", "7".repeat(58));
 		let mut address = [0x77; 32];
 		(address[0], address[1], address[31]) = (0, 0xff, 0xa1);
-		assert_eq!(parse(&["--mine", &digits]).unwrap().mine, Some(address));
-		assert_eq!(parse_err(&["--mine"]), Code::MissingValue("--mine"));
+		let to = Some(Mine::To(address));
+		assert_eq!(parse(&["--mine", &digits]).unwrap().mine, to);
+		let written = crate::address::encode(&address);
+		assert_eq!(parse(&["--mine", &written]).unwrap().mine, to);
+		// With none, the wallet's: before another option, or a config file,
+		// or last.
+		assert_eq!(parse(&["--mine"]).unwrap().mine, Some(Mine::Wallet));
+		assert_eq!(parse(&["--mine", ""]).unwrap().mine, Some(Mine::Wallet));
+		let then = parse(&["--mine", "--debug"]).unwrap();
+		assert_eq!((then.mine, then.debug), (Some(Mine::Wallet), true));
+		let dir = temp_dir("config-mine");
+		let file = dir.join("mine.conf");
+		fs::write(&file, "--mine\n").unwrap();
+		let at = format!("@{}", file.display());
+		assert_eq!(parse(&["--mine", &at]).unwrap().mine, Some(Mine::Wallet));
+		assert_eq!(parse(&[&at]).unwrap().mine, Some(Mine::Wallet));
+		fs::write(&file, format!("--mine {written}\n")).unwrap();
+		assert_eq!(parse(&[&at]).unwrap().mine, to);
+		fs::remove_dir_all(&dir).unwrap();
 		// Saying how many characters it got, and if they weren't all
 		// digits. (é is one character, two bytes.)
 		let wrong = [
@@ -1329,7 +1489,7 @@ mod tests {
 			(format!("{}g", "7".repeat(63)), 64, false),
 			(format!("+{}", "7".repeat(63)), 64, false),
 			(format!("{}é", "7".repeat(62)), 63, false),
-			(String::new(), 0, true),
+			(format!("{}x", &written[..61]), 62, false),
 		];
 		for (value, given, digits) in wrong {
 			assert_eq!(
@@ -1338,6 +1498,59 @@ mod tests {
 				"{value}"
 			);
 		}
+	}
+
+	#[test]
+	fn the_wallet() {
+		let c = parse(&[]).unwrap();
+		assert_eq!(
+			(c.no_wallet, c.restore, c.password_file, c.max_addresses),
+			(false, false, None, 20)
+		);
+		let c = parse(&[
+			"--restore",
+			"--password-file",
+			"/etc/pass",
+			"--max-addresses",
+			"100",
+		])
+		.unwrap();
+		assert!(c.restore && !c.no_wallet);
+		assert_eq!(
+			(c.password_file, c.max_addresses),
+			(Some(PathBuf::from("/etc/pass")), 100)
+		);
+		assert!(parse(&["--no-wallet"]).unwrap().no_wallet);
+		for n in ["1", "10000"] {
+			assert_eq!(
+				parse(&["--max-addresses", n])
+					.unwrap()
+					.max_addresses
+					.to_string(),
+				n
+			);
+		}
+		for bad in ["0", "10001", "-1", "x", ""] {
+			assert_eq!(
+				parse_err(&["--max-addresses", bad]),
+				Code::InvalidMaxAddresses
+			);
+		}
+		assert_eq!(
+			parse_err(&["--password-file"]),
+			Code::MissingValue("--password-file")
+		);
+		// What can't be without a wallet.
+		assert_eq!(
+			parse_err(&["--restore", "--no-wallet"]),
+			Code::RestoreWithoutWallet
+		);
+		assert_eq!(
+			parse_err(&["--no-wallet", "--mine"]),
+			Code::MineWithoutWallet
+		);
+		let mine = parse(&["--no-wallet", "--mine", &"ab".repeat(32)]).unwrap();
+		assert_eq!(mine.mine, Some(Mine::To([0xab; 32])));
 	}
 
 	#[test]
@@ -1420,6 +1633,52 @@ mod tests {
 	}
 
 	#[test]
+	fn the_pool_and_what_is_relayed() {
+		let c = parse(&[]).unwrap();
+		assert_eq!(
+			(c.pool_size, c.relay),
+			(128 << 20, crate::pool::Rules::DEFAULT)
+		);
+		let c = parse(&[
+			"--pool-size",
+			"1G",
+			"--max-tx",
+			"10K",
+			"--min-fee",
+			"0",
+			"--dust",
+			"1",
+		])
+		.unwrap();
+		let relay = crate::pool::Rules {
+			max_tx: 10 << 10,
+			min_fee: 0,
+			dust: 1,
+		};
+		assert_eq!((c.pool_size, c.relay), (1 << 30, relay));
+		assert_eq!(parse(&["--pool-size", "1M"]).unwrap().pool_size, 1 << 20);
+		assert_eq!(parse(&["--pool-size", "64G"]).unwrap().pool_size, 64 << 30);
+		assert_eq!(parse(&["--max-tx", "6314"]).unwrap().relay.max_tx, 6_314);
+		assert_eq!(parse(&["--max-tx", "64K"]).unwrap().relay.max_tx, 65_536);
+		assert_eq!(parse(&[]).unwrap().mine_leaves, 4);
+		assert_eq!(parse(&["--mine-leaves", "16"]).unwrap().mine_leaves, 16);
+		for bad in ["0", "17", "x"] {
+			assert_eq!(parse_err(&["--mine-leaves", bad]), Code::InvalidMineLeaves);
+		}
+		for bad in ["0", "1023K", "65G", "x"] {
+			assert_eq!(parse_err(&["--pool-size", bad]), Code::InvalidPoolSize);
+		}
+		for bad in ["6313", "65537", "x"] {
+			assert_eq!(parse_err(&["--max-tx", bad]), Code::InvalidMaxTx);
+		}
+		for flag in ["--min-fee", "--dust"] {
+			for bad in ["-1", "1.5", "x", "18446744073709551616"] {
+				assert_eq!(parse_err(&[flag, bad]), Code::InvalidUnits(flag));
+			}
+		}
+	}
+
+	#[test]
 	fn fetching_and_serving() {
 		let c = parse(&[]).unwrap();
 		assert_eq!((c.fetch_rooms, c.fetch_peers(), c.serve_rate), (4, 8, None));
@@ -1484,10 +1743,16 @@ mod tests {
 			"--enough-peers",
 			"--check-in",
 			"--external",
-			"--mine",
 			"--fetch-rooms",
 			"--fetch-peers",
 			"--serve-rate",
+			"--pool-size",
+			"--max-tx",
+			"--min-fee",
+			"--dust",
+			"--mine-leaves",
+			"--password-file",
+			"--max-addresses",
 		];
 		let log_flags: Vec<&str> = OPTIONS
 			.iter()
@@ -1495,9 +1760,14 @@ mod tests {
 			.map(|o| o.0)
 			.collect();
 		assert_eq!(log_flags.len(), 9);
-		// Every option that takes a value is here.
+		// Every option that takes a value is here, but --mine's, which may
+		// be left out.
 		let takes_value = OPTIONS.iter().filter(|o| o.2.takes_value()).count();
-		assert_eq!(takes_value, options.len() + log_flags.len());
+		assert_eq!(takes_value, options.len() + log_flags.len() + 1);
+		let optional: Vec<&str> = (OPTIONS.iter().filter(|o| o.2.value_optional()))
+			.map(|o| o.0)
+			.collect();
+		assert_eq!(optional, ["--mine"]);
 		for option in options.into_iter().chain(log_flags) {
 			assert_eq!(parse_err(&[option]), Code::MissingValue(option));
 		}

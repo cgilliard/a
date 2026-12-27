@@ -1,0 +1,928 @@
+//! The node's prompt: what's typed at its terminal, and what's said back.
+//!
+//! A line typed goes to the chain thread, which holds the chain, the pool
+//! and the wallet, and answers it ([`answer`]): with text, or with what's to
+//! be done here first. Signing is done here, on the prompt's own thread,
+//! as it takes about a quarter of a second a key; and so is anything that
+//! needs the wallet's password, which is asked for here and kept no longer
+//! than it's needed. The keys are made from the secret as they're needed,
+//! and let go after.
+//!
+//! What's said goes to stdout. Where stdin is no terminal (a node run in
+//! the background, with its input from nowhere), there's no prompt: lines
+//! are read as they come, and at the end of them the prompt ends; the node
+//! goes on.
+//!
+//! As the reference has it (`tmp/z/src/console.rs`), without slates: a
+//! payment is `send`, one transaction given to the pool.
+
+use crate::address;
+use crate::coins::COIN;
+use crate::domain::Hash;
+use crate::error::Code;
+use crate::keeper::Keeper;
+use crate::mining::Hex;
+use crate::network::Network;
+use crate::page_file::Disk;
+use crate::platform;
+use crate::rand::Rng;
+use crate::sphincs::{self, SIGNATURE_SIZE};
+use crate::transaction::{self, Memo};
+use crate::wallet::{self, Amount, Entropy, Keys, Kind, Plan, Stage, Unpaid, Wallet};
+use std::fmt::Write as _;
+use std::io::{self, BufRead, Write};
+
+/// What the prompt asks of the chain thread.
+pub enum Request {
+	/// A line typed.
+	Line(String),
+	/// A plan, signed: to be given to the pool.
+	Signed(Box<Plan>, Vec<u8>),
+	/// The wallet's secret, locked anew.
+	Record(Vec<u8>),
+}
+
+/// What the chain thread answers.
+pub enum Reply {
+	Text(String),
+	/// A plan to be signed, once `ask` is said yes to; and the wallet's
+	/// secret, for its keys.
+	Sign {
+		plan: Box<Plan>,
+		ask: String,
+		record: Vec<u8>,
+	},
+	/// The wallet's secret: for its phrase to be shown, or, if `set`, its
+	/// password to be set.
+	Secret {
+		record: Vec<u8>,
+		set: bool,
+	},
+}
+
+pub const HELP: &str = "\
+status                          The chain's tip, the pool, and the wallet's balance
+pool                            What the pool holds
+address [N]                     The wallet's address N (0 if not given), to be paid to
+balance                         What the wallet holds, and what of it can be spent now
+outputs                         The wallet's outputs
+txs [ROW|pending|all]           The wallet's history: the last 20 rows, one, those in the pool, or all
+send AMOUNT|all ADDRESS [MEMO] [FEE]
+                                Pay AMOUNT coins (or all that can be spent) to ADDRESS, with the
+                                number MEMO, paying FEE units a byte [default: the pool's least]
+bump ROW [FEE]                  Pay more for row ROW's payment, still in the pool
+cancel ROW [FEE]                Replace row ROW's payment with one paying it all back
+resend ROW                      Give row ROW's payment to the pool again
+seed                            The wallet's 12 words: whoever has them has the wallet
+password                        Set the wallet's password, or take it away
+help                            This";
+
+/// How many rows `txs` shows unless told.
+const ROWS: usize = 20;
+
+/// `units` as coins: the fraction to as few places as it needs.
+pub fn coins(units: u64) -> String {
+	let (whole, part) = (units / COIN, units % COIN);
+	if part == 0 {
+		return format!("{whole}");
+	}
+	let part = format!("{part:010}");
+	format!("{whole}.{}", part.trim_end_matches('0'))
+}
+
+/// The units that `text` says in coins: up to ten places after the point.
+pub fn units(text: &str) -> Option<u64> {
+	let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+	let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+	if (whole.is_empty() && part.is_empty()) || !digits(whole) || !digits(part) || part.len() > 10 {
+		return None;
+	}
+	let whole: u64 = if whole.is_empty() {
+		0
+	} else {
+		whole.parse().ok()?
+	};
+	let part: u64 = format!("{part:0<10}").parse().ok()?;
+	whole.checked_mul(COIN)?.checked_add(part)
+}
+
+/// A memo as it's typed and told: a number below 2^32.
+fn memo_of(text: &str) -> Option<Memo> {
+	Some(text.parse::<u32>().ok()?.to_le_bytes())
+}
+
+fn memo_text(memo: &Memo) -> u32 {
+	u32::from_le_bytes(*memo)
+}
+
+/// The chain thread's answer to `request`, with `keeper`'s chain, pool and
+/// wallet, at `secs`; addresses given out are those below `give_out`.
+pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<D, P>,
+	request: Request,
+	secs: u64,
+	give_out: u32,
+) -> Reply {
+	match request {
+		Request::Line(line) => line_answer(keeper, &line, secs, give_out),
+		Request::Signed(plan, bytes) => Reply::Text(signed(keeper, &plan, bytes, secs)),
+		Request::Record(record) => match keeper.wallet_mut() {
+			Some(wallet) => {
+				wallet.set_record(record);
+				Reply::Text(match wallet.save() {
+					Ok(()) => String::from("The wallet's password is set."),
+					Err(e) => format!("The wallet's file couldn't be written: {e}"),
+				})
+			}
+			None => Reply::Text(String::from(NO_WALLET)),
+		},
+	}
+}
+
+const NO_WALLET: &str = "There's no wallet: the node was started with --no-wallet.";
+
+fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<D, P>,
+	line: &str,
+	secs: u64,
+	give_out: u32,
+) -> Reply {
+	let words: Vec<&str> = line.split_whitespace().collect();
+	let Some((&command, args)) = words.split_first() else {
+		return Reply::Text(String::new());
+	};
+	let command = command.to_ascii_lowercase();
+	let text = |text: String| Reply::Text(text);
+	match command.as_str() {
+		"help" => return text(String::from(HELP)),
+		"status" => return text(status(keeper)),
+		"pool" => {
+			let (count, bytes) = keeper.pool_size();
+			return text(format!(
+				"The pool holds {count} transactions, {bytes} bytes"
+			));
+		}
+		_ => {}
+	}
+	let rules = keeper.rules();
+	let Some(wallet) = keeper.wallet() else {
+		let known = [
+			"address", "balance", "outputs", "txs", "send", "bump", "cancel", "resend", "seed",
+			"password",
+		];
+		return text(match known.contains(&command.as_str()) {
+			true => String::from(NO_WALLET),
+			false => format!("There's no command '{command}': 'help' says what there are"),
+		});
+	};
+	let fee_of = |at: usize| match args.get(at) {
+		None => Some(rules.min_fee),
+		Some(fee) => fee.parse::<u64>().ok(),
+	};
+	let row_of = |at: usize| args.get(at).and_then(|row| row.parse::<u32>().ok());
+	match command.as_str() {
+		"address" => {
+			let number = match args.first() {
+				None => Some(0),
+				Some(n) => n.parse::<u32>().ok(),
+			};
+			let count = give_out.min(wallet.addresses().len() as u32);
+			match number.filter(|n| *n < count) {
+				Some(n) => text(address::encode(&wallet.addresses()[n as usize])),
+				None => text(format!("An address is a number from 0 to {}", count - 1)),
+			}
+		}
+		"balance" => {
+			let (all, free) = wallet.balance();
+			let mut said = format!("{} coins", coins(all));
+			if free != all {
+				let _ = write!(
+					said,
+					", {} of them to be spent now: the rest is held for payments in the pool",
+					coins(free)
+				);
+			}
+			text(said)
+		}
+		"outputs" => text(outputs(wallet)),
+		"txs" => text(rows(wallet, args.first().copied())),
+		"send" => {
+			let (Some(amount), Some(to)) = (args.first(), args.get(1)) else {
+				return text(String::from("send AMOUNT|all ADDRESS [MEMO] [FEE]"));
+			};
+			let amount = match amount.eq_ignore_ascii_case("all") {
+				true => Some(Amount::All),
+				false => units(amount).map(Amount::Units),
+			};
+			let Some(amount) = amount else {
+				return text(format!("'{}' isn't an amount of coins", args[0]));
+			};
+			let Some(to) = address::of(to) else {
+				return text(format!("'{to}' isn't an address"));
+			};
+			let memo = match args.get(2) {
+				None => Some([0; 4]),
+				Some(memo) => memo_of(memo),
+			};
+			let Some(memo) = memo else {
+				return text(format!(
+					"'{}' isn't a memo: a number below 4294967296",
+					args[2]
+				));
+			};
+			let Some(fee) = fee_of(3) else {
+				return text(format!(
+					"'{}' isn't a fee: a number of units a byte",
+					args[3]
+				));
+			};
+			to_sign(wallet, wallet.plan(&to, &memo, amount, fee, &rules), fee)
+		}
+		"bump" | "cancel" => {
+			let Some(row) = row_of(0) else {
+				return text(format!("{command} ROW [FEE]"));
+			};
+			let Some(fee) = fee_of(1) else {
+				return text(format!(
+					"'{}' isn't a fee: a number of units a byte",
+					args[1]
+				));
+			};
+			let plan = match command.as_str() {
+				"bump" => wallet.bump(row, fee, &rules),
+				_ => wallet.cancel(row, fee, &rules),
+			};
+			to_sign(wallet, plan, fee)
+		}
+		"resend" => {
+			let Some(row) = row_of(0) else {
+				return text(String::from("resend ROW"));
+			};
+			let pending = wallet
+				.row(row)
+				.is_some_and(|r| matches!(r.stage, Stage::Pending | Stage::Dropped));
+			let bytes = wallet.bytes_of(row).filter(|_| pending).map(<[u8]>::to_vec);
+			let Some(bytes) = bytes else {
+				return text(format!(
+					"Row {row} is no payment of the wallet's that isn't in a block"
+				));
+			};
+			text(match keeper.offer(&bytes, secs) {
+				Ok(Ok(_)) | Ok(Err(crate::pool::Refusal::Known)) => {
+					keeper.wallet_mut().expect("a wallet").resent(row);
+					format!("Row {row} is in the pool")
+				}
+				Ok(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
+				Err(e) => format!("The pool couldn't take it: {e}"),
+			})
+		}
+		"seed" | "password" => Reply::Secret {
+			record: wallet.record().to_vec(),
+			set: command == "password",
+		},
+		_ => text(format!(
+			"There's no command '{command}': 'help' says what there are"
+		)),
+	}
+}
+
+fn status<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+	let tip = keeper.tip();
+	let mut said = format!("Block {} {}", tip.height, Hex(&tip.id()));
+	if keeper.syncing() {
+		said.push_str(", syncing");
+	}
+	let (count, bytes) = keeper.pool_size();
+	let _ = write!(said, "\nThe pool holds {count} transactions, {bytes} bytes");
+	if let Some(wallet) = keeper.wallet() {
+		let (all, free) = wallet.balance();
+		let _ = write!(
+			said,
+			"\nThe wallet holds {} coins, {} of them to be spent now",
+			coins(all),
+			coins(free)
+		);
+	}
+	said
+}
+
+fn outputs(wallet: &Wallet) -> String {
+	if wallet.outputs().is_empty() {
+		return String::from("The wallet has no outputs");
+	}
+	let mut said = String::from("position      block  address  value");
+	for owned in wallet.outputs() {
+		let number = wallet
+			.number(transaction::address(&owned.output))
+			.unwrap_or(0);
+		let block = match owned.height {
+			0 => String::from("?"),
+			height => height.to_string(),
+		};
+		let _ = write!(
+			said,
+			"\n{:<12}  {block:>5}  {number:>7}  {}",
+			owned.position,
+			coins(owned.value())
+		);
+	}
+	said
+}
+
+fn rows(wallet: &Wallet, which: Option<&str>) -> String {
+	let all = wallet.rows();
+	let shown: Vec<&wallet::Row> = match which {
+		None => all.iter().rev().take(ROWS).rev().collect(),
+		Some("all") => all.iter().collect(),
+		Some("pending") => all
+			.iter()
+			.filter(|row| row.stage == Stage::Pending)
+			.collect(),
+		Some(n) => match n.parse::<u32>().ok().and_then(|n| wallet.row(n)) {
+			Some(row) => return row_whole(wallet, row),
+			None => return format!("There's no row '{n}'"),
+		},
+	};
+	if shown.is_empty() {
+		return String::from("There are no rows");
+	}
+	let mut said = String::from("row   kind      amount          fee             stage");
+	for row in shown {
+		let kind = match row.kind {
+			Kind::Sent => "sent",
+			Kind::Received => "received",
+		};
+		let fee = match row.kind {
+			Kind::Sent => coins(row.fee),
+			Kind::Received => String::new(),
+		};
+		let _ = write!(
+			said,
+			"\n{:<5} {kind:<9} {:<15} {fee:<15} {}",
+			row.number,
+			coins(row.amount),
+			stage(&row.stage)
+		);
+	}
+	said
+}
+
+fn stage(stage: &Stage) -> String {
+	match stage {
+		Stage::Pending => String::from("in the pool"),
+		Stage::Confirmed(height) => format!("in block {height}"),
+		Stage::Replaced(by) => format!("replaced by row {by}"),
+		Stage::Dropped => String::from("dropped"),
+	}
+}
+
+fn row_whole(wallet: &Wallet, row: &wallet::Row) -> String {
+	let mut said = format!("Row {}: ", row.number);
+	match row.kind {
+		Kind::Sent => {
+			let _ = write!(
+				said,
+				"sent {} to {}, fee {}",
+				coins(row.amount),
+				address::encode(&row.to),
+				coins(row.fee)
+			);
+		}
+		Kind::Received => {
+			let number = wallet.number(&row.to).unwrap_or(0);
+			let _ = write!(said, "received {} at address {number}", coins(row.amount));
+		}
+	}
+	let _ = write!(
+		said,
+		", memo {}, {}",
+		memo_text(&row.memo),
+		stage(&row.stage)
+	);
+	let what = match row.kind {
+		Kind::Sent => "transaction",
+		Kind::Received => "output",
+	};
+	let _ = write!(said, "\nThe {what}'s ID: {}", Hex(&row.id));
+	said
+}
+
+/// What's to be asked of the one who signs `plan`; or why there's none.
+fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>, rate: u64) -> Reply {
+	let plan = match plan {
+		Ok(plan) => plan,
+		Err(unpaid) => return Reply::Text(unpaid_text(unpaid)),
+	};
+	let length = plan.draft.as_bytes().len();
+	let mut ask = match plan.replaces {
+		Some(row) if plan.cancels => {
+			format!(
+				"Cancel row {row}: pay {} back to the wallet",
+				coins(plan.amount)
+			)
+		}
+		Some(row) => format!(
+			"Replace row {row}: pay {} to {}",
+			coins(plan.amount),
+			address::encode(&plan.to)
+		),
+		None => format!(
+			"Pay {} to {}",
+			coins(plan.amount),
+			address::encode(&plan.to)
+		),
+	};
+	if plan.memo != [0; 4] {
+		let _ = write!(ask, ", memo {}", memo_text(&plan.memo));
+	}
+	let _ = write!(
+		ask,
+		", with a fee of {} ({length} bytes, at {rate} units a byte or more)?",
+		coins(plan.fee)
+	);
+	Reply::Sign {
+		plan: Box::new(plan),
+		ask,
+		record: wallet.record().to_vec(),
+	}
+}
+
+fn unpaid_text(unpaid: Unpaid) -> String {
+	match unpaid {
+		Unpaid::Short { have, need } => format!(
+			"There's not enough to be spent now: {} with the fee, and {} can be",
+			coins(need),
+			coins(have)
+		),
+		Unpaid::Dust => String::from("That's less than the least an output can be worth"),
+		Unpaid::TooMany => String::from(
+			"That would take more outputs than a transaction can spend: send less, or send all and then the rest",
+		),
+		Unpaid::NoRow => String::from("That's no row of a payment of the wallet's in the pool"),
+		Unpaid::FeeTooLow => String::from("That fee is no more than it pays now"),
+	}
+}
+
+/// `plan`, signed as `bytes`, given to the pool.
+fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<D, P>,
+	plan: &Plan,
+	bytes: Vec<u8>,
+	secs: u64,
+) -> String {
+	if keeper.wallet().is_none() {
+		return String::from(NO_WALLET);
+	}
+	match keeper.offer(&bytes, secs) {
+		Ok(Ok(id)) => {
+			let wallet = keeper.wallet_mut().expect("a wallet");
+			let row = wallet.sent(plan, bytes, secs);
+			let saved = match wallet.save() {
+				Ok(()) => String::new(),
+				Err(e) => format!(" (The wallet's file couldn't be written: {e})"),
+			};
+			format!("Sent, as row {row}: {}{saved}", Hex(&id))
+		}
+		Ok(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
+		Err(e) => format!("The pool couldn't take it: {e}"),
+	}
+}
+
+/// Where the prompt reads and says: a terminal, or a test's.
+pub trait Terminal {
+	/// A line typed after `prompt`: none at the end of what's typed.
+	fn line(&mut self, prompt: &str) -> Option<String>;
+	/// The same, with what's typed not shown, as a password is.
+	fn secret(&mut self, prompt: &str) -> Option<String>;
+	fn say(&mut self, text: &str);
+}
+
+/// The node's own terminal: stdin and stdout. A prompt is shown only where
+/// stdin is a terminal.
+pub struct Stdio {
+	typed: bool,
+}
+
+impl Stdio {
+	pub fn new() -> Self {
+		Self {
+			typed: platform::typed(),
+		}
+	}
+
+	fn read(&mut self, prompt: &str) -> Option<String> {
+		if self.typed {
+			print!("{prompt}");
+			let _ = io::stdout().flush();
+		}
+		let mut line = String::new();
+		match io::stdin().lock().read_line(&mut line) {
+			Ok(0) | Err(_) => None,
+			Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_string()),
+		}
+	}
+}
+
+impl Default for Stdio {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl Terminal for Stdio {
+	fn line(&mut self, prompt: &str) -> Option<String> {
+		self.read(prompt)
+	}
+
+	fn secret(&mut self, prompt: &str) -> Option<String> {
+		let hidden = self.typed && platform::echo(false);
+		let line = self.read(prompt);
+		if hidden {
+			platform::echo(true);
+			println!();
+		}
+		line
+	}
+
+	fn say(&mut self, text: &str) {
+		if !text.is_empty() {
+			println!("{text}");
+		}
+	}
+}
+
+/// The prompt: each line typed at `terminal` is asked of the chain thread
+/// by `chain`, and its answer said, until there's no more typed or no chain
+/// thread to answer. Signs with keys of `H` on `network`.
+pub fn prompt<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	terminal: &mut dyn Terminal,
+	network: &Network,
+	chain: &mut dyn FnMut(Request) -> Option<Reply>,
+) {
+	while let Some(line) = terminal.line("> ") {
+		if !typed::<H>(terminal, network, chain, line) {
+			return;
+		}
+	}
+}
+
+/// `line`, typed: whether the chain thread is still there.
+fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	terminal: &mut dyn Terminal,
+	network: &Network,
+	chain: &mut dyn FnMut(Request) -> Option<Reply>,
+	line: String,
+) -> bool {
+	let Some(reply) = chain(Request::Line(line)) else {
+		return false;
+	};
+	match reply {
+		Reply::Text(text) => terminal.say(&text),
+		Reply::Sign { plan, ask, record } => {
+			let yes = terminal.line(&format!("{ask} [y/N] "));
+			if !yes
+				.is_some_and(|yes| ["y", "yes"].contains(&yes.trim().to_ascii_lowercase().as_str()))
+			{
+				terminal.say("Not sent.");
+				return true;
+			}
+			let Some(entropy) = unlock(terminal, &record) else {
+				return true;
+			};
+			let keys = Keys::<H>::of(&entropy, network, plan.signers.iter().copied());
+			let bytes = keys.sign(&plan, network);
+			match chain(Request::Signed(plan, bytes)) {
+				Some(Reply::Text(text)) => terminal.say(&text),
+				Some(_) => {}
+				None => return false,
+			}
+		}
+		Reply::Secret { record, set: false } => {
+			if let Some(entropy) = unlock(terminal, &record) {
+				let words = crate::phrase::phrase(&entropy);
+				terminal.say(&format!(
+					"The wallet's 12 words, which are all that's needed to spend what it holds:\n\n    {words}\n\nWrite them down, and keep them where no one else can see them."
+				));
+			}
+		}
+		Reply::Secret { record, set: true } => {
+			let Some(entropy) = unlock(terminal, &record) else {
+				return true;
+			};
+			let Some(password) = new_password(terminal) else {
+				return true;
+			};
+			let Ok(mut rng) = Rng::new() else {
+				terminal.say("There's no random number source to lock the wallet with.");
+				return true;
+			};
+			match chain(Request::Record(wallet::seal(&entropy, &password, &mut rng))) {
+				Some(Reply::Text(text)) => terminal.say(&text),
+				Some(_) => {}
+				None => return false,
+			}
+		}
+	}
+	true
+}
+
+/// The entropy of the secret `record`, its password asked for if it has
+/// one: none if it isn't given, or isn't the password.
+fn unlock(terminal: &mut dyn Terminal, record: &[u8]) -> Option<Entropy> {
+	let password = match wallet::locked(record) {
+		true => terminal.secret("The wallet's password: ")?,
+		false => String::new(),
+	};
+	match wallet::unseal(record, &password) {
+		Ok(entropy) => Some(entropy),
+		Err(e) if *e.code() == Code::WalletPassword => {
+			terminal.say("That's not the wallet's password.");
+			None
+		}
+		Err(e) => {
+			terminal.say(&format!("The wallet's secret couldn't be opened: {e}"));
+			None
+		}
+	}
+}
+
+/// A new password, typed twice the same: none for none.
+pub fn new_password(terminal: &mut dyn Terminal) -> Option<String> {
+	loop {
+		let first = terminal.secret("A password for the wallet (nothing, for none): ")?;
+		if first.is_empty() || terminal.secret("The same again: ")? == first {
+			return Some(first);
+		}
+		terminal.say("They aren't the same.");
+	}
+}
+
+/// The words of a wallet's phrase, as `--restore` asks for them: again
+/// until they're a phrase, or none at the end of what's typed.
+pub fn ask_phrase(terminal: &mut dyn Terminal) -> Option<Entropy> {
+	loop {
+		let words = terminal.line("The wallet's 12 words: ")?;
+		match crate::phrase::entropy(&words) {
+			Ok(entropy) => return Some(entropy),
+			Err(why) => terminal.say(&format!("{why}: type them again.")),
+		}
+	}
+}
+
+/// What's shown of a new wallet's phrase, as the node starts.
+pub fn shown_phrase(words: &str) -> String {
+	format!(
+		"A wallet was made for this node. Its 12 words, which are all that's needed to spend what it holds:\n\n    {words}\n\nWrite them down, and keep them where no one else can see them: 'seed' at the prompt shows them again.\n"
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn coins_are_written_and_read() {
+		assert_eq!(coins(0), "0");
+		assert_eq!(coins(COIN), "1");
+		assert_eq!(coins(15 * COIN / 10), "1.5");
+		assert_eq!(coins(1), "0.0000000001");
+		assert_eq!(coins(u64::MAX), "1844674407.3709551615");
+		for text in [
+			"0",
+			"1",
+			"1.5",
+			"0.0000000001",
+			"1844674407.3709551615",
+			"12.25",
+		] {
+			assert_eq!(coins(units(text).unwrap()), text);
+		}
+		assert_eq!(units(".5"), Some(COIN / 2));
+		assert_eq!(units("2."), Some(2 * COIN));
+		assert_eq!(units("007"), Some(7 * COIN));
+		for wrong in [
+			"",
+			".",
+			"1.00000000001",
+			"-1",
+			"1e3",
+			"1,5",
+			" 1",
+			"1844674407.3709551616",
+			"99999999999",
+		] {
+			assert_eq!(units(wrong), None, "{wrong}");
+		}
+	}
+
+	#[test]
+	fn a_memo_is_a_number() {
+		assert_eq!(memo_of("7"), Some([7, 0, 0, 0]));
+		assert_eq!(memo_of("4294967295"), Some([0xff; 4]));
+		assert_eq!(memo_of("4294967296"), None);
+		assert_eq!(memo_of("-1"), None);
+		assert_eq!(memo_text(&[1, 1, 0, 0]), 257);
+	}
+
+	use crate::network::DEV;
+	use crate::pool::Rules;
+	use crate::sphincs::tests::Quick;
+	use crate::test_support::temp_dir;
+	use std::collections::VecDeque;
+
+	/// A terminal that types what it's given, in turn, and keeps what's said
+	/// and asked.
+	struct Script {
+		typed: VecDeque<&'static str>,
+		said: Vec<String>,
+		asked: Vec<(bool, String)>,
+	}
+
+	impl Script {
+		fn new(typed: &[&'static str]) -> Self {
+			Self {
+				typed: typed.iter().copied().collect(),
+				said: Vec::new(),
+				asked: Vec::new(),
+			}
+		}
+	}
+
+	impl Terminal for Script {
+		fn line(&mut self, prompt: &str) -> Option<String> {
+			self.asked.push((false, prompt.into()));
+			self.typed.pop_front().map(String::from)
+		}
+
+		fn secret(&mut self, prompt: &str) -> Option<String> {
+			self.asked.push((true, prompt.into()));
+			self.typed.pop_front().map(String::from)
+		}
+
+		fn say(&mut self, text: &str) {
+			self.said.push(text.into());
+		}
+	}
+
+	/// A chain thread of a wallet whose password is `password`, holding one
+	/// output: what it was given signed, and its secret as set.
+	struct Chain {
+		wallet: Wallet,
+		signed: Vec<Vec<u8>>,
+		records: Vec<Vec<u8>>,
+	}
+
+	impl Chain {
+		fn new(name: &str, password: &str) -> Self {
+			let dir = temp_dir(name);
+			let entropy = [4; 16];
+			let record = wallet::seal(&entropy, password, &mut Rng::new().unwrap());
+			let addresses = Keys::<Quick>::new(&entropy, &DEV, 2).addresses();
+			let mut wallet = Wallet::new(&dir.join(wallet::FILE), &DEV, record, addresses);
+			let paid = transaction::output(&wallet.addresses()[1], 5 * COIN, &[0; 4]);
+			wallet.taken((1, &[1; 32]), &[], (0, &[paid]), 5, 0);
+			Self {
+				wallet,
+				signed: Vec::new(),
+				records: Vec::new(),
+			}
+		}
+
+		fn answer(&mut self, request: Request) -> Option<Reply> {
+			Some(match request {
+				Request::Line(line) if line == "send" => {
+					let plan = self.wallet.plan(
+						&[9; 32],
+						&[0; 4],
+						Amount::Units(COIN),
+						25,
+						&Rules::DEFAULT,
+					);
+					to_sign(&self.wallet, plan, 25)
+				}
+				Request::Line(line) if line == "seed" || line == "password" => Reply::Secret {
+					record: self.wallet.record().to_vec(),
+					set: line == "password",
+				},
+				Request::Line(line) if line == "gone" => return None,
+				Request::Line(line) => Reply::Text(format!("said: {line}")),
+				Request::Signed(_, bytes) => {
+					let transaction = Transaction::read(&bytes).unwrap();
+					transaction.verify_with::<Quick>(&DEV).unwrap();
+					self.signed.push(bytes);
+					Reply::Text(String::from("Sent"))
+				}
+				Request::Record(record) => {
+					self.records.push(record);
+					Reply::Text(String::from("Set"))
+				}
+			})
+		}
+	}
+
+	use crate::transaction::Transaction;
+
+	fn run(chain: &mut Chain, typed: &[&'static str]) -> Script {
+		let mut script = Script::new(typed);
+		prompt::<Quick>(&mut script, &DEV, &mut |request| chain.answer(request));
+		script
+	}
+
+	#[test]
+	fn what_is_typed_is_asked_and_its_answer_said() {
+		let mut chain = Chain::new("console-lines", "");
+		let script = run(&mut chain, &["status", "x y"]);
+		assert_eq!(script.said, ["said: status", "said: x y"]);
+		assert!(
+			script
+				.asked
+				.iter()
+				.all(|(hidden, prompt)| !hidden && prompt == "> ")
+		);
+		// Until there's no chain thread to answer.
+		let script = run(&mut chain, &["gone", "status"]);
+		assert!(script.said.is_empty());
+		assert_eq!(script.typed, ["status"]);
+	}
+
+	#[test]
+	fn a_payment_is_signed_here_once_it_is_said_yes_to() {
+		let mut chain = Chain::new("console-sign", "pass");
+		// Not said yes to: nothing's signed, nor the password asked.
+		let script = run(&mut chain, &["send", "n", "send", ""]);
+		assert_eq!(script.said, ["Not sent.", "Not sent."]);
+		assert!(
+			script.asked[1].1.starts_with("Pay 1 to tab1"),
+			"{:?}",
+			script.asked
+		);
+		assert!(script.asked[1].1.ends_with("or more)? [y/N] "));
+		// A wrong password: nothing's signed.
+		let script = run(&mut chain, &["send", "y", "wrong"]);
+		assert_eq!(script.said, ["That's not the wallet's password."]);
+		assert_eq!(
+			script.asked[2],
+			(true, String::from("The wallet's password: "))
+		);
+		assert!(chain.signed.is_empty());
+		// Yes, and the password: signed, and given.
+		let script = run(&mut chain, &["send", "YES", "pass"]);
+		assert_eq!(script.said, ["Sent"]);
+		assert_eq!(chain.signed.len(), 1);
+		// With no password, none is asked for.
+		let mut open = Chain::new("console-sign-open", "");
+		let script = run(&mut open, &["send", "y"]);
+		assert_eq!(script.said, ["Sent"]);
+		assert!(script.asked.iter().all(|(hidden, _)| !hidden));
+		// The end of what's typed as it's asked: not sent.
+		let script = run(&mut chain, &["send"]);
+		assert_eq!(script.said, ["Not sent."]);
+		let script = run(&mut chain, &["send", "y"]);
+		assert!(script.said.is_empty());
+		assert_eq!(chain.signed.len(), 1);
+	}
+
+	#[test]
+	fn the_words_and_the_password_are_had_with_the_password() {
+		let mut chain = Chain::new("console-secret", "pass");
+		let script = run(&mut chain, &["seed", "pass"]);
+		let words = crate::phrase::phrase(&[4; 16]);
+		assert!(
+			script.said[0].contains(&format!("\n    {words}\n")),
+			"{:?}",
+			script.said
+		);
+		let script = run(&mut chain, &["seed", "nope"]);
+		assert_eq!(script.said, ["That's not the wallet's password."]);
+		// Set, typed twice the same; again if it isn't.
+		let script = run(
+			&mut chain,
+			&["password", "pass", "new", "other", "new", "new"],
+		);
+		assert_eq!(script.said, ["They aren't the same.", "Set"]);
+		let set = chain.records.pop().unwrap();
+		assert_eq!(wallet::unseal(&set, "new").unwrap(), [4; 16]);
+		// Taken away.
+		run(&mut chain, &["password", "pass", ""]);
+		let set = chain.records.pop().unwrap();
+		assert!(!wallet::locked(&set));
+		assert_eq!(wallet::unseal(&set, "").unwrap(), [4; 16]);
+		// Not, at the end of what's typed.
+		run(&mut chain, &["password", "pass", "new"]);
+		assert!(chain.records.is_empty());
+	}
+
+	#[test]
+	fn the_words_are_asked_until_they_are_a_phrase() {
+		let words = crate::phrase::phrase(&[6; 16]);
+		let words: &'static str = Box::leak(words.into_boxed_str());
+		let mut script = Script::new(&["one two", words]);
+		assert_eq!(ask_phrase(&mut script), Some([6; 16]));
+		assert_eq!(
+			script.said,
+			["a phrase is 12 words, not 2: type them again."]
+		);
+		assert_eq!(ask_phrase(&mut Script::new(&[])), None);
+		assert!(shown_phrase("a b").contains("\n    a b\n"));
+	}
+}

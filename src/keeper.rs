@@ -35,11 +35,49 @@ use crate::mining::{Hex, Job, Made};
 use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
 use crate::page_file::Disk;
 use crate::peers::Link;
+use crate::pool::{self, Pool};
+use crate::relay::{Came, Relay};
 use crate::serve::{self, Host, Serve};
 use crate::state::MAX_CHANGES;
 use crate::store::Store;
 use crate::sync_file::{Ours, SyncFile};
 use crate::touch;
+use crate::transaction::Transaction;
+use crate::wallet::Wallet;
+
+/// What's served: the store's, and the pool's transactions.
+struct Served<'a, D: Disk, H> {
+	store: &'a mut Store<D>,
+	pool: &'a Pool<H>,
+}
+
+impl<D: Disk, H: crate::sphincs::Params<Signature = [u8; crate::sphincs::SIGNATURE_SIZE]>>
+	serve::Source for Served<'_, D, H>
+{
+	fn has(&mut self, what: &serve::What) -> Result<bool, Error> {
+		match what.asked {
+			packet::Asked::Tx => Ok(self.pool.get(&what.id).is_some()),
+			_ => self.store.has(what),
+		}
+	}
+
+	fn read(&mut self, what: &serve::What, buf: &mut [u8]) -> Result<Option<usize>, Error> {
+		match what.asked {
+			packet::Asked::Tx => Ok(self.pool.get(&what.id).map(|tx| {
+				buf[..tx.len()].copy_from_slice(tx);
+				tx.len()
+			})),
+			_ => self.store.read(what, buf),
+		}
+	}
+}
+
+/// What the pool's signatures are checked with, and the wallet's keys made
+/// with: in the unit tests, a quick hash, so a payment is signed at once.
+#[cfg(not(test))]
+pub(crate) type Signing = crate::sphincs::Blake3;
+#[cfg(test)]
+pub(crate) type Signing = crate::sphincs::tests::Quick;
 use std::fmt;
 
 mod take;
@@ -84,6 +122,13 @@ pub struct Sizes {
 	/// What's sent in all, in bytes a second (`--serve-rate`), if it's held
 	/// to a rate.
 	pub serve_rate: Option<u64>,
+	/// The pool's room for transactions, in bytes (`--pool-size`), and the
+	/// rules it holds them to.
+	pub pool: usize,
+	pub relay: pool::Rules,
+	/// The most leaves of a block's proof our miner takes on
+	/// (`--mine-leaves`).
+	pub mine_leaves: usize,
 }
 
 /// What came of a block mined here.
@@ -179,10 +224,29 @@ struct World<D: Disk, P> {
 	/// The state being taken at a sync point, if one is.
 	taking: take::Taking,
 	spent: Vec<u64>,
+	/// The transactions waiting for a block, held to the state at the tip.
+	pool: Pool<Signing>,
+	/// Their IDs, the best paying first, as a block is chosen; and how many
+	/// leaves a block's proof may take.
+	best: Vec<Hash>,
+	mine_leaves: usize,
+	/// Telling peers of the pool's, and fetching what they tell of.
+	relay: Relay,
+	/// The node's wallet, if it has one; and when its file was written
+	/// last, in seconds.
+	wallet: Option<Wallet>,
+	wallet_saved: u64,
+	/// The second the pool was last let expire, and the wallet told.
+	expired: u64,
 	/// Room for a block.
 	block: Vec<u8>,
 	packet: [u8; MAX_PACKET_SIZE],
 }
+
+/// How often a wallet's file is written when only the block it followed last
+/// has changed, in seconds: so a restart replays at most a few blocks, and a
+/// sync doesn't write it for each.
+const WALLET_SAVE_EVERY: u64 = 60;
 
 impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	/// The keeper of `store`'s chain, with `sync` (checked against it, as
@@ -253,9 +317,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			failed: None,
 			taking: take::Taking::new(fetch::UNIT_ROOMS),
 			spent,
+			pool: Pool::new(crate::network::MAIN, sizes.relay, sizes.pool),
+			best: Vec::new(),
+			mine_leaves: sizes.mine_leaves,
+			relay: Relay::new(sizes.peers),
+			wallet: None,
+			wallet_saved: 0,
+			expired: 0,
 			block: vec![0; block_bytes::MOST],
 			packet: [0; MAX_PACKET_SIZE],
 		};
+		world.best.reserve_exact(world.pool.most());
 		world.refresh_tip()?;
 		world.syncing = world.is_syncing();
 		Ok(Self { fetch, world })
@@ -269,6 +341,72 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	/// The store, for what's kept.
 	pub fn store(&self) -> &Store<D> {
 		&self.world.store
+	}
+
+	/// Gives it `wallet`, caught up with the chain: from the blocks kept
+	/// since the one it followed last, if they are; else by reading the
+	/// state. Its payments that were in the pool are given to it again, as
+	/// the pool isn't kept, as arriving at `secs`. Allocates.
+	pub fn with_wallet(
+		&mut self,
+		wallet: Wallet,
+		secs: u64,
+		out: &mut impl Out,
+	) -> Result<(), Error> {
+		let world = &mut self.world;
+		world.secs = secs;
+		world.wallet = Some(wallet);
+		world.catch_up(out)?;
+		let wallet = world.wallet.as_ref().expect("given");
+		let state = world.store.state();
+		for bytes in wallet.pending_bytes() {
+			let mut unspent = |position| state.get(position);
+			// One that isn't taken is let go, as the pool's dropped are.
+			if let Ok(id) = world.pool.offer(bytes, None, world.secs, &mut unspent)? {
+				world.relay.taken(&id, bytes.len() as u32);
+			}
+		}
+		world.save_wallet(true, out);
+		Ok(())
+	}
+
+	pub fn wallet(&self) -> Option<&Wallet> {
+		self.world.wallet.as_ref()
+	}
+
+	pub fn wallet_mut(&mut self) -> Option<&mut Wallet> {
+		self.world.wallet.as_mut()
+	}
+
+	/// The relay rules the pool holds transactions to.
+	pub fn rules(&self) -> pool::Rules {
+		self.world.pool.rules()
+	}
+
+	/// How many transactions the pool holds, and how many bytes.
+	pub fn pool_size(&self) -> (usize, usize) {
+		(self.world.pool.len(), self.world.pool.held())
+	}
+
+	/// The transactions waiting for a block.
+	#[cfg(test)]
+	pub(crate) fn pool(&self) -> &Pool<Signing> {
+		&self.world.pool
+	}
+
+	/// The transaction `bytes`, made here (or handed to us to send on), at
+	/// `secs`: into the pool, held to the state at the tip, if it holds to
+	/// the rules; or why not. Allocates nothing, but to build an error.
+	pub fn offer(&mut self, bytes: &[u8], secs: u64) -> Result<Result<Hash, pool::Refusal>, Error> {
+		let world = &mut self.world;
+		world.secs = secs;
+		let state = world.store.state();
+		let mut unspent = |position| state.get(position);
+		let offered = world.pool.offer(bytes, None, secs, &mut unspent)?;
+		if let Ok(id) = offered {
+			world.relay.taken(&id, bytes.len() as u32);
+		}
+		Ok(offered)
 	}
 
 	/// Whether a chain is being synced: then nothing's to be mined.
@@ -302,6 +440,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			owed: false,
 		};
 		self.fetch.connect(peer, link.theirs, link.outbound, rtt);
+		self.world.relay.connect(peer, link.theirs);
 		self.world.tell(peer, out);
 	}
 
@@ -313,6 +452,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		self.fetch.disconnect(peer);
 		self.world.headers.disconnect(peer);
 		self.world.serve.disconnect(peer);
+		self.world.relay.disconnect(peer);
 		self.world.peers[peer] = Peer::OFF;
 	}
 
@@ -343,22 +483,55 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				}
 				true
 			}
-			Type::GetBlock | Type::GetHeaders | Type::GetState => {
+			Type::GetBlock | Type::GetHeaders | Type::GetState | Type::GetTx => {
 				if let Some(ask) = packet::read_get_block(bytes)
 					&& ask.challenge == from.ours
 				{
+					let mut source = Served {
+						store: &mut world.store,
+						pool: &world.pool,
+					};
 					let served = &mut world.serve;
-					served.ask(
-						(peer, from.host),
-						header.id,
-						&ask,
-						now,
-						&mut world.store,
-						out,
-					)?;
+					served.ask((peer, from.host), header.id, &ask, now, &mut source, out)?;
 				}
 				true
 			}
+			Type::Have => {
+				if header.id == from.ours
+					&& let Some(entries) = packet::read_have(bytes)
+				{
+					let pool = &world.pool;
+					let max_tx = pool.rules().max_tx;
+					world.relay.have(peer, entries, |id| pool.knows(id), max_tx);
+				}
+				true
+			}
+			Type::TxFragment => match world.relay.fragment(peer, &header, bytes, now) {
+				Came::Nothing => false,
+				Came::Whole(room) => {
+					let (id, tx) = world.relay.whole(room);
+					let state = world.store.state();
+					let mut unspent = |position| state.get(position);
+					let offered = world.pool.offer(tx, Some(id), secs, &mut unspent)?;
+					let len = tx.len() as u32;
+					match offered {
+						Ok(id) => world.relay.taken(&id, len),
+						Err(refused) if refused.bans() => {
+							self.fetch.disconnect(peer);
+							world.ban(peer, out);
+						}
+						Err(_) => {}
+					}
+					world.relay.offered(room);
+					true
+				}
+				Came::Ban => {
+					self.fetch.disconnect(peer);
+					world.ban(peer, out);
+					false
+				}
+			},
+			Type::NoBlock if world.relay.no_block(peer, &header.id) => true,
 			Type::BlockFragment | Type::Headers | Type::State => {
 				let mut acting = Acting { world, out };
 				self.fetch.fragment(peer, &header, bytes, now, &mut acting)
@@ -391,7 +564,12 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			wake = wake.min(now + BUSY);
 		}
 		let world = &mut self.world;
-		world.serve.poll(now, &mut world.store, out)?;
+		let mut source = Served {
+			store: &mut world.store,
+			pool: &world.pool,
+		};
+		world.serve.poll(now, &mut source, out)?;
+		wake = wake.min(world.relay.poll(now, &world.pool, out));
 		if world.told_at.is_none_or(|at| now >= at + TIPS_EVERY) {
 			for peer in 0..world.peers.len() {
 				world.tell(peer, out);
@@ -405,6 +583,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		if let Some(at) = world.serve.wake() {
 			wake = wake.min(at);
 		}
+		world.expire();
+		world.save_wallet(false, out);
 		world.after()?;
 		Ok(wake)
 	}
@@ -451,14 +631,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		Ok(mined)
 	}
 
-	/// Into `into`, a job for the miner: of our tip. False, and nothing in
-	/// `into`, while a chain is synced. Allocates nothing.
+	/// Into `into`, a job for the miner: of our tip, with the transactions
+	/// of the pool that pay best a byte, as many as a block may have and our
+	/// miner proves (`--mine-leaves`). False, and nothing in `into`, while a
+	/// chain is synced. Allocates nothing, but to build an error.
 	pub fn job(&mut self, into: &mut Job) -> Result<bool, Error> {
 		let world = &mut self.world;
 		if world.syncing {
 			return Ok(false);
 		}
 		into.of(&mut world.store, &mut world.block, &mut world.spent)?;
+		world.fill(into)?;
 		Ok(true)
 	}
 }
@@ -478,12 +661,161 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		result
 	}
 
+	/// Into `job`, the transactions of the pool for the block: the best
+	/// paying a byte first, each passed over that the block hasn't room
+	/// for: its bytes (`state::MAX_BODY`), its leaves (`mine_leaves`), with
+	/// the reward, and the job's room. Allocates nothing, but to build an
+	/// error.
+	fn fill(&mut self, job: &mut Job) -> Result<(), Error> {
+		use crate::block_proof::{Leaves, PART_ROOMS, ROOT_ROOM};
+		use crate::state::MAX_BODY;
+		use crate::state_tree::OUTPUT;
+		let mut best = std::mem::take(&mut self.best);
+		self.pool.best(&mut best);
+		let mut leaves = Leaves::new(ROOT_ROOM, &PART_ROOMS);
+		// The reward is always there.
+		let mut body = OUTPUT;
+		for id in &best {
+			let bytes = self.pool.get(id).expect("an ID of the pool's");
+			let transaction = Transaction::read(bytes).expect("held");
+			let (spends, outputs) = (transaction.positions().len(), transaction.outputs().len());
+			let more = spends * block_bytes::SPEND + outputs * OUTPUT;
+			let mut after = leaves;
+			after.add(&transaction);
+			let mut with_reward = after;
+			with_reward.add_reward();
+			if with_reward.count() > self.mine_leaves
+				|| body + more > MAX_BODY
+				|| !job.has_room(bytes.len(), spends, outputs)
+			{
+				continue;
+			}
+			match job.add(bytes, self.store.state()) {
+				Ok(true) => (leaves, body) = (after, body + more),
+				Ok(false) => {}
+				Err(e) => {
+					self.best = best;
+					return Err(e);
+				}
+			}
+		}
+		self.best = best;
+		Ok(())
+	}
+
 	/// `result`'s, or `or` if it failed: kept, to be seen by `after`.
 	fn kept<T>(&mut self, result: Result<T, Error>, or: T) -> T {
 		result.unwrap_or_else(|error| {
 			self.failed.get_or_insert(error);
 			or
 		})
+	}
+
+	/// Catches the wallet up with the chain: by the blocks kept since the
+	/// one it followed last, if that's of the chain; else by reading the
+	/// state. A wallet just made has nothing to find. Allocates.
+	fn catch_up(&mut self, out: &mut impl Out) -> Result<(), Error> {
+		let Some(wallet) = &mut self.wallet else {
+			return Ok(());
+		};
+		let tip = *self.store.tip();
+		if wallet.fresh() {
+			wallet.scan((u64::from(tip.height), &tip.id()), []);
+			return Ok(());
+		}
+		let mut from = None;
+		if let Some((height, id)) = wallet.followed()
+			&& let Ok(height) = u32::try_from(height)
+			&& let Some(header) = self.store.header(height)?
+			&& header.id() == id
+		{
+			from = Some(height);
+		}
+		let Some(from) = from else {
+			return self.scan_wallet(out);
+		};
+		// Where each block's outputs begin: counted down from the tip.
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		let mut counts = Vec::new();
+		for height in from + 1..=tip.height {
+			let block = self.store.block(height, &mut self.block)?;
+			let Some(block) = block.and_then(|bytes| block_bytes::read(bytes, &mut spent)) else {
+				return self.scan_wallet(out);
+			};
+			counts.push(block.outputs.len() as u64);
+		}
+		let next = self.store.state().next_position();
+		let mut first = next - counts.iter().sum::<u64>();
+		let undoable = self.store.reorg() as usize;
+		for (height, count) in (from + 1..=tip.height).zip(counts) {
+			let bytes = self
+				.store
+				.block(height, &mut self.block)?
+				.expect("read just now");
+			let block = block_bytes::read(bytes, &mut spent).expect("read just now");
+			let at = (u64::from(height), &block.header.id());
+			wallet.taken(at, &spent, (first, block.outputs), undoable, self.secs);
+			first += count;
+		}
+		if tip.height > from {
+			out.log(format_args!(
+				"The wallet followed {} blocks it hadn't, to {}",
+				tip.height - from,
+				tip.height
+			));
+		}
+		Ok(())
+	}
+
+	/// The wallet reads all of the state for what it holds. Allocates
+	/// nothing but for what's its own.
+	fn scan_wallet(&mut self, out: &mut impl Out) -> Result<(), Error> {
+		let Some(wallet) = &mut self.wallet else {
+			return Ok(());
+		};
+		let tip = self.store.tip();
+		let state = self.store.state();
+		let at = (u64::from(tip.height), &tip.id());
+		wallet.scan_with(at, |each| state.each(&mut |record| each(record)))?;
+		out.log(format_args!(
+			"The wallet read the state at {}: {} outputs are its",
+			tip.height,
+			wallet.outputs().len()
+		));
+		Ok(())
+	}
+
+	/// Notes what of the wallet's the pool let go, once a second; and writes
+	/// its file if it's changed, or if `now`, or a while after it followed
+	/// another block. A write that fails is told of, and tried again.
+	/// Once a second: the pool lets go of what it's held too long, and the
+	/// wallet notes which of its own the pool no longer has.
+	fn expire(&mut self) {
+		if self.secs == self.expired {
+			return;
+		}
+		self.expired = self.secs;
+		self.pool.expire(self.secs);
+		if let Some(wallet) = &mut self.wallet {
+			let pool = &self.pool;
+			wallet.dropped(|id| pool.get(id).is_some());
+		}
+	}
+
+	fn save_wallet(&mut self, now: bool, out: &mut impl Out) {
+		let Some(wallet) = &mut self.wallet else {
+			return;
+		};
+		let moved = now || self.secs >= self.wallet_saved + WALLET_SAVE_EVERY;
+		if !wallet.changed() && !(moved && wallet.moved()) {
+			return;
+		}
+		match wallet.save() {
+			Ok(()) => self.wallet_saved = self.secs,
+			Err(error) => out.log(format_args!(
+				"The wallet's file couldn't be written: {error}"
+			)),
+		}
 	}
 
 	/// After anything is done: the first read or write that failed, if one
@@ -825,6 +1157,42 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			if !self.kept(undone.map(|()| true), false) {
 				return true;
 			}
+			// What the block took can come back, and what spent its outputs
+			// goes.
+			let state = self.store.state();
+			let mut unspent = |position| state.get(position);
+			let followed = self
+				.pool
+				.undone(state.next_position(), self.secs, &mut unspent);
+			if !self.kept(followed.map(|()| true), false) {
+				return true;
+			}
+			// What of the wallet's was in it is given to the pool again.
+			if let Some(wallet) = &mut self.wallet {
+				let tip = self.store.tip();
+				let at = (u64::from(tip.height), &tip.id());
+				let state = self.store.state();
+				let again = wallet.undone(at, state.next_position(), |p| state.get(p));
+				let again = match again {
+					Ok(again) => again,
+					Err(error) => {
+						self.failed.get_or_insert(error);
+						return true;
+					}
+				};
+				for bytes in again {
+					let mut unspent = |position| state.get(position);
+					let offered = self.pool.offer(&bytes, None, self.secs, &mut unspent);
+					match offered {
+						Ok(Ok(id)) => self.relay.taken(&id, bytes.len() as u32),
+						Ok(Err(_)) => {}
+						Err(error) => {
+							self.failed.get_or_insert(error);
+							return true;
+						}
+					}
+				}
+			}
 		}
 		if undo > 0 {
 			out.log(format_args!(
@@ -886,6 +1254,20 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			Err(e) if block_check::is_false_change(&e) => return Ok(Err(Refused::Change)),
 			extended => extended?,
 		}
+		self.pool.taken(self.spent.iter().copied());
+		if let Some(wallet) = &mut self.wallet {
+			// (Read again for its outputs: what was checked held `spent`.)
+			let block = block_bytes::read(bytes, &mut self.spent).expect("read as it was checked");
+			let at = (u64::from(header.height), &header.id());
+			let undoable = self.store.reorg() as usize;
+			wallet.taken(
+				at,
+				&self.spent,
+				(tip.next, block.outputs),
+				undoable,
+				self.secs,
+			);
+		}
 		self.sync.check(&self.store)?;
 		self.refresh_tip()?;
 		self.moves += 1;
@@ -939,12 +1321,16 @@ mod tests {
 	use crate::mine::Miner;
 	use crate::mining::tests::{Quick, begins};
 	use crate::mining::{Proves, mine_on, now};
-	use crate::network::DEV;
+	use crate::network::{DEV, MAIN};
+	use crate::pool::Refusal;
 	use crate::rand::Rng;
+	use crate::sphincs::SecretKey;
 	use crate::state_unit::Unit;
 	use crate::store;
 	use crate::sync_file;
 	use crate::test_support::{allocations_during, temp_dir};
+	use crate::transaction::{Address, Draft, Input, output};
+	use crate::wallet::{self, Amount, Keys, Kind, Stage};
 	use std::cell::Cell;
 	use std::fs::{self, File};
 	use std::net::{IpAddr, Ipv4Addr};
@@ -964,6 +1350,9 @@ mod tests {
 		crew: 2,
 		serving: 2,
 		serve_rate: None,
+		pool: 1 << 20,
+		relay: pool::Rules::DEFAULT,
+		mine_leaves: 4,
 	};
 
 	/// The most packets a node sends between steps.
@@ -1119,6 +1508,11 @@ mod tests {
 		/// Mines `blocks` blocks after its tip, as the miner does, each
 		/// handed in: their ids.
 		fn mine(&mut self, blocks: u32) -> Vec<Hash> {
+			self.mine_to(blocks, [7; 32])
+		}
+
+		/// The same, each paying `to`.
+		fn mine_to(&mut self, blocks: u32, to: crate::transaction::Address) -> Vec<Hash> {
 			let rules = self.rules;
 			let mut quick = Quick::new(false);
 			let mut chained = quick.chained();
@@ -1129,7 +1523,7 @@ mod tests {
 			let mut ids = Vec::new();
 			for _ in 0..blocks {
 				assert!(self.keeper.job(&mut job).unwrap());
-				let to = ([7; 32], &mut rng);
+				let to = (to, &mut rng);
 				let made = mine_on(
 					&job,
 					(&rules, &mut miner),
@@ -1380,13 +1774,17 @@ mod tests {
 	/// only what differs is fetched.
 	#[test]
 	fn a_node_behind_takes_the_state_from_its_own() {
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
 		let mut a = Node::spaced("keeper-behind-a", 4);
-		a.mine(5);
+		a.mine_to(5, key.public_key().to_bytes());
 		let b = Node::spaced("keeper-behind-b", 4);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
 		assert!(!net.nodes[1].logged("Taking the state"));
+		// What it holds for a block is of its state: one taken, it's let go.
+		let paying = payment(&net.nodes[1], &key, 0, [9; 32], 1_000_000);
+		net.nodes[1].keeper.offer(&paying, now()).unwrap().unwrap();
 		// Far behind: it has 5, and the chain goes on to 22 without it. A
 		// block it was fetching is let go as it takes the state.
 		net.nodes[0].keeper.disconnect(1);
@@ -1401,6 +1799,7 @@ mod tests {
 		let state = (b.keeper.store().state(), a.keeper.store().state());
 		assert_eq!(state.0.hash(), state.1.hash());
 		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+		assert!(b.keeper.pool().is_empty());
 	}
 
 	/// A node fetching the blocks after its tip, less than two spacings
@@ -1528,7 +1927,7 @@ mod tests {
 			world.take_state(fetch, sent)
 		};
 		world.now = since;
-		world.piece_came(piece(1), &[(1 << 30, [1; 56])]).unwrap();
+		world.piece_came(piece(1), &[(1 << 30, [1; 44])]).unwrap();
 		// Waiting, it's to be polled again soon.
 		assert!(poll(world, since + take::BATCH_WAIT - 1));
 		assert_eq!(world.taking.batched().0, 1);
@@ -1541,16 +1940,16 @@ mod tests {
 		// is put, as it's polled.
 		for k in 2..2 + take::BATCH as u64 {
 			world
-				.piece_came(piece(k), &[(k << 30, [k as u8; 56])])
+				.piece_came(piece(k), &[(k << 30, [k as u8; 44])])
 				.unwrap();
 		}
 		assert_eq!(world.taking.batched(), (take::BATCH, put));
 		let next = piece(0);
-		let records = [(next.base(), [7; 56])];
+		let records = [(next.base(), [7; 44])];
 		let hash = world.taking.tree().records_hash(next.base(), 10, &records);
 		world.taking.ask(next, hash);
 		let mut bytes = vec![1, 0, 0, 0];
-		bytes.extend_from_slice(&[7; 56]);
+		bytes.extend_from_slice(&[7; 44]);
 		let point = world.taking.point().unwrap().id();
 		let came = |world: &mut World<_, _>| world.unit_came(&point, next, &bytes, None);
 		assert_eq!(came(world), Batch::Wait);
@@ -1563,7 +1962,7 @@ mod tests {
 		poll(world, since + take::BATCH_WAIT);
 		assert_eq!(world.taking.batched(), (0, put + 1 + take::BATCH as u64));
 		// What waits goes with what's taken, if that stops.
-		world.piece_came(piece(9), &[(9 << 30, [9; 56])]).unwrap();
+		world.piece_came(piece(9), &[(9 << 30, [9; 44])]).unwrap();
 		world.taking.stop(&mut keeper.fetch);
 		assert_eq!(world.taking.batched(), (0, 0));
 	}
@@ -1590,7 +1989,7 @@ mod tests {
 		let root = world.store.state().taking().unwrap().1;
 		let piece = Unit::new(10, 0).unwrap();
 		let mut bytes = vec![1, 0, 0, 0];
-		bytes.extend_from_slice(&[7; 56]);
+		bytes.extend_from_slice(&[7; 44]);
 		let (put, todo) = (world.taking.batched().1, world.taking.todo().len());
 		for (from, banned) in [(None, vec![]), (Some(fetch.who_of(0)), vec![0])] {
 			world.taking.ask(piece, [3; 32]);
@@ -1622,7 +2021,7 @@ mod tests {
 		let state = net.nodes[1].keeper.world.store.state_mut();
 		for k in 1..=6u64 {
 			let piece = Unit::new(10, k << 24).unwrap();
-			state.put_piece(piece, &[(k << 34, [k as u8; 56])]).unwrap();
+			state.put_piece(piece, &[(k << 34, [k as u8; 44])]).unwrap();
 		}
 		net.run(|net| net.synced(1, 0));
 		let (a, b) = (&net.nodes[0], &net.nodes[1]);
@@ -1657,7 +2056,7 @@ mod tests {
 			let piece = Unit::new(10, k << 24).unwrap();
 			let outputs = if k == 7 { 10 } else { 1 };
 			let records: Vec<_> = (0..outputs)
-				.map(|i| ((k << 34) + i, [k as u8; 56]))
+				.map(|i| ((k << 34) + i, [k as u8; 44]))
 				.collect();
 			state.put_piece(piece, &records).unwrap();
 		}
@@ -1784,6 +2183,597 @@ mod tests {
 		// The one of more work kept its own.
 		assert_eq!(a.keeper.tip().height, 6);
 		assert!(!a.logged("Undid"), "{:?}", a.sent.lines);
+	}
+
+	/// Gives `node` the wallet of `entropy`, of 3 addresses, in its
+	/// directory: the one there, if there's one. Its keys.
+	fn with_wallet(node: &mut Node, entropy: u8) -> Keys<Signing> {
+		let keys = Keys::<Signing>::new(&[entropy; 16], &MAIN, 3);
+		let path = node.dir.join(wallet::FILE);
+		let wallet = Wallet::read(&path, &MAIN).unwrap().unwrap_or_else(|| {
+			let record = wallet::seal(&[entropy; 16], "", &mut Rng::new().unwrap());
+			Wallet::new(&path, &MAIN, record, keys.addresses())
+		});
+		node.keeper
+			.with_wallet(wallet, now(), &mut node.sent)
+			.unwrap();
+		keys
+	}
+
+	/// `node`'s wallet pays `amount` to `to`, 30 units a byte: signed, given
+	/// to the pool, and kept. Its row.
+	fn pay(node: &mut Node, keys: &Keys<Signing>, to: &Address, amount: u64) -> u32 {
+		let rules = node.keeper.rules();
+		let wallet = node.keeper.wallet().unwrap();
+		let plan = wallet.plan(to, &[1, 2, 3, 4], Amount::Units(amount), 30, &rules);
+		let plan = plan.unwrap();
+		let bytes = keys.sign(&plan, &MAIN);
+		node.keeper.offer(&bytes, now()).unwrap().unwrap();
+		node.keeper.wallet_mut().unwrap().sent(&plan, bytes, now())
+	}
+
+	#[test]
+	fn a_wallet_follows_its_rewards_and_a_fork_takes_them_back() {
+		let mut a = Node::new("keeper-wallet-fork-a");
+		let keys = with_wallet(&mut a, 1);
+		let ours = keys.addresses()[0];
+		a.mine_to(3, ours);
+		let wallet = a.keeper.wallet().unwrap();
+		let reward = wallet.outputs()[0].value();
+		assert_eq!(wallet.balance(), (3 * reward, 3 * reward));
+		let stages: Vec<Stage> = wallet.rows().iter().map(|row| row.stage).collect();
+		assert_eq!(stages, [1, 2, 3].map(Stage::Confirmed));
+		assert!(wallet.rows().iter().all(|row| row.kind == Kind::Received));
+		assert_eq!(wallet.followed(), Some((3, a.keeper.tip().id())));
+		// A chain of more work: what it paid is gone.
+		let mut b = Node::new("keeper-wallet-fork-b");
+		b.mine(5);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(0, 1));
+		let a = &net.nodes[0];
+		assert!(a.logged("Undid 3 blocks"), "{:?}", a.sent.lines);
+		let wallet = a.keeper.wallet().unwrap();
+		assert_eq!((wallet.balance(), wallet.rows().len()), ((0, 0), 0));
+		assert_eq!(wallet.followed(), Some((5, a.keeper.tip().id())));
+	}
+
+	#[test]
+	fn a_wallet_pays_another_and_each_follows_it() {
+		let mut a = Node::new("keeper-wallet-pays-a");
+		let payer = with_wallet(&mut a, 1);
+		a.mine_to(2, payer.addresses()[0]);
+		let mut b = Node::new("keeper-wallet-pays-b");
+		let payee = with_wallet(&mut b, 2);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let to = payee.addresses()[2];
+		let row = pay(&mut net.nodes[0], &payer, &to, 1_000_000_000);
+		let wallet = net.nodes[0].keeper.wallet().unwrap();
+		let (reward, fee) = (wallet.outputs()[0].value(), wallet.row(row).unwrap().fee);
+		// (Both of address 0's are spent together.)
+		assert_eq!(wallet.balance(), (2 * reward, 0));
+		// Passed on, and mined by the other.
+		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.nodes[1].mine(1);
+		net.run(|net| net.synced(0, 1));
+		let wallet = net.nodes[0].keeper.wallet().unwrap();
+		assert_eq!(wallet.row(row).unwrap().stage, Stage::Confirmed(3));
+		let left = 2 * reward - 1_000_000_000 - fee;
+		assert_eq!(wallet.balance(), (left, left));
+		let theirs = net.nodes[1].keeper.wallet().unwrap();
+		assert_eq!(theirs.balance(), (1_000_000_000, 1_000_000_000));
+		let received = theirs.rows()[0];
+		assert_eq!(
+			(received.kind, received.to, received.memo),
+			(Kind::Received, to, [1, 2, 3, 4])
+		);
+		assert_eq!(received.stage, Stage::Confirmed(3));
+	}
+
+	#[test]
+	fn a_wallet_is_written_when_it_changes_and_told_what_the_pool_lets_go() {
+		let mut a = Node::new("keeper-wallet-expiry");
+		let keys = with_wallet(&mut a, 1);
+		a.mine_to(2, keys.addresses()[0]);
+		let reward = a.keeper.wallet().unwrap().outputs()[0].value();
+		let at = now();
+		let path = a.dir.join(wallet::FILE);
+		let read = || Wallet::read(&path, &MAIN).unwrap().unwrap();
+		a.keeper.poll((0, at), &mut a.sent).unwrap();
+		let second = a.keeper.tip().id();
+		assert_eq!(read().followed(), Some((2, second)));
+		// A block not of the wallet's: written no sooner than a minute on.
+		a.mine(1);
+		a.keeper
+			.poll((0, at + WALLET_SAVE_EVERY - 1), &mut a.sent)
+			.unwrap();
+		assert_eq!(read().followed(), Some((2, second)));
+		a.keeper
+			.poll((0, at + WALLET_SAVE_EVERY), &mut a.sent)
+			.unwrap();
+		assert_eq!(read().followed(), Some((3, a.keeper.tip().id())));
+		// A payment: written at once. Held by the pool as long as it may be;
+		// then let go, and dropped.
+		let at = now();
+		let row = pay(&mut a, &keys, &[9; 32], 1_000_000_000);
+		a.keeper.poll((0, at), &mut a.sent).unwrap();
+		assert_eq!(read().row(row).unwrap().stage, Stage::Pending);
+		a.keeper
+			.poll((0, at + pool::EXPIRY - 1), &mut a.sent)
+			.unwrap();
+		assert_eq!(a.keeper.pool().len(), 1);
+		a.keeper
+			.poll((0, at + pool::EXPIRY + 2), &mut a.sent)
+			.unwrap();
+		assert!(a.keeper.pool().is_empty());
+		let wallet = a.keeper.wallet().unwrap();
+		assert_eq!(wallet.row(row).unwrap().stage, Stage::Dropped);
+		assert_eq!(wallet.balance(), (2 * reward, 2 * reward));
+		assert_eq!(read().row(row).unwrap().stage, Stage::Dropped);
+	}
+
+	#[test]
+	fn a_wallet_restarted_follows_the_blocks_it_missed() {
+		let mut a = Node::new("keeper-wallet-restart");
+		let keys = with_wallet(&mut a, 1);
+		let ours = keys.addresses()[1];
+		a.mine_to(2, ours);
+		// Written as it's polled; then three blocks it isn't, and the node
+		// stops as if the power went.
+		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		a.mine_to(3, ours);
+		let dir = a.dir.clone();
+		std::mem::forget(a);
+		let mut a = Node::open(dir);
+		with_wallet(&mut a, 1);
+		assert!(
+			a.logged("The wallet followed 3 blocks it hadn't, to 5"),
+			"{:?}",
+			a.sent.lines
+		);
+		let wallet = a.keeper.wallet().unwrap();
+		let heights: Vec<u64> = wallet.outputs().iter().map(|owned| owned.height).collect();
+		assert_eq!(heights, [1, 2, 3, 4, 5]);
+		assert_eq!(wallet.rows().len(), 5);
+		// A payment in the pool as it stopped is in it again.
+		let row = pay(&mut a, &keys, &[9; 32], 1_000_000_000);
+		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		let dir = a.dir.clone();
+		std::mem::forget(a);
+		let mut a = Node::open(dir);
+		assert!(a.keeper.pool().is_empty());
+		with_wallet(&mut a, 1);
+		assert_eq!(a.keeper.pool().len(), 1);
+		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		assert_eq!(
+			a.keeper.wallet().unwrap().row(row).unwrap().stage,
+			Stage::Pending
+		);
+		a.mine(1);
+		assert_eq!(
+			a.keeper.wallet().unwrap().row(row).unwrap().stage,
+			Stage::Confirmed(6)
+		);
+		// Written as it's polled, changed: there's nothing to follow again.
+		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		let dir = a.dir.clone();
+		std::mem::forget(a);
+		let mut a = Node::open(dir);
+		with_wallet(&mut a, 1);
+		assert!(!a.logged("The wallet followed"));
+		// (All five of address 1's spent together; the change, one.)
+		assert_eq!(a.keeper.wallet().unwrap().outputs().len(), 1);
+		// One whose last block isn't the chain's reads the state.
+		let path = a.dir.join(wallet::FILE);
+		let mut wallet = Wallet::read(&path, &MAIN).unwrap().unwrap();
+		wallet.scan((4, &[9; 32]), []);
+		wallet.save().unwrap();
+		let dir = a.dir.clone();
+		std::mem::forget(a);
+		let mut a = Node::open(dir);
+		with_wallet(&mut a, 1);
+		assert!(a.logged("The wallet read the state at 6: 1 outputs are its"));
+		assert_eq!(a.keeper.wallet().unwrap().outputs().len(), 1);
+	}
+
+	#[test]
+	fn a_wallet_reads_the_state_its_node_takes() {
+		let keys = Keys::<Signing>::new(&[5; 16], &MAIN, 3);
+		let mut a = Node::spaced("keeper-wallet-state-a", 4);
+		a.mine_to(5, keys.addresses()[1]);
+		let mut b = Node::spaced("keeper-wallet-state-b", 4);
+		with_wallet(&mut b, 5);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].keeper.wallet().unwrap().outputs().len(), 5);
+		// It pays, where no other node hears of it; and falls far behind.
+		net.nodes[0].keeper.disconnect(1);
+		net.nodes[1].keeper.disconnect(0);
+		let row = pay(&mut net.nodes[1], &keys, &[9; 32], 1_000_000_000);
+		net.nodes[0].mine(17);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let b = &net.nodes[1];
+		assert!(b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
+		assert!(b.logged("The wallet read the state at 16: 5 outputs are its"));
+		let wallet = b.keeper.wallet().unwrap();
+		assert_eq!(wallet.outputs().len(), 5);
+		assert_eq!(wallet.balance().0, wallet.balance().1);
+		assert_eq!(wallet.row(row).unwrap().stage, Stage::Dropped);
+		assert_eq!(wallet.followed(), Some((22, b.keeper.tip().id())));
+	}
+
+	#[test]
+	fn the_prompt_is_answered_from_the_chain_the_pool_and_the_wallet() {
+		use crate::console::{self, Reply, Request};
+		let mut a = Node::new("keeper-prompt");
+		let keys = with_wallet(&mut a, 1);
+		let ours = keys.addresses();
+		a.mine_to(2, ours[0]);
+		let reward = a.keeper.wallet().unwrap().outputs()[0].value();
+		let ask = |a: &mut Node, line: &str| {
+			console::answer(&mut a.keeper, Request::Line(line.into()), now(), 3)
+		};
+		let text = |a: &mut Node, line: &str| match ask(a, line) {
+			Reply::Text(text) => text,
+			_ => panic!("not text: {line}"),
+		};
+		let status = text(&mut a, "status");
+		assert!(
+			status.starts_with(&format!("Block 2 {}", Hex(&a.keeper.tip().id()))),
+			"{status}"
+		);
+		assert!(status.contains("The pool holds 0 transactions"), "{status}");
+		assert!(
+			status.contains(&format!(
+				"The wallet holds {} coins",
+				console::coins(2 * reward)
+			)),
+			"{status}"
+		);
+		assert_eq!(
+			text(&mut a, "pool"),
+			"The pool holds 0 transactions, 0 bytes"
+		);
+		assert_eq!(text(&mut a, ""), "");
+		assert!(text(&mut a, "HELP").contains("send AMOUNT|all ADDRESS"));
+		// Addresses, as they're written: those given out only.
+		assert_eq!(text(&mut a, "address"), crate::address::encode(&ours[0]));
+		assert_eq!(text(&mut a, "address 2"), crate::address::encode(&ours[2]));
+		for wrong in ["address 3", "address x"] {
+			assert_eq!(text(&mut a, wrong), "An address is a number from 0 to 2");
+		}
+		assert_eq!(
+			text(&mut a, "balance"),
+			format!("{} coins", console::coins(2 * reward))
+		);
+		assert_eq!(text(&mut a, "outputs").lines().count(), 3);
+		let rows = text(&mut a, "txs");
+		assert_eq!(
+			(rows.lines().count(), rows.matches("received").count()),
+			(3, 2)
+		);
+		assert!(text(&mut a, "txs 1").starts_with("Row 1: received "));
+		assert_eq!(text(&mut a, "txs 9"), "There's no row '9'");
+		assert_eq!(text(&mut a, "txs pending"), "There are no rows");
+		// A payment: asked of the one who signs, signed, and given to the pool.
+		let to = crate::address::encode(&[9; 32]);
+		let Reply::Sign {
+			plan,
+			ask: asked,
+			record,
+		} = ask(&mut a, &format!("send 1.5 {to} 7"))
+		else {
+			panic!("nothing to sign");
+		};
+		assert!(
+			asked.starts_with(&format!("Pay 1.5 to {to}, memo 7, with a fee of ")),
+			"{asked}"
+		);
+		assert_eq!(
+			(plan.memo, record.as_slice()),
+			([7, 0, 0, 0], a.keeper.wallet().unwrap().record())
+		);
+		let bytes = keys.sign(&plan, &MAIN);
+		let sent = match console::answer(
+			&mut a.keeper,
+			Request::Signed(plan.clone(), bytes.clone()),
+			now(),
+			3,
+		) {
+			Reply::Text(text) => text,
+			_ => panic!("not text"),
+		};
+		assert!(sent.starts_with("Sent, as row 2: "), "{sent}");
+		let again = console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3);
+		assert!(matches!(again, Reply::Text(text) if text == "The pool refused it: Known"));
+		assert!(text(&mut a, "balance").contains(", 0 of them to be spent now"));
+		assert!(text(&mut a, "txs pending").contains("in the pool"));
+		assert!(text(&mut a, "status").contains("The pool holds 1 transactions"));
+		// Paid more for, then cancelled; and given again.
+		let sign = |a: &mut Node, line: &str| {
+			let Reply::Sign { plan, ask, .. } = ask(a, line) else {
+				panic!("nothing to sign: {line}");
+			};
+			let bytes = keys.sign(&plan, &MAIN);
+			let Reply::Text(sent) =
+				console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3)
+			else {
+				panic!("not text");
+			};
+			(ask, sent)
+		};
+		let (asked, sent) = sign(&mut a, "bump 2 100");
+		assert!(
+			asked.starts_with(&format!("Replace row 2: pay 1.5 to {to}")),
+			"{asked}"
+		);
+		assert!(sent.starts_with("Sent, as row 3: "), "{sent}");
+		assert!(text(&mut a, "txs 2").contains(", replaced by row 3"));
+		let (asked, sent) = sign(&mut a, "cancel 3");
+		assert!(asked.starts_with("Cancel row 3: pay "), "{asked}");
+		assert!(sent.starts_with("Sent, as row 4: "), "{sent}");
+		assert_eq!(text(&mut a, "resend 4"), "Row 4 is in the pool");
+		assert_eq!(
+			text(&mut a, "resend 3"),
+			"Row 3 is no payment of the wallet's that isn't in a block"
+		);
+		assert_eq!(
+			text(&mut a, "bump 3"),
+			"That's no row of a payment of the wallet's in the pool"
+		);
+		// What isn't so.
+		let said = [
+			("send", "send AMOUNT|all ADDRESS [MEMO] [FEE]"),
+			("send 1", "send AMOUNT|all ADDRESS [MEMO] [FEE]"),
+			("send x tab1", "'x' isn't an amount of coins"),
+			("send 1 tab1", "'tab1' isn't an address"),
+			("bump", "bump ROW [FEE]"),
+			("cancel x", "cancel ROW [FEE]"),
+			("resend", "resend ROW"),
+			(
+				"mine",
+				"There's no command 'mine': 'help' says what there are",
+			),
+		];
+		for (line, answer) in said {
+			assert_eq!(text(&mut a, line), answer, "{line}");
+		}
+		let wrong = format!("send 1 {to} 4294967296");
+		assert_eq!(
+			text(&mut a, &wrong),
+			"'4294967296' isn't a memo: a number below 4294967296"
+		);
+		let wrong = format!("send 1 {to} 7 x");
+		assert_eq!(
+			text(&mut a, &wrong),
+			"'x' isn't a fee: a number of units a byte"
+		);
+		assert_eq!(
+			text(&mut a, "bump 4 x"),
+			"'x' isn't a fee: a number of units a byte"
+		);
+		assert!(
+			text(&mut a, &format!("send 1 {to}")).starts_with("There's not enough to be spent now")
+		);
+		let short = text(&mut a, &format!("send all {to}"));
+		assert!(
+			short.starts_with("There's not enough to be spent now"),
+			"{short}"
+		);
+		// The secret, for its words or a password.
+		assert!(matches!(
+			ask(&mut a, "seed"),
+			Reply::Secret { set: false, .. }
+		));
+		let Reply::Secret { record, set: true } = ask(&mut a, "password") else {
+			panic!("no secret");
+		};
+		let entropy = wallet::unseal(&record, "").unwrap();
+		let locked = wallet::seal(&entropy, "pass", &mut Rng::new().unwrap());
+		let set = console::answer(&mut a.keeper, Request::Record(locked.clone()), now(), 3);
+		assert!(matches!(set, Reply::Text(text) if text == "The wallet's password is set."));
+		assert_eq!(a.keeper.wallet().unwrap().record(), locked);
+		let path = a.dir.join(wallet::FILE);
+		assert_eq!(
+			Wallet::read(&path, &MAIN).unwrap().unwrap().record(),
+			locked
+		);
+		// With no wallet: what's the chain's, and no more.
+		let mut b = Node::new("keeper-prompt-none");
+		assert!(text(&mut b, "status").starts_with("Block 0 "));
+		for line in ["balance", "send 1 x", "seed"] {
+			assert_eq!(
+				text(&mut b, line),
+				"There's no wallet: the node was started with --no-wallet."
+			);
+		}
+		let none = console::answer(&mut b.keeper, Request::Record(locked), now(), 3);
+		assert!(matches!(none, Reply::Text(text) if text.starts_with("There's no wallet")));
+		assert!(text(&mut b, "x").starts_with("There's no command 'x'"));
+	}
+
+	/// Of `key`, paying `fee`: a payment of the output at `at` in `node`'s
+	/// state, to `to`, as it's offered to the pool.
+	fn payment(node: &Node, key: &SecretKey<Signing>, at: u64, to: Address, fee: u64) -> Vec<u8> {
+		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
+		let from = key.public_key().to_bytes();
+		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
+		let paid = output(&to, value - fee, &[1, 2, 3, 4]);
+		let mut draft = Draft::new(&[(from, Input::of(at, &coin))], &[paid]).unwrap();
+		assert!(draft.sign(&MAIN, key));
+		draft.as_bytes().to_vec()
+	}
+
+	#[test]
+	fn a_payment_is_mined_and_comes_back_if_its_block_is_undone() {
+		// A payment offered goes in the next block mined, and out of the
+		// pool; that block undone, to go over to a chain of more work, it's
+		// back, and in the block mined after.
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut b = Node::new("keeper-pays");
+		b.mine_to(2, key.public_key().to_bytes());
+		let a = Node::new("keeper-more-work");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(0, 1));
+		let b = &mut net.nodes[1];
+		let paying = payment(b, &key, 0, [9; 32], 1_000_000);
+		let id = b.keeper.offer(&paying, now()).unwrap().unwrap();
+		assert_eq!(b.keeper.offer(&paying, now()).unwrap(), Err(Refusal::Known));
+		assert_eq!(b.keeper.pool().len(), 1);
+		b.mine(1);
+		assert!(b.keeper.pool().is_empty());
+		let state = b.keeper.store().state();
+		assert_eq!(state.next_position(), 4);
+		let paid = state.get(2).unwrap().unwrap();
+		assert_eq!(paid[..32], [9; 32]);
+		assert_eq!(state.get(0).unwrap(), None);
+		// Meanwhile a mines two, of more work than b's one.
+		net.nodes[0].mine(2);
+		net.run(|net| net.synced(1, 0));
+		let b = &net.nodes[1];
+		assert!(b.logged("Undid 1 blocks, to 2"), "{:?}", b.sent.lines);
+		assert_eq!(b.keeper.pool().len(), 1);
+		assert_eq!(b.keeper.pool().get(&id), Some(&paying[..]));
+		net.nodes[1].mine(1);
+		assert!(net.nodes[1].keeper.pool().is_empty());
+		net.run(|net| net.synced(0, 1));
+		let a = &net.nodes[0];
+		assert_eq!(a.keeper.store().state().get(0).unwrap(), None);
+		assert!(a.keeper.pool().is_empty());
+	}
+
+	#[test]
+	fn a_payment_is_passed_on_and_mined_by_another() {
+		// Told of in a HAVE, asked for, sent in parts, checked and taken:
+		// then mined by the node it was passed to, and gone from both.
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut a = Node::new("keeper-tx-a");
+		a.mine_to(2, key.public_key().to_bytes());
+		let b = Node::new("keeper-tx-b");
+		let c = Node::new("keeper-tx-c");
+		let mut net = Net::new(vec![a, b, c]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let paying = payment(&net.nodes[0], &key, 0, [9; 32], 1_000_000);
+		let id = net.nodes[0].keeper.offer(&paying, now()).unwrap().unwrap();
+		let took = net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		assert!(took < SECOND, "{took}");
+		assert_eq!(net.nodes[1].keeper.pool().get(&id), Some(&paying[..]));
+		// One that connects later is told of the pool, and passes it on.
+		net.connect(1, 2);
+		net.run(|net| net.synced(2, 1) && net.nodes[2].keeper.pool().len() == 1);
+		net.nodes[1].mine(1);
+		assert!(net.nodes[1].keeper.pool().is_empty());
+		net.run(|net| net.synced(0, 1) && net.synced(2, 1));
+		assert!(net.nodes.iter().all(|n| n.keeper.pool().is_empty()));
+		assert!(net.nodes.iter().all(|n| n.sent.bans.is_empty()));
+		// Nor is it told again, or fetched: what's mined is seen.
+		net.run(|net| net.now >= 5 * SECOND);
+		assert!(net.nodes[0].keeper.pool().is_empty());
+	}
+
+	#[test]
+	fn a_peer_that_sends_another_transaction_than_it_told_of_is_banned() {
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut a = Node::new("keeper-tx-liar-a");
+		a.mine_to(2, key.public_key().to_bytes());
+		let b = Node::new("keeper-tx-liar-b");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let said = payment(&net.nodes[0], &key, 0, [9; 32], 1_000_000);
+		let sent = payment(&net.nodes[0], &key, 1, [9; 32], 1_000_000);
+		let id = Transaction::read(&said).unwrap().commitment(&MAIN);
+		// As b: told of one, it's asked for, and another is sent.
+		let a = &mut net.nodes[0];
+		a.sent.packets.clear();
+		let mut have = [0; MAX_PACKET_SIZE];
+		let len = packet::have(challenge(0, 1), &[(id, said.len() as u32)], &mut have);
+		let at = (net.now, now());
+		a.keeper.packet(1, &have[..len], at, &mut a.sent).unwrap();
+		a.keeper.poll(at, &mut a.sent).unwrap();
+		let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
+			let get = packet::read_get_block(&bytes[..*len])?;
+			(*to == 1 && get.asked == packet::Asked::Tx && get.block == id)
+				.then(|| packet::Header::parse(&bytes[..*len]).unwrap().id)
+		});
+		let asked = asked.expect("asked for");
+		for seq in 0..packet::parts_of(sent.len()) {
+			let mut part = [0; MAX_PACKET_SIZE];
+			let len = packet::tx_fragment(asked, &sent, seq, &mut part);
+			a.keeper.packet(1, &part[..len], at, &mut a.sent).unwrap();
+		}
+		assert_eq!(a.sent.bans, [1]);
+		assert!(a.keeper.pool().is_empty());
+		// Nor does a part that isn't one go unbanned.
+		net.connect(0, 1);
+		let a = &mut net.nodes[0];
+		a.sent.packets.clear();
+		a.keeper.packet(1, &have[..len], at, &mut a.sent).unwrap();
+		a.keeper.poll(at, &mut a.sent).unwrap();
+		let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
+			let get = packet::read_get_block(&bytes[..*len])?;
+			(*to == 1 && get.asked == packet::Asked::Tx)
+				.then(|| packet::Header::parse(&bytes[..*len]).unwrap().id)
+		});
+		let mut part = [0; MAX_PACKET_SIZE];
+		let len = packet::tx_fragment(asked.expect("asked again"), &said, 0, &mut part);
+		a.keeper
+			.packet(1, &part[..len - 1], at, &mut a.sent)
+			.unwrap();
+		assert_eq!(a.sent.bans, [1, 1]);
+	}
+
+	#[test]
+	fn a_block_has_what_pays_best_and_fits() {
+		// The best paying a byte first; one the block's leaves haven't room
+		// for is passed over, and goes in a block after.
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut node = Node::new("keeper-fills");
+		node.mine_to(3, key.public_key().to_bytes());
+		let mut job = Job::new();
+		let mut offered = Vec::new();
+		for (at, fee) in [(0, 1_000_000), (1, 3_000_000), (2, 2_000_000)] {
+			let paying = payment(&node, &key, at, [9; 32], fee);
+			offered.push(node.keeper.offer(&paying, now()).unwrap().unwrap());
+		}
+		let n = allocations_during(|| assert!(node.keeper.job(&mut job).unwrap()));
+		assert_eq!(n, 0);
+		let ids: Vec<Hash> = job
+			.transactions()
+			.map(|signed| signed.transaction().commitment(&MAIN))
+			.collect();
+		assert_eq!(ids, [offered[1], offered[2], offered[0]]);
+		// Of one leaf: the root's room is of 16 heads and 8 signers, and
+		// the reward is a head.
+		node.keeper.world.mine_leaves = 1;
+		assert!(node.keeper.job(&mut job).unwrap());
+		assert_eq!(job.transactions().count(), 3);
+		node.mine(1);
+		assert!(node.keeper.pool().is_empty());
+		assert_eq!(node.keeper.store().state().next_position(), 7);
+		// A payout of 32 outputs fills the root's leaf, which then hasn't
+		// room for the reward's: it takes two leaves.
+		node.mine_to(1, key.public_key().to_bytes());
+		let at = 7;
+		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
+		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
+		let each = (value - 10_000_000) / 32;
+		let paid: Vec<_> = (0..32).map(|_| output(&[9; 32], each, &[0; 4])).collect();
+		let from = (key.public_key().to_bytes(), Input::of(at, &coin));
+		let mut draft = Draft::new(&[from], &paid).unwrap();
+		assert!(draft.sign(&MAIN, &key));
+		node.keeper.offer(draft.as_bytes(), now()).unwrap().unwrap();
+		assert!(node.keeper.job(&mut job).unwrap());
+		assert_eq!(job.transactions().count(), 0);
+		node.keeper.world.mine_leaves = 2;
+		assert!(node.keeper.job(&mut job).unwrap());
+		assert_eq!(job.transactions().count(), 1);
 	}
 
 	#[test]
@@ -2321,16 +3311,26 @@ mod tests {
 		// Once made, a node syncing a chain and following it, and the one
 		// serving it, allocate nothing: from the headers synced, through
 		// the blocks fetched and taken, to blocks told of and taken after.
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
 		let mut a = Node::new("keeper-alloc-a");
-		a.mine(5);
+		a.mine_to(5, key.public_key().to_bytes());
 		let mut b = Node::new("keeper-alloc-b");
+		// With a wallet none of it pays.
+		with_wallet(&mut b, 1);
 		(a.sent.quiet, b.sent.quiet) = (true, true);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
 		net.nodes[0].mine(1);
 		net.run(|net| net.synced(1, 0));
-		assert_eq!(net.nodes[1].sent.logged, 6);
+		// (And the wallet's reading the state, as it was given.)
+		assert_eq!(net.nodes[1].sent.logged, 7);
+		// And payments passed on: told of, asked for, sent and taken.
+		for at in 0..3 {
+			let paying = payment(&net.nodes[0], &key, at, [9; 32], 1_000_000);
+			net.nodes[0].keeper.offer(&paying, now()).unwrap().unwrap();
+		}
+		net.run(|net| net.nodes[1].keeper.pool().len() == 3);
 		assert_eq!(net.allocations, 0);
 	}
 
@@ -2341,13 +3341,15 @@ mod tests {
 		let mut a = Node::spaced("keeper-alloc-state-a", 4);
 		a.mine(22);
 		let mut b = Node::spaced("keeper-alloc-state-b", 4);
+		with_wallet(&mut b, 1);
 		(a.sent.quiet, b.sent.quiet) = (true, true);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
 		net.run(|net| net.nodes[1].keeper.store().state().can_take());
-		// Taking it, it, and the 6 blocks after.
-		assert_eq!(net.nodes[1].sent.logged, 8);
+		// Taking it, it, the wallet's reading it, and the 6 blocks after;
+		// and the wallet's reading the first, as it was given.
+		assert_eq!(net.nodes[1].sent.logged, 10);
 		assert_eq!(net.allocations, 0);
 	}
 }

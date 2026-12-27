@@ -2200,6 +2200,7 @@ mod tests {
 				packet::Asked::State(_) => (self.units.iter())
 					.find(|(point, unit, _)| *point == what.id && *unit == serve::unit_of(what))
 					.map(|(_, _, bytes)| bytes.as_slice()),
+				packet::Asked::Tx => None,
 			}
 		}
 	}

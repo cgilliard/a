@@ -5,12 +5,12 @@
 //! - **The header,** 236 bytes ([`crate::header`]).
 //! - **What it spends:** how many positions, in three bytes, and each in six,
 //!   rising.
-//! - **What it makes:** how many outputs, in two bytes, and each in 56.
+//! - **What it makes:** how many outputs, in two bytes, and each in 44.
 //! - **The chain's proof,** all the rest ([`crate::chained::Chained::write`]).
 //!
 //! Nothing else says where a part begins: the header is of one length, and
 //! so is each position and output. A count is in as few bytes as hold the
-//! most a block may have of it: 262,500 positions, and 28,125 outputs.
+//! most a block may have of it: 262,500 positions, and 35,795 outputs.
 //!
 //! Numbers are written their lowest byte first. What it spends and makes is
 //! at most [`MAX_BODY`] bytes, and the proof is never more than its shape
@@ -335,7 +335,7 @@ mod tests {
 		// And as many outputs as a body may hold.
 		let outputs = vec![[1; OUTPUT]; MAX_BODY / OUTPUT];
 		let bytes = written(&[], &outputs, &chained);
-		assert_eq!(read(&bytes, &mut spent).unwrap().outputs.len(), 28_125);
+		assert_eq!(read(&bytes, &mut spent).unwrap().outputs.len(), 35_795);
 	}
 
 	#[test]

@@ -25,13 +25,13 @@ replaces it **[agreed]**, which gives two things the prototype didn't have:
 
 ## Outputs
 
-An output is 56 bytes **[agreed]**:
+An output is 44 bytes **[agreed]**:
 
 | Field | Bytes | |
 |---|---|---|
 | Address | 32 | The owner's SPHINCS+ public key |
 | Value | 8 | |
-| Memo | 16 | Whatever the sender puts there |
+| Memo | 4 | A number the recipient asked for, or zeros |
 
 - **The key isn't hashed.** Bitcoin hashes an elliptic-curve key, which stays
   hidden until the output is spent. Here the key is a random seed and the root of
@@ -39,13 +39,12 @@ An output is 56 bytes **[agreed]**:
   would add nothing, also against a quantum computer.
 - **One address can be paid any number of times.** Change goes back to an address
   of the wallet's.
-- **The memo is the sender's [agreed].** Consensus doesn't care what it is: all
-  zeros, or anything. An output is told from every other by its position, which an
+- **The memo is for the recipient [agreed].** The sender puts there the number
+  the recipient asked for, so that payments to one address can be told apart: an
+  exchange gives each customer a number. Otherwise it's zeros. Consensus doesn't
+  care what it is. An output is told from every other by its position, which an
   input names and which is never used again, so two outputs can be the same, bytes
-  and all, and each is spent on its own. Wallets use the memo as they choose: to
-  tell which payment answers which request, or to find their outputs again from a
-  seed. Our wallet makes it random, which also keeps an old signature from
-  spending a payment after a reorg: see [What is signed](#what-is-signed).
+  and all, and each is spent on its own.
 - **Anyone can see which outputs have the same address,** and so what an address
   holds. Hashing the key with the memo would have hidden that from those who
   don't know the address, but only until it's first spent from: the transaction
@@ -54,23 +53,32 @@ An output is 56 bytes **[agreed]**:
 ## Paying and being paid
 
 1. The recipient publishes their address, once.
-2. The sender picks a memo (ours is random), and makes an output of the address,
-   the value and the memo.
+2. The sender makes an output of the address, the value and the memo the
+   recipient asked for, or zeros.
 3. The recipient's wallet looks for its addresses among the new outputs.
 4. To spend one, they sign with its key.
 
-An address needs a checksum when it's written out as text, so that a typing
-mistake doesn't lose a payment. That's for the wallet's design.
+An address is written as text in bech32m, `tab1…` (BIP 350, as Bitcoin's
+taproot addresses are), so that a typing mistake is found rather than paid
+to: 62 characters, or the bare 64 digits of base sixteen. The memo is given
+apart, on `send`.
 
 **A payment can be proven** by pointing at the output: it shows that the address
 was paid and how much, not by whom. The payer's signature is only in the
 transaction, which isn't kept.
 
-**The memo** is 16 bytes, which the chain doesn't check. Our wallet makes them
-random, except for any part the recipient asks for: an exchange might want 4 for
-a customer number, leaving 12 random. The random bytes make each output different
-from any other, which matters after a reorg: see [What is signed](#what-is-signed).
-A memo of zeros, or of anything else, is as good to the chain.
+**The memo** is 4 bytes **[agreed, 2026-12-26]**, which the chain doesn't check:
+4,294,967,296 numbers an address. It's for a recipient who hands out numbers,
+like an exchange, with one address for all its customers. An address for each
+would keep them apart too, but each would then need its own signature when it's
+spent: 6,208 bytes to relay and pay a fee for, and a signature to prove, against
+18 bytes for an input. Neither costs the block more, as it holds only the
+positions spent. Uses where the sender makes up the number, such as a random tag
+or a shop's own long order numbers, would need more bytes, and nothing here needs
+them: a payer shows what they paid by pointing at the output. (Until 2026-12-26 it
+was 16 bytes, random but for a part the recipient asked for, to keep an old
+signature from spending another payment after a reorg. That needn't be kept from
+happening: see [What is signed](#what-is-signed).)
 
 ### Addresses of a wallet
 
@@ -96,10 +104,75 @@ history: spent outputs are gone from the state. For the same reason it can't tel
 which addresses were ever used, so it always looks for all of them.
 
 Nothing is hashed, and all addresses are looked for in one pass. So it takes
-about as long as reading the outputs: 10 GB for 180 million. Looking for the
+about as long as reading the outputs: 7.9 GB for 180 million. Looking for the
 addresses comes to 7 s on top for 20 of them and 15 s for 1,000, on one core
 (Ryzen 5 7530U), with the outputs in memory. So the limit could be far higher
 than 20. What an address costs then is making its key.
+
+## The wallet
+
+**[built, 2026-12-26]** In the node, as the reference has it, but with no
+slates: a payment is made and sent by its payer alone, so there's `send` and
+no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
+
+- **The seed:** 12 words of BIP 39's English list: 16 bytes of entropy and a
+  4-bit check (BLAKE3, not BIP 39's SHA-256). The seed is a hash of the
+  entropy and the network's nonce, so one phrase is a wallet of its own on
+  each network. Address `n`'s key is made from the seed and `n`.
+- **The file,** `wallet.dat` in the data directory: the entropy, plain or
+  under a password (scrypt, `log n` 17, `r` 8, `p` 1, which is 128 MiB;
+  then ChaCha20-Poly1305), the addresses, what's held and spent, the
+  rows of what was paid and sent, and what's in the pool. A check at the end
+  finds a damaged one. Written to `wallet.dat.tmp`, synced, then renamed
+  over it: at once when the wallet changed, else (only the last block
+  followed) a minute at most later.
+- **Keys are slow to make:** about 70 ms each in release (20 in 1.4 s), and
+  800 ms in a debug build. So the file keeps the addresses, and keys are made only to
+  sign, for the addresses signing, or when the wallet or `--max-addresses`
+  grows. The password is asked for then, and as the node starts only for
+  those two.
+- **Who does what:** the chain thread owns the wallet, as it owns the pool,
+  and follows each block taken or undone; it allocates nothing for a block
+  that doesn't touch the wallet. The prompt is a thread of its own, on the
+  node's terminal: it asks the chain thread, and signs (about 250 ms a
+  signer) and asks for the password itself, so the chain thread never waits
+  for either.
+- **What's spent:** an output can be spent once it's in a block. The
+  addresses holding most are drawn on first, all of an address's outputs
+  together, as its one signature covers them all, up to `--max-tx`. Change
+  goes to address 0; change below the dust goes to the fee. The fee is the
+  pool's floor (`--min-fee`) unless one is given.
+- **Replaced by fee:** `bump ROW [FEE]` pays the same with more fee,
+  `cancel ROW [FEE]` pays it all back to address 0, each at least the
+  pool's rule above the last. Whichever version is mined, the others are
+  let go.
+- **A reorg:** what the wallet held at or above the block undone goes, and
+  what it spent there comes back if the state still has it; what it spent
+  is kept for as many blocks as a reorg can undo. Its payments undone are
+  given to the pool again.
+- **The pool lets one go** (expired, or pushed out): the wallet marks it
+  dropped, and what it spent can be spent again, or the same sent again
+  with `resend ROW`. As the pool isn't saved, the wallet gives the pool what
+  it had in it when the node starts.
+- **Catching up:** at start, from the blocks kept since the last it followed;
+  if those aren't kept (a state was taken, or it's older than the store
+  goes back), by reading the whole state, as when restoring. Reading the
+  state is done on the chain thread, so the node doesn't follow the chain
+  while it does: about as long as reading the state (see
+  [Recovery](#recovery)). Not yet measured at scale.
+- **Options:** `--no-wallet`; `--restore` (asks for the 12 words, never
+  writes over a wallet); `--password-file`; `--max-addresses` (1 to 10,000);
+  `--mine` with no address mines to address 0.
+- **The prompt's commands:** `help`, `status`, `pool`, `address [N]`,
+  `balance`, `outputs`, `txs [ROW|pending|all]`, `send AMOUNT|all ADDRESS
+  [MEMO] [FEE]`, `bump`, `cancel`, `resend`, `seed`, `password`. A payment
+  is asked about, `[y/N]`, before it's signed.
+- **A new wallet's 12 words** are shown on the terminal, never written to a
+  log; `seed` shows them again, with the password. Without a terminal, a new
+  wallet has no password, and one that has one needs `--password-file`.
+- **Not done:** keys aren't wiped from memory after use. If the node is
+  stopped while a password is being typed, the terminal is left not
+  echoing (`stty echo` puts it back).
 
 ## Transactions
 
@@ -109,8 +182,8 @@ A transaction has **[agreed]**:
 |---|---|---|
 | Counts | Signers, outputs | 4 + 4 |
 | Signers, by key | Public key, how many inputs | 32 + 4 |
-| Inputs, by signer and then position | Position, value, memo | 6 + 8 + 16 |
-| Outputs | Address, value, memo | 32 + 8 + 16 |
+| Inputs, by signer and then position | Position, value, memo | 6 + 8 + 4 |
+| Outputs | Address, value, memo | 32 + 8 + 4 |
 | Signatures, by signer | Signature | 6,208 |
 
 Numbers are little-endian.
@@ -119,7 +192,7 @@ Numbers are little-endian.
 needed a signature for each input. An input doesn't repeat the address: that's
 the signer's key.
 
-A payment with one input and two outputs is 8,042 bytes.
+A payment with one input and two outputs is 6,358 bytes, and 94 of a block's.
 
 ### Rules
 
@@ -140,6 +213,11 @@ Nothing depends on these once it's in a block, so they needn't be proven:
   positions. So there's one way to write a transaction, and nothing in it twice.
 - Each signer has an input.
 - It has signers or outputs.
+- **[agreed 2026-12-26]** At most 64 KiB; a fee of at least 25 units a byte
+  of the whole transaction; and no output below 160,000 units (dust: about
+  what spending it alone costs at that fee). Each node can set its own:
+  [the relay rules](protocol.md#the-relay-rules) have them, with Bitcoin's
+  beside them.
 
 ### The balance
 
@@ -197,10 +275,12 @@ Inputs need both their position and their contents signed:
 - **A position alone isn't enough.** After a reorg, another output of the same
   key can be there, worth more.
 
-With both, and random bytes in the memo, a signature is good for one payment
-received and no other. Without them, a payment of the same value to the same
-address could be at that position after a reorg, and be spent by the old
-signature.
+With both, a signature spends only an output of that key, that value and that
+memo, at that position. After a reorg another output just like it can be at the
+position: two payments of the same value and memo to one address, made in the
+other order. The old signature then spends that one. That takes nothing from
+anyone: the output is the signer's, it's worth the same, and the transaction does
+just what was signed.
 
 The cost is that a payment has to be signed again if a reorg moves an output it
 spends. Only outputs made in the blocks that were undone can move, and signing
@@ -261,11 +341,7 @@ signature, and about 549 compressions to check one, where NIST's 128s takes 2,42
 
 ## Open questions
 
-1. **A limit on a transaction's size,** for relaying it.
-2. **The smallest value of an output,** if there is one. Anyone can now pay
-   anyone without asking, so also with dust, and each output stays in the state
-   until it's spent.
-3. **What else a transaction can do.** The prototype also had names, and
+1. **What else a transaction can do.** The prototype also had names, and
    policies (covenants and channels). This design has payments only. Of
    names, if they come: commits and reveals have limits of their own a
    block (one and five, in the prototype); updates and sweeps are what

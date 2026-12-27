@@ -142,6 +142,19 @@ const _: () = assert!(STATE_PARTS <= MAX_ASKED);
 const GET_STATE_HEAD: usize = GET_BLOCK_HEAD + 1;
 const _: () = assert!(NO_BLOCK_SIZE < GET_BLOCK_HEAD + RUN_SIZE);
 
+/// The most parts a transaction is in, as `GET_TX` asks for it and
+/// `TX_FRAGMENT` answers: so the most a transaction relayed may be is
+/// [`TX_MOST`] bytes.
+pub const TX_PARTS: u16 = 48;
+pub const TX_MOST: usize = TX_PARTS as usize * PART_SIZE;
+const _: () = assert!(TX_MOST >= 65_536 && TX_PARTS <= MAX_ASKED);
+
+/// An entry of a `HAVE`: a transaction's id, and its length in bytes.
+pub const HAVE_ENTRY: usize = 32 + 4;
+/// The most entries in one `HAVE`.
+pub const HAVE_MOST: usize = 38;
+const _: () = assert!(HEADER_SIZE + HAVE_MOST * HAVE_ENTRY <= MAX_PACKET_SIZE);
+
 /// Message types. The values are part of the wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -185,6 +198,12 @@ pub enum Type {
 	/// of a seed, say, or banned us), so the slot can be freed at once.
 	/// Header only, carrying the receiver's challenge. Never answered.
 	Goodbye = 17,
+	/// "I have these": transactions' ids, and their lengths, from the
+	/// sender's pool. The header's id is the receiver's challenge.
+	Have = 18,
+	/// Asks for runs of parts of a transaction: laid out as `GET_BLOCK` is,
+	/// with the transaction's id, and a height of 0.
+	GetTx = 19,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -211,6 +230,8 @@ impl Type {
 			15 => Type::GetState,
 			16 => Type::State,
 			17 => Type::Goodbye,
+			18 => Type::Have,
+			19 => Type::GetTx,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -218,14 +239,14 @@ impl Type {
 	}
 
 	/// The most fragments a message of this type may have: a block's in as
-	/// many as hold the most a block may be. A transaction's is only limited
-	/// by the 16-bit field until its maximum size is decided.
+	/// many as hold the most a block may be, a transaction's in
+	/// [`TX_PARTS`].
 	pub fn max_count(self) -> u16 {
 		match self {
 			Type::BlockFragment => MAX_BLOCK_FRAGMENTS,
 			Type::Headers => BATCH_PARTS,
 			Type::State => STATE_PARTS,
-			Type::TxFragment => u16::MAX,
+			Type::TxFragment => TX_PARTS,
 			_ => 1,
 		}
 	}
@@ -252,6 +273,8 @@ impl fmt::Display for Type {
 			Type::GetState => "GET_STATE",
 			Type::State => "STATE",
 			Type::Goodbye => "GOODBYE",
+			Type::Have => "HAVE",
+			Type::GetTx => "GET_TX",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -619,6 +642,8 @@ pub enum Asked {
 	/// `state_unit::HEIGHTS`), and of the index asked, of the state at the
 	/// sync point whose block's id is asked.
 	State(u8),
+	/// `GET_TX`: of the transaction whose id is asked, from a pool.
+	Tx,
 }
 
 impl Asked {
@@ -628,6 +653,7 @@ impl Asked {
 			Asked::Block => Type::GetBlock,
 			Asked::Headers => Type::GetHeaders,
 			Asked::State(_) => Type::GetState,
+			Asked::Tx => Type::GetTx,
 		}
 	}
 
@@ -637,13 +663,14 @@ impl Asked {
 			Asked::Block => Type::BlockFragment,
 			Asked::Headers => Type::Headers,
 			Asked::State(_) => Type::State,
+			Asked::Tx => Type::TxFragment,
 		}
 	}
 
 	/// How many bytes each part has, but the last.
 	pub fn part_size(self) -> usize {
 		match self {
-			Asked::Block | Asked::State(_) => PART_SIZE,
+			Asked::Block | Asked::State(_) | Asked::Tx => PART_SIZE,
 			Asked::Headers => HEADERS_PART_SIZE,
 		}
 	}
@@ -705,6 +732,7 @@ impl GetBlock {
 				let unit = Unit::new(u32::from(height), u64::from(self.height));
 				(STATE_PARTS, unit.is_some())
 			}
+			Asked::Tx => (TX_PARTS, self.height == 0),
 		};
 		!runs.is_empty()
 			&& from
@@ -770,6 +798,7 @@ pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 		Type::GetBlock => Asked::Block,
 		Type::GetHeaders => Asked::Headers,
 		Type::GetState => Asked::State(take(1)[0]),
+		Type::GetTx => Asked::Tx,
 		_ => return None,
 	};
 	let height = u32::from_be_bytes(array(take(4)));
@@ -847,6 +876,48 @@ pub fn state_fragment(
 	let count = parts_of(unit.len());
 	assert!(seq < count, "a part the unit hasn't");
 	fragment(Type::State, PART_SIZE, (id, seq, count), unit, out)
+}
+
+/// The part `seq` of the transaction `tx`, as `TX_FRAGMENT` answering the
+/// request `id`, into `out`: as a block's. Returns its length.
+pub fn tx_fragment(id: [u8; 16], tx: &[u8], seq: u16, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
+	assert!((1..=TX_MOST).contains(&tx.len()), "a transaction's bytes");
+	let count = parts_of(tx.len());
+	assert!(seq < count, "a part the transaction hasn't");
+	fragment(Type::TxFragment, PART_SIZE, (id, seq, count), tx, out)
+}
+
+/// A `HAVE` to the peer whose challenge is `challenge`, of `entries` (1 to
+/// [`HAVE_MOST`] of them: each a transaction's id and length), into `out`.
+/// Returns its length.
+pub fn have(
+	challenge: [u8; 16],
+	entries: &[(Hash, u32)],
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	assert!((1..=HAVE_MOST).contains(&entries.len()), "a HAVE's entries");
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Have, challenge).to_bytes());
+	let mut at = HEADER_SIZE;
+	for (id, len) in entries {
+		out[at..at + 32].copy_from_slice(id);
+		out[at + 32..at + HAVE_ENTRY].copy_from_slice(&len.to_be_bytes());
+		at += HAVE_ENTRY;
+	}
+	at
+}
+
+/// What a `HAVE` says the sender has, or `None` if it isn't one: 1 to
+/// [`HAVE_MOST`] whole entries. Check the header first.
+pub fn read_have(packet: &[u8]) -> Option<impl Iterator<Item = (Hash, u32)> + '_> {
+	let entries = packet.get(HEADER_SIZE..)?;
+	let (whole, rest) = entries.as_chunks::<HAVE_ENTRY>();
+	let holds = rest.is_empty() && (1..=HAVE_MOST).contains(&whole.len());
+	holds.then(|| {
+		whole.iter().map(|entry| {
+			let (id, len) = entry.split_at(32);
+			(array(id), u32::from_be_bytes(array(len)))
+		})
+	})
 }
 
 /// The part `seq` of the batch `headers` (its headers' bytes, in order,
@@ -991,6 +1062,8 @@ mod tests {
 			(Type::GetState, 15),
 			(Type::State, 16),
 			(Type::Goodbye, 17),
+			(Type::Have, 18),
+			(Type::GetTx, 19),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -1003,7 +1076,7 @@ mod tests {
 
 	#[test]
 	fn payload_after_the_header_is_ignored() {
-		let h = header(Type::TxFragment, 65_534, 65_535);
+		let h = header(Type::TxFragment, 46, 47);
 		let mut packet = h.to_bytes().to_vec();
 		packet.extend_from_slice(&[0xAA; MAX_PAYLOAD_SIZE]);
 		assert_eq!(Header::parse(&packet), Ok(h));
@@ -1019,7 +1092,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 18, 200] {
+		for unknown in [0, 20, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -1053,6 +1126,8 @@ mod tests {
 			Type::GetHeaders,
 			Type::GetState,
 			Type::Goodbye,
+			Type::Have,
+			Type::GetTx,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -1063,8 +1138,10 @@ mod tests {
 				"{kind}"
 			);
 		}
-		let h = header(Type::TxFragment, 0, u16::MAX);
+		let h = header(Type::TxFragment, 0, TX_PARTS);
 		assert_eq!(Header::parse(&h.to_bytes()), Ok(h));
+		let more = header(Type::TxFragment, 0, TX_PARTS + 1).to_bytes();
+		assert_eq!(Header::parse(&more), Err(HeaderError::CountTooLarge));
 	}
 
 	#[test]
@@ -1099,6 +1176,8 @@ mod tests {
 			Type::GetState,
 			Type::State,
 			Type::Goodbye,
+			Type::Have,
+			Type::GetTx,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -1120,6 +1199,8 @@ mod tests {
 				"GET_STATE",
 				"STATE",
 				"GOODBYE",
+				"HAVE",
+				"GET_TX",
 				"TEST_STOP"
 			]
 		);
@@ -1613,6 +1694,93 @@ mod tests {
 	#[should_panic(expected = "a part the unit hasn't")]
 	fn only_parts_a_unit_has() {
 		state_fragment(ID, &[1; 2000], 2, &mut [0; MAX_PACKET_SIZE]);
+	}
+
+	#[test]
+	fn a_get_tx_is_a_get_block_of_a_transaction() {
+		let ask = GetBlock {
+			asked: Asked::Tx,
+			height: 0,
+			..asking(&[(0, TX_PARTS)])
+		};
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let len = get_block(ID, &ask, &mut out);
+		let packet = &out[..len];
+		assert_eq!(
+			Header::parse(packet).unwrap(),
+			Header::single(Type::GetTx, ID)
+		);
+		let mut blocks = [0; MAX_PACKET_SIZE];
+		let block = GetBlock {
+			asked: Asked::Block,
+			..ask
+		};
+		let block_len = get_block(ID, &block, &mut blocks);
+		assert_eq!(packet[2..], blocks[2..block_len]);
+		assert_eq!(read_get_block(packet), Some(ask));
+		// Of a height of 0, and of a transaction's parts.
+		let higher = GetBlock { height: 1, ..ask };
+		let longer = GetBlock {
+			runs: asking(&[(0, TX_PARTS + 1)]).runs,
+			..ask
+		};
+		for bad in [higher, longer] {
+			assert!(!bad.holds(), "{bad:?}");
+		}
+		let mut packet = packet.to_vec();
+		packet[70..74].copy_from_slice(&1u32.to_be_bytes());
+		assert_eq!(read_get_block(&packet), None);
+	}
+
+	#[test]
+	fn a_transaction_in_parts() {
+		// As a block is: whole parts, then the rest.
+		let tx: Vec<u8> = (0..PART_SIZE + 5).map(|n| n as u8).collect();
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let len = tx_fragment(ID, &tx, 1, &mut out);
+		let header = Header::parse(&out[..len]).unwrap();
+		assert_eq!(
+			(header.kind, header.id, header.seq, header.count),
+			(Type::TxFragment, ID, 1, 2)
+		);
+		assert_eq!(fragment_bytes(&header, &out[..len]), Some(&tx[PART_SIZE..]));
+		let len = tx_fragment(ID, &tx, 0, &mut out);
+		let header = Header::parse(&out[..len]).unwrap();
+		assert_eq!(fragment_bytes(&header, &out[..len]), Some(&tx[..PART_SIZE]));
+		// The most a transaction relayed may be is its most parts.
+		let most = vec![7; TX_MOST];
+		let len = tx_fragment(ID, &most, TX_PARTS - 1, &mut out);
+		assert_eq!(Header::parse(&out[..len]).unwrap().count, TX_PARTS);
+	}
+
+	#[test]
+	fn a_have_and_its_layout() {
+		let entries: Vec<(Hash, u32)> = (0..HAVE_MOST)
+			.map(|n| ([n as u8; 32], 6_314 + n as u32))
+			.collect();
+		let mut out = [0u8; MAX_PACKET_SIZE];
+		let len = have(ID, &entries, &mut out);
+		assert_eq!(len, HEADER_SIZE + HAVE_MOST * HAVE_ENTRY);
+		let packet = &out[..len];
+		assert_eq!(
+			Header::parse(packet).unwrap(),
+			Header::single(Type::Have, ID)
+		);
+		assert_eq!(packet[HEADER_SIZE..HEADER_SIZE + 32], [0; 32]);
+		assert_eq!(
+			packet[HEADER_SIZE + 32..HEADER_SIZE + 36],
+			6_314u32.to_be_bytes()
+		);
+		let read: Vec<(Hash, u32)> = read_have(packet).unwrap().collect();
+		assert_eq!(read, entries);
+		let len = have(ID, &entries[..1], &mut out);
+		assert_eq!(read_have(&out[..len]).unwrap().count(), 1);
+		// Not of whole entries; of none; of more than the most.
+		assert!(read_have(&out[..len - 1]).is_none());
+		assert!(read_have(&out[..HEADER_SIZE]).is_none());
+		let mut more = vec![0; HEADER_SIZE + (HAVE_MOST + 1) * HAVE_ENTRY];
+		more[..HEADER_SIZE].copy_from_slice(&out[..HEADER_SIZE]);
+		assert!(read_have(&more).is_none());
 	}
 
 	#[test]

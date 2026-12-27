@@ -394,6 +394,32 @@ fn unknown_io_error(e: &io::Error) -> Error {
 	})
 }
 
+/// Whether stdin is a terminal: one a person types at.
+pub fn typed() -> bool {
+	use std::io::IsTerminal;
+	io::stdin().is_terminal()
+}
+
+/// Turns what's typed at the terminal being shown on or off, as a password
+/// is typed: on Unix by the system's `stty`, on Windows by the console's
+/// mode. Whether it could be.
+pub fn echo(on: bool) -> bool {
+	#[cfg(windows)]
+	return windows::echo(on);
+	#[cfg(unix)]
+	return std::process::Command::new("stty")
+		.arg(if on { "echo" } else { "-echo" })
+		.stdin(std::process::Stdio::inherit())
+		.stderr(std::process::Stdio::null())
+		.status()
+		.is_ok_and(|status| status.success());
+	#[cfg(not(any(unix, windows)))]
+	{
+		let _ = on;
+		false
+	}
+}
+
 /// The Windows calls. Each returns `None` (or `false`) to mean "couldn't do
 /// it here; ask std", never a final failure.
 #[cfg(windows)]
@@ -498,6 +524,37 @@ mod windows {
 			buffer_len: u32,
 			flags: u32,
 		) -> i32;
+	}
+
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn GetStdHandle(which: u32) -> *mut c_void;
+		fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+		fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+	}
+
+	/// STD_INPUT_HANDLE, as a DWORD: -10.
+	const STD_INPUT: u32 = -10i32 as u32;
+	const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+	/// The console's echo on or off: whether it could be.
+	pub fn echo(on: bool) -> bool {
+		// SAFETY: GetStdHandle takes no pointer. GetConsoleMode writes one
+		// u32 to `mode`, which lives on the stack for the call; it fails, and
+		// writes nothing to be read, where the handle is no console's.
+		// SetConsoleMode takes the handle and a value.
+		unsafe {
+			let console = GetStdHandle(STD_INPUT);
+			let mut mode = 0u32;
+			if console.is_null() || GetConsoleMode(console, &mut mode) == 0 {
+				return false;
+			}
+			let mode = match on {
+				true => mode | ENABLE_ECHO_INPUT,
+				false => mode & !ENABLE_ECHO_INPUT,
+			};
+			SetConsoleMode(console, mode) != 0
+		}
 	}
 
 	/// Returns the NTSTATUS.

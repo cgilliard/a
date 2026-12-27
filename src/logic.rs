@@ -246,7 +246,7 @@ mod tests {
 	type Unspent = BTreeMap<u64, Output>;
 
 	fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 16])
+		output(address, value, &[9; 4])
 	}
 
 	fn signed(draft: &Draft) -> Signed<'_> {
@@ -405,7 +405,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 1,
-			memo: [9; 16],
+			memo: [9; 4],
 		};
 		let output = paid(&A, 1);
 		for (last, signer, input_ok, output_ok) in [
@@ -447,10 +447,10 @@ mod tests {
 		let at = |position| Input {
 			position,
 			value: 5,
-			memo: [4; 16],
+			memo: [4; 4],
 		};
 		let change = registers.input(&at(9)).unwrap();
-		let owned = output(&A, 5, &[4; 16]);
+		let owned = output(&A, 5, &[4; 4]);
 		assert_eq!(
 			change,
 			Change {

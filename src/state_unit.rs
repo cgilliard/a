@@ -18,7 +18,7 @@
 //! top:   the next position (8), then the list
 //! list:  each part's hash (32), in order
 //! piece: how many outputs (2), then for each, by position:
-//!          its position less the piece's first (2) | the output (56)
+//!          its position less the piece's first (2) | the output (44)
 //! ```
 //!
 //! Numbers are little-endian. A unit is checked whole: only the one that's
@@ -58,7 +58,7 @@ const COUNT: usize = 2;
 /// The longest piece.
 const PIECE_MOST: usize = COUNT + PIECE_OUTPUTS * (PLACE + OUTPUT);
 
-const _: () = assert!(PIECE_MOST == 59_394 && PIECE_MOST <= MOST);
+const _: () = assert!(PIECE_MOST == 47_106 && PIECE_MOST <= MOST);
 const _: () = assert!(PIECE_OUTPUTS <= 1 << (8 * PLACE) && PIECE_OUTPUTS < 1 << (8 * COUNT));
 const _: () = assert!(
 	1 << (HEIGHTS[0] - HEIGHTS[1]) <= LIST
@@ -549,7 +549,7 @@ pub(crate) mod tests {
 		for places in [&[][..], &[0], &[1023], &[5, 6, 900], &all] {
 			let (expected, hash) = piece(unit, places);
 			put_piece(unit, &expected, &mut bytes);
-			assert_eq!(bytes.len(), 2 + 58 * places.len());
+			assert_eq!(bytes.len(), 2 + 46 * places.len());
 			assert!(take(&bytes, next, &hash, &mut records));
 			assert!(records == expected);
 			let last = places.last().map_or(0, |place| unit.base() + place + 1);
@@ -570,7 +570,7 @@ pub(crate) mod tests {
 				assert!(!take(&changed, next, &hash, &mut records));
 			}
 		}
-		assert_eq!(bytes.len(), 59_394);
+		assert_eq!(bytes.len(), 47_106);
 		// Out of order, twice, or past the piece: never, and no panic.
 		let (_, hash) = piece(unit, &[5, 6]);
 		let put = |places: &[u16]| {

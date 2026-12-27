@@ -714,10 +714,10 @@ error type, our tests.
    node ends. A node proven and taken against its name and what it states,
    and against nothing else. At the main network's level, a wrap of a
    small block (two inputs, three outputs and the reward, its tables at
-   its room's most) takes 304,120 rows of the machine and 19,494 of
-   hashing; a step from a node of 2^19 and 2^16 by such a block, 495,648
-   and 37,334; a join of two such nodes, 383,062 and 35,682: each in a node
-   of those sizes, the step with 28,640 rows of the machine to spare.
+   its room's most) takes 303,460 rows of the machine and 19,491 of
+   hashing; a step from a node of 2^19 and 2^16 by such a block, 494,988
+   and 37,331; a join of two such nodes, 383,062 and 35,682: each in a node
+   of those sizes, the step with 29,300 rows of the machine to spare.
    A block's tables are now of its room's most rows, the rows it doesn't
    use idle, so every block of a room is one kind of leaf. Measured on 12
    threads, a block of the reward alone: in a room for it, proven in 3.7
@@ -727,7 +727,7 @@ error type, our tests.
    proven in 8.6 to 9.0 s, at most 4.56 GB: the most memory of the two,
    whatever the block's room.*
 
-   *Decided: a block's only limit is its bytes (outputs × 56 + inputs × 6,
+   *Decided: a block's only limit is its bytes (outputs × 44 + inputs × 6,
    at most 1,575,000, `state::MAX_BODY`; the header, 236, and the proof
    are besides, the proof never more than its shape lets it be, 440,746
    bytes, `chained::PROOF_MOST`), and a transaction may be
@@ -753,10 +753,10 @@ error type, our tests.
      given the part of outputs; rows that say the block ends where it
      doesn't, or state other than they say, refused; and nothing allocated.
      A step by each kind of leaf, at the main network's level and rooms:
-     the root's, 504,439 rows of the machine and 37,955 of hashing (19,849
-     of the machine to spare); the general part's, 443,220 and 32,596; the
-     part of outputs, 430,732 and 31,874; the part of inputs, 436,322 and
-     32,182. Each fits a node of 2^19 and 2^16 rows. Mutation checks of
+     the root's, 503,779 rows of the machine and 37,952 of hashing (20,509
+     of the machine to spare); the general part's, 442,560 and 32,593; the
+     part of outputs, 430,072 and 31,871; the part of inputs, 435,662 and
+     32,179. Each fits a node of 2^19 and 2^16 rows. Mutation checks of
      the part's row, the root's mark, the hash of how far a block has come
      and the cutting: 20, every one caught.*
    - *The chain (`chained`): a chain's proof, a leaf at a time. Its first
@@ -832,9 +832,9 @@ error type, our tests.
 
    *The block's bytes (`block_bytes`): the header, how many positions it
    spends in three bytes and each in six, how many outputs it makes in
-   two and each in 56, and the chain's proof, all the rest. Nothing else
+   two and each in 44, and the chain's proof, all the rest. Nothing else
    says where a part begins, and a count is in as few bytes as hold the
-   most a block may have (262,500 positions, 28,125 outputs): five bytes,
+   most a block may have (262,500 positions, 35,795 outputs): five bytes,
    so a block is at most 2,015,987. The header's body is the hash of what
    it spends and makes, each a hash of one thing after another, as the
    reference has it; a block's bytes are held to it as they're read, and

@@ -84,6 +84,14 @@ pub enum Domain {
 	/// ([`crate::packet::section_hash`]), so a section can be checked as it
 	/// comes.
 	Section = 28,
+	/// Not the chain's: the wallet's. The check of a phrase's entropy
+	/// ([`crate::phrase`]).
+	Phrase = 29,
+	/// A wallet's seed: of its phrase's entropy, and the network's nonce.
+	Seed = 30,
+	/// What the key of a wallet's address is made from: the seed, and the
+	/// address's number.
+	WalletKey = 31,
 }
 
 impl Domain {

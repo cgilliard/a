@@ -459,7 +459,7 @@ mod tests {
 	fn registers() -> [Registers; 3] {
 		let begin = Registers::begin(15, (1 << 32) + 3).unwrap();
 		let units = new_coins(15).unwrap();
-		let reward = Draft::new(&[], &[output(&A, units, &[1; 16])]).unwrap();
+		let reward = Draft::new(&[], &[output(&A, units, &[1; 4])]).unwrap();
 		let reward = Signed::without_checking(Transaction::read(reward.as_bytes()).unwrap());
 		let mut head = begin;
 		head.head(&DEV, &reward.transaction().commitment(&DEV))

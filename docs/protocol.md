@@ -150,7 +150,7 @@ any state:
 | Type | Maximum size | Maximum `count` |
 |---|---|---|
 | Block | 2,015,987 B (`block_bytes::MOST`): the header 236, the counts of inputs (3) and outputs (2), inputs and outputs 1,575,000, the proof 440,746 | ⌈max / 1,378⌉: **1,463** for 2,015,987 |
-| Transaction | **Open** | ⌈max / 1,378⌉ |
+| Transaction | 65,536 B (the relay rule; **Proposed**) | ⌈max / 1,378⌉: **48** |
 | Single-packet messages | 1,378 B | 1 |
 
 ## Message types
@@ -165,7 +165,7 @@ any state:
 | 4 | `GET_PEERS` | 1, exactly 1,400 bytes (padded) | Timer thread sends; reader replies with `PEERS` | Ask a connected peer for addresses of other peers, carrying its challenge: per outbound connection, sent again every 5 seconds while no `PEERS` comes, 3 times at most; answered up to 3 times per connection. See [Peer exchange](#peer-exchange-get_peers--peers). *(Implemented.)* |
 | 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 228 addresses, answering a `GET_PEERS` and repeating its ID, and the address the `GET_PEERS` came from. *(Implemented.)* |
 | 6 | `BLOCK_FRAGMENT` | 1..1,463 | The asker | A part of a block, answering a `GET_BLOCK`; see [Blocks between nodes](#blocks-between-nodes). *(Decided.)* |
-| 7 | `TX_FRAGMENT` | 1..max | Workers | Part of a transaction |
+| 7 | `TX_FRAGMENT` | 1..48 | The asker | A part of a transaction, answering a `GET_TX`; see [Transactions between nodes](#transactions-between-nodes). *(Proposed.)* |
 | 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` or a `TIP` from an address we have no entry for (or to the final HELLO of a stranger we have no room for), header only (22 bytes), repeating the ID of what it answers; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
 | 10 | `TIP` | 1, 302 to 1,382 bytes | Sent to each connected peer | The sender's last header, its block's length, the next output's position after it, its chain's work (rounded) and the hashes of the block's sections, carrying the receiver's challenge. *(Decided.)* |
@@ -176,10 +176,12 @@ any state:
 | 15 | `GET_STATE` | 1, 86 to 146 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's height before its index; see [State download](#state-download). *(Implemented: served.)* |
 | 16 | `STATE` | 1..96 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
 | 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
+| 18 | `HAVE` | 1, at most 1,390 bytes | Chain thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
+| 19 | `GET_TX` | 1, 85 to 145 bytes | The asker sends; the responder sends `TX_FRAGMENT`s | Asks for runs of parts of a transaction, laid out as `GET_BLOCK` is. *(Proposed.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
-Blocks: see [Blocks between nodes](#blocks-between-nodes). **Open**:
-announcing and asking for transactions.
+Blocks: see [Blocks between nodes](#blocks-between-nodes); transactions:
+[Transactions between nodes](#transactions-between-nodes).
 
 ### Connecting (HELLO)
 
@@ -1412,6 +1414,176 @@ is kept for the next.
    0.85 s while each way is found; stopped for two blocks and started
    again, it synced their headers and took them within 1.3 s.)*
 
+## Transactions between nodes
+
+**Decided 2026-12-26**, but where marked **Proposed**; not built yet. How a
+payment gets from the node it's made on to the miners, and what each node
+keeps of the payments waiting for a block: its pool. As in the reference,
+the receiver pulls: a node says which transactions it has, and its peers
+ask for those they want, as for blocks. Blocks hold no signatures, so a
+transaction is relayed whole only until it's in a block; after that, only
+its sender has it all.
+
+**Sized for what consensus allows,** never for what our own miner proves.
+A full block holds about 16,700 payments of one input and two outputs; our
+prover gets through about 3,000 signatures in a block's time, a pool's far
+more. The pool and the relay keep and pass on whatever a block may hold;
+only our miner's own choice is held to its proving time.
+
+### The relay rules
+
+What a node checks of a transaction before it keeps or passes it on,
+besides what a block's rules ask ([Transactions](transactions.md)). None is
+a consensus rule: a block may hold what they refuse, and each node may set
+its own.
+
+| Rule | Default | |
+|---|---|---|
+| Size | at most 64 KiB (`--max-tx`, which may lower it, not raise it: 64 KiB is what `GET_TX` carries, 48 parts) | one signer and about 1,480 outputs, or about 3,600 inputs, or 10 signers. Bitcoin's is 100 kvB, about 500 typical payments; ours is about ten. |
+| Floor | 25 units a byte of the transaction (`--min-fee`) | a payment of one input and two outputs, 6,358 bytes, pays about 159,000 units (0.000016 coin) |
+| Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 8 + 6,244 + 18 bytes |
+| Inputs | at least one, and they come to at least the outputs | |
+
+**The fee is by the byte** of the whole transaction, signatures and all:
+they're nearly all of its bytes, and what a prover pays for. (Bitcoin
+counts signatures at a quarter, as blocks keep them and the outputs don't;
+ours aren't kept at all, but they're what proving costs.)
+
+**How they compare,** at the same market cap as Bitcoin's (say $1T), with
+half our supply out (367.92 million coins, in 7 years: $2,718 a coin): a
+payment at the floor pays $0.043, where Bitcoin's pays $0.067 at its old
+floor of 1 sat a byte and $0.0067 at its new one of 0.1 (v29.1); dust is
+$0.043, where Bitcoin's is $0.14 to $0.26 (294 to 546 sats). Both are
+settable, so they can be lowered as Bitcoin's were if the coin's value
+calls for it, without a fork.
+
+### The pool
+
+**Decided:** on the chain thread, which owns the state the pool is held
+to; all its memory made at startup.
+
+- **Size:** `--pool-size`, by default 128 MiB of transactions' bytes: about
+  20,000 payments, more than a full block. **Proposed:** besides it, room
+  for as many transactions as the smallest relayable one leaves (6,314
+  bytes: 21,257 by default), and for a pool's inputs, at most one for every
+  256 bytes of it (524,288 by default), indexed by the position they spend.
+  The pool is full when either is.
+- **Admission,** cheapest first:
+  1. not known already: in the pool, or seen lately (**Proposed:** one id
+     for every 2 KiB of the pool, 65,536 by default, of those taken,
+     refused, let go or seen in a block);
+  2. it reads, holds to the relay rules above, and its fee is at least the
+     floor's;
+  3. room: when the pool is full, it must pay more a byte than the least
+     that's in it, which then goes, as many as it takes;
+  4. what it spends: if it shares an input with any in the pool, it takes
+     their place only if its fee is at least theirs together, and the
+     floor's on its own bytes besides (replacement by fee, as in Bitcoin
+     and the reference); otherwise it's refused;
+  5. against the state at the tip: each input there, unspent, of its
+     signer's key, of the value and memo it says;
+  6. its signatures: 0.06 ms each, so checked on the chain thread.
+- **No chains of unconfirmed transactions:** a block can't spend what it
+  makes, so the pool doesn't keep what spends what's in it.
+- **A block taken:** what spent any of the block's inputs goes, to a shelf
+  (**Proposed:** a sixteenth of the pool, 8 MiB by default, the oldest
+  going first). **A block undone:** what
+  spent its outputs goes; then what's on the shelf is held to the state
+  again, and what holds comes back. Our miner's transactions undone with a
+  block can come back only that way, or by their sender sending them again.
+- **Expiry:** 14 days in the pool, as in Bitcoin and the reference
+  (looked for once a second, on the chain thread); then
+  the id is refused for 14 days more (**Proposed:** kept with the others
+  seen, so for as long as they're kept).
+- **Not saved** when the node stops: the wallet gives it its own again as
+  it starts.
+  (The reference wrote its whole pool every 30 seconds: about 180 GiB a day
+  when full.)
+
+### The messages
+
+**Proposed.** As for blocks: each in one packet but for the parts, numbers
+big-endian.
+
+**`HAVE` (18): "I have these."** The header's `id` is the receiver's
+challenge; then up to 38 entries of a transaction's id (32) and its length
+in bytes (4). Sent only for what's in the sender's pool.
+
+**`GET_TX` (19): "send me these parts of this transaction."** Laid out as
+`GET_BLOCK` is, with the transaction's id where the block's is and a height
+of 0. A transaction is at most 48 parts.
+
+**`TX_FRAGMENT` (7): a part of a transaction,** as `BLOCK_FRAGMENT` is of
+a block, answering a `GET_TX`: its `id` the request's, `seq` the part,
+`count` how many. (Until now `TX_FRAGMENT` was to be pushed unasked.)
+
+**`NO_BLOCK` (12)** answers a `GET_TX` too: "I don't have that one".
+
+### Relaying
+
+**Decided:** announced by id, the receiver asks; each peer told of what's
+new to it. **Proposed:**
+
+- **Telling:** what the pool takes is told to every connected peer that
+  doesn't have it, in a `HAVE` every 250 ms; a peer that connects is told
+  of the whole pool, eight `HAVE`s (304 ids) every 250 ms, in the pool's
+  own order (not the best paying first: that would take a list of the
+  pool for each peer). For each peer, the last 4,096 ids it was told of or
+  told us of are kept, as 8 bytes of a keyed hash, with an index, so
+  nothing is told twice (about 12 MB for 256 peers).
+- **Asking:** an id told of is asked of the first peer that told it (eight
+  are kept), all its parts at once, at 1 MiB/s; if that peer sends nothing
+  for 2 s, or answers `NO_BLOCK`, or goes, it's asked of the next, and
+  begun again: a transaction's parts all come from one peer. At most 32
+  transactions are being fetched at once, 4 from any one peer: rooms of
+  48 parts, 2.1 MB in all. At most 4,096 ids wait to be asked for, 64
+  first told of by any one peer. Of a length below the smallest
+  transaction, or above `--max-tx`, an id isn't asked for.
+- **The chain thread's queue:** transactions' messages (`HAVE`, `GET_TX`,
+  `TX_FRAGMENT`) come by a queue of their own (1,024 packets), so they
+  never crowd out blocks': the chain thread is woken for them once until
+  it looks, and takes 64 at a time after the blocks' queue. `GET_TX` is
+  served as `GET_BLOCK` is, at the asker's pace, from the pool.
+
+### Penalties
+
+**Decided:** banned, with the usual steps (10 minutes, an hour, 6 hours, a
+day), only for what an honest node never sends: a transaction that doesn't
+read or isn't in its one order, one whose commitment isn't the id asked
+for, a signature that doesn't hold, or parts that don't agree. Nothing for
+a fee or an output below our rules (other nodes may set theirs lower), an
+input that isn't there (it may have been spent in a block we haven't seen),
+a full pool, a replacement that loses, or one already known. The cheap
+checks come before the state and the signatures, so a refused transaction
+costs little.
+
+### Mining from the pool
+
+**Decided:** our miner takes the best paying first, as many as a block may
+hold and its prover can prove in time. **Proposed:** `--mine-leaves`, by
+default 4: the root's leaf (16 transactions, 8 signers, 16 inputs, 32
+outputs) and up to three parts ([the proof](proof.md)). A transaction that
+doesn't fit is passed over for the next, and the reward takes the fees.
+The leaves are counted as the prover cuts them, the reward's last.
+
+The miner has no store: the chain thread puts in its job, with the tip,
+the transactions chosen, the outputs they spend and the paths of every
+change of the block, read from the state at the tip. A job has room for
+1,024 changes and 4 MiB of transactions, made at startup: our prover is
+for small blocks, and a block of more is any other miner's to make.
+
+### The order of the work
+
+1. The pool, with the relay rules and admission, on the chain thread.
+   (Done.)
+2. Taking blocks and undoing them: the pool and its shelf follow. (Done.)
+3. `HAVE`, `GET_TX` and `TX_FRAGMENT`, the queue, and fetching. (Done.)
+4. Our miner filling blocks from the pool. (Done.)
+5. The wallet, in the node, and a test of nodes passing payments on and
+   mining them. (Done: see [The wallet](transactions.md#the-wallet); run
+   on the dev network, two nodes, a payment sent at one's prompt, mined
+   and taken by the other.)
+
 ## Sync
 
 A node that's behind, or new, has four things to do, in this order
@@ -1608,7 +1780,8 @@ named on the command line with `@<file>`:
     own access pattern: `peers.dat` (the [address
     book](#address-book-peersdat)), and the chain's `headers.dat`,
     `blocks.dat` and `state.dat` (see [Chain storage](#chain-storage)).
-  - `wallet.dat` (later): apart from the state, so it's easy to back up.
+  - `wallet.dat`: apart from the state, so it's easy to back up (see [The
+    wallet](transactions.md#the-wallet)).
   - The logs, unless `--logs-dir` or a log's own path puts them elsewhere.
 - **What goes where:** debug messages go to the main log and stderr
   (`log_all`); other messages, like a failed send, go to the file only
@@ -1754,7 +1927,8 @@ part.
 
 ### Mining, for trying the node out
 
-`--mine <address>` (64 hex digits, until the wallet gives one) starts a
+`--mine [address]` (`tab1…` or 64 hex digits; with none, the wallet's
+address 0) starts a
 miner thread as the node starts. It starts the prover's threads (one fewer
 than the machine has, beside its own), makes the provers once (some 8 s,
 and about 4.9 GB at the most), and then makes blocks one after another:
@@ -1870,7 +2044,7 @@ node, so the tree is cut at fixed heights instead:
 | top | the whole tree (2^41 places) | the next position at the point, then the hashes of its 128 parts of height 34 | 4,104 bytes |
 | list at 34 | 2^34 places | the hashes of its 4,096 parts of height 22 | 128 KB |
 | list at 22 | 2^22 places | the hashes of its 4,096 pieces | 128 KB |
-| piece | 1,024 places (height 10) | its outputs: a count (2 bytes), then each output's place in the piece (2 bytes) and its 56 bytes | 59,394 bytes, 44 parts |
+| piece | 1,024 places (height 10) | its outputs: a count (2 bytes), then each output's place in the piece (2 bytes) and its 44 bytes | 47,106 bytes, 35 parts |
 
 - Only what's below the next position is sent: a list stops at the last part
   that begins below it, and the rest are empty, with hashes known.
@@ -1950,8 +2124,8 @@ lists that as open.)
   in rooms for units of their own (`fetch::UNIT_ROOMS`), beside the
   blocks'. A part empty at the point is emptied in what's taken, a batch a
   commit, a few each time the chain thread is polled.
-- **Many small units at once, bounded by bytes.** A piece is about 12 KB
-  as the scale test's are (205 outputs), 59 KB at the most; a list 128 KB.
+- **Many small units at once, bounded by bytes.** A piece is about 9.4 KB
+  as the scale test's are (205 outputs), 47 KB at the most; a list 128 KB.
   So a unit's room holds no bytes of its own: they're in a pool of 8 MiB
   shared by the rooms, in chunks of 4 parts, taken as its parts are asked
   and given back as its length is known and as it's done. A unit whose
@@ -2542,8 +2716,8 @@ files in `<data dir>/state/`, and a fourth while syncing:
   up again when it's asked for, which only the end of a header sync does; rebuilt from `blocks.dat` at startup, walking back from the tip,
   whose id is in `state.dat`'s root record, with the tip before each block
   in its undo record. Nothing in memory grows with the chain's age.
-- **`state.dat`**: the unspent outputs, 56 bytes each (address 32,
-  value 8, memo 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
+- **`state.dat`**: the unspent outputs, 44 bytes each (address 32,
+  value 8, memo 4; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
   used again. An output's height isn't stored: no rule needs it. That a
   block doesn't spend its own outputs follows from the proof showing that
@@ -2644,7 +2818,7 @@ block's proof shows how it changed. It's the root of a binary tree with 2^41
 places, one for each position. All hashes are BLAKE3, keyed with a number for
 each use (`src/domain.rs`: 4 bytes little-endian, then zeros):
 
-- a place with an output: the hash of its 56 bytes, with key 1;
+- a place with an output: the hash of its 44 bytes, with key 1;
 - a place without: 32 zero bytes;
 - a node: the hash of the two below it, left then right, with key 2.
 
@@ -2705,7 +2879,7 @@ FIPS 205 (SLH-DSA), with a parameter set of our own: see
 - **Context:** each signature is bound to a short string saying what it's
   for, so one made for one purpose can't be used for another.
 - **Not yet:** secret keys aren't wiped from memory after use, and how they're
-  stored is up to the wallet, later.
+  stored is the wallet's (see [The wallet](transactions.md#the-wallet)).
 
 ### Our parameters and labels
 
@@ -2878,7 +3052,8 @@ and correctness comes from always being able to recover from that.
 | `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
 | `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (6 zero bits), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
-| `--mine <address>` and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
+| `--mine [address]` and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
+| `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the chain thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
 | `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |
 | `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][proof]`, with a count of the inputs in 3 bytes and of the outputs in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,987 bytes; tested |
@@ -2901,12 +3076,13 @@ and correctness comes from always being able to recover from that.
 
 ## Open questions
 
-1. **Maximum block size and maximum transaction size**, which set the `count`
-   limits.
+1. **Maximum block size and maximum transaction size**: decided, a block
+   by its bytes (see [Size limits](#size-limits)), a transaction 64 KiB for
+   relaying (see [the relay rules](#the-relay-rules)).
 2. **Byte order.** Proposed: big-endian, which the header code already uses.
-3. **Message types and payload formats**: announcing and requesting
-   transactions (blocks are [decided](#blocks-between-nodes)), runs of
-   headers for sync, and what `HELLO` carries besides its echo.
+3. **Message types and payload formats**: what `HELLO` carries besides
+   its echo. (Blocks are [decided](#blocks-between-nodes), and
+   transactions [proposed](#transactions-between-nodes).)
 4. **Connections**: a peer that forgets us now tells us with a `RESET`,
    prompted by our `PING` or, if we're the ponger, our probe (decided,
    implemented). Still open: the details of

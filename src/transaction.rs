@@ -6,16 +6,16 @@
 //! Numbers are little-endian.
 //!
 //! ```text
-//! output (56):
+//! output (44):
 //!    0..32  address: the owner's public key
 //!   32..40  value
-//!   40..56  memo
+//!   40..44  memo
 //! transaction:
 //!   how many signers (4) | how many outputs (4)
 //!   for each signer, by key:   public key (32) | how many inputs (4)
 //!   for each input, by signer and then position:
-//!                              position (6) | value (8) | memo (16)
-//!   for each output:           the output (56)
+//!                              position (6) | value (8) | memo (4)
+//!   for each output:           the output (44)
 //!   for each signer:           signature (6,208)
 //! ```
 //!
@@ -39,14 +39,14 @@ use crate::state_tree::{OUTPUT, Output};
 /// What an output is paid to: a public key's bytes.
 pub type Address = [u8; PUBLIC_KEY_SIZE];
 
-pub const MEMO: usize = 16;
-/// Set by whoever makes an output: random, but for any part the recipient asks
-/// for, so that no two outputs are the same.
+pub const MEMO: usize = 4;
+/// Set by whoever makes an output: the number the recipient asked for, to
+/// tell their payments apart, or zeros. The chain doesn't look at it.
 pub type Memo = [u8; MEMO];
 
-const COUNTS: usize = 8;
-const SIGNER: usize = PUBLIC_KEY_SIZE + 4;
-const POSITION: usize = 6;
+pub(crate) const COUNTS: usize = 8;
+pub(crate) const SIGNER: usize = PUBLIC_KEY_SIZE + 4;
+pub(crate) const POSITION: usize = 6;
 pub(crate) const INPUT: usize = POSITION + 8 + MEMO;
 
 /// What a signature is for: `sphincs`'s context.
@@ -263,7 +263,7 @@ impl<'a> Transaction<'a> {
 		self.verify_with::<sphincs::Blake3>(network)
 	}
 
-	fn verify_with<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	pub(crate) fn verify_with<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 		self,
 		network: &Network,
 	) -> Result<Signed<'a>, Error> {
@@ -283,7 +283,8 @@ impl<'a> Signed<'a> {
 		self.0
 	}
 
-	#[cfg(test)]
+	/// One whose signatures were checked already: as the pool's were, for
+	/// a block mined here, and in tests.
 	pub(crate) fn without_checking(transaction: Transaction<'a>) -> Self {
 		Self(transaction)
 	}
@@ -396,7 +397,7 @@ mod tests {
 		let transaction = Transaction::read(draft.as_bytes()).unwrap();
 		assert_eq!(
 			hex(&transaction.commitment(&DEV)),
-			"d377569f26d76a42b7a9571c90cd5ebd9b3e696284d8c61ce3034a166de72003"
+			"d1dbab016b4f5b1094449c1692396da3ddccd1530629e420578871e4219fec71"
 		);
 		assert_ne!(transaction.commitment(&DEV), transaction.commitment(&MAIN));
 	}
@@ -404,7 +405,7 @@ mod tests {
 	#[test]
 	fn the_parts_of_an_output() {
 		let output = output(&A, 5, &[7; MEMO]);
-		let expected = [&[1; 32][..], &[5, 0, 0, 0, 0, 0, 0, 0], &[7; 16]].concat();
+		let expected = [&[1; 32][..], &[5, 0, 0, 0, 0, 0, 0, 0], &[7; 4]].concat();
 		assert_eq!(output[..], expected);
 		assert_eq!(address(&output), &A);
 		assert_eq!((value(&output), memo(&output)), (5, [7; MEMO]));
@@ -414,7 +415,7 @@ mod tests {
 	fn reading_gives_what_was_written() {
 		let draft = example();
 		let bytes = draft.as_bytes();
-		assert_eq!(bytes.len(), 8 + 2 * 36 + 3 * 30 + 2 * 56 + 2 * 6208);
+		assert_eq!(bytes.len(), 8 + 2 * 36 + 3 * 18 + 2 * 44 + 2 * 6208);
 		let transaction = Transaction::read(bytes).unwrap();
 		let spends: Vec<_> = transaction.spends().collect();
 		assert_eq!(

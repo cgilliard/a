@@ -3,8 +3,10 @@
 //! work, and hands it back ([`Exchange`]), to be checked and taken as any
 //! block is ([`crate::keeper`]), and sent on as any is.
 //!
-//! The miner has no store. What a block of no transactions reads of the
-//! state is in the job ([`AtTip`]), with the chain's proof in the tip's
+//! The miner has no store. What a block reads of the state is in the job:
+//! the hash and the next position ([`AtTip`]), and the outputs the
+//! transactions chosen for it spend, with the paths of all it changes, read
+//! by the chain thread at the tip; and the chain's proof in the tip's
 //! block: it's gone on from as it was received, as another node's would
 //! be. The prover's threads are started as mining begins, and the provers
 //! are made then, once: some gigabytes, and a few seconds. The nodes'
@@ -29,23 +31,26 @@ use crate::error::{Code, Error};
 use crate::genesis::Genesis;
 use crate::header::{Header, MEDIAN};
 use crate::logger::Logger;
-use crate::mine::{AtTip, Making, Miner, Provers, search};
+use crate::mine::{AtTip, Making, Miner, Path, Provers, Reads, search};
 use crate::network::MAIN;
 use crate::node::Said;
 use crate::page_file::Disk;
 use crate::par;
 use crate::rand::Rng;
+use crate::state_tree::Output;
 use crate::store::Store;
 use crate::touch;
-use crate::transaction::Address;
+use crate::transaction::{Address, Signed, Transaction};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The most changes a block this node makes has: its prover is for small
-/// blocks.
-const CHANGES: usize = 1024;
+/// The most changes a block this node makes has, the reward's among them:
+/// its prover is for small blocks.
+pub const CHANGES: usize = 1024;
+/// The most bytes of transactions a job carries.
+pub const JOB_BYTES: usize = 4 << 20;
 
 /// How many nonces are tried before the time is looked at again, and
 /// whether a job has come.
@@ -61,6 +66,15 @@ pub struct Job {
 	pub known: usize,
 	pub at: AtTip,
 	pub proof: Vec<u8>,
+	/// The transactions for the block, one after another, and each one's
+	/// length.
+	transactions: Vec<u8>,
+	lens: Vec<usize>,
+	/// What they spend, by position: the output there, and its path.
+	spent: Vec<(u64, Output, Path)>,
+	/// The paths of the positions from `at.next` on that the block's
+	/// outputs take, the reward's last; none if it's the reward alone.
+	made: Vec<Path>,
 }
 
 impl Job {
@@ -68,13 +82,77 @@ impl Job {
 	pub fn new() -> Self {
 		let mut proof = Vec::with_capacity(block_bytes::MOST);
 		touch::vec(&mut proof, 0);
+		let mut transactions = Vec::with_capacity(JOB_BYTES);
+		touch::vec(&mut transactions, 0);
+		let mut lens = Vec::with_capacity(CHANGES);
+		touch::vec(&mut lens, 0);
+		let mut spent = Vec::with_capacity(CHANGES);
+		touch::vec(
+			&mut spent,
+			(0, [0; crate::state_tree::OUTPUT], AtTip::NONE.path),
+		);
+		let mut made = Vec::with_capacity(CHANGES);
+		touch::vec(&mut made, AtTip::NONE.path);
 		Self {
 			header: Header::default(),
 			times: [0; MEDIAN],
 			known: 0,
 			at: AtTip::NONE,
 			proof,
+			transactions,
+			lens,
+			spent,
+			made,
 		}
+	}
+
+	/// Whether there's room for `bytes` more of a transaction that spends
+	/// `spends` and makes `outputs`.
+	pub fn has_room(&self, bytes: usize, spends: usize, outputs: usize) -> bool {
+		let made = self.made.len().max(1) + outputs;
+		self.transactions.len() + bytes <= JOB_BYTES
+			&& self.lens.len() < CHANGES
+			&& self.spent.len() + spends + made <= CHANGES
+	}
+
+	/// Adds the transaction `bytes`, whose signatures were checked, to the
+	/// block, reading from `state` (at the tip) what it spends and the
+	/// paths of what it changes: unless what it spends isn't there as it
+	/// says. Whether it was. It has to have room ([`Job::has_room`]).
+	/// Allocates nothing, but to build an error.
+	pub fn add(&mut self, bytes: &[u8], state: &impl Reads) -> Result<bool, Error> {
+		let transaction = Transaction::read(bytes)?;
+		for (position, output) in transaction.spends() {
+			if state.get(position)? != Some(output) {
+				return Ok(false);
+			}
+		}
+		for (position, output) in transaction.spends() {
+			self.spent.push((position, output, state.path(position)?));
+		}
+		if self.made.is_empty() {
+			self.made.push(self.at.path);
+		}
+		for _ in transaction.outputs() {
+			let position = self.at.next + self.made.len() as u64;
+			self.made.push(state.path(position)?);
+		}
+		self.transactions.extend_from_slice(bytes);
+		self.lens.push(bytes.len());
+		self.spent
+			.sort_unstable_by_key(|(position, _, _)| *position);
+		Ok(true)
+	}
+
+	/// The transactions for the block, in its order.
+	pub fn transactions(&self) -> impl Iterator<Item = Signed<'_>> {
+		let mut rest = &self.transactions[..];
+		self.lens.iter().map(move |len| {
+			let (bytes, after) = rest.split_at(*len);
+			rest = after;
+			let transaction = Transaction::read(bytes).expect("read when added");
+			Signed::without_checking(transaction)
+		})
 	}
 
 	/// Of the tip of `store`: its block is read into `buf`, with `spent`
@@ -90,6 +168,10 @@ impl Job {
 		self.known = store.times(&mut self.times)?;
 		self.at = AtTip::of(store.state())?;
 		self.proof.clear();
+		self.transactions.clear();
+		self.lens.clear();
+		self.spent.clear();
+		self.made.clear();
 		if self.header.height > 0
 			&& let Some(block) = store.block(self.header.height, buf)?
 			&& let Some(block) = block_bytes::read(block, spent)
@@ -114,6 +196,46 @@ impl Job {
 		(self.known, self.at) = (other.known, other.at);
 		self.proof.clear();
 		self.proof.extend_from_slice(&other.proof);
+		self.transactions.clear();
+		self.transactions.extend_from_slice(&other.transactions);
+		self.lens.clear();
+		self.lens.extend_from_slice(&other.lens);
+		self.spent.clear();
+		self.spent.extend_from_slice(&other.spent);
+		self.made.clear();
+		self.made.extend_from_slice(&other.made);
+	}
+}
+
+/// What the block reads of the state: what the job has of it.
+impl Reads for Job {
+	fn hash(&self) -> Hash {
+		self.at.hash
+	}
+
+	fn next_position(&self) -> u64 {
+		self.at.next
+	}
+
+	fn get(&self, position: u64) -> Result<Option<Output>, Error> {
+		let at = self.spent.binary_search_by_key(&position, |(at, _, _)| *at);
+		Ok(at.ok().map(|at| self.spent[at].1))
+	}
+
+	fn path(&self, position: u64) -> Result<Path, Error> {
+		let next = self.at.next;
+		if position == next {
+			return Ok(self.at.path);
+		}
+		if position > next
+			&& let Some(path) = self.made.get((position - next) as usize)
+		{
+			return Ok(*path);
+		}
+		match self.spent.binary_search_by_key(&position, |(at, _, _)| *at) {
+			Ok(at) => Ok(self.spent[at].2),
+			Err(_) => Err(Error::new(Code::OutputMissing(position))),
+		}
 	}
 }
 
@@ -348,7 +470,8 @@ pub(crate) trait Proves {
 	fn prove(
 		&mut self,
 		miner: &mut Miner,
-		at: (&Tip, &AtTip),
+		at: (&Tip, &Job),
+		transactions: &[Signed],
 		chained: &mut Chained,
 	) -> Result<(), Error>;
 	/// Reads a chain's proof, from `begin` to `end`, from `bytes`, as
@@ -362,7 +485,8 @@ impl Proves for Provers<'_, '_> {
 	fn prove(
 		&mut self,
 		miner: &mut Miner,
-		at: (&Tip, &AtTip),
+		at: (&Tip, &Job),
+		transactions: &[Signed],
 		chained: &mut Chained,
 	) -> Result<(), Error> {
 		let reborrowed = Provers {
@@ -370,7 +494,7 @@ impl Proves for Provers<'_, '_> {
 			proving: &mut *self.proving,
 			chaining: &mut *self.chaining,
 		};
-		miner.prove(at, &[], reborrowed, chained)
+		miner.prove(at, transactions, reborrowed, chained)
 	}
 
 	fn received(&mut self, bytes: &[u8], begin: &Hash, end: &Hash, into: &mut Chained) -> bool {
@@ -412,8 +536,15 @@ pub(crate) fn mine_on(
 		time: now().max(middle(tip.times) + 1),
 		aux: [0; 32],
 	};
-	let mut made = miner.header(&tip, &job.at, &[], &making)?;
-	provers.prove(miner, (&tip, &job.at), chained)?;
+	let mut transactions = miner.list();
+	transactions.extend(job.transactions());
+	let made = miner.header(&tip, job, &transactions, &making);
+	let made = made.and_then(|made| {
+		provers.prove(miner, (&tip, job), &transactions, chained)?;
+		Ok(made)
+	});
+	miner.give_back(transactions);
+	let mut made = made?;
 	let proven = begun.elapsed();
 	let target = (rules.schedule).after(rules.began, tip.header.height, tip.header.time);
 	let mut from = 0;
@@ -499,7 +630,8 @@ pub(crate) mod tests {
 		fn prove(
 			&mut self,
 			_: &mut Miner,
-			(tip, _): (&Tip, &AtTip),
+			(tip, _): (&Tip, &Job),
+			_: &[Signed],
 			chained: &mut Chained,
 		) -> Result<(), Error> {
 			// It goes on from the tip's proof, as it was received: none
@@ -576,6 +708,92 @@ pub(crate) mod tests {
 			store.extend(&header, &bytes, checked.change).unwrap();
 		}
 		Ok(())
+	}
+
+	#[test]
+	fn a_job_carries_payments_into_the_block() {
+		// What the job is given of the pool is in the block, read from the
+		// state as it is at the tip; what isn't there as it says isn't
+		// added. Mined again, it allocates nothing.
+		let dir = temp_dir("mining-pays");
+		let mut quick = Quick::new(false);
+		let begins = begins();
+		// Three, so the outputs' positions, from 3, cross a boundary of
+		// the tree, and their paths differ.
+		mine_to(&dir, &begins, &mut quick, 3).unwrap();
+		let rules = begins.rules();
+		let mut store = store::open(&dir, &begins.first(), &rules).unwrap();
+		let coin = store.state().get(0).unwrap().unwrap();
+		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
+		let pay = |coin: &Output| {
+			let paid = crate::transaction::output(&[9; 32], value - 1_000_000, &[0; 4]);
+			let input = crate::transaction::Input::of(0, coin);
+			let draft = crate::transaction::Draft::new(&[([7; 32], input)], &[paid]).unwrap();
+			draft.as_bytes().to_vec()
+		};
+		let mut job = Job::new();
+		let (mut buf, mut spent) = (vec![0; block_bytes::MOST], Vec::with_capacity(MAX_CHANGES));
+		job.of(&mut store, &mut buf, &mut spent).unwrap();
+		let mut other = coin;
+		other[39] ^= 1;
+		assert!(!job.add(&pay(&other), store.state()).unwrap());
+		assert_eq!(job.transactions().count(), 0);
+		assert!(job.has_room(6_314, 1, 1));
+		assert!(job.add(&pay(&coin), store.state()).unwrap());
+		assert_eq!(job.transactions().count(), 1);
+		// What it reads of the state is the state's: what's spent, and the
+		// paths of each change; and so is the copy handed to the miner.
+		let exchange = Exchange::new();
+		exchange.post(&job);
+		let mut taken = Job::new();
+		exchange.take(&mut taken);
+		for job in [&job, &taken] {
+			let state = store.state();
+			assert_eq!(job.transactions().count(), 1);
+			assert_eq!(job.get(0).unwrap(), Some(coin));
+			assert_eq!(job.get(1).unwrap(), None);
+			for position in [0, 3, 4] {
+				assert_eq!(job.path(position).unwrap(), state.path(position).unwrap());
+			}
+			assert!(job.path(5).is_err());
+		}
+		assert_ne!(
+			store.state().path(3).unwrap(),
+			store.state().path(4).unwrap()
+		);
+		let mut miner = Miner::new(DEV, CHANGES);
+		let mut chained = quick.chained();
+		let mut bytes = Vec::with_capacity(block_bytes::MOST);
+		let mut rng = Rng::new().unwrap();
+		let mut mine = |chained: &mut Chained, bytes: &mut Vec<u8>| {
+			let to = ([7; 32], &mut rng);
+			let mined = mine_on(
+				&job,
+				(&rules, &mut miner),
+				&mut quick,
+				chained,
+				to,
+				bytes,
+				|| false,
+			);
+			mined.unwrap().unwrap();
+		};
+		mine(&mut chained, &mut bytes);
+		let n = crate::test_support::allocations_during(|| mine(&mut chained, &mut bytes));
+		assert_eq!(n, 0);
+		let mut checker = Quick::new(false);
+		let mut received = checker.chained();
+		let proof =
+			|proof: &[u8], begin: &_, end: &_| checker.received(proof, begin, end, &mut received);
+		let checked = check(&rules, &job.tip(), now(), &bytes, &mut spent, proof).unwrap();
+		assert_eq!(checked.outputs.len(), 2);
+		assert_eq!(checked.outputs[0][..32], [9; 32]);
+		store
+			.extend(&checked.header, &bytes, checked.change)
+			.unwrap();
+		assert_eq!(store.state().get(0).unwrap(), None);
+		drop(store);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

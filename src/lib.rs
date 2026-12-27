@@ -1,7 +1,9 @@
 // What only the slow tests use, which aren't in the coverage build.
 #![cfg_attr(coverage, allow(dead_code, unused_imports))]
 
+pub mod address;
 pub mod address_book;
+pub mod aead;
 pub mod alg;
 pub mod argument;
 pub mod ask;
@@ -24,6 +26,7 @@ pub mod coins;
 pub mod commit;
 pub mod compression;
 pub mod config;
+pub mod console;
 pub mod cookie;
 #[cfg(any(test, feature = "dev"))]
 pub mod dev;
@@ -55,15 +58,19 @@ pub mod par;
 pub mod part;
 pub mod past;
 pub mod peers;
+pub mod phrase;
 pub mod platform;
+pub mod pool;
 pub mod product;
 pub mod proven;
 pub mod rand;
 pub mod reach;
 pub mod read_ahead;
 pub mod recursion;
+pub mod relay;
 pub mod request;
 pub mod request_log;
+pub mod scrypt;
 pub mod seeds;
 pub mod serve;
 pub mod server;
@@ -81,12 +88,14 @@ pub mod store;
 pub mod sumcheck;
 pub mod switch;
 pub mod sync_file;
+pub mod table;
 pub mod target;
 pub mod timer;
 pub mod touch;
 pub mod transaction;
 pub mod transcript;
 pub mod units;
+pub mod wallet;
 pub mod weights;
 pub mod work;
 pub mod worked;

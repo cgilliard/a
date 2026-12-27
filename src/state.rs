@@ -17,7 +17,7 @@
 //!    8..40  the hash of the state before the block
 //!   40..56  reference to the page before this one, or zeros
 //!   56..88  the chain's tip before the block: its header's id
-//!   56..    outputs it spent: position (6) | output (56)
+//!   56..    outputs it spent: position (6) | output (44)
 //! list page: a reference to the last undo page of each block, oldest first
 //! root record's payload:
 //!    0..49  the state tree's root (see `Root`)
@@ -62,7 +62,7 @@ use crate::page_file::{self, Disk, PageFile, PageRef, Transaction};
 use crate::past::{self, LEVELS, PASTS, Past, SYNC_EVERY};
 use crate::read_ahead::ReadAhead;
 use crate::state_tree::{
-	Ahead, Beside, Change, Edit, HEIGHT, OUTPUT, Output, Pages, Removed, Root, StateTree,
+	Ahead, Beside, Change, Edit, HEIGHT, OUTPUT, Output, Pages, Record, Removed, Root, StateTree,
 };
 use crate::state_unit::{self, PIECE_OUTPUTS, Unit, UnitRoom};
 use crate::touch;
@@ -529,6 +529,13 @@ impl<D: Disk> State<D> {
 			false => state_unit::put_list(hashes, out),
 		}
 		Ok(true)
+	}
+
+	/// Each output that isn't spent, with its position, in order, until
+	/// `each` says to stop: as a wallet reads what it holds.
+	pub fn each(&self, each: &mut impl FnMut(&Record) -> bool) -> Result<(), Error> {
+		let all = 0..self.next_position();
+		self.tree.range_with(&self.file, &self.now.tree, all, each)
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
@@ -1739,7 +1746,7 @@ pub(crate) mod tests {
 			32 * (past.next - (1 << 34)).div_ceil(1 << 22) as usize
 		);
 		let full = history[past.height as usize].model.range(..1024).count();
-		assert_eq!(read(Unit::new(10, 0), &mut out), 2 + 58 * full);
+		assert_eq!(read(Unit::new(10, 0), &mut out), 2 + 46 * full);
 		assert!(full > 900, "{full}");
 		assert_eq!(read(Unit::new(10, 2), &mut out), 2);
 		assert_eq!(out, [0, 0]);

@@ -5,6 +5,9 @@
 //!
 //! - **Packets** come by a queue of [`QUEUE`] slots, a packet each, made
 //!   once: the reader never waits on it, and drops what doesn't fit.
+//!   Transactions' (`HAVE`, `GET_TX`, `TX_FRAGMENT`) come by one of their
+//!   own, of [`TX_QUEUE`], so they never crowd out blocks': it's emptied
+//!   after the other, 64 at a time.
 //! - **Peers** are the peer table's connected ones, looked at every
 //!   [`LINKS_EVERY`] under its lock (a copy, [`Peers::links_into`]), and as
 //!   a packet comes from an address not known yet: each has a slot while
@@ -19,23 +22,28 @@
 use crate::block_bytes;
 use crate::block_check::Rules;
 use crate::chained::{self, Chained, Checking, main_nodes};
+use crate::console;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
 use crate::keeper::{self, Keeper, Mined, Sizes};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::mining::{self, Exchange, Job};
-use crate::packet::MAX_PACKET_SIZE;
+use crate::packet::{MAX_PACKET_SIZE, Type};
 use crate::panic_log::named_thread;
 use crate::peers::{Link, Peers};
 use crate::serve::{self, host_of};
 use crate::store::Store;
 use crate::sync_file::SyncFile;
 use crate::touch;
+use crate::wallet::Wallet;
 use std::collections::HashMap;
 use std::fs::File;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{
+	Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,6 +51,10 @@ use std::time::{Duration, Instant};
 /// Packets that can wait for the chain thread: 1,400 bytes each, so about
 /// 3 MB.
 pub const QUEUE: usize = 2048;
+/// Transactions' packets that can wait: about 1.4 MB.
+pub const TX_QUEUE: usize = 1024;
+/// Transactions' packets taken between looks at the other queue.
+const TX_BATCH: usize = 64;
 
 /// How often the peer table's connections are looked at.
 pub const LINKS_EVERY: Duration = Duration::from_millis(250);
@@ -59,6 +71,11 @@ pub enum Message {
 	Packet(Inbound),
 	/// The miner handed a block in.
 	Mined,
+	/// A transaction's packet is in its queue.
+	Tx,
+	/// What's typed at the prompt, or done there: the answer goes back by
+	/// the sender.
+	Ask(console::Request, Sender<console::Reply>),
 }
 
 /// A packet: the first `len` bytes.
@@ -70,11 +87,25 @@ pub struct Inbound {
 
 /// The reader's end of the queue to the chain thread.
 #[derive(Clone)]
-pub struct Queue(SyncSender<Message>);
+pub struct Queue {
+	blocks: SyncSender<Message>,
+	txs: SyncSender<Inbound>,
+	/// Whether the chain thread is woken for transactions' already, and
+	/// hasn't looked: so one wake waits in the other queue at the most.
+	woken: Arc<AtomicBool>,
+}
+
+/// The queues to the chain thread, and their other ends.
+fn queues() -> (Queue, Receiver<Message>, Receiver<Inbound>) {
+	let (blocks, from_blocks) = sync_channel(QUEUE);
+	let (txs, from_txs) = sync_channel(TX_QUEUE);
+	let woken = Arc::new(AtomicBool::new(false));
+	(Queue { blocks, txs, woken }, from_blocks, from_txs)
+}
 
 impl Queue {
 	/// Hands over `packet` from `from`, if there's room: whether there was,
-	/// or why not.
+	/// or why not. A transaction's goes by its own queue.
 	pub fn packet(&self, packet: &[u8], from: SocketAddrV4) -> Result<(), &'static str> {
 		let mut inbound = Inbound {
 			from,
@@ -82,7 +113,21 @@ impl Queue {
 			bytes: [0; MAX_PACKET_SIZE],
 		};
 		inbound.bytes[..packet.len()].copy_from_slice(packet);
-		match self.0.try_send(Message::Packet(inbound)) {
+		let tx = [Type::Have, Type::GetTx, Type::TxFragment].map(|t| t as u8);
+		if packet.get(1).is_some_and(|kind| tx.contains(kind)) {
+			return match self.txs.try_send(inbound) {
+				Ok(()) => {
+					// If the other's full, it's looked at soon anyway.
+					if !self.woken.swap(true, Ordering::AcqRel) {
+						let _ = self.blocks.try_send(Message::Tx);
+					}
+					Ok(())
+				}
+				Err(TrySendError::Full(_)) => Err("the chain's queue of transactions is full"),
+				Err(TrySendError::Disconnected(_)) => Err("the chain has stopped"),
+			};
+		}
+		match self.blocks.try_send(Message::Packet(inbound)) {
 			Ok(()) => Ok(()),
 			Err(TrySendError::Full(_)) => Err("the chain's queue is full"),
 			Err(TrySendError::Disconnected(_)) => Err("the chain has stopped"),
@@ -92,7 +137,15 @@ impl Queue {
 	/// Says the miner handed a block in. If the queue is full, it's seen
 	/// within `LINKS_EVERY` anyway.
 	pub fn mined(&self) {
-		let _ = self.0.try_send(Message::Mined);
+		let _ = self.blocks.try_send(Message::Mined);
+	}
+
+	/// The chain thread's answer to `request`, waited for: none if it's
+	/// stopped. For the prompt, which allocates as it likes.
+	pub fn ask(&self, request: console::Request) -> Option<console::Reply> {
+		let (reply, answer) = channel();
+		self.blocks.send(Message::Ask(request, reply)).ok()?;
+		answer.recv().ok()
 	}
 }
 
@@ -104,10 +157,14 @@ pub struct ChainThread {
 	sizes: Sizes,
 	key: [u8; 32],
 	queue: Receiver<Message>,
+	txs: Receiver<Inbound>,
+	woken: Arc<AtomicBool>,
 	socket: UdpSocket,
 	peers: Weak<Mutex<Peers>>,
 	logger: Logger,
 	exchange: Option<Arc<Exchange>>,
+	wallet: Option<Wallet>,
+	give_out: u32,
 }
 
 /// What a `ChainThread` is made of: the chain, and how it's checked;
@@ -123,14 +180,20 @@ pub struct Parts {
 	pub logger: Logger,
 	/// With `--mine`: where the miner's jobs and blocks go.
 	pub exchange: Option<Arc<Exchange>>,
+	/// The node's wallet, if it has one; and how many of its addresses are
+	/// given out (`--max-addresses`).
+	pub wallet: Option<Wallet>,
+	pub give_out: u32,
 }
 
 impl ChainThread {
 	/// The chain thread of `parts`, and the queue to it. The queue's slots
 	/// are made here.
 	pub fn new(parts: Parts) -> (Self, Queue) {
-		let (send, queue) = sync_channel(QUEUE);
+		let (send, queue, txs) = queues();
 		let thread = Self {
+			txs,
+			woken: send.woken.clone(),
 			store: parts.store,
 			sync: parts.sync,
 			rules: parts.rules,
@@ -141,8 +204,10 @@ impl ChainThread {
 			peers: parts.peers,
 			logger: parts.logger,
 			exchange: parts.exchange,
+			wallet: parts.wallet,
+			give_out: parts.give_out,
 		};
-		(thread, Queue(send))
+		(thread, send)
 	}
 
 	/// Starts it. It runs until every end of its queue is gone, or the
@@ -179,6 +244,10 @@ impl ChainThread {
 			logger: self.logger,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
+		if let Some(wallet) = self.wallet {
+			keeper.with_wallet(wallet, mining::now(), &mut wire)?;
+		}
+		let give_out = self.give_out;
 		let mut links = Links::new(peers);
 		let started = Instant::now();
 		let clock = || started.elapsed().as_micros() as Micros;
@@ -188,9 +257,13 @@ impl ChainThread {
 		let mut exchange = self.exchange;
 		let mut moves = None;
 		let (mut wake, mut links_at, mut unknown_at): (Micros, Micros, Micros) = (0, 0, 0);
+		let mut txs_left = false;
 		loop {
 			let now = clock();
-			let until = wake.min(links_at).saturating_sub(now);
+			let until = match txs_left {
+				true => 0,
+				false => wake.min(links_at).saturating_sub(now),
+			};
 			let message = match self.queue.recv_timeout(Duration::from_micros(until)) {
 				Ok(message) => Some(message),
 				Err(RecvTimeoutError::Timeout) => None,
@@ -204,23 +277,45 @@ impl ChainThread {
 			}
 			let mut soon = false;
 			let mut next = message;
-			while let Some(message) = next.take() {
-				if let Message::Packet(packet) = message {
-					let mut slot = links.slot(&packet.from);
-					if slot.is_none() && now >= unknown_at {
-						links.refresh(&self.peers, &mut keeper, &mut wire);
-						unknown_at = now + UNKNOWN_EVERY;
-						slot = links.slot(&packet.from);
-					}
-					if let Some(slot) = slot {
+			let mut give = |packet: &Inbound, keeper: &mut Keeper<_, _>, wire: &mut Wire| {
+				let mut slot = links.slot(&packet.from);
+				if slot.is_none() && now >= unknown_at {
+					links.refresh(&self.peers, keeper, wire);
+					unknown_at = now + UNKNOWN_EVERY;
+					slot = links.slot(&packet.from);
+				}
+				match slot {
+					Some(slot) => {
 						let bytes = &packet.bytes[..usize::from(packet.len)];
-						soon |= keeper.packet(slot, bytes, at, &mut wire)?;
+						keeper.packet(slot, bytes, at, wire)
 					}
+					None => Ok(false),
+				}
+			};
+			while let Some(message) = next.take() {
+				match message {
+					Message::Packet(packet) => soon |= give(&packet, &mut keeper, &mut wire)?,
+					Message::Ask(request, reply) => {
+						let answer = console::answer(&mut keeper, request, at.1, give_out);
+						let _ = reply.send(answer);
+						soon = true;
+					}
+					Message::Mined | Message::Tx => {}
 				}
 				// A few at a time, between polls.
 				if !soon {
 					next = self.queue.try_recv().ok();
 				}
+			}
+			// Then transactions', a few.
+			self.woken.store(false, Ordering::Release);
+			txs_left = false;
+			for _ in 0..TX_BATCH {
+				let Ok(packet) = self.txs.try_recv() else {
+					break;
+				};
+				soon |= give(&packet, &mut keeper, &mut wire)?;
+				txs_left = true;
 			}
 			if let Some(on) = &exchange
 				&& let Some(made) = on.take_block(&mut mined)
@@ -398,6 +493,41 @@ mod tests {
 	use super::*;
 	use std::net::Ipv4Addr;
 
+	#[test]
+	fn transactions_go_by_a_queue_of_their_own() {
+		// So however many come, blocks' have their room: the other queue
+		// is only woken, once till it's looked at.
+		let (queue, blocks, txs) = queues();
+		let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+		let packet = |kind: Type| crate::packet::Header::single(kind, [1; 16]).to_bytes();
+		for kind in [Type::Have, Type::GetTx, Type::TxFragment] {
+			for _ in 0..TX_QUEUE / 3 {
+				queue.packet(&packet(kind), from).unwrap();
+			}
+		}
+		let full = TX_QUEUE - 3 * (TX_QUEUE / 3);
+		for _ in 0..full {
+			queue.packet(&packet(Type::Have), from).unwrap();
+		}
+		assert_eq!(
+			queue.packet(&packet(Type::Have), from),
+			Err("the chain's queue of transactions is full")
+		);
+		queue.packet(&packet(Type::Tip), from).unwrap();
+		assert!(matches!(blocks.try_recv(), Ok(Message::Tx)));
+		assert!(
+			matches!(blocks.try_recv(), Ok(Message::Packet(p)) if p.bytes[1] == Type::Tip as u8)
+		);
+		assert!(blocks.try_recv().is_err());
+		assert_eq!(txs.try_iter().count(), TX_QUEUE);
+		// Looked at, it's woken again.
+		queue.woken.store(false, Ordering::Release);
+		queue.packet(&packet(Type::GetTx), from).unwrap();
+		queue.packet(&packet(Type::GetTx), from).unwrap();
+		assert!(matches!(blocks.try_recv(), Ok(Message::Tx)));
+		assert!(blocks.try_recv().is_err());
+	}
+
 	fn link(n: u8, theirs: u8) -> Link {
 		Link {
 			addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 3737),
@@ -488,12 +618,17 @@ mod tests {
 				crew: 1,
 				serving: 1,
 				serve_rate: None,
+				pool: 1 << 20,
+				relay: crate::pool::Rules::DEFAULT,
+				mine_leaves: 4,
 			},
 			key: [1; 32],
 			socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
 			peers: Arc::downgrade(&table),
 			logger: Logger::without_stderr(config).unwrap(),
 			exchange: Some(Arc::clone(&exchange)),
+			wallet: None,
+			give_out: 20,
 		});
 		let running = thread.spawn();
 		let mut job = Job::new();
@@ -547,6 +682,9 @@ mod tests {
 			crew: 1,
 			serving: 1,
 			serve_rate: None,
+			pool: 1 << 20,
+			relay: crate::pool::Rules::DEFAULT,
+			mine_leaves: 4,
 		};
 		let any = |_: &[u8], _: &Hash, _: &Hash| true;
 		let mut keeper = Keeper::new((store, sync), (rules, any), sizes, [1; 32]).unwrap();

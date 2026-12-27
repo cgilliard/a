@@ -102,13 +102,14 @@ pub struct What {
 
 /// The store serves the blocks it keeps, of any branch, batches of the
 /// chain to its last headers, and the state at the sync points it keeps
-/// pasts of.
+/// pasts of; but no transactions, which are the pool's.
 impl<D: Disk> Source for Store<D> {
 	fn has(&mut self, what: &What) -> Result<bool, Error> {
 		match what.asked {
 			Asked::Block => self.has_block(what.height, &what.id),
 			Asked::Headers => Ok(self.has_batch(&what.id, what.height)),
 			Asked::State(_) => Ok(self.serves_state(&what.id, unit_of(what))),
+			Asked::Tx => Ok(false),
 		}
 	}
 
@@ -117,6 +118,7 @@ impl<D: Disk> Source for Store<D> {
 			Asked::Block => self.block_of(what.height, &what.id, buf)?,
 			Asked::Headers => self.batch(&what.id, what.height, buf)?,
 			Asked::State(_) => return self.state_unit(&what.id, unit_of(what), buf),
+			Asked::Tx => None,
 		};
 		Ok(read.map(<[u8]>::len))
 	}
@@ -523,7 +525,7 @@ impl Serve {
 		};
 		let bytes = &self.slots[slot].bytes[..self.slots[slot].len];
 		let count = match job.what.asked {
-			Asked::Block | Asked::State(_) => packet::parts_of(bytes.len()),
+			Asked::Block | Asked::State(_) | Asked::Tx => packet::parts_of(bytes.len()),
 			Asked::Headers => packet::headers_parts_of(bytes.len() / header::BYTES),
 		};
 		let mut packet = [0; MAX_PACKET_SIZE];
@@ -545,6 +547,7 @@ impl Serve {
 				Asked::Block => packet::block_fragment(job.id, bytes, seq, &mut packet),
 				Asked::Headers => packet::headers_fragment(job.id, bytes, seq, &mut packet),
 				Asked::State(_) => packet::state_fragment(job.id, bytes, seq, &mut packet),
+				Asked::Tx => packet::tx_fragment(job.id, bytes, seq, &mut packet),
 			};
 			out.send(usize::from(job.peer), &packet[..len]);
 			(sent, bytes_sent) = (sent + 1, bytes_sent + len as u64);

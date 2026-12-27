@@ -61,7 +61,7 @@ use crate::network::Network;
 use crate::part;
 use crate::reach::{Reach, Within};
 use crate::signed::{self, Asked, Signatures};
-use crate::transaction::Signed;
+use crate::transaction::{Signed, Transaction};
 use crate::work::{self, MIX, Params, WINDOWS};
 use crate::worked::{self, Of, TEXT_ROW, Work};
 use crate::wots::{self, Wots};
@@ -228,6 +228,81 @@ pub const PART_TABLES: usize = table::TEXT;
 pub enum Leaf {
 	Root,
 	Part(usize),
+}
+
+/// Which of `parts` to go on in, for `left` items of `kind` to come: the
+/// first, unless they're more than it has room for, and another has more.
+fn choose(parts: &[Room], kind: Kind, left: usize) -> usize {
+	let most = (0..parts.len()).max_by_key(|at| (parts[*at].of(kind), usize::MAX - at));
+	match most {
+		Some(most) if left > parts[0].of(kind) => most,
+		_ => 0,
+	}
+}
+
+/// How many leaves a block's proof takes, counted as gathering cuts it, a
+/// transaction at a time in the block's order (the reward among them):
+/// for choosing what a block has, without gathering it.
+#[derive(Clone, Copy, Debug)]
+pub struct Leaves {
+	root: Room,
+	parts: &'static [Room],
+	/// The room of the leaf being filled: 0 the root's, else the part's
+	/// before it; and how many of each kind it has.
+	room: usize,
+	counts: [usize; 4],
+	leaves: usize,
+}
+
+impl Leaves {
+	/// Of a block begun, in `root`'s room and then `parts`'.
+	pub const fn new(root: Room, parts: &'static [Room]) -> Self {
+		Self {
+			root,
+			parts,
+			room: 0,
+			counts: [0; 4],
+			leaves: 1,
+		}
+	}
+
+	pub fn count(&self) -> usize {
+		self.leaves
+	}
+
+	pub fn add(&mut self, transaction: &Transaction) {
+		self.fit(Kind::Head, 1);
+		for (_, inputs) in transaction.signers() {
+			self.fit(Kind::Signer, 1);
+			for at in 0..inputs.len() {
+				self.fit(Kind::Input, inputs.len() - at);
+			}
+		}
+		let outputs = transaction.outputs().len();
+		for at in 0..outputs {
+			self.fit(Kind::Output, outputs - at);
+		}
+	}
+
+	/// The reward: a transaction of an output alone.
+	pub fn add_reward(&mut self) {
+		self.fit(Kind::Head, 1);
+		self.fit(Kind::Output, 1);
+	}
+
+	fn fit(&mut self, kind: Kind, left: usize) {
+		let room = match self.room {
+			0 => self.root,
+			part => self.parts[part - 1],
+		};
+		let at = KINDS.iter().position(|k| *k == kind).unwrap();
+		if self.counts[at] >= room.of(kind) {
+			self.leaves += 1;
+			self.room = 1 + choose(self.parts, kind, left);
+			self.counts = [0; 4];
+		}
+		self.counts[at] += 1;
+	}
 }
 
 /// What's called with a leaf that's full, and isn't the block's last: to
@@ -556,12 +631,7 @@ impl Proving {
 	/// the first part's, unless they're more than it has room for, and
 	/// another has more. Any is held to: which is the prover's to say.
 	fn choose(&self, kind: Kind, left: usize) -> usize {
-		let parts = &self.rooms[1..];
-		let most = (0..parts.len()).max_by_key(|at| (parts[*at].of(kind), usize::MAX - at));
-		match most {
-			Some(most) if left > parts[0].of(kind) => most,
-			_ => 0,
-		}
+		choose(&self.rooms[1..], kind, left)
 	}
 
 	fn change(&mut self, change: &Change, path: &mut impl FnMut(&Change) -> [Hash; LEVELS]) {
@@ -799,7 +869,7 @@ pub(crate) mod tests {
 	pub(crate) const B: Address = *b"and another key, of other halves";
 
 	pub(crate) fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 16])
+		output(address, value, &[9; 4])
 	}
 
 	/// The state as the leaves' hashes, by position.
@@ -1276,6 +1346,12 @@ pub(crate) mod tests {
 		assert_eq!(after, expected.unwrap());
 		let kinds: Vec<Leaf> = leaves.iter().map(|(leaf, _)| *leaf).collect();
 		assert_eq!(kinds, [Leaf::Root, Leaf::Part(0), Leaf::Part(0)]);
+		// Counted as they're cut.
+		let mut counted = super::Leaves::new(LITTLE, &PARTS);
+		for draft in drafts(&came) {
+			counted.add(&signed(&draft).transaction());
+		}
+		assert_eq!(counted.count(), leaves.len());
 		let hashes: Vec<[Hash; 2]> = leaves.iter().map(|(_, public)| ends(public)).collect();
 		assert_eq!(hashes[0][0], came.hash());
 		for pair in hashes.windows(2) {
