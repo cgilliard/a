@@ -33,9 +33,19 @@ use crate::work::{self, Params};
 pub const TIMESTAMP: u64 = 1_798_070_400;
 
 /// How many of its highest bits are nothing in the target of the first
-/// blocks: and the target is never more than that, however far the chain
-/// falls behind.
-pub const INITIAL_DIFFICULTY_ZEROS: u32 = 6;
+/// block: where the difficulty starts. From there it goes by the schedule,
+/// harder or easier, down to the floor.
+pub const INITIAL_DIFFICULTY_ZEROS: u32 = 7;
+
+/// How many of its highest bits are nothing in the easiest target there may
+/// be, however far the chain falls behind: the floor. A value of its own,
+/// not the initial one's (here one bit easier, to show they're apart); 0
+/// would be no floor at all.
+pub const FLOOR_DIFFICULTY_ZEROS: u32 = 6;
+
+// The floor is no harder than where the difficulty starts: else the start
+// would be the floor's.
+const _: () = assert!(FLOOR_DIFFICULTY_ZEROS <= INITIAL_DIFFICULTY_ZEROS);
 
 /// What the first header holds for its miner's bytes: which tells one
 /// network from another that began at the same time.
@@ -83,15 +93,17 @@ pub struct Genesis {
 	pub state: Hash,
 }
 
-/// The network, from all of the above: a block every ten minutes, and a
-/// target never more than the first.
+/// The network, from all of the above: a block every ten minutes, the
+/// difficulty starting at the first target and free to go either way, down
+/// to the floor.
 pub fn genesis() -> Genesis {
 	let first = Target::of_zeros(INITIAL_DIFFICULTY_ZEROS);
+	let floor = Target::of_zeros(FLOOR_DIFFICULTY_ZEROS);
 	Genesis {
 		began: TIMESTAMP,
 		named: NAMED,
 		nonce: NONCE,
-		schedule: Schedule::main(first, first),
+		schedule: Schedule::main(first, floor),
 		work: WORK,
 		next: 0,
 		state: empty_hash(),
@@ -220,6 +232,25 @@ mod tests {
 		);
 		assert_eq!(genesis.first().mix, worked.mix);
 		assert_eq!(genesis.first().worked(&genesis.work), Some(worked.result));
+	}
+
+	#[test]
+	fn the_difficulty_starts_at_the_first_target_and_goes_either_way() {
+		let schedule = genesis().schedule;
+		let first = Target::of_zeros(INITIAL_DIFFICULTY_ZEROS);
+		let day = 24 * 3600;
+		// On time: the first target. Ahead: harder. Behind: easier than the
+		// first, until the floor, and no easier.
+		assert_eq!(schedule.after(TIMESTAMP, 144, TIMESTAMP + day), first);
+		assert!(schedule.after(TIMESTAMP, 144, TIMESTAMP + day / 2) < first);
+		let behind = schedule.after(TIMESTAMP, 0, TIMESTAMP + 2 * day);
+		assert!(
+			behind > first,
+			"a chain behind gets easier than the first target"
+		);
+		let floor = Target::of_zeros(FLOOR_DIFFICULTY_ZEROS);
+		assert_eq!(schedule.after(TIMESTAMP, 0, TIMESTAMP + 400 * day), floor);
+		assert_eq!(schedule.most, floor);
 	}
 
 	#[test]

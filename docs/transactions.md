@@ -348,10 +348,119 @@ signature, and about 549 compressions to check one, where NIST's 128s takes 2,42
 [The proof](proof.md#smaller-sphincs-signatures-agreed) has why, and
 [the protocol](protocol.md#our-parameters-and-labels) what each hash takes in.
 
+## Names
+
+**[agreed, 2026-12-27]** for what each point marked so says; the rest is
+**[proposed]**, to be agreed before it's built. As the reference has them
+(`tmp/z/src/name.rs`, `names.rs`), with four changes: no names under
+names, commitments kept apart from the outputs, no sweeps, and an update
+signed by its owner as one of the transaction's signers.
+
+### A name and its record
+
+- **A name** is 1 to 32 characters, each `a` to `z`, `0` to `9` or `_`, as
+  in the reference. **[proposed]** It's held as 32 bytes, zeros after the
+  last character.
+- **Its record** is 128 bytes, as in the reference **[proposed]**:
+
+  | Field | Bytes | |
+  |---|---|---|
+  | Name | 32 | |
+  | Owner | 32 | The key that may change the record: an address |
+  | Value | 32 | What the name stands for: to the wallet, the address it's paid at |
+  | Data | 32 | The owner's to fill; the chain doesn't look at it |
+
+- **No names under names [agreed].** The reference's (`label@name`) were
+  certificates found through its onion routing, which this design doesn't
+  have. They're off the chain, so they can come later without a change to
+  it.
+- **No expiry [agreed].** A name is held until its owner hands it on.
+
+### Where they're kept
+
+**[agreed]** As in the reference: a tree of their own, 128 levels, a name at
+the place the first 128 bits of its hash say, the leaf the hash of its
+record. Two names with the same first 128 bits can't both be had, which is
+as likely as two keys being one. The state a header names takes in this
+tree's root beside the outputs'. A state taken at a sync point has the
+names with it.
+
+**Commitments are kept apart from the outputs [agreed],** by the height of
+their block, as a block has one at the most. **[proposed]** In 289 slots,
+the slot of a commitment made at height `h` being `h mod 289`: each slot the
+hash committed to and its height, 36 bytes, about 10 KB in all, with a root
+of its own in the state. A slot is only ever written by the block whose
+height it is, so nothing builds up there.
+
+### The operations
+
+An operation is an item of a transaction, after its outputs. The
+transaction's commitment (see [What is signed](#what-is-signed)) takes in
+each, so whoever signs the transaction signs its operations, and pays the
+fee for their bytes as for any.
+
+- **Commit:** the hash of a salt and of the record the name is to have.
+  Neither shows which name it is. **[agreed]** One a block at the most.
+  **[proposed]** About 33 bytes: a byte for the kind, and the hash.
+- **Reveal:** the record, the salt, and the height of the commitment's
+  block. **[agreed]** Five a block at the most. As in the reference
+  **[proposed]**: from 6 blocks after the commitment's to 288 after. From
+  6 and not 1, as a miner who saw the reveal waiting could otherwise commit
+  to the name in one block and reveal it in the next, leaving the one it
+  saw out of both. The name is registered with the record, and the
+  commitment goes. **[proposed]** About 165 bytes: the kind, the record,
+  the salt and the height in 4.
+- **Update:** a new record for a registered name, which may have another
+  owner: so a name is handed on. **[agreed]** The name's owner is one of the
+  transaction's signers, its signature the one it signs the transaction
+  with; the name stands in for an input, so a signer may have no inputs if
+  it updates a name. **[agreed]** As many a block as its bytes hold.
+  **[proposed]** About 160 bytes: the kind, the name's hash, and the record.
+- **No sweep [agreed].** Taking the block at height `h` empties the slot of
+  height `h − 289`, whether or not its commitment was revealed, so a
+  commitment not revealed in time is gone with nobody doing anything. With
+  the slots, that's the slot block `h` writes in any case. What's lost is
+  the committer's fee.
+
+**[proposed]** A block isn't valid if a reveal in it is of a name that's
+taken, is out of its window, or doesn't match its commitment; if an update
+in it is of a name not registered, or its owner isn't a signer; or if it
+has more than one commit or five reveals. Relaying holds them to the same,
+so whoever's beaten to a name is refused before a block is.
+
+### What it costs
+
+The limits keep it small. A block's commit and five reveals are about
+33 + 5 × 165 ≈ 860 bytes, whatever the block time. At one block every 10
+minutes, that's about 124 KB a day,
+45 MB a year, of blocks. The tree grows by five names a block at the most:
+720 a day at that rate, 262,800 a year, about 34 MB of records and the
+tree's nodes over them.
+
+**Updates [agreed]: no count, only fees,** as in the reference. Each is in a
+transaction like any other, its fee paid by the byte at the pool's rate,
+and miners take it or a payment by the fee a byte, so updates compete with
+payments for room and can't crowd out what pays more. As many as pay go:
+the only limits are the block's bytes, and the relay's on a transaction
+(`--max-tx`). What each costs is about what a payment does: the owner's
+signature, 6,208 bytes, is relayed and paid for though it isn't kept in the
+block, and the block keeps about 160 bytes of it. The fee comes from the
+transaction's inputs, the owner's or another signer's.
+
+The proof takes all of it in, as it does payments: the reference has eight
+tables for names. Ours will follow the reference's closely, with the slots
+in place of its commitments among the outputs.
+
+### In the wallet
+
+**[proposed]** `names` (what the wallet owns and has committed to), `register
+NAME [ADDRESS]` (commits, then reveals once it may, by itself; the address
+is the wallet's 0 if not given), `update NAME ADDRESS`, `give NAME ADDRESS`
+(hands it on), and paying to `@name` wherever an address goes, the node
+looking the name up in its state.
+
 ## Open questions
 
-1. **What else a transaction can do.** The prototype also had names, and
-   policies (covenants and channels). This design has payments only. Of
-   names, if they come: commits and reveals have limits of their own a
-   block (one and five, in the prototype); updates and sweeps are what
-   count in the limit of a block's bytes, with its inputs and outputs.
+1. **What else a transaction can do.** The prototype also had policies
+   (covenants and channels). This design has payments, and names (see
+   [Names](#names)).
