@@ -732,10 +732,11 @@ error type, our tests.
    node ends. A node proven and taken against its name and what it states,
    and against nothing else. At the main network's level, a wrap of a
    small block (two inputs, three outputs and the reward, its tables at
-   its room's most) takes 303,460 rows of the machine and 19,491 of
-   hashing; a step from a node of 2^19 and 2^16 by such a block, 494,988
-   and 37,331; a join of two such nodes, 383,062 and 35,682: each in a node
-   of those sizes, the step with 29,300 rows of the machine to spare.
+   its room's most) takes 314,213 rows of the machine and 19,679 of
+   hashing; a step from a node of 2^19 and 2^16 by such a block, 505,741
+   and 37,519; a join of two such nodes, 383,062 and 35,682: each in a node
+   of those sizes, the step with 18,547 rows of the machine to spare.
+   (With names in every leaf, from 2026-12-27: 303,460 and 494,988 before.)
    A block's tables are now of its room's most rows, the rows it doesn't
    use idle, so every block of a room is one kind of leaf. Measured on 12
    threads, a block of the reward alone: in a room for it, proven in 3.7
@@ -771,10 +772,10 @@ error type, our tests.
      given the part of outputs; rows that say the block ends where it
      doesn't, or state other than they say, refused; and nothing allocated.
      A step by each kind of leaf, at the main network's level and rooms:
-     the root's, 503,779 rows of the machine and 37,952 of hashing (20,509
-     of the machine to spare); the general part's, 442,560 and 32,593; the
-     part of outputs, 430,072 and 31,871; the part of inputs, 435,662 and
-     32,179. Each fits a node of 2^19 and 2^16 rows. Mutation checks of
+     the root's, 514,536 rows of the machine and 38,140 of hashing (9,752
+     of the machine to spare); the general part's, 494,216 and 33,715; the
+     part of outputs, 475,659 and 32,588; the part of inputs, 481,241 and
+     32,896 (with names, from 2026-12-27). Each fits a node of 2^19 and 2^16 rows. Mutation checks of
      the part's row, the root's mark, the hash of how far a block has come
      and the cutting: 20, every one caught.*
    - *The chain (`chained`): a chain's proof, a leaf at a time. Its first

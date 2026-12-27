@@ -72,8 +72,8 @@ pub const WORK: Params = Params::MAIN;
 /// network there is, and the work would be done. (A test does the work and
 /// holds this to it, and says what this is to be where it isn't.)
 pub const FIRST_WORKED: (Hash, Hash) = (
-	hex("1805421688c994298fe6979026d699d9e87873a5371f8b446be6d36ee1fced08"),
-	hex("6baf01c4c5ad1cc9722b43cead3bfb40059b8e6a4ac5991b85a40021775c9cea"),
+	hex("0ac62c83dea665618595f1dc7948947bf1d9f61a251ab06acf4d4fa76f68a46f"),
+	hex("2a8888657023bf61ca9e744105b7c36719f21261d911ed848b3d95103fc108e9"),
 );
 
 /// A network's beginning, and the rules of its chain.
