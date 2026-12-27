@@ -296,7 +296,9 @@ impl ChainThread {
 				match message {
 					Message::Packet(packet) => soon |= give(&packet, &mut keeper, &mut wire)?,
 					Message::Ask(request, reply) => {
-						let answer = console::answer(&mut keeper, request, at.1, give_out);
+						let peers = self.peers.upgrade();
+						let answer =
+							console::answer(&mut keeper, request, at.1, give_out, peers.as_deref());
 						let _ = reply.send(answer);
 						soon = true;
 					}

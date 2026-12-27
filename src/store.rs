@@ -879,6 +879,7 @@ pub(crate) mod tests {
 				outputs: &outputs,
 				hash: header.state,
 				tip: header.id(),
+				ops: &[],
 			};
 			store.extend(&header, &bytes, Verified::without_checking(change))?;
 			self.headers.push(header);
@@ -1343,7 +1344,7 @@ pub(crate) mod tests {
 	/// the top not of a state with no outputs, a piece not at the next.
 	#[test]
 	fn units_served_begin_below_the_next_position() {
-		let piece = |index| Unit::new(10, index).unwrap();
+		let piece = |index| Unit::new(11, index).unwrap();
 		let past = Past::at(4, [1; 32], 1024);
 		assert!(serves(&past, &[1; 32], Unit::TOP));
 		assert!(serves(&past, &[1; 32], piece(0)));
@@ -1395,7 +1396,7 @@ pub(crate) mod tests {
 		let state = store.state_mut();
 		state.take(point).unwrap();
 		let records: Vec<_> = model.iter().map(|(p, o)| (*p, *o)).collect();
-		let piece = crate::state_unit::Unit::new(10, 0).unwrap();
+		let piece = crate::state_unit::Unit::new(11, 0).unwrap();
 		state.put_piece(piece, &records).unwrap();
 		assert_eq!(state.taking().unwrap().1, hash_of(model));
 	}
@@ -1433,7 +1434,7 @@ pub(crate) mod tests {
 		let mut store = on(fresh()).unwrap();
 		take(&mut store, &target, 11);
 		// Not whole: no.
-		let piece = crate::state_unit::Unit::new(10, 0).unwrap();
+		let piece = crate::state_unit::Unit::new(11, 0).unwrap();
 		store.state_mut().put_piece(piece, &[]).unwrap();
 		assert!(!store.swap(&along).unwrap());
 		take(&mut store, &target, 11);
@@ -1738,6 +1739,7 @@ pub(crate) mod tests {
 			outputs: &outputs,
 			hash: next.state,
 			tip: next.id(),
+			ops: &[],
 		};
 		store
 			.extend(&next, b"one", Verified::without_checking(change))

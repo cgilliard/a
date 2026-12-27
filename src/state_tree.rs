@@ -51,7 +51,8 @@ use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction};
 use crate::touch;
 use std::array;
 use std::collections::VecDeque;
-use std::ops::Range;
+use std::fmt;
+use std::ops::{Add, Range, Shl, Shr, Sub};
 
 /// The bytes of an output.
 pub const OUTPUT: usize = 44;
@@ -59,6 +60,114 @@ pub type Output = [u8; OUTPUT];
 
 /// Levels of the tree: positions are below 2^41.
 pub const HEIGHT: u32 = 41;
+
+/// The most levels a tree of this shape has: the names' (see `crate::name`).
+pub const MOST_HEIGHT: u32 = 127;
+/// The most bytes a record's value is: a name's record.
+const MOST_VALUE: usize = 128;
+
+/// A tree's places: a number below `2^Shape::HEIGHT`.
+pub trait Key:
+	Copy
+	+ Ord
+	+ Default
+	+ fmt::Debug
+	+ Add<Output = Self>
+	+ Sub<Output = Self>
+	+ Shl<u32, Output = Self>
+	+ Shr<u32, Output = Self>
+	+ From<u8>
+{
+	/// The number in `bytes`, the lowest first: at most as many as it has.
+	fn from_le(bytes: &[u8]) -> Self;
+	/// Its lowest `out.len()` bytes, the lowest first.
+	fn to_le(self, out: &mut [u8]);
+	/// Its lowest byte.
+	fn low_byte(self) -> u8;
+}
+
+macro_rules! key {
+	($t:ty) => {
+		impl Key for $t {
+			fn from_le(bytes: &[u8]) -> Self {
+				let mut wide = [0; size_of::<$t>()];
+				wide[..bytes.len()].copy_from_slice(bytes);
+				<$t>::from_le_bytes(wide)
+			}
+
+			fn to_le(self, out: &mut [u8]) {
+				out.copy_from_slice(&self.to_le_bytes()[..out.len()]);
+			}
+
+			fn low_byte(self) -> u8 {
+				self as u8
+			}
+		}
+	};
+}
+key!(u64);
+key!(u128);
+
+/// What a tree holds, and how it's hashed: the outputs' ([`Outputs`]), or
+/// the names' (`crate::names`). Every part of how it lies on pages is the
+/// same for each.
+pub trait Shape: Copy + fmt::Debug + Default + PartialEq + Eq + 'static {
+	type Key: Key;
+	/// What's at a place: some bytes, at most `MOST_VALUE`.
+	type Value: Copy + fmt::Debug + Eq + AsRef<[u8]> + for<'v> TryFrom<&'v [u8]>;
+	/// Levels of the tree: places are below `2^HEIGHT`.
+	const HEIGHT: u32;
+	/// A value of zeros, to fill room with.
+	const ZERO: Self::Value;
+	/// The hash at the place of `value`.
+	fn leaf(value: &Self::Value) -> Hash;
+	/// The hash of a part, of the two halves below it.
+	fn node(left: &Hash, right: &Hash) -> Hash;
+	/// The error of a change that takes out what isn't at `key`, or adds
+	/// what's there already.
+	fn missing(key: Self::Key) -> Error;
+	fn exists(key: Self::Key) -> Error;
+}
+
+/// The state's outputs, by position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outputs;
+
+impl Shape for Outputs {
+	type Key = u64;
+	type Value = Output;
+	const HEIGHT: u32 = HEIGHT;
+	const ZERO: Output = [0; OUTPUT];
+
+	fn leaf(value: &Output) -> Hash {
+		domain::hash(Domain::Output, &[value])
+	}
+
+	fn node(left: &Hash, right: &Hash) -> Hash {
+		domain::hash(Domain::StateNode, &[left, right])
+	}
+
+	fn missing(key: u64) -> Error {
+		Error::new(Code::OutputMissing(key))
+	}
+
+	fn exists(key: u64) -> Error {
+		Error::new(Code::OutputExists(key))
+	}
+}
+
+/// The value of `bytes`, which are as many as one is.
+fn value_of<S: Shape>(bytes: &[u8]) -> S::Value {
+	match S::Value::try_from(bytes) {
+		Ok(value) => value,
+		Err(_) => unreachable!("as many bytes as a value"),
+	}
+}
+
+/// How many bytes a value of `S` is.
+const fn value_size<S: Shape>() -> usize {
+	size_of::<S::Value>()
+}
 /// The most outputs in a leaf.
 pub const LEAF: usize = 64;
 
@@ -78,16 +187,29 @@ const NODE_PAGE: usize = SLOTS * ENTRY;
 /// The fewest pages a batch of `StateTree::free_some` frees: more than a
 /// tree is deep, so it always gets on.
 pub const FREE_MOST: usize = 16;
-const _: () = assert!(FREE_MOST > (HEIGHT - SLOT_HEIGHT).div_ceil(NODE_LEVELS) as usize + 1);
-/// The longest leaf: its positions take up to 6 bytes.
-const LEAF_PAGE: usize = LEAF * (6 + OUTPUT);
+const _: () = assert!(FREE_MOST > deepest(HEIGHT));
+
+/// How many pages deep a tree of `height` is at the most, and how few a
+/// batch of `free_some` frees of one: more than that, so it always gets on.
+pub const fn free_most(height: u32) -> usize {
+	let most = deepest(height) + 1;
+	if most > FREE_MOST { most } else { FREE_MOST }
+}
+
+const fn deepest(height: u32) -> usize {
+	(height - SLOT_HEIGHT).div_ceil(NODE_LEVELS) as usize + 1
+}
+/// The longest leaf of any shape: its places take up to 16 bytes.
+const LEAF_PAGE: usize = LEAF * (16 + MOST_VALUE);
 
 /// A change to the state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Edit {
-	pub position: u64,
+pub struct EditOf<K> {
+	pub position: K,
 	pub change: Change,
 }
+
+pub type Edit = EditOf<u64>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -96,37 +218,48 @@ pub enum Change {
 	/// There's a new output there: the one with this number in the list given
 	/// to `update`.
 	Add(u32),
+	/// The one there is replaced by the one with this number.
+	Set(u32),
 }
 
 /// A leaf or a node, as what's above it knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Entry {
+struct Entry<K> {
 	/// Its first position.
-	base: u64,
+	base: K,
 	height: u32,
 	is_node: bool,
 	hash: Hash,
 	page: PageRef,
 }
 
-impl Entry {
-	/// How many outputs a leaf has; `None` for a node, which has more than
-	/// `LEAF`.
-	fn count(&self) -> Option<usize> {
-		(!self.is_node).then(|| self.page.len() / record_size(self.height))
+impl<K> Entry<K> {
+	/// How many outputs a leaf has, of values of `value` bytes; `None` for a
+	/// node, which has more than `LEAF`.
+	fn count(&self, value: usize) -> Option<usize> {
+		(!self.is_node).then(|| self.page.len() / (offset_size(self.height) + value))
 	}
 }
 
-/// The state's root. `Default` is of a state with no outputs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Root(Option<Entry>);
+/// A tree's root. `Default` is of a tree with nothing in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootOf<S: Shape>(Option<Entry<S::Key>>);
 
-impl Root {
+/// The state's root.
+pub type Root = RootOf<Outputs>;
+
+impl<S: Shape> Default for RootOf<S> {
+	fn default() -> Self {
+		Self(None)
+	}
+}
+
+impl<S: Shape> RootOf<S> {
 	pub const SIZE: usize = ENTRY;
 
 	/// All zeros if there are no outputs.
-	pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-		let mut bytes = [0; Self::SIZE];
+	pub fn to_bytes(&self) -> [u8; ENTRY] {
+		let mut bytes = [0; ENTRY];
 		if let Some(top) = &self.0 {
 			bytes[0] = u8::from(top.is_node) << 7;
 			bytes[1..=HASH].copy_from_slice(&top.hash);
@@ -135,11 +268,11 @@ impl Root {
 		bytes
 	}
 
-	pub fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+	pub fn from_bytes(bytes: &[u8; ENTRY]) -> Self {
 		let page = PageRef::from_bytes(bytes[1 + HASH..].try_into().unwrap());
 		Self((page.len() > 0).then(|| Entry {
-			base: 0,
-			height: HEIGHT,
+			base: S::Key::default(),
+			height: S::HEIGHT,
 			is_node: bytes[0] >> 7 == 1,
 			hash: bytes[1..=HASH].try_into().unwrap(),
 			page,
@@ -148,7 +281,9 @@ impl Root {
 }
 
 /// An output and its position.
-pub type Record = (u64, Output);
+pub type Record = RecordOf<Outputs>;
+/// What's at a place of a tree, and the place.
+pub type RecordOf<S> = (<S as Shape>::Key, <S as Shape>::Value);
 
 /// A list with its room on the stack.
 struct List<T, const N: usize> {
@@ -181,16 +316,16 @@ impl<T: Copy, const N: usize> List<T, N> {
 	}
 }
 
-type Records = List<Record, LEAF>;
-type Entries = List<Entry, SLOTS>;
+type Records<S> = List<RecordOf<S>, LEAF>;
+type Entries<K> = List<Entry<K>, SLOTS>;
 
-fn no_records() -> Records {
-	List::new((0, [0; OUTPUT]))
+fn no_records<S: Shape>() -> Records<S> {
+	List::new((S::Key::default(), S::ZERO))
 }
 
-fn no_entries() -> Entries {
+fn no_entries<K: Key>() -> Entries<K> {
 	List::new(Entry {
-		base: 0,
+		base: K::default(),
 		height: 0,
 		is_node: false,
 		hash: NOTHING,
@@ -203,8 +338,8 @@ fn offset_size(height: u32) -> usize {
 	height.div_ceil(8) as usize
 }
 
-fn record_size(height: u32) -> usize {
-	offset_size(height) + OUTPUT
+fn record_size<S: Shape>(height: u32) -> usize {
+	offset_size(height) + value_size::<S>()
 }
 
 /// The height of the slots of a node of `height`.
@@ -213,18 +348,19 @@ fn slot_height(height: u32) -> u32 {
 }
 
 /// One past the last position of the part at `base`.
-fn end(base: u64, height: u32) -> u64 {
-	base + (1 << height)
+fn end<K: Key>(base: K, height: u32) -> K {
+	base + (K::from(1) << height)
 }
 
 /// Splits `items`, which are by position, at `at`.
-fn split<T>(items: &[T], at: u64, position: impl Fn(&T) -> u64) -> (&[T], &[T]) {
+fn split<T, K: Key>(items: &[T], at: K, position: impl Fn(&T) -> K) -> (&[T], &[T]) {
 	items.split_at(items.partition_point(|item| position(item) < at))
 }
 
-/// Whether these are all leaves, whose outputs would fit in one.
-fn fit_in_a_leaf(entries: &[Entry]) -> bool {
-	let count: Option<usize> = entries.iter().map(Entry::count).sum();
+/// Whether these are all leaves, whose values of `value` bytes would fit in
+/// one.
+fn fit_in_a_leaf<K>(entries: &[Entry<K>], value: usize) -> bool {
+	let count: Option<usize> = entries.iter().map(|e| e.count(value)).sum();
 	count.is_some_and(|count| count <= LEAF)
 }
 
@@ -237,7 +373,7 @@ pub(crate) trait Pages {
 /// The tree's pages.
 trait TreePages: Pages {
 	/// The entries of `node`.
-	fn node(&self, node: &Entry) -> Result<Entries, Error> {
+	fn node<K: Key>(&self, node: &Entry<K>) -> Result<Entries<K>, Error> {
 		let mut buf = [0; NODE_PAGE];
 		if node.page.len() > buf.len() {
 			return Err(self.bad_page(node.page));
@@ -248,14 +384,14 @@ trait TreePages: Pages {
 		let mut at = node.base;
 		for bytes in pages {
 			let entry = Entry {
-				base: node.base + (u64::from(bytes[0] & 15) << slot),
+				base: node.base + (K::from(bytes[0] & 15) << slot),
 				height: slot + u32::from(bytes[0] >> 4 & 7),
 				is_node: bytes[0] >> 7 == 1,
 				hash: bytes[1..=HASH].try_into().unwrap(),
 				page: PageRef::from_bytes(bytes[1 + HASH..].try_into().unwrap()),
 			};
 			// The checksum was right, so only a bug can make these wrong.
-			let is_part = entry.base.is_multiple_of(1 << entry.height)
+			let is_part = is_aligned(entry.base, entry.height)
 				&& entry.base >= at
 				&& entry.height < node.height
 				&& (!entry.is_node || entry.height == slot);
@@ -272,25 +408,23 @@ trait TreePages: Pages {
 	}
 
 	/// The outputs of `leaf`.
-	fn leaf(&self, leaf: &Entry) -> Result<Records, Error> {
+	fn leaf<S: Shape>(&self, leaf: &Entry<S::Key>) -> Result<Records<S>, Error> {
 		let mut buf = [0; LEAF_PAGE];
-		let size = record_size(leaf.height);
+		let size = record_size::<S>(leaf.height);
 		let len = leaf.page.len();
 		if len > LEAF * size || !len.is_multiple_of(size) {
 			return Err(self.bad_page(leaf.page));
 		}
-		let mut records = no_records();
+		let mut records = no_records::<S>();
 		let mut at = leaf.base;
 		for bytes in self.read(leaf.page, &mut buf)?.chunks(size) {
-			let (offset, output) = bytes.split_at(offset_size(leaf.height));
-			let mut wide = [0; 8];
-			wide[..offset.len()].copy_from_slice(offset);
-			let position = leaf.base + u64::from_le_bytes(wide);
+			let (offset, value) = bytes.split_at(offset_size(leaf.height));
+			let position = leaf.base + S::Key::from_le(offset);
 			if position < at || position >= end(leaf.base, leaf.height) {
 				return Err(self.bad_page(leaf.page));
 			}
-			at = position + 1;
-			records.push((position, output.try_into().unwrap()));
+			at = position + S::Key::from(1);
+			records.push((position, value_of::<S>(value)));
 		}
 		Ok(records)
 	}
@@ -318,18 +452,22 @@ impl<D: Disk> Pages for Transaction<'_, D> {
 	}
 }
 
-/// The hashes of empty parts of the tree, by height.
-struct Empty([Hash; HEIGHT as usize + 1]);
+/// The hashes of empty parts of a tree, by height.
+struct Empty<S>(
+	[Hash; MOST_HEIGHT as usize + 1],
+	std::marker::PhantomData<S>,
+);
 
-impl Empty {
+impl<S: Shape> Empty<S> {
 	fn new() -> Self {
 		let mut below = NOTHING;
-		Self(array::from_fn(|height| {
-			if height > 0 {
-				below = node_hash(&below, &below);
+		let hashes = array::from_fn(|height| {
+			if height > 0 && height <= S::HEIGHT as usize {
+				below = S::node(&below, &below);
 			}
 			below
-		}))
+		});
+		Self(hashes, std::marker::PhantomData)
 	}
 
 	fn at(&self, height: u32) -> Hash {
@@ -337,14 +475,14 @@ impl Empty {
 	}
 
 	/// The hash of the part at `base` with `records`.
-	fn hash_records(&self, base: u64, height: u32, records: &[Record]) -> Hash {
+	fn hash_records(&self, base: S::Key, height: u32, records: &[RecordOf<S>]) -> Hash {
 		match records {
 			[] => self.at(height),
-			[(_, output)] if height == 0 => domain::hash(Domain::Output, &[output]),
+			[(_, value)] if height == 0 => S::leaf(value),
 			_ => {
 				let middle = end(base, height - 1);
 				let (left, right) = split(records, middle, |r| r.0);
-				node_hash(
+				S::node(
 					&self.hash_records(base, height - 1, left),
 					&self.hash_records(middle, height - 1, right),
 				)
@@ -359,9 +497,9 @@ impl Empty {
 			[] => self.at(height),
 			[hash] if height == below => *hash,
 			_ => {
-				let half = 1 << (height - 1 - below);
+				let half = 1usize.checked_shl(height - 1 - below).unwrap_or(usize::MAX);
 				let (left, right) = hashes.split_at(hashes.len().min(half));
-				node_hash(
+				S::node(
 					&self.hash_list(below, height - 1, left),
 					&self.hash_list(below, height - 1, right),
 				)
@@ -370,14 +508,14 @@ impl Empty {
 	}
 
 	/// The hash of the part at `base` with `entries`.
-	fn hash_entries(&self, base: u64, height: u32, entries: &[Entry]) -> Hash {
+	fn hash_entries(&self, base: S::Key, height: u32, entries: &[Entry<S::Key>]) -> Hash {
 		match entries {
 			[] => self.at(height),
 			[entry] if entry.height == height => entry.hash,
 			_ => {
 				let middle = end(base, height - 1);
 				let (left, right) = split(entries, middle, |e| e.base);
-				node_hash(
+				S::node(
 					&self.hash_entries(base, height - 1, left),
 					&self.hash_entries(middle, height - 1, right),
 				)
@@ -386,22 +524,28 @@ impl Empty {
 	}
 }
 
+#[cfg(test)]
 fn node_hash(left: &Hash, right: &Hash) -> Hash {
-	domain::hash(Domain::StateNode, &[left, right])
+	Outputs::node(left, right)
+}
+
+/// Whether `base` is the first place of a part of `height`.
+fn is_aligned<K: Key>(base: K, height: u32) -> bool {
+	(base >> height) << height == base
 }
 
 /// The hash of the state with no outputs: where a chain begins.
 pub fn empty_hash() -> Hash {
-	Empty::new().at(HEIGHT)
+	Empty::<Outputs>::new().at(HEIGHT)
 }
 
 /// Has the pages a change needs read ahead: all those on the way to its edits.
 /// The nodes go first, a level of the tree at a time, since each level says
 /// where the next one's pages are. Then the leaves, all at once. Each lot is
 /// read in the order it's in the file.
-pub struct Ahead {
+pub struct AheadOf<K> {
 	/// Nodes to go through, each with its first position.
-	nodes: VecDeque<(PageRef, u64)>,
+	nodes: VecDeque<(PageRef, K)>,
 	/// Leaves found, and after them the nodes of a level while they're put in
 	/// order. (Each has edits of its own, so that's never more than the edits.)
 	pages: Vec<PageRef>,
@@ -410,12 +554,14 @@ pub struct Ahead {
 	all: Vec<PageRef>,
 }
 
-impl Ahead {
+pub type Ahead = AheadOf<u64>;
+
+impl<K: Key> AheadOf<K> {
 	/// For at most `edits` edits.
 	pub fn new(edits: usize) -> Self {
 		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
 		let mut nodes = Vec::with_capacity(edits);
-		touch::vec(&mut nodes, (nothing, 1));
+		touch::vec(&mut nodes, (nothing, K::from(1)));
 		let mut pages = Vec::with_capacity(edits);
 		touch::vec(&mut pages, nothing);
 		Self {
@@ -438,39 +584,61 @@ impl Ahead {
 }
 
 /// Called with each output removed from the tree, and its position.
-pub type Removed<'a, D> =
-	dyn FnMut(&mut Transaction<'_, D>, u64, &Output) -> Result<(), Error> + 'a;
+pub type Removed<'a, D> = RemovedOf<'a, D, Outputs>;
+/// Called with each value taken out of a tree, or replaced, and its place.
+pub type RemovedOf<'a, D, S> = dyn FnMut(&mut Transaction<'_, D>, <S as Shape>::Key, &<S as Shape>::Value) -> Result<(), Error>
+	+ 'a;
 
-/// What it takes to work with states. One is enough for any number of them.
-pub struct StateTree {
-	empty: Empty,
+/// What it takes to work with trees of a shape. One is enough for any number
+/// of them.
+pub struct TreeOf<S> {
+	empty: Empty<S>,
 }
 
-impl Default for StateTree {
+/// What it takes to work with states.
+pub type StateTree = TreeOf<Outputs>;
+
+impl<S: Shape> Default for TreeOf<S> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
 impl StateTree {
+	/// The hashes beside the way up from `position` to the root, the
+	/// lowest first (see `path_into`).
+	pub fn path<D: Disk>(
+		&self,
+		file: &PageFile<D>,
+		root: &Root,
+		position: u64,
+	) -> Result<[Hash; HEIGHT as usize], Error> {
+		let mut path = [NOTHING; HEIGHT as usize];
+		self.path_into(file, root, position, &mut path)?;
+		Ok(path)
+	}
+}
+
+impl<S: Shape> TreeOf<S> {
 	pub fn new() -> Self {
+		const { assert!(value_size::<S>() <= MOST_VALUE && S::HEIGHT <= MOST_HEIGHT) };
 		Self {
 			empty: Empty::new(),
 		}
 	}
 
-	/// The hash of the state, which headers commit to.
-	pub fn hash(&self, root: &Root) -> Hash {
-		root.0.map_or(self.empty.at(HEIGHT), |top| top.hash)
+	/// The hash of the tree, which headers commit to.
+	pub fn hash(&self, root: &RootOf<S>) -> Hash {
+		root.0.map_or(self.empty.at(S::HEIGHT), |top| top.hash)
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
 	pub fn get<D: Disk>(
 		&self,
 		file: &PageFile<D>,
-		root: &Root,
-		position: u64,
-	) -> Result<Option<Output>, Error> {
+		root: &RootOf<S>,
+		position: S::Key,
+	) -> Result<Option<S::Value>, Error> {
 		self.find(file, root, position)
 	}
 
@@ -479,22 +647,22 @@ impl StateTree {
 	pub(crate) fn find(
 		&self,
 		pages: &impl Pages,
-		root: &Root,
-		position: u64,
-	) -> Result<Option<Output>, Error> {
+		root: &RootOf<S>,
+		position: S::Key,
+	) -> Result<Option<S::Value>, Error> {
 		let mut next = root.0;
 		while let Some(entry) = next {
 			if !(entry.base..end(entry.base, entry.height)).contains(&position) {
 				break;
 			}
 			if !entry.is_node {
-				let records = pages.leaf(&entry)?;
+				let records = pages.leaf::<S>(&entry)?;
 				let records = records.as_slice();
 				let found = records.binary_search_by_key(&position, |r| r.0);
 				return Ok(found.ok().map(|i| records[i].1));
 			}
 			let entries = pages.node(&entry)?;
-			let (before, _) = split(entries.as_slice(), position + 1, |e| e.base);
+			let (before, _) = split(entries.as_slice(), position + S::Key::from(1), |e| e.base);
 			next = before.last().copied();
 		}
 		Ok(None)
@@ -505,14 +673,18 @@ impl StateTree {
 	pub(crate) fn absent(
 		&self,
 		pages: &impl Pages,
-		root: &Root,
-		positions: &[u64],
-		absent: &mut Vec<u64>,
+		root: &RootOf<S>,
+		positions: &[S::Key],
+		absent: &mut Vec<S::Key>,
 	) -> Result<(), Error> {
 		assert!(positions.is_sorted_by(|a, b| a < b));
-		assert!(positions.last().is_none_or(|p| *p < end(0, HEIGHT)));
+		assert!(
+			positions
+				.last()
+				.is_none_or(|p| *p < end(S::Key::default(), S::HEIGHT))
+		);
 		match &root.0 {
-			Some(top) => absent_in(pages, top, positions, absent),
+			Some(top) => absent_in::<S>(pages, top, positions, absent),
 			None => {
 				absent.extend_from_slice(positions);
 				Ok(())
@@ -526,17 +698,14 @@ impl StateTree {
 	pub(crate) fn part_hashes(
 		&self,
 		pages: &impl Pages,
-		root: &Root,
+		root: &RootOf<S>,
 		height: u32,
-		bases: &[u64],
+		bases: &[S::Key],
 		hashes: &mut Vec<Hash>,
 	) -> Result<(), Error> {
-		assert!(height <= HEIGHT && bases.is_sorted_by(|a, b| a < b));
-		assert!(
-			bases
-				.iter()
-				.all(|b| b.is_multiple_of(1 << height) && *b < end(0, HEIGHT))
-		);
+		assert!(height <= S::HEIGHT && bases.is_sorted_by(|a, b| a < b));
+		let last = end(S::Key::default(), S::HEIGHT);
+		assert!(bases.iter().all(|b| is_aligned(*b, height) && *b < last));
 		self.hashes_in(pages, root.0.as_slice(), height, bases, hashes)
 	}
 
@@ -544,9 +713,9 @@ impl StateTree {
 	fn hashes_in(
 		&self,
 		pages: &impl Pages,
-		entries: &[Entry],
+		entries: &[Entry<S::Key>],
 		height: u32,
-		mut bases: &[u64],
+		mut bases: &[S::Key],
 		hashes: &mut Vec<Hash>,
 	) -> Result<(), Error> {
 		while let Some(&base) = bases.first() {
@@ -569,7 +738,7 @@ impl StateTree {
 				let below = pages.node(&entry)?;
 				self.hashes_in(pages, below.as_slice(), height, inside, hashes)?;
 			} else {
-				let records = pages.leaf(&entry)?;
+				let records = pages.leaf::<S>(&entry)?;
 				for base in inside {
 					let (_, from) = split(records.as_slice(), *base, |r| r.0);
 					let (part, _) = split(from, end(*base, height), |r| r.0);
@@ -587,9 +756,9 @@ impl StateTree {
 	pub(crate) fn range(
 		&self,
 		pages: &impl Pages,
-		root: &Root,
-		range: Range<u64>,
-		records: &mut Vec<Record>,
+		root: &RootOf<S>,
+		range: Range<S::Key>,
+		records: &mut Vec<RecordOf<S>>,
 	) -> Result<(), Error> {
 		self.range_with(pages, root, range, &mut |record| {
 			records.push(*record);
@@ -601,12 +770,12 @@ impl StateTree {
 	pub(crate) fn range_with(
 		&self,
 		pages: &impl Pages,
-		root: &Root,
-		range: Range<u64>,
-		each: &mut impl FnMut(&Record) -> bool,
+		root: &RootOf<S>,
+		range: Range<S::Key>,
+		each: &mut impl FnMut(&RecordOf<S>) -> bool,
 	) -> Result<(), Error> {
 		if let Some(top) = &root.0 {
-			range_in(pages, top, &range, each)?;
+			range_in::<S>(pages, top, &range, each)?;
 		}
 		Ok(())
 	}
@@ -614,14 +783,14 @@ impl StateTree {
 	/// The hash of the part of `height` whose parts of height `below` have
 	/// `hashes`, from its first: the rest are empty.
 	pub fn list_hash(&self, below: u32, height: u32, hashes: &[Hash]) -> Hash {
-		assert!(below <= height && height <= HEIGHT);
-		assert!(hashes.len() as u64 <= 1 << (height - below));
+		assert!(below <= height && height <= S::HEIGHT);
+		assert!(height - below >= 64 || hashes.len() as u64 <= 1 << (height - below));
 		self.empty.hash_list(below, height, hashes)
 	}
 
 	/// The hash of the part of `height` at `base` with `records`, which are in
 	/// it, by position.
-	pub fn records_hash(&self, base: u64, height: u32, records: &[Record]) -> Hash {
+	pub fn records_hash(&self, base: S::Key, height: u32, records: &[RecordOf<S>]) -> Hash {
 		self.empty.hash_records(base, height, records)
 	}
 
@@ -639,14 +808,15 @@ impl StateTree {
 	pub(crate) fn free_some<D: Disk>(
 		&self,
 		txn: &mut Transaction<'_, D>,
-		(root, beside): (&Root, Option<Beside>),
-		from: &mut u64,
+		(root, beside): (&RootOf<S>, Option<BesideOf<S>>),
+		from: &mut S::Key,
 		budget: &mut usize,
 	) -> Result<bool, Error> {
 		match &root.0 {
 			Some(top) => {
-				assert!(*budget >= FREE_MOST, "batches of at least `FREE_MOST`");
-				free_from(txn, (top, 0), beside, from, budget)
+				let most = free_most(S::HEIGHT);
+				assert!(*budget >= most, "batches of at least `free_most`");
+				free_from::<D, S>(txn, (top, 0), beside, from, budget)
 			}
 			None => Ok(true),
 		}
@@ -656,12 +826,12 @@ impl StateTree {
 	pub(crate) fn mark_left<D: Disk>(
 		&self,
 		file: &PageFile<D>,
-		(root, beside): (&Root, Option<Beside>),
-		from: u64,
+		(root, beside): (&RootOf<S>, Option<BesideOf<S>>),
+		from: S::Key,
 		check: &mut Check<'_, D>,
 	) -> Result<(), Error> {
 		match &root.0 {
-			Some(top) => mark_left(file, top, beside, from, check),
+			Some(top) => mark_left::<D, S>(file, top, beside, from, check),
 			None => Ok(()),
 		}
 	}
@@ -670,7 +840,7 @@ impl StateTree {
 	pub(crate) fn free<D: Disk>(
 		&self,
 		txn: &mut Transaction<'_, D>,
-		root: &Root,
+		root: &RootOf<S>,
 	) -> Result<(), Error> {
 		match &root.0 {
 			Some(top) => free_part(txn, top),
@@ -682,17 +852,24 @@ impl StateTree {
 	/// lowest first: at each height, the hash of the part of that height
 	/// beside the one `position` is in. With the hash at `position`, they
 	/// come to the state's hash; whoever proves a change is given them.
-	/// Reads the pages on the way down, as [`StateTree::get`] does.
-	/// Allocates nothing.
-	pub fn path<D: Disk>(
+	/// Reads the pages on the way down, as [`StateTree::get`] does. Into
+	/// `path`, one for each level. Allocates nothing.
+	pub fn path_into<D: Disk>(
 		&self,
 		file: &PageFile<D>,
-		root: &Root,
-		position: u64,
-	) -> Result<[Hash; HEIGHT as usize], Error> {
-		assert!(position < 1 << HEIGHT, "a position past the tree");
-		let mut path = array::from_fn(|height| self.empty.at(height as u32));
-		let (mut base, mut height) = (0, HEIGHT);
+		root: &RootOf<S>,
+		position: S::Key,
+		path: &mut [Hash],
+	) -> Result<(), Error> {
+		assert!(
+			position < end(S::Key::default(), S::HEIGHT),
+			"a position past the tree"
+		);
+		assert_eq!(path.len(), S::HEIGHT as usize);
+		for (height, hash) in path.iter_mut().enumerate() {
+			*hash = self.empty.at(height as u32);
+		}
+		let (mut base, mut height) = (S::Key::default(), S::HEIGHT);
 		let mut entries = no_entries();
 		entries.extend(root.0.as_slice());
 		let mut here = 0..entries.len;
@@ -713,7 +890,7 @@ impl StateTree {
 			// With nothing here, nothing is below: what's beside is empty
 			// all the way down.
 			if items.is_empty() {
-				return Ok(path);
+				return Ok(());
 			}
 			height -= 1;
 			let middle = end(base, height);
@@ -731,7 +908,7 @@ impl StateTree {
 			here = part;
 		};
 		// And through the leaf's outputs, to the place.
-		let records = file.leaf(&leaf)?;
+		let records = file.leaf::<S>(&leaf)?;
 		let mut records = records.as_slice();
 		while height > 0 {
 			height -= 1;
@@ -747,7 +924,7 @@ impl StateTree {
 			}
 			records = part;
 		}
-		Ok(path)
+		Ok(())
 	}
 
 	/// Makes `edits`, which are by position and one to a position, and returns
@@ -759,11 +936,11 @@ impl StateTree {
 	pub fn update<D: Disk>(
 		&self,
 		txn: &mut Transaction<'_, D>,
-		root: &Root,
-		edits: &[Edit],
-		outputs: &[Output],
-		removed: &mut Removed<'_, D>,
-	) -> Result<Root, Error> {
+		root: &RootOf<S>,
+		edits: &[EditOf<S::Key>],
+		outputs: &[S::Value],
+		removed: &mut RemovedOf<'_, D, S>,
+	) -> Result<RootOf<S>, Error> {
 		self.update_in(Kind::HASHED, txn, root, edits, outputs, removed)
 	}
 
@@ -772,11 +949,11 @@ impl StateTree {
 	pub(crate) fn update_beside<D: Disk>(
 		&self,
 		txn: &mut Transaction<'_, D>,
-		(root, beside): (&Root, Beside),
-		edits: &[Edit],
-		outputs: &[Output],
-		removed: &mut Removed<'_, D>,
-	) -> Result<Root, Error> {
+		(root, beside): (&RootOf<S>, BesideOf<S>),
+		edits: &[EditOf<S::Key>],
+		outputs: &[S::Value],
+		removed: &mut RemovedOf<'_, D, S>,
+	) -> Result<RootOf<S>, Error> {
 		let kind = Kind {
 			beside: Some(beside),
 			..Kind::HASHED
@@ -790,11 +967,11 @@ impl StateTree {
 	pub(crate) fn update_unhashed<D: Disk>(
 		&self,
 		txn: &mut Transaction<'_, D>,
-		root: &Root,
-		edits: &[Edit],
-		outputs: &[Output],
-	) -> Result<Root, Error> {
-		let mut ignore = |_: &mut Transaction<D>, _, _: &Output| Ok(());
+		root: &RootOf<S>,
+		edits: &[EditOf<S::Key>],
+		outputs: &[S::Value],
+	) -> Result<RootOf<S>, Error> {
+		let mut ignore = |_: &mut Transaction<D>, _, _: &S::Value| Ok(());
 		let kind = Kind {
 			hashed: false,
 			beside: None,
@@ -804,15 +981,16 @@ impl StateTree {
 
 	fn update_in<D: Disk>(
 		&self,
-		Kind { hashed, beside }: Kind,
+		Kind { hashed, beside }: Kind<S>,
 		txn: &mut Transaction<'_, D>,
-		root: &Root,
-		edits: &[Edit],
-		outputs: &[Output],
-		removed: &mut Removed<'_, D>,
-	) -> Result<Root, Error> {
+		root: &RootOf<S>,
+		edits: &[EditOf<S::Key>],
+		outputs: &[S::Value],
+		removed: &mut RemovedOf<'_, D, S>,
+	) -> Result<RootOf<S>, Error> {
 		assert!(edits.is_sorted_by(|a, b| a.position < b.position));
-		assert!(edits.last().is_none_or(|e| e.position < end(0, HEIGHT)));
+		let last = end(S::Key::default(), S::HEIGHT);
+		assert!(edits.last().is_none_or(|e| e.position < last));
 		let mut update = Update {
 			empty: &self.empty,
 			hashed,
@@ -824,22 +1002,22 @@ impl StateTree {
 		// As if it was the one slot of a node above.
 		let mut above = no_entries();
 		let all = Part {
-			base: 0,
-			height: HEIGHT,
+			base: S::Key::default(),
+			height: S::HEIGHT,
 			had: Had::Entries(root.0.as_slice()),
 			edits,
 		};
-		update.part(&mut above, HEIGHT, all)?;
-		Ok(Root(above.as_slice().first().copied()))
+		update.part(&mut above, S::HEIGHT, all)?;
+		Ok(RootOf(above.as_slice().first().copied()))
 	}
 
 	/// Has the pages that `update` will read for `edits` read ahead.
 	pub fn read_ahead<D: Disk>(
 		&self,
 		txn: &Transaction<'_, D>,
-		root: &Root,
-		edits: &[Edit],
-		ahead: &mut Ahead,
+		root: &RootOf<S>,
+		edits: &[EditOf<S::Key>],
+		ahead: &mut AheadOf<S::Key>,
 	) -> Result<(), Error> {
 		ahead.nodes.clear();
 		ahead.pages.clear();
@@ -849,7 +1027,7 @@ impl StateTree {
 			_ => return Ok(()),
 		}
 		// All the nodes of a level are of the same height.
-		let mut height = HEIGHT;
+		let mut height = S::HEIGHT;
 		while !ahead.nodes.is_empty() {
 			let leaves = ahead.pages.len();
 			ahead.pages.extend(ahead.nodes.iter().map(|node| node.0));
@@ -892,7 +1070,7 @@ impl StateTree {
 	pub fn check<D: Disk>(
 		&self,
 		file: &PageFile<D>,
-		root: &Root,
+		root: &RootOf<S>,
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
@@ -904,7 +1082,7 @@ impl StateTree {
 	pub(crate) fn check_beside<D: Disk>(
 		&self,
 		file: &PageFile<D>,
-		(root, beside): (&Root, Beside),
+		(root, beside): (&RootOf<S>, BesideOf<S>),
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
@@ -922,7 +1100,7 @@ impl StateTree {
 	pub(crate) fn check_unhashed<D: Disk>(
 		&self,
 		file: &PageFile<D>,
-		root: &Root,
+		root: &RootOf<S>,
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
@@ -933,7 +1111,7 @@ impl StateTree {
 		&self,
 		hashed: bool,
 		file: &PageFile<D>,
-		root: &Root,
+		root: &RootOf<S>,
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
@@ -949,9 +1127,9 @@ impl StateTree {
 
 	fn check_part<D: Disk>(
 		&self,
-		kind: Kind,
+		kind: Kind<S>,
 		file: &PageFile<D>,
-		entry: &Entry,
+		entry: &Entry<S::Key>,
 		check: &mut Check<'_, D>,
 		all: bool,
 	) -> Result<u64, Error> {
@@ -980,14 +1158,17 @@ impl StateTree {
 			};
 			(count, hash)
 		} else if all {
-			let records = file.leaf(entry)?;
+			let records = file.leaf::<S>(entry)?;
 			let hash = match hashed {
 				true => self.empty.hash_records(base, height, records.as_slice()),
 				false => NOTHING,
 			};
 			(records.len as u64, hash)
 		} else {
-			(entry.count().unwrap_or(0) as u64, entry.hash)
+			(
+				entry.count(value_size::<S>()).unwrap_or(0) as u64,
+				entry.hash,
+			)
 		};
 		if hash != entry.hash || count == 0 {
 			return Err(file.bad_page(entry.page));
@@ -998,14 +1179,14 @@ impl StateTree {
 
 /// Of `positions`, which are in `entry`'s part, those with no output, to
 /// `absent`.
-fn absent_in(
+fn absent_in<S: Shape>(
 	pages: &impl Pages,
-	entry: &Entry,
-	positions: &[u64],
-	absent: &mut Vec<u64>,
+	entry: &Entry<S::Key>,
+	positions: &[S::Key],
+	absent: &mut Vec<S::Key>,
 ) -> Result<(), Error> {
 	if !entry.is_node {
-		let records = pages.leaf(entry)?;
+		let records = pages.leaf::<S>(entry)?;
 		let mut records = records.as_slice();
 		for position in positions {
 			records = split(records, *position, |r| r.0).1;
@@ -1021,7 +1202,7 @@ fn absent_in(
 		absent.extend_from_slice(before);
 		let (inside, after) = split(from, end(below.base, below.height), |p| *p);
 		if !inside.is_empty() {
-			absent_in(pages, below, inside, absent)?;
+			absent_in::<S>(pages, below, inside, absent)?;
 		}
 		rest = after;
 	}
@@ -1031,14 +1212,14 @@ fn absent_in(
 
 /// The outputs in `entry`'s part at the positions in `range`, to `each`.
 /// Whether to go on.
-fn range_in(
+fn range_in<S: Shape>(
 	pages: &impl Pages,
-	entry: &Entry,
-	range: &Range<u64>,
-	each: &mut impl FnMut(&Record) -> bool,
+	entry: &Entry<S::Key>,
+	range: &Range<S::Key>,
+	each: &mut impl FnMut(&RecordOf<S>) -> bool,
 ) -> Result<bool, Error> {
 	if !entry.is_node {
-		let leaf = pages.leaf(entry)?;
+		let leaf = pages.leaf::<S>(entry)?;
 		for record in leaf.as_slice().iter().filter(|r| range.contains(&r.0)) {
 			if !each(record) {
 				return Ok(false);
@@ -1049,7 +1230,7 @@ fn range_in(
 	for below in pages.node(entry)?.as_slice() {
 		if below.base < range.end
 			&& end(below.base, below.height) > range.start
-			&& !range_in(pages, below, range, each)?
+			&& !range_in::<S>(pages, below, range, each)?
 		{
 			return Ok(false);
 		}
@@ -1058,7 +1239,7 @@ fn range_in(
 }
 
 /// Frees the page of `entry`, and all below it. (Nodes are a few deep.)
-fn free_part<D: Disk>(txn: &mut Transaction<'_, D>, entry: &Entry) -> Result<(), Error> {
+fn free_part<D: Disk, K: Key>(txn: &mut Transaction<'_, D>, entry: &Entry<K>) -> Result<(), Error> {
 	if entry.is_node {
 		for below in txn.node(entry)?.as_slice() {
 			free_part(txn, below)?;
@@ -1069,13 +1250,13 @@ fn free_part<D: Disk>(txn: &mut Transaction<'_, D>, entry: &Entry) -> Result<(),
 
 /// What kind of tree a change is to.
 #[derive(Clone, Copy)]
-struct Kind<'b> {
+struct Kind<'b, S: Shape> {
 	/// Whether it has hashes, or zeros in their place.
 	hashed: bool,
-	beside: Option<Beside<'b>>,
+	beside: Option<BesideOf<'b, S>>,
 }
 
-impl Kind<'_> {
+impl<S: Shape> Kind<'_, S> {
 	const HASHED: Self = Self {
 		hashed: true,
 		beside: None,
@@ -1087,16 +1268,26 @@ impl Kind<'_> {
 /// only on its outputs, so a page they share is at the same place in both.
 /// It's freed only when the last of them lets go of it. Of a tree being
 /// freed a batch at a time, the parts wholly below `from` are gone already.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Beside<'b> {
-	pub(crate) root: &'b Root,
-	pub(crate) from: u64,
+#[derive(Debug)]
+pub(crate) struct BesideOf<'b, S: Shape> {
+	pub(crate) root: &'b RootOf<S>,
+	pub(crate) from: S::Key,
 }
 
-impl Beside<'_> {
+impl<S: Shape> Clone for BesideOf<'_, S> {
+	fn clone(&self) -> Self {
+		*self
+	}
+}
+
+impl<S: Shape> Copy for BesideOf<'_, S> {}
+
+pub(crate) type Beside<'b> = BesideOf<'b, Outputs>;
+
+impl<S: Shape> BesideOf<'_, S> {
 	/// Whether this tree has `entry`'s page, at its place. Reads the nodes on
 	/// the way down to it.
-	fn holds(&self, pages: &impl Pages, entry: &Entry) -> Result<bool, Error> {
+	fn holds(&self, pages: &impl Pages, entry: &Entry<S::Key>) -> Result<bool, Error> {
 		let mut next = self.root.0;
 		while let Some(at) = next {
 			// Gone, or not where it is.
@@ -1111,7 +1302,7 @@ impl Beside<'_> {
 				break;
 			}
 			let entries = pages.node(&at)?;
-			let (before, _) = split(entries.as_slice(), entry.base + 1, |e| e.base);
+			let (before, _) = split(entries.as_slice(), entry.base + S::Key::from(1), |e| e.base);
 			next = before.last().copied();
 		}
 		Ok(false)
@@ -1125,11 +1316,11 @@ impl Beside<'_> {
 /// all it needs to go on. `closing` nodes above end where it does, so it
 /// goes only if there's room for them too: `*from` never passes a node
 /// that's there.
-fn free_from<D: Disk>(
+fn free_from<D: Disk, S: Shape>(
 	txn: &mut Transaction<'_, D>,
-	(entry, closing): (&Entry, usize),
-	beside: Option<Beside>,
-	from: &mut u64,
+	(entry, closing): (&Entry<S::Key>, usize),
+	beside: Option<BesideOf<S>>,
+	from: &mut S::Key,
 	budget: &mut usize,
 ) -> Result<bool, Error> {
 	let last = end(entry.base, entry.height);
@@ -1145,14 +1336,17 @@ fn free_from<D: Disk>(
 			for below in txn.node(entry)?.as_slice() {
 				let closes = end(below.base, below.height) == last;
 				let closing = if closes { closing + 1 } else { 0 };
-				if !free_from(txn, (below, closing), beside, from, budget)? {
+				if !free_from::<D, S>(txn, (below, closing), beside, from, budget)? {
 					return Ok(false);
 				}
 			}
-		} else if *budget < 1 + closing {
+		}
+		// For a node, the last below it kept this room if it ends where the
+		// node does; if not, or if it went in a batch before, it may not be
+		// there.
+		if *budget < 1 + closing {
 			return Ok(false);
 		}
-		// (A node's room was kept by the last below it.)
 		txn.free(entry.page)?;
 		*budget -= 1;
 	} else if *budget < closing {
@@ -1165,11 +1359,11 @@ fn free_from<D: Disk>(
 /// Marks the pages of `entry`'s part for a check of the page file, but for
 /// those `beside` has and those of parts wholly below `from`: of a tree
 /// being freed.
-fn mark_left<D: Disk>(
+fn mark_left<D: Disk, S: Shape>(
 	file: &PageFile<D>,
-	entry: &Entry,
-	beside: Option<Beside>,
-	from: u64,
+	entry: &Entry<S::Key>,
+	beside: Option<BesideOf<S>>,
+	from: S::Key,
 	check: &mut Check<'_, D>,
 ) -> Result<(), Error> {
 	if end(entry.base, entry.height) <= from {
@@ -1183,31 +1377,38 @@ fn mark_left<D: Disk>(
 	check.mark(entry.page)?;
 	if entry.is_node {
 		for below in file.node(entry)?.as_slice() {
-			mark_left(file, below, beside, from, check)?;
+			mark_left::<D, S>(file, below, beside, from, check)?;
 		}
 	}
 	Ok(())
 }
 
 /// A part of the tree to be changed.
-struct Part<'a> {
-	base: u64,
+struct Part<'a, S: Shape> {
+	base: S::Key,
 	height: u32,
-	had: Had<'a>,
-	edits: &'a [Edit],
+	had: Had<'a, S>,
+	edits: &'a [EditOf<S::Key>],
 }
 
 /// What was in a part of the tree.
-#[derive(Clone, Copy)]
-enum Had<'a> {
+enum Had<'a, S: Shape> {
 	/// These leaves and nodes.
-	Entries(&'a [Entry]),
+	Entries(&'a [Entry<S::Key>]),
 	/// These outputs, of a leaf that was larger than the part. Its page is
 	/// freed already.
-	Records(&'a [Record]),
+	Records(&'a [RecordOf<S>]),
 }
 
-impl Part<'_> {
+impl<S: Shape> Clone for Had<'_, S> {
+	fn clone(&self) -> Self {
+		*self
+	}
+}
+
+impl<S: Shape> Copy for Had<'_, S> {}
+
+impl<S: Shape> Part<'_, S> {
 	/// The two halves.
 	fn halves(&self) -> [Self; 2] {
 		let height = self.height - 1;
@@ -1242,31 +1443,40 @@ impl Part<'_> {
 	/// How many outputs it will have, if every edit can be made. `None` if
 	/// there's a node in it, so that isn't known.
 	fn count(&self) -> Option<usize> {
+		let value = value_size::<S>();
 		let had = match self.had {
-			Had::Entries(entries) => entries.iter().map(Entry::count).sum::<Option<usize>>()?,
+			Had::Entries(entries) => entries
+				.iter()
+				.map(|e| e.count(value))
+				.sum::<Option<usize>>()?,
 			Had::Records(records) => records.len(),
 		};
-		let is_remove = |edit: &&Edit| edit.change == Change::Remove;
+		let is_remove = |edit: &&EditOf<S::Key>| edit.change == Change::Remove;
 		let removed = self.edits.iter().filter(is_remove).count();
-		Some((had + self.edits.len() - removed).saturating_sub(removed))
+		let set = self
+			.edits
+			.iter()
+			.filter(|e| matches!(e.change, Change::Set(_)))
+			.count();
+		Some((had + self.edits.len() - removed - set).saturating_sub(removed))
 	}
 }
 
-struct Update<'a, 'f, D: Disk> {
-	empty: &'a Empty,
+struct Update<'a, 'f, D: Disk, S: Shape> {
+	empty: &'a Empty<S>,
 	/// Whether the tree has hashes, or zeros in their place.
 	hashed: bool,
 	txn: &'a mut Transaction<'f, D>,
-	outputs: &'a [Output],
-	removed: &'a mut Removed<'a, D>,
+	outputs: &'a [S::Value],
+	removed: &'a mut RemovedOf<'a, D, S>,
 	/// A tree that may share pages with this one.
-	beside: Option<Beside<'a>>,
+	beside: Option<BesideOf<'a, S>>,
 }
 
-impl<D: Disk> Update<'_, '_, D> {
+impl<D: Disk, S: Shape> Update<'_, '_, D, S> {
 	/// Frees the page of `entry`, which this tree has let go of, unless the
 	/// tree beside still has it.
-	fn let_go(&mut self, entry: &Entry) -> Result<(), Error> {
+	fn let_go(&mut self, entry: &Entry<S::Key>) -> Result<(), Error> {
 		if let Some(beside) = self.beside
 			&& beside.holds(self.txn, entry)?
 		{
@@ -1277,7 +1487,7 @@ impl<D: Disk> Update<'_, '_, D> {
 
 	/// Changes `part`, which is in a node with slots of height `slot`, or is
 	/// such a slot. What it's made of goes to `out`.
-	fn part(&mut self, out: &mut Entries, slot: u32, part: Part) -> Result<(), Error> {
+	fn part(&mut self, out: &mut Entries<S::Key>, slot: u32, part: Part<S>) -> Result<(), Error> {
 		if let (Had::Entries(entries), []) = (part.had, part.edits) {
 			for entry in entries {
 				out.push(*entry);
@@ -1309,12 +1519,12 @@ impl<D: Disk> Update<'_, '_, D> {
 	#[inline(never)]
 	fn split_leaf(
 		&mut self,
-		out: &mut Entries,
+		out: &mut Entries<S::Key>,
 		slot: u32,
-		leaf: &Entry,
-		part: Part,
+		leaf: &Entry<S::Key>,
+		part: Part<S>,
 	) -> Result<(), Error> {
-		let records = self.txn.leaf(leaf)?;
+		let records = self.txn.leaf::<S>(leaf)?;
 		self.let_go(leaf)?;
 		let part = Part {
 			had: Had::Records(records.as_slice()),
@@ -1325,7 +1535,7 @@ impl<D: Disk> Update<'_, '_, D> {
 
 	/// Makes `part` a node, or a leaf if it has only a few outputs left.
 	#[inline(never)]
-	fn make_node(&mut self, out: &mut Entries, part: Part) -> Result<(), Error> {
+	fn make_node(&mut self, out: &mut Entries<S::Key>, part: Part<S>) -> Result<(), Error> {
 		let (base, height) = (part.base, part.height);
 		let old;
 		let had = match part.had {
@@ -1355,7 +1565,7 @@ impl<D: Disk> Update<'_, '_, D> {
 		let slot = slot_height(height);
 		let (places, _) = page.as_chunks_mut::<ENTRY>();
 		for (place, entry) in places.iter_mut().zip(entries) {
-			place[0] = ((entry.base - base) >> slot) as u8
+			place[0] = ((entry.base - base) >> slot).low_byte()
 				| ((entry.height - slot) as u8) << 4
 				| u8::from(entry.is_node) << 7;
 			place[1..=HASH].copy_from_slice(&entry.hash);
@@ -1380,10 +1590,10 @@ impl<D: Disk> Update<'_, '_, D> {
 	/// most of its outputs.
 	fn join_leaves(
 		&mut self,
-		out: &mut Entries,
-		base: u64,
+		out: &mut Entries<S::Key>,
+		base: S::Key,
 		height: u32,
-		entries: &[Entry],
+		entries: &[Entry<S::Key>],
 	) -> Result<(), Error> {
 		match entries {
 			[] => return Ok(()),
@@ -1393,7 +1603,7 @@ impl<D: Disk> Update<'_, '_, D> {
 			}
 			_ => {}
 		}
-		if fit_in_a_leaf(entries) {
+		if fit_in_a_leaf(entries, value_size::<S>()) {
 			let part = Part {
 				base,
 				height,
@@ -1411,13 +1621,13 @@ impl<D: Disk> Update<'_, '_, D> {
 	/// Makes `part`, which has no nodes, one leaf, or nothing if it has no
 	/// outputs left.
 	#[inline(never)]
-	fn make_leaf(&mut self, out: &mut Entries, part: &Part) -> Result<(), Error> {
-		let mut left = no_records();
+	fn make_leaf(&mut self, out: &mut Entries<S::Key>, part: &Part<S>) -> Result<(), Error> {
+		let mut left = no_records::<S>();
 		let mut edits = part.edits;
 		match part.had {
 			Had::Entries(leaves) => {
 				for leaf in leaves {
-					let records = self.txn.leaf(leaf)?;
+					let records = self.txn.leaf::<S>(leaf)?;
 					self.let_go(leaf)?;
 					let last = end(leaf.base, leaf.height);
 					let (its, rest) = split(edits, last, |e| e.position);
@@ -1433,11 +1643,11 @@ impl<D: Disk> Update<'_, '_, D> {
 			return Ok(());
 		}
 		let mut page = [0; LEAF_PAGE];
-		let size = record_size(part.height);
-		for (place, (position, output)) in page.chunks_mut(size).zip(records) {
+		let size = record_size::<S>(part.height);
+		for (place, (position, value)) in page.chunks_mut(size).zip(records) {
 			let (offset, rest) = place.split_at_mut(offset_size(part.height));
-			offset.copy_from_slice(&(position - part.base).to_le_bytes()[..offset.len()]);
-			rest.copy_from_slice(output);
+			(*position - part.base).to_le(offset);
+			rest.copy_from_slice(value.as_ref());
 		}
 		out.push(Entry {
 			base: part.base,
@@ -1455,7 +1665,12 @@ impl<D: Disk> Update<'_, '_, D> {
 	/// Adds `records` with `edits` made to `out`. There's room for them all if
 	/// every edit can be made; if not, that's an error here or in what's left
 	/// of the part.
-	fn edit(&mut self, records: &[Record], edits: &[Edit], out: &mut Records) -> Result<(), Error> {
+	fn edit(
+		&mut self,
+		records: &[RecordOf<S>],
+		edits: &[EditOf<S::Key>],
+		out: &mut Records<S>,
+	) -> Result<(), Error> {
 		let mut records = records.iter().peekable();
 		for edit in edits {
 			let position = edit.position;
@@ -1470,8 +1685,12 @@ impl<D: Disk> Update<'_, '_, D> {
 				(Change::Add(number), None) => {
 					out.push((position, self.outputs[number as usize]));
 				}
-				(Change::Remove, None) => return Err(Error::new(Code::OutputMissing(position))),
-				(Change::Add(_), Some(_)) => return Err(Error::new(Code::OutputExists(position))),
+				(Change::Set(number), Some((_, value))) => {
+					(self.removed)(self.txn, position, value)?;
+					out.push((position, self.outputs[number as usize]));
+				}
+				(Change::Remove | Change::Set(_), None) => return Err(S::missing(position)),
+				(Change::Add(_), Some(_)) => return Err(S::exists(position)),
 			}
 		}
 		for record in records {
@@ -1511,13 +1730,19 @@ pub(crate) mod tests {
 
 	/// Everything in the tree at `root`, by position.
 	pub(crate) fn records<D: Disk>(file: &PageFile<D>, root: &Root) -> Model {
-		fn all<D: Disk>(file: &PageFile<D>, entry: &Entry, model: &mut Model) {
+		fn all<D: Disk>(file: &PageFile<D>, entry: &Entry<u64>, model: &mut Model) {
 			if entry.is_node {
 				for below in file.node(entry).unwrap().as_slice() {
 					all(file, below, model);
 				}
 			} else {
-				model.extend(file.leaf(entry).unwrap().as_slice().iter().copied());
+				model.extend(
+					file.leaf::<Outputs>(entry)
+						.unwrap()
+						.as_slice()
+						.iter()
+						.copied(),
+				);
 			}
 		}
 		let mut model = Model::new();
@@ -1623,7 +1848,7 @@ pub(crate) mod tests {
 		}
 
 		/// Every leaf is the largest it can be, and has the right outputs.
-		fn check_layout(&self, entry: &Entry) {
+		fn check_layout(&self, entry: &Entry<u64>) {
 			let count = |base, height| self.model.range(base..end(base, height)).count();
 			let (base, height) = (entry.base, entry.height);
 			if entry.is_node {
@@ -1633,14 +1858,14 @@ pub(crate) mod tests {
 				}
 				return;
 			}
-			let records = self.file.leaf(entry).unwrap();
+			let records = self.file.leaf::<Outputs>(entry).unwrap();
 			let expected = self.model.range(base..end(base, height));
 			assert!(
 				expected
 					.map(|(p, o)| (*p, *o))
 					.eq(records.as_slice().iter().copied())
 			);
-			assert_eq!(entry.count(), Some(records.len));
+			assert_eq!(entry.count(OUTPUT), Some(records.len));
 			if height < HEIGHT {
 				let above = base >> (height + 1) << (height + 1);
 				assert!(count(above, height + 1) > LEAF);
@@ -1798,7 +2023,12 @@ pub(crate) mod tests {
 		}
 		let leaves = store.file.node(&entry).unwrap();
 		assert_eq!(leaves.len, 16);
-		assert!(leaves.as_slice().iter().all(|l| l.count() == Some(64)));
+		assert!(
+			leaves
+				.as_slice()
+				.iter()
+				.all(|l| l.count(OUTPUT) == Some(64))
+		);
 	}
 
 	/// All but a few are spent, in one go: nodes at every level go.
@@ -1847,9 +2077,9 @@ pub(crate) mod tests {
 		let mut store = Store::new("state_check");
 		store.change(&[], &run(0..1));
 		let leaf = store.root.0.unwrap();
-		let fails = |store: &Store, top: Entry| {
+		let fails = |store: &Store, top: Entry<u64>| {
 			let mut check = store.file.check().unwrap();
-			let root = Root(Some(top));
+			let root = RootOf(Some(top));
 			store
 				.tree
 				.check(&store.file, &root, &mut check, true)
@@ -1864,7 +2094,7 @@ pub(crate) mod tests {
 		let mut page = [0; ENTRY];
 		let (base, height) = (0, slot_height(HEIGHT));
 		let records = [(0, output(0))];
-		let mut contents = vec![0; record_size(height)];
+		let mut contents = vec![0; record_size::<Outputs>(height)];
 		contents[offset_size(height)..].copy_from_slice(&records[0].1);
 		let below = Entry {
 			base,
@@ -1905,7 +2135,7 @@ pub(crate) mod tests {
 			entry
 		};
 		let output = |offset: u8| {
-			let mut record = vec![0; record_size(SLOT_HEIGHT)];
+			let mut record = vec![0; record_size::<Outputs>(SLOT_HEIGHT)];
 			record[0] = offset;
 			record
 		};
@@ -1926,7 +2156,10 @@ pub(crate) mod tests {
 			(true, entry(1, 1, false).to_vec()),
 			(true, entry(0, 1, true).to_vec()),
 			(false, vec![0]),
-			(false, vec![0; (LEAF + 1) * record_size(SLOT_HEIGHT)]),
+			(
+				false,
+				vec![0; (LEAF + 1) * record_size::<Outputs>(SLOT_HEIGHT)],
+			),
 			(false, [output(5), output(0)].concat()),
 			(false, [output(5), output(5)].concat()),
 			(false, output(1 << SLOT_HEIGHT)),
@@ -1938,10 +2171,10 @@ pub(crate) mod tests {
 				written.push((is_good, top));
 			}
 		}
-		fn is_good(pages: &impl TreePages, top: &Entry) -> bool {
+		fn is_good(pages: &impl TreePages, top: &Entry<u64>) -> bool {
 			let result = match top.is_node {
 				true => pages.node(top).map(|_| ()),
-				false => pages.leaf(top).map(|_| ()),
+				false => pages.leaf::<Outputs>(top).map(|_| ()),
 			};
 			let refused = result.as_ref().is_err_and(|e| {
 				let problem = StoreFileProblem::BadPage(top.page.offset());
@@ -2104,8 +2337,18 @@ pub(crate) mod tests {
 		let mut outputs = Vec::new();
 		let odds = [2, 10, 100][rng.below(3)];
 		let spent: Vec<u64> = model.keys().copied().filter(|_| rng.one_in(odds)).collect();
-		let mut changes: BTreeMap<u64, Change> =
-			spent.iter().map(|p| (*p, Change::Remove)).collect();
+		// Some of those there are replaced, the rest taken out.
+		let mut changes: BTreeMap<u64, Change> = BTreeMap::new();
+		for p in spent {
+			let change = match rng.one_in(4) {
+				true => {
+					outputs.push(output(rng.next()));
+					Change::Set(outputs.len() as u32 - 1)
+				}
+				false => Change::Remove,
+			};
+			changes.insert(p, change);
+		}
 		for _ in 0..rng.below(300) {
 			let position = match rng.below(2) {
 				0 => rng.below(20_000) as u64,
@@ -2119,7 +2362,7 @@ pub(crate) mod tests {
 		for (position, change) in changes {
 			match change {
 				Change::Remove => model.remove(&position),
-				Change::Add(i) => model.insert(position, outputs[i as usize]),
+				Change::Add(i) | Change::Set(i) => model.insert(position, outputs[i as usize]),
 			};
 			edits.push(Edit { position, change });
 		}

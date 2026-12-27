@@ -148,6 +148,7 @@ pub fn check<'a>(
 		outputs: block.outputs,
 		hash: header.state,
 		tip: header.id(),
+		ops: &[],
 	};
 	Ok(Checked {
 		header,

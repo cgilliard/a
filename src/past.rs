@@ -36,10 +36,12 @@ use crate::state_tree::{HEIGHT, OUTPUT, Output, Root};
 /// that every node serves the same ones.
 pub const SYNC_EVERY: u64 = 144;
 
-/// The heights of the parts of the tree that are sent: a piece of the state
-/// is a part of the lowest, and a list of hashes is of a part of the others
-/// (or the whole tree).
-pub const LEVELS: [u32; 3] = [10, 22, 34];
+/// The heights of the parts of the tree that are sent (see `state_unit`),
+/// below the whole tree, six apart: a part of any of them, or the whole
+/// tree, is a piece of the state if it has few enough outputs, and if not, a
+/// list of the hashes of its parts of the next height down. So these are the
+/// hashes a past keeps.
+pub const LEVELS: [u32; 5] = [11, 17, 23, 29, 35];
 
 /// How many pasts are kept: the one served and the next.
 pub const PASTS: usize = 2;
@@ -147,20 +149,22 @@ mod tests {
 
 	#[test]
 	fn each_hash_has_a_place_of_its_own() {
-		let pieces = 1 << 31;
+		let lowest = 1 << 30;
 		assert_eq!(key(0, 0), 0);
-		assert_eq!(key(0, pieces - 1), pieces - 1);
-		assert_eq!(key(1, 0), pieces);
-		assert_eq!(key(1, (1 << 19) - 1), pieces + (1 << 19) - 1);
-		assert_eq!(key(2, 0), pieces + (1 << 19));
-		assert_eq!(key(2, 127), pieces + (1 << 19) + 127);
-		assert!(key(2, 127) < 1 << HEIGHT);
+		assert_eq!(key(0, lowest - 1), lowest - 1);
+		assert_eq!(key(1, 0), lowest);
+		assert_eq!(key(1, (1 << 24) - 1), lowest + (1 << 24) - 1);
+		assert_eq!(key(2, 0), lowest + (1 << 24));
+		let below_top = lowest + (1 << 24) + (1 << 18) + (1 << 12);
+		assert_eq!(key(4, 0), below_top);
+		assert_eq!(key(4, 63), below_top + 63);
+		assert!(key(4, 63) < 1 << HEIGHT);
 	}
 
 	#[test]
 	#[should_panic]
 	fn a_part_past_the_tree_has_no_place() {
-		key(0, 1 << 31);
+		key(0, 1 << 30);
 	}
 
 	#[test]

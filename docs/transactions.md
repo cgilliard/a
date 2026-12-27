@@ -164,7 +164,11 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
 - **Options:** `--no-wallet`; `--restore` (asks for the 12 words, never
   writes over a wallet); `--password-file`; `--max-addresses` (1 to 10,000);
   what's mined pays address 0, unless `--no-mine`.
-- **The prompt's commands:** `help`, `status`, `pool`, `address [N]`,
+- **The prompt's commands:** `help`, `status`, `pool`, `peers [all]` (the
+  peer table: each entry's address, why it's there, whether it's active,
+  answered or inactive, how long it's been so, when it was last heard
+  from, and its round trip; who's banned and for how long; with `all`, the
+  address book's other addresses), `address [N]`,
   `balance`, `outputs [all]`, `txs [ROW|pending|all]`, `send AMOUNT|all ADDRESS
   [MEMO] [FEE]`, `bump`, `cancel`, `resend`, `seed`, `password`, and
   `quit` or `exit`, which stops the node at once. A payment
@@ -350,8 +354,7 @@ signature, and about 549 compressions to check one, where NIST's 128s takes 2,42
 
 ## Names
 
-**[agreed, 2026-12-27]** for what each point marked so says; the rest is
-**[proposed]**, to be agreed before it's built. As the reference has them
+**[agreed, 2026-12-27]**, all of it; being built. As the reference has them
 (`tmp/z/src/name.rs`, `names.rs`), with four changes: no names under
 names, commitments kept apart from the outputs, no sweeps, and an update
 signed by its owner as one of the transaction's signers.
@@ -359,9 +362,9 @@ signed by its owner as one of the transaction's signers.
 ### A name and its record
 
 - **A name** is 1 to 32 characters, each `a` to `z`, `0` to `9` or `_`, as
-  in the reference. **[proposed]** It's held as 32 bytes, zeros after the
+  in the reference. It's held as 32 bytes, zeros after the
   last character.
-- **Its record** is 128 bytes, as in the reference **[proposed]**:
+- **Its record** is 128 bytes, as in the reference:
 
   | Field | Bytes | |
   |---|---|---|
@@ -378,19 +381,36 @@ signed by its owner as one of the transaction's signers.
 
 ### Where they're kept
 
-**[agreed]** As in the reference: a tree of their own, 128 levels, a name at
-the place the first 128 bits of its hash say, the leaf the hash of its
-record. Two names with the same first 128 bits can't both be had, which is
-as likely as two keys being one. The state a header names takes in this
+**[agreed]** As in the reference: a tree of their own, a name at the place
+the first bits of its hash say, the leaf the hash of its record. 127 levels,
+where the reference has 128, so that every place and one past the last fit
+in 128 bits, as the tree's pages have them. Two names with the same first
+127 bits can't both be had, which is as likely as two keys being one.
+**[built, 2026-12-27]** `src/name.rs`, `src/names.rs`: on the pages of the
+state's file, with the same code as the outputs' tree (`src/state_tree.rs`,
+now of any shape). The state a header names takes in this
 tree's root beside the outputs'. A state taken at a sync point has the
 names with it.
 
 **Commitments are kept apart from the outputs [agreed],** by the height of
-their block, as a block has one at the most. **[proposed]** In 289 slots,
+their block, as a block has one at the most. In 289 slots,
 the slot of a commitment made at height `h` being `h mod 289`: each slot the
 hash committed to and its height, 36 bytes, about 10 KB in all, with a root
-of its own in the state. A slot is only ever written by the block whose
+of its own in the state: a third tree of the same kind, of 9 levels. The
+names' part of the state is the hash of the two roots. A slot is only ever written by the block whose
 height it is, so nothing builds up there.
+
+- **On disk, with the state,** as the outputs and names are: in the state's
+  file, read and written with it. 10 KB, whatever the chain's length, so
+  it's no matter of memory either way. **[built]** The two roots are on a
+  page of their own, which the root record names.
+- **Undoing a block** puts back the slot it wrote: the commitment of
+  `h − 289` that was there, or none. **[built]** A block's undo record names
+  a page of what it did to the names and slots, 145 bytes a thing done: a
+  name registered, a record replaced, a slot written, written over or
+  emptied.
+- **A state taken at a sync point** has the slots with it, as it has the
+  names.
 
 ### The operations
 
@@ -401,28 +421,28 @@ fee for their bytes as for any.
 
 - **Commit:** the hash of a salt and of the record the name is to have.
   Neither shows which name it is. **[agreed]** One a block at the most.
-  **[proposed]** About 33 bytes: a byte for the kind, and the hash.
+  About 33 bytes: a byte for the kind, and the hash.
 - **Reveal:** the record, the salt, and the height of the commitment's
   block. **[agreed]** Five a block at the most. As in the reference
-  **[proposed]**: from 6 blocks after the commitment's to 288 after. From
+ : from 6 blocks after the commitment's to 288 after. From
   6 and not 1, as a miner who saw the reveal waiting could otherwise commit
   to the name in one block and reveal it in the next, leaving the one it
   saw out of both. The name is registered with the record, and the
-  commitment goes. **[proposed]** About 165 bytes: the kind, the record,
+  commitment goes. About 165 bytes: the kind, the record,
   the salt and the height in 4.
 - **Update:** a new record for a registered name, which may have another
   owner: so a name is handed on. **[agreed]** The name's owner is one of the
   transaction's signers, its signature the one it signs the transaction
   with; the name stands in for an input, so a signer may have no inputs if
   it updates a name. **[agreed]** As many a block as its bytes hold.
-  **[proposed]** About 160 bytes: the kind, the name's hash, and the record.
+  About 160 bytes: the kind, the name's hash, and the record.
 - **No sweep [agreed].** Taking the block at height `h` empties the slot of
   height `h − 289`, whether or not its commitment was revealed, so a
   commitment not revealed in time is gone with nobody doing anything. With
   the slots, that's the slot block `h` writes in any case. What's lost is
   the committer's fee.
 
-**[proposed]** A block isn't valid if a reveal in it is of a name that's
+A block isn't valid if a reveal in it is of a name that's
 taken, is out of its window, or doesn't match its commitment; if an update
 in it is of a name not registered, or its owner isn't a signer; or if it
 has more than one commit or five reveals. Relaying holds them to the same,
@@ -433,9 +453,12 @@ so whoever's beaten to a name is refused before a block is.
 The limits keep it small. A block's commit and five reveals are about
 33 + 5 × 165 ≈ 860 bytes, whatever the block time. At one block every 10
 minutes, that's about 124 KB a day,
-45 MB a year, of blocks. The tree grows by five names a block at the most:
-720 a day at that rate, 262,800 a year, about 34 MB of records and the
-tree's nodes over them.
+45 MB a year, of blocks. A name takes a commit, and there's one a block at the most, so the tree
+grows by one name a block, over time: five reveals a block let a block take
+those of several earlier commits, but no more names than were committed.
+That's 144 a day at that rate, 52,560 a year, about 7 MB of records and the
+tree's nodes over them. At launch, when many want names, the one commit a
+block goes to whoever pays the most for it.
 
 **Updates [agreed]: no count, only fees,** as in the reference. Each is in a
 transaction like any other, its fee paid by the byte at the pool's rate,
@@ -453,7 +476,7 @@ in place of its commitments among the outputs.
 
 ### In the wallet
 
-**[proposed]** `names` (what the wallet owns and has committed to), `register
+`names` (what the wallet owns and has committed to), `register
 NAME [ADDRESS]` (commits, then reveals once it may, by itself; the address
 is the wallet's 0 if not given), `update NAME ADDRESS`, `give NAME ADDRESS`
 (hands it on), and paying to `@name` wherever an address goes, the node

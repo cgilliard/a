@@ -33,10 +33,10 @@ use crate::genesis::{self, Genesis};
 use crate::logger::Logger;
 use crate::mining::Hex;
 use crate::page_file::Disk;
-use crate::past::SYNC_EVERY;
+use crate::past::{LEVELS, SYNC_EVERY};
 use crate::state::State;
-use crate::state_tree::{Output, Record, StateTree};
-use crate::state_unit::{HEIGHTS, LIST, PIECE, PIECE_OUTPUTS};
+use crate::state_tree::{HEIGHT, Output, Record, StateTree};
+use crate::state_unit::{LIST, LOWEST, PIECE_OUTPUTS};
 use crate::store::Store;
 use crate::target::{Schedule, Target};
 use crate::work::Params;
@@ -255,37 +255,38 @@ pub fn output(i: u64) -> Output {
 pub fn root(outputs: u64) -> Hash {
 	let tree = StateTree::new();
 	let pieces = next(outputs).div_ceil(PIECE_OUTPUTS as u64);
-	// The hashes of parts of the lists of each height, from the lowest: of
-	// pieces, then of lists of pieces, then of those.
-	let mut lists: [Vec<Hash>; 3] = std::array::from_fn(|_| Vec::with_capacity(LIST));
+	// The heights of parts, from the lowest; and the hashes of parts of
+	// each, but the whole tree's, as lists of the one above them have them.
+	let heights: [u32; 6] = std::array::from_fn(|at| LEVELS.get(at).copied().unwrap_or(HEIGHT));
+	let mut lists: [Vec<Hash>; 5] = std::array::from_fn(|_| Vec::with_capacity(LIST));
 	let mut records: Vec<Record> = Vec::with_capacity(PIECE_OUTPUTS);
 	let mut i = 0;
 	for piece in 0..pieces {
-		let base = piece << PIECE;
+		let base = piece << LOWEST;
 		let end = base + PIECE_OUTPUTS as u64;
 		records.clear();
 		while i < outputs && position(i) < end {
 			records.push((position(i), output(i)));
 			i += 1;
 		}
-		lists[0].push(tree.records_hash(base, PIECE, &records));
+		lists[0].push(tree.records_hash(base, LOWEST, &records));
 		// A list that's whole is a part of the one above.
-		for at in 0..2 {
+		for at in 0..lists.len() - 1 {
 			if lists[at].len() == LIST {
-				let hash = tree.list_hash(HEIGHTS[3 - at], HEIGHTS[2 - at], &lists[at]);
+				let hash = tree.list_hash(heights[at], heights[at + 1], &lists[at]);
 				lists[at].clear();
 				lists[at + 1].push(hash);
 			}
 		}
 	}
 	// The last lists, which aren't whole: the rest of them is empty.
-	for at in 0..2 {
+	for at in 0..lists.len() - 1 {
 		if !lists[at].is_empty() {
-			let hash = tree.list_hash(HEIGHTS[3 - at], HEIGHTS[2 - at], &lists[at]);
+			let hash = tree.list_hash(heights[at], heights[at + 1], &lists[at]);
 			lists[at + 1].push(hash);
 		}
 	}
-	tree.list_hash(HEIGHTS[1], HEIGHTS[0], &lists[2])
+	tree.list_hash(heights[4], HEIGHT, &lists[4])
 }
 
 /// Writes the `outputs` first outputs to `state`, a new one, unless they're

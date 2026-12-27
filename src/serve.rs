@@ -991,8 +991,8 @@ mod tests {
 		};
 		let asks = [
 			state(41, 0),
-			state(10, 0),
-			state(34, 1),
+			state(11, 0),
+			state(35, 1),
 			What {
 				id: [7; 32],
 				..state(41, 0)
@@ -1049,7 +1049,7 @@ mod tests {
 		assert_eq!(sent.packets[0].2, packet::no_block([9; 16]));
 		// Reading a unit to serve allocates nothing.
 		let mut buf = vec![0; ROOM];
-		let full = unit_of(&state(22, 0));
+		let full = unit_of(&state(23, 0));
 		let earlier = chain.headers[2].id();
 		let allocated = crate::test_support::allocations_during(|| {
 			assert!(

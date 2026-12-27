@@ -21,6 +21,12 @@
 //! changed, each to the place the state on disk doesn't use, so saving the map
 //! never changes it. Which place is current is the page file's to keep.
 //!
+//! The list of where the map's pages are is in pages too, each for
+//! `LIST_REGIONS` regions, and the first of those regions starts with two
+//! places for that page as well, after its map page's. So the list is
+//! written as the map is, never changing it, and however large the file
+//! grows, a commit writes only the list pages of the regions it changed.
+//!
 //! No run of units crosses into another region.
 //!
 //! # Areas
@@ -44,6 +50,16 @@ pub const REGION: u64 = MAP_PAGE as u64 * 8;
 pub const HEADER: u64 = 16;
 /// The units a page of the map takes.
 const PLACE: u64 = MAP_PAGE.div_ceil(UNIT) as u64;
+/// The bytes of an entry in the list of the map's pages: where it is, and
+/// its checksum (see `page_file`).
+pub const MAP_ENTRY: usize = 8;
+/// How many regions a page of that list is for: 8 GiB of the file, in 4 KiB.
+/// (Few in the unit tests, so that small files have many.)
+pub const LIST_REGIONS: u64 = if cfg!(test) { 4 } else { 512 };
+/// The most bytes of a page of the list.
+pub const LIST_PAGE: usize = LIST_REGIONS as usize * MAP_ENTRY;
+/// The units a page of the list takes.
+const LIST_PLACE: u64 = LIST_PAGE.div_ceil(UNIT) as u64;
 
 /// Bits in a word of the map.
 const WORD: u64 = 64;
@@ -54,17 +70,29 @@ const GROWTH: u64 = if cfg!(test) { 1 << 15 } else { 1 << 21 };
 /// each length keeps its place.
 const LENGTHS: usize = 64;
 /// The first unit that can be given out.
-const FIRST: u64 = HEADER + 2 * PLACE;
+const FIRST: u64 = first_of(0);
 
 /// Where the two places for `region`'s page of the map start, in units.
-pub fn places(region: u64) -> [u64; 2] {
+pub const fn places(region: u64) -> [u64; 2] {
 	let start = region * REGION + if region == 0 { HEADER } else { 0 };
 	[start, start + PLACE]
 }
 
+/// Where the two places for the page of the list for the regions from
+/// `first` start, in units: in `first`, after its map page's. `first` is a
+/// multiple of `LIST_REGIONS`.
+pub const fn list_places(first: u64) -> [u64; 2] {
+	assert!(first.is_multiple_of(LIST_REGIONS));
+	let start = places(first)[1] + PLACE;
+	[start, start + LIST_PLACE]
+}
+
 /// The first unit of `region` that can be given out.
-fn first_of(region: u64) -> u64 {
-	places(region)[1] + PLACE
+const fn first_of(region: u64) -> u64 {
+	match region.is_multiple_of(LIST_REGIONS) {
+		true => list_places(region)[1] + LIST_PLACE,
+		false => places(region)[1] + PLACE,
+	}
 }
 
 /// What a region is for.
@@ -446,50 +474,54 @@ mod tests {
 	use super::*;
 	use crate::test_support::{FuzzRng, allocations_during};
 
-	/// In the tests a region is 128 units, and a page of the map takes one:
-	/// units 18 to 127 can be given out, then 130 to 255, and so on.
+	/// In the tests a region is 128 units, and a page of the map takes one,
+	/// as does a page of the list, in every fourth region: units 20 to 127
+	/// can be given out, then 130 to 255, and so on, and 516 to 639.
 	#[test]
 	fn units_are_taken_and_given_back() {
-		assert_eq!((REGION, FIRST, first_of(1)), (128, 18, 130));
+		assert_eq!(
+			(REGION, FIRST, first_of(1), first_of(4)),
+			(128, 20, 130, 516)
+		);
 		let mut map = SpaceMap::new(0);
-		assert_eq!((map.used(), map.end(), map.regions()), (18, 18, 1));
+		assert_eq!((map.used(), map.end(), map.regions()), (20, 20, 1));
 		// One after another, across words.
-		assert_eq!(map.take(Main, 60), 18);
-		assert_eq!(map.take(Main, 3), 78);
+		assert_eq!(map.take(Main, 60), 20);
+		assert_eq!(map.take(Main, 3), 80);
 		map.commit();
-		assert_eq!((map.used(), map.end()), (81, 81));
+		assert_eq!((map.used(), map.end()), (83, 83));
 
 		// Freed units stay in use until the commit. What doesn't fit in a
 		// region goes to the next.
-		assert!(map.free(18, 60));
+		assert!(map.free(20, 60));
 		assert_eq!(map.take(Main, 60), 130);
 		assert_eq!((map.is_changed(0), map.is_changed(1)), (true, true));
 		map.commit();
-		assert_eq!((map.used(), map.end(), map.regions()), (83, 190, 2));
+		assert_eq!((map.used(), map.end(), map.regions()), (85, 190, 2));
 		assert_eq!((map.is_changed(0), map.is_changed(1)), (false, false));
-		assert_eq!(map.take(Main, 60), 18);
+		assert_eq!(map.take(Main, 60), 20);
 		assert_eq!((map.is_changed(0), map.is_changed(1)), (true, false));
 		map.commit();
 
 		// Not committed: as if nothing had happened.
-		assert!(map.free(78, 3));
+		assert!(map.free(80, 3));
 		assert_eq!(map.take(Main, 64), 190);
 		map.abort();
-		assert_eq!((map.used(), map.end()), (143, 190));
+		assert_eq!((map.used(), map.end()), (145, 190));
 
 		// Freed at the end: the end moves back, over an empty region too.
 		assert!(map.free(130, 60));
 		map.commit();
-		assert_eq!((map.used(), map.end(), map.regions()), (81, 81, 1));
+		assert_eq!((map.used(), map.end(), map.regions()), (83, 83, 1));
 
 		// Taken and freed in one transaction: never in use.
 		let start = map.take(Main, 5);
 		assert!(map.free(start, 5));
 		map.commit();
-		assert_eq!((map.used(), map.end()), (81, 81));
+		assert_eq!((map.used(), map.end()), (83, 83));
 
 		// A region filled to its last unit.
-		assert_eq!((map.take(Main, 47), map.take(Main, 1)), (81, 130));
+		assert_eq!((map.take(Main, 45), map.take(Main, 1)), (83, 130));
 	}
 
 	#[test]
@@ -529,14 +561,14 @@ mod tests {
 	fn a_long_search_does_not_hide_a_shorter_run() {
 		let mut map = SpaceMap::new(0);
 		// A run of 64 and one of 65, both free, with others between.
-		assert_eq!((map.take(Main, 64), map.take(Main, 1)), (18, 82));
-		assert_eq!((map.take(Main, 45), map.take(Main, 64)), (83, 130));
+		assert_eq!((map.take(Main, 64), map.take(Main, 1)), (20, 84));
+		assert_eq!((map.take(Main, 43), map.take(Main, 64)), (85, 130));
 		assert_eq!(map.take(Main, 1), 194);
 		map.commit();
-		assert!(map.free(18, 64) && map.free(130, 64));
+		assert!(map.free(20, 64) && map.free(130, 64));
 		map.commit();
 		map.searched_long[0] = (65, 300);
-		assert_eq!(map.take(Main, 64), 18);
+		assert_eq!(map.take(Main, 64), 20);
 		assert_eq!(map.take(Main, 64), 130);
 	}
 
@@ -545,10 +577,10 @@ mod tests {
 	#[test]
 	fn areas_do_not_share_regions() {
 		let mut map = SpaceMap::new(0);
-		assert_eq!((map.take(Main, 5), map.take(Index, 5)), (18, 130));
-		assert_eq!((map.take(Main, 5), map.take(Index, 5)), (23, 135));
+		assert_eq!((map.take(Main, 5), map.take(Index, 5)), (20, 130));
+		assert_eq!((map.take(Main, 5), map.take(Index, 5)), (25, 135));
 		// What doesn't fit goes past the other's.
-		assert_eq!((map.take(Main, 60), map.take(Main, 60)), (28, 258));
+		assert_eq!((map.take(Main, 60), map.take(Main, 60)), (30, 258));
 		assert_eq!((map.area(0), map.area(1)), (Main, Index));
 		map.commit();
 		// Emptied: the index's until that's committed.
@@ -588,9 +620,11 @@ mod tests {
 		let grew = allocations_during(|| take(&mut map, 4 * regions));
 		assert!((8..=15).contains(&grew), "{grew}");
 		// Nothing was lost, and an abort still works.
-		assert_eq!(map.used(), HEADER + 5 * regions * 102);
+		// (And the places for pages of the list, in every `LIST_REGIONS`th.)
+		let used = |regions: u64| HEADER + regions * 102 + regions.div_ceil(LIST_REGIONS) * 2;
+		assert_eq!(map.used(), used(5 * regions));
 		map.abort();
-		assert_eq!(map.used(), HEADER + regions * 102);
+		assert_eq!(map.used(), used(regions));
 	}
 
 	#[test]

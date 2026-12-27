@@ -92,6 +92,21 @@ pub enum Domain {
 	/// What the key of a wallet's address is made from: the seed, and the
 	/// address's number.
 	WalletKey = 31,
+	/// A name's characters ([`crate::name`]): what the chain knows it by.
+	Name = 32,
+	/// A name's record: the name's hash, the owner, the value and the data.
+	/// The name's leaf in the tree of names.
+	Record = 33,
+	/// A commitment to a name: the salt, and the record's hash.
+	NameCommit = 34,
+	/// A node of the tree of names: the hashes of the two halves below it.
+	NamesNode = 35,
+	/// A slot of a commitment: what it keeps ([`crate::names::Kept`]).
+	Slot = 36,
+	/// A node of the tree of slots.
+	SlotsNode = 37,
+	/// The names' part of the state: the roots of the names and the slots.
+	NamesState = 38,
 }
 
 impl Domain {

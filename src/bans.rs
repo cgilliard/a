@@ -115,6 +115,13 @@ impl Bans {
 	pub fn banned(&self, now: Instant) -> usize {
 		self.records.iter().filter(|r| now < r.until).count()
 	}
+
+	/// Who's banned at `now`, and for how much longer: an IP, with the port
+	/// for a local one (else 0, for all of its ports).
+	pub fn each(&self, now: Instant) -> impl Iterator<Item = (Ipv4Addr, u16, Duration)> + '_ {
+		let banned = self.records.iter().filter(move |r| now < r.until);
+		banned.map(move |r| (r.who.ip, r.who.port, r.until - now))
+	}
 }
 
 #[cfg(test)]

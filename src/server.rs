@@ -482,6 +482,17 @@ impl Server {
 		for (name, problem) in startup.seed_problems {
 			log.log_all_warning(format_args!("seed {name} not used: {problem}"));
 		}
+		let beyond = beyond_loopback(local_addr, startup.peer_addrs, startup.seed_addrs);
+		if beyond > 0 {
+			log.log_all_warning(format_args!(
+				"the listener is on {}, from which only this machine can be reached: \
+				 {beyond} peer or seed address{} beyond it can't be. Give --listener \
+				 0.0.0.0:{}, or --seed none for a network on this machine only.",
+				local_addr.ip(),
+				if beyond == 1 { "" } else { "es" },
+				local_addr.port()
+			));
+		}
 		log.log_all_no_header(SEPARATOR);
 	}
 
@@ -958,6 +969,23 @@ enum Handled {
 	/// introduction). Anyone can forge those, so they stay out of the
 	/// request log.
 	Unlogged,
+}
+
+/// How many of `peers` and `seeds` a socket bound to `listener` can't send
+/// to: none, unless it's bound to a loopback address, from which the system
+/// sends only to loopback addresses (Linux refuses the rest with "Invalid
+/// argument").
+fn beyond_loopback(
+	listener: SocketAddrV4,
+	peers: &[SocketAddrV4],
+	seeds: &[SocketAddrV4],
+) -> usize {
+	match listener.ip().is_loopback() {
+		true => (peers.iter().chain(seeds))
+			.filter(|a| !a.ip().is_loopback())
+			.count(),
+		false => 0,
+	}
 }
 
 /// Unit tests only: a packet that ends the reader loop. Normal builds don't
@@ -1694,6 +1722,18 @@ mod tests {
 	}
 
 	#[test]
+	fn a_loopback_listener_reaches_only_this_machine() {
+		let at = |ip: [u8; 4], port| SocketAddrV4::new(ip.into(), port);
+		let (local, any) = (at([127, 0, 0, 1], 62001), at([0, 0, 0, 0], 62001));
+		let seeds = [at([203, 0, 113, 9], 3737), at([127, 0, 0, 2], 3737)];
+		let peers = [at([10, 0, 0, 1], 3737), at([127, 0, 0, 1], 62002)];
+		assert_eq!(beyond_loopback(local, &peers, &seeds), 2);
+		assert_eq!(beyond_loopback(local, &peers[1..], &seeds[1..]), 0);
+		assert_eq!(beyond_loopback(any, &peers, &seeds), 0);
+		assert_eq!(beyond_loopback(at([10, 0, 0, 5], 1), &peers, &seeds), 0);
+	}
+
+	#[test]
 	fn startup_logs_the_configuration() {
 		let dir = temp_dir("startup_log");
 		let mut config = test_config(&dir, true);
@@ -1781,6 +1821,12 @@ mod tests {
 				"WARNING: --debug set. Must not be set in prod environment.".into(),
 				"WARNING: peer node.example:3737 not used: lookup failed: unit tests don't look names up".into(),
 				"WARNING: seed seed.example:3737 not used: lookup failed: unit tests don't look names up".into(),
+				format!(
+					"WARNING: the listener is on 127.0.0.1, from which only this machine can be \
+					 reached: 3 peer or seed addresses beyond it can't be. Give --listener \
+					 0.0.0.0:{}, or --seed none for a network on this machine only.",
+					addr.port()
+				),
 				SEPARATOR.to_string(),
 			]
 		);

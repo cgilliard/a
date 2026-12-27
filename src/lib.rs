@@ -49,6 +49,8 @@ pub mod merkle;
 pub mod mine;
 pub mod mining;
 pub mod multilinear;
+pub mod name;
+pub mod names;
 pub mod network;
 pub mod node;
 pub mod packet;

@@ -27,8 +27,8 @@
 //!   12..16  length of the payload
 //!   16..24  sequence number, one more with each commit
 //!   24..40  checksum: the first 16 bytes of BLAKE3 of the rest of the record
-//!   40..56  reference to the list of the map's pages (zeros before the first
-//!           commit)
+//!   40..56  reference to the top of the list of the map's pages (zeros
+//!           before the first commit)
 //!   56..512 payload, then zeros
 //! ```
 //!
@@ -44,8 +44,11 @@
 //! space, and names the pages it replaces, which are left as they are. To
 //! commit:
 //!
-//! 1. the pages of the free-space map that changed are written, and a list of
-//!    all of them: where each is current, and its checksum;
+//! 1. the pages of the free-space map that changed are written, and the list
+//!    of where each is current, with its checksum: in pages of its own, each
+//!    for `LIST_REGIONS` regions, of which only those that changed are
+//!    written, each to the place of its two the state on disk doesn't use;
+//!    and the top of the list, a page with a reference to each of those;
 //! 2. everything written is synced to disk;
 //! 3. the new root record is written over the older of the two, and synced.
 //!
@@ -76,14 +79,16 @@
 //!
 //! It's taken and used once at opening (see `touch`): four write buffers, two
 //! bits for each unit of the file and of 1 GiB more, and the list of the map's
-//! pages. A transaction allocates only when the file has grown past that, for
+//! pages (8 bytes for each 16 MiB, with its top). A transaction allocates only when the file has grown past that, for
 //! the next GiB. Errors allocate too.
 
 use crate::blake3;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::platform::{self, FILE_BLOCK};
 use crate::read_ahead::ReadAhead;
-use crate::space_map::{self, AREAS, Area, MAP_PAGE, REGION, SpaceMap};
+use crate::space_map::{
+	self, AREAS, Area, LIST_PAGE, LIST_REGIONS, MAP_ENTRY, MAP_PAGE, REGION, SpaceMap,
+};
 use crate::touch;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -102,6 +107,17 @@ const CHECKSUM: std::ops::Range<usize> = 24..40;
 /// Where it refers to the list of the map's pages.
 const ROOT_MAP: std::ops::Range<usize> = 40..56;
 const ROOT_HEAD: usize = 56;
+/// The most units a page file can have: as many as a page's reference has
+/// room for (512 TiB). The largest state there can be, with every output
+/// ever made unspent, is about a quarter of that, and half while another is
+/// taken beside it.
+pub const MOST: u64 = 1 << 40;
+
+/// Whether a page of `units` from `start` is within `MOST`.
+fn within(start: u64, units: u64) -> bool {
+	start.checked_add(units).is_some_and(|end| end <= MOST)
+}
+
 /// The longest payload of a root record.
 pub const MAX_ROOT: usize = UNIT - ROOT_HEAD;
 /// The longest page: 8 MiB, half a region.
@@ -384,10 +400,15 @@ pub struct PageFile<D> {
 	space: SpaceMap,
 	/// The list of the map's pages, as on disk: 8 bytes for each region, the
 	/// page's checksum with the lowest bit replaced by which of the region's
-	/// two places it's in.
+	/// two places it's in, and the next replaced by its area.
 	map_list: Vec<u8>,
-	/// The list the transaction being committed makes.
+	/// The pages of that list, each of `LIST_REGIONS` regions' entries.
+	lists: Vec<PageRef>,
+	/// The list, its pages, and the top of it with a reference to each, as
+	/// the transaction being committed makes them.
 	new_map_list: Vec<u8>,
+	new_lists: Vec<PageRef>,
+	top: Vec<u8>,
 	/// Pages of this transaction not written yet, for each area.
 	buffers: [Buffers; AREAS],
 	/// Reads pages before they're needed, if it's set up.
@@ -471,9 +492,6 @@ impl Buffers {
 	}
 }
 
-/// The size of an entry in the list of the map's pages.
-const MAP_ENTRY: usize = 8;
-
 /// The entry for a page of the map in one of its region's two places.
 fn map_entry(page: &[u8; MAP_PAGE], place: u8, area: Area) -> [u8; MAP_ENTRY] {
 	let mut entry = page_checksum(page);
@@ -523,6 +541,15 @@ impl<D: Disk> PageFile<D> {
 			list
 		};
 		let (map_list, new_map_list) = (list(), list());
+		// A page of the list for each `LIST_REGIONS` of those, and one more.
+		let pages = space.room().div_ceil(LIST_REGIONS) as usize + 1;
+		let refs = || {
+			let mut refs = Vec::with_capacity(pages);
+			touch::vec(&mut refs, PageRef::from_bytes(&[1; PageRef::SIZE]));
+			refs
+		};
+		let mut top = Vec::with_capacity(pages * PageRef::SIZE);
+		touch::vec(&mut top, 1);
 		let mut blocks = Vec::with_capacity(2 * WRITE_BUFFER / UNIT);
 		touch::vec(&mut blocks, PageRef::from_bytes(&[1; PageRef::SIZE]));
 		let mut file = Self {
@@ -532,7 +559,10 @@ impl<D: Disk> PageFile<D> {
 			root,
 			space,
 			map_list,
+			lists: refs(),
 			new_map_list,
+			new_lists: refs(),
+			top,
 			buffers: std::array::from_fn(|_| Buffers::new()),
 			ahead: None,
 			blocks: {
@@ -548,17 +578,46 @@ impl<D: Disk> PageFile<D> {
 
 	/// Reads the map of the last commit.
 	fn load_map(&mut self) -> Result<(), Error> {
-		let Some(list) = self.root.map else {
+		let Some(top) = self.root.map else {
 			return Ok(());
 		};
-		// The list's length is checked before there's memory for it.
-		let regions = (list.len() / MAP_ENTRY) as u64;
-		if !list.len().is_multiple_of(MAP_ENTRY) || list.len() > MAX_PAGE {
-			return Err(self.bad_page(list));
+		// Lengths are checked before there's memory for them: the top's, and
+		// each page of the list's, all but the last whole and that one not
+		// empty, each in one of its places.
+		let pages = top.len() / PageRef::SIZE;
+		if !top.len().is_multiple_of(PageRef::SIZE) || pages > self.lists.capacity() {
+			return Err(self.bad_page(top));
 		}
+		let mut bytes = std::mem::take(&mut self.top);
+		bytes.resize(top.len(), 0);
+		let read = self.read(top, &mut bytes).map(|_| ());
+		self.top = bytes;
+		read?;
 		let mut entries = std::mem::take(&mut self.map_list);
-		entries.resize(list.len(), 0);
-		self.read(list, &mut entries)?;
+		entries.clear();
+		self.lists.clear();
+		for (page, bytes) in self.top.chunks(PageRef::SIZE).enumerate() {
+			let list = PageRef::from_bytes(bytes.try_into().unwrap());
+			let first = page as u64 * LIST_REGIONS;
+			let places = space_map::list_places(first);
+			let whole = page + 1 == pages || list.len() == LIST_PAGE;
+			if !places.contains(&list.start)
+				|| !whole
+				|| list.len() > LIST_PAGE
+				|| !list.len().is_multiple_of(MAP_ENTRY)
+			{
+				self.map_list = entries;
+				return Err(self.bad_page(list));
+			}
+			let at = entries.len();
+			entries.resize(at + list.len(), 0);
+			if let Err(e) = self.read(list, &mut entries[at..]) {
+				self.map_list = entries;
+				return Err(e);
+			}
+			self.lists.push(list);
+		}
+		let regions = (entries.len() / MAP_ENTRY) as u64;
 		for (region, entry) in (0..regions).zip(entries.chunks(MAP_ENTRY)) {
 			let place = entry[0] & 1;
 			let area = if entry[0] & 2 == 0 {
@@ -580,7 +639,7 @@ impl<D: Disk> PageFile<D> {
 		}
 		self.map_list = entries;
 		self.space.finish_loading();
-		if !self.space.is_used(list.start, list.units()) {
+		if !self.space.is_used(top.start, top.units()) {
 			return Err(problem(&self.path, StoreFileProblem::WrongMap));
 		}
 		Ok(())
@@ -670,20 +729,26 @@ impl<D: Disk> PageFile<D> {
 		})
 	}
 
-	/// Writes what this transaction changed of the free-space map, and the new
-	/// list of its pages. The state on disk keeps its own.
+	/// Writes what this transaction changed of the free-space map, and of the
+	/// list of its pages, and the new top of the list. The state on disk keeps
+	/// its own.
 	fn write_map(&mut self) -> Result<PageRef, Error> {
-		// The list is a page like any other, so first it gets its place. That
-		// may be in a region that wasn't in use, hence the one more.
+		// The top is a page like any other, so first it gets its place. That
+		// may be in a region that wasn't in use, hence the one more. (The
+		// pages of the list have places of their own.)
 		if let Some(old) = self.root.map
 			&& !self.space.free(old.start, old.units())
 		{
 			return Err(self.bad_page(old));
 		}
-		let most = (self.space.regions() as usize + 1) * MAP_ENTRY;
+		let pages = |regions: u64| regions.div_ceil(LIST_REGIONS) as usize * PageRef::SIZE;
+		let most = pages(self.space.regions() + 1);
 		let start = self.space.take(Area::Index, units(most));
-		// If it wasn't, the list may be a unit shorter: that's given back.
-		let len = self.space.regions() as usize * MAP_ENTRY;
+		if !within(start, units(most)) {
+			return Err(problem(&self.path, StoreFileProblem::TooLarge));
+		}
+		// If it wasn't, the top may be a unit shorter: that's given back.
+		let len = pages(self.space.regions());
 		let extra = units(most) - units(len);
 		if extra > 0 {
 			self.space.free(start + units(len), extra);
@@ -691,31 +756,60 @@ impl<D: Disk> PageFile<D> {
 
 		// From here on, nothing changes the map.
 		self.new_map_list.clear();
-		for region in 0..self.space.regions() {
-			let old = self.map_list.chunks(MAP_ENTRY).nth(region as usize);
-			let entry = match old {
-				Some(old) if !self.space.is_changed(region) => old.try_into().unwrap(),
+		self.new_lists.clear();
+		self.top.clear();
+		let regions = self.space.regions();
+		for first in (0..regions).step_by(LIST_REGIONS as usize) {
+			let at = self.new_map_list.len();
+			let mut changed = false;
+			for region in first..regions.min(first + LIST_REGIONS) {
+				let old = self.map_list.chunks(MAP_ENTRY).nth(region as usize);
+				let entry = match old {
+					Some(old) if !self.space.is_changed(region) => old.try_into().unwrap(),
+					_ => {
+						changed = true;
+						let place = old.map_or(0, |old| 1 - (old[0] & 1));
+						let offset = space_map::places(region)[usize::from(place)] * UNIT as u64;
+						let page = self.space.page(region);
+						self.disk
+							.write_at(&page, offset)
+							.map_err(|e| io_error(&self.path, &e))?;
+						map_entry(&page, place, self.space.area(region))
+					}
+				};
+				self.new_map_list.extend_from_slice(&entry);
+			}
+			let entries = &self.new_map_list[at..];
+			let old = self.lists.get((first / LIST_REGIONS) as usize);
+			let list = match old {
+				Some(old) if !changed && old.len() == entries.len() => *old,
 				_ => {
-					let place = old.map_or(0, |old| 1 - (old[0] & 1));
-					let offset = space_map::places(region)[usize::from(place)] * UNIT as u64;
-					let page = self.space.page(region);
+					// To the place of its two that the state on disk doesn't use.
+					let places = space_map::list_places(first);
+					let place = old.map_or(0, |old| usize::from(old.start == places[0]));
+					let list = PageRef {
+						start: places[place],
+						len: entries.len() as u32,
+						checksum: page_checksum(entries),
+					};
 					self.disk
-						.write_at(&page, offset)
+						.write_at(entries, list.offset())
 						.map_err(|e| io_error(&self.path, &e))?;
-					map_entry(&page, place, self.space.area(region))
+					list
 				}
 			};
-			self.new_map_list.extend_from_slice(&entry);
+			self.new_lists.push(list);
+			self.top.extend_from_slice(&list.to_bytes());
 		}
-		let list = PageRef {
+		let top = PageRef {
 			start,
-			len: self.new_map_list.len() as u32,
-			checksum: page_checksum(&self.new_map_list),
+			len: self.top.len() as u32,
+			checksum: page_checksum(&self.top),
 		};
 		self.disk
-			.write_at(&self.new_map_list, list.offset())
+			.write_at(&self.top, top.offset())
 			.map_err(|e| io_error(&self.path, &e))?;
-		Ok(list)
+		Ok(top)
 	}
 
 	/// Has the blocks read ahead that `filling` of `area` will write in part.
@@ -870,6 +964,9 @@ impl<D: Disk> Transaction<'_, D> {
 		let file = &mut *self.file;
 		let units = units(contents.len());
 		let start = file.space.take(area, units);
+		if !within(start, units) {
+			return Err(problem(&file.path, StoreFileProblem::TooLarge));
+		}
 		let page = PageRef {
 			start,
 			len: contents.len() as u32,
@@ -930,6 +1027,7 @@ impl<D: Disk> Transaction<'_, D> {
 		file.sync()?;
 		file.root = root;
 		std::mem::swap(&mut file.map_list, &mut file.new_map_list);
+		std::mem::swap(&mut file.lists, &mut file.new_lists);
 		file.space.commit();
 		Ok(())
 	}
@@ -1379,9 +1477,9 @@ pub(crate) mod tests {
 	/// sync, what's on disk isn't known either.
 	#[test]
 	fn nothing_is_written_once_the_state_on_disk_is_unknown() {
-		// The page, the map's pages for it and for the list of them, that list,
-		// their sync, the root record, its sync.
-		for (at, usable) in [true, true, true, true, false, false, false]
+		// The page, the map's pages for it and for the top of the list of them,
+		// that list's one page, the top, their sync, the root record, its sync.
+		for (at, usable) in [true, true, true, true, true, false, false, false]
 			.into_iter()
 			.enumerate()
 		{
@@ -1401,10 +1499,10 @@ pub(crate) mod tests {
 		store.file.begin().unwrap().write(b"page").unwrap();
 		let writes = store.file.disk.writes.len();
 		store.file.begin().unwrap().commit(b"").unwrap();
-		// The map, the list of its one page, and the root record.
+		// The map, the list of its one page, its top, and the root record.
 		assert_eq!(
 			store.file.disk.writes[writes..],
-			[MAP_PAGE, MAP_ENTRY, UNIT]
+			[MAP_PAGE, MAP_ENTRY, PageRef::SIZE, UNIT]
 		);
 	}
 
@@ -1544,6 +1642,25 @@ pub(crate) mod tests {
 		assert_eq!(store_problem(&e), StoreFileProblem::BadPage(first.offset()));
 	}
 
+	/// A page's reference has room for a start below `MOST`, so none is made
+	/// past it: the file is too large, and isn't written to.
+	#[test]
+	fn no_page_is_past_the_most_units() {
+		assert!(within(MOST - 1, 1) && within(0, MOST));
+		assert!(!within(MOST - 1, 2) && !within(MOST, 1) && !within(u64::MAX, 2));
+		let page = PageRef {
+			start: MOST - 1,
+			len: UNIT as u32,
+			checksum: [3; 8],
+		};
+		assert_eq!(PageRef::from_bytes(&page.to_bytes()), page);
+		let past = PageRef {
+			start: MOST,
+			..page
+		};
+		assert_ne!(PageRef::from_bytes(&past.to_bytes()), past);
+	}
+
 	#[test]
 	fn pages_that_cannot_be_are_refused() {
 		let (mut store, _) = Store::open(SimDisk::new()).unwrap();
@@ -1637,9 +1754,10 @@ pub(crate) mod tests {
 		}
 		txn.commit(b"").unwrap();
 		// The header, 50 pages of 1 KiB (all in one region) a buffer at a
-		// time, the map (two pages), its list, and the root record.
+		// time, the map (two pages), its list (one page), the top of the list,
+		// and the root record.
 		let full = (50 * 1024usize).div_ceil(WRITE_BUFFER);
-		assert_eq!(file.disk.writes.len(), 1 + full + 4);
+		assert_eq!(file.disk.writes.len(), 1 + full + 5);
 	}
 
 	/// A commit writes only the pages of the map it changed, each over the
@@ -1654,20 +1772,36 @@ pub(crate) mod tests {
 		txn.commit(b"").unwrap();
 		let regions = file.space.regions() as usize;
 		assert!(regions > 10);
+		let pages = file.lists.len();
+		assert_eq!(pages, regions.div_ceil(LIST_REGIONS as usize));
 		let mut lists = vec![file.map_list.clone()];
+		let mut firsts = vec![file.lists[0].start];
 		for _ in 0..4 {
 			let before = file.disk.writes.len();
 			let mut txn = file.begin().unwrap();
 			txn.write(b"small").unwrap();
 			txn.commit(b"").unwrap();
-			let pages = file.disk.writes[before..].iter();
-			let pages = pages.filter(|n| **n == MAP_PAGE).count();
-			assert!((1..=3).contains(&pages), "{pages}");
+			let maps = file.disk.writes[before..].iter();
+			let maps = maps.filter(|n| **n == MAP_PAGE).count();
+			assert!((1..=3).contains(&maps), "{maps}");
+			// And of the list, only the pages of what changed, and the top.
+			let writes = &file.disk.writes[before..];
+			let listed = writes.iter().filter(|n| **n == LIST_PAGE).count();
+			assert!((1..=3).contains(&listed), "{listed}");
+			assert!(writes.contains(&(pages * PageRef::SIZE)));
 			lists.push(file.map_list.clone());
+			firsts.push(file.lists[0].start);
 		}
-		// The first region changed every time.
+		// The first region changed every time, and so its page of the list.
 		let places: Vec<u8> = lists.iter().map(|l| l[0] & 1).collect();
 		assert_eq!(places, [0, 1, 0, 1, 0]);
+		let [one, two] = space_map::list_places(0);
+		assert_eq!(firsts, [one, two, one, two, one]);
+		// As it's read again.
+		let (list, lists, used) = (file.map_list.clone(), file.lists.clone(), file.space.used());
+		let file = PageFile::open(file.disk, Path::new("test"), MAGIC).unwrap();
+		assert!(file.map_list == list && file.lists == lists);
+		assert_eq!(file.space.used(), used);
 	}
 
 	/// The list of the map's pages grows by an entry for each region, so at
@@ -1683,6 +1817,51 @@ pub(crate) mod tests {
 	#[cfg(not(coverage))]
 	fn slow_store_list_of_the_map_grows() {
 		grow_the_list(4);
+	}
+
+	/// The list of the map's pages was one page, of `MAX_PAGE` at most, so a
+	/// file could have no more regions than that has entries: here 4,096,
+	/// 256 MiB (16 TiB at the real sizes). Now it's in pages of its own.
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_store_a_file_past_one_page_of_the_list() {
+		let old_most = MAX_PAGE / MAP_ENTRY;
+		let mut file = PageFile::open(SimDisk::new(), Path::new("test"), MAGIC).unwrap();
+		let mut pages = Vec::new();
+		// Each takes more than half of a region, so a region of its own.
+		while (file.space.regions() as usize) <= old_most + 2 * LIST_REGIONS as usize {
+			let mut txn = file.begin().unwrap();
+			for _ in 0..256 {
+				pages.push(txn.write(&[7; MAX_PAGE]).unwrap());
+			}
+			txn.commit(b"").unwrap();
+		}
+		let regions = file.space.regions();
+		assert!(file.top.len() / PageRef::SIZE > MAX_PAGE / LIST_PAGE);
+		let mut file = PageFile::open(file.disk, Path::new("test"), MAGIC).unwrap();
+		assert_eq!(file.space.regions(), regions);
+		let mut check = file.check().unwrap();
+		for page in &pages {
+			check.mark(*page).unwrap();
+		}
+		check.finish().unwrap();
+		// And back: the end, then the beginning.
+		let mut txn = file.begin().unwrap();
+		for page in pages.drain(pages.len() - 300..) {
+			txn.free(page).unwrap();
+		}
+		for page in pages.drain(..300) {
+			txn.free(page).unwrap();
+		}
+		txn.commit(b"").unwrap();
+		let file = PageFile::open(file.disk, Path::new("test"), MAGIC).unwrap();
+		let mut check = file.check().unwrap();
+		for page in &pages {
+			check.mark(*page).unwrap();
+		}
+		check.finish().unwrap();
+		assert!(file.space.regions() < regions);
 	}
 
 	/// Until it has taken a unit more `times` times.
@@ -1766,23 +1945,73 @@ pub(crate) mod tests {
 		let bad = Err(StoreFileProblem::BadPage(map));
 		assert_eq!(open(&[0x80], last, list), bad);
 
-		// A list with a piece of an entry at the end.
+		// A top with a piece of a reference at the end.
 		let refer = |contents: &[u8], start| PageRef {
 			start,
 			len: contents.len() as u32,
 			checksum: page_checksum(contents),
 		};
-		let mut longer = file.map_list.clone();
+		let top = file.top.clone();
+		let mut longer = top.clone();
 		longer.push(0);
 		let bad = Err(StoreFileProblem::BadPage(list.offset()));
 		let to = refer(&longer, list.start);
 		assert_eq!(open(&longer, list.offset(), to), bad);
 
-		// A list where the map says it's free.
+		// A top where the map says it's free.
 		let free = file.space.end() + 1;
-		let to = refer(&file.map_list, free);
+		let to = refer(&top, free);
 		let wrong = Err(StoreFileProblem::WrongMap);
-		assert_eq!(open(&file.map_list, to.offset(), to), wrong);
+		assert_eq!(open(&top, to.offset(), to), wrong);
+
+		// A page of the list: elsewhere than its places; with a piece of an
+		// entry at the end; not the one written there; or short, but for the
+		// last.
+		let page = file.lists[0];
+		let with = |page: PageRef| {
+			let mut top = page.to_bytes().to_vec();
+			top.extend_from_slice(&file.top[PageRef::SIZE..]);
+			top
+		};
+		let named = |top: &[u8], data: &[u8], offset: u64| {
+			let mut now = good.clone();
+			put(&mut now, list.offset() as usize, top);
+			let to = refer(top, list.start);
+			let mut disk = SimDisk {
+				synced: now.clone(),
+				now,
+				..SimDisk::default()
+			};
+			disk.write_at(data, offset).unwrap();
+			let root = Root::new(9, Some(to), b"");
+			disk.write_at(&root.encode(MAGIC), root.offset()).unwrap();
+			PageFile::open(disk, Path::new("test"), MAGIC).map_err(|e| store_problem(&e))
+		};
+		let entries = &file.map_list[..page.len()];
+		let elsewhere = refer(entries, free);
+		let bad = |page: PageRef| Some(StoreFileProblem::BadPage(page.offset()));
+		let refused = |top: &[u8], data: &[u8], offset: u64| named(top, data, offset).err();
+		assert_eq!(
+			refused(&with(elsewhere), entries, elsewhere.offset()),
+			bad(elsewhere)
+		);
+		let mut longer = entries.to_vec();
+		longer.push(0);
+		let long = refer(&longer, page.start);
+		assert_eq!(refused(&with(long), &longer, page.offset()), bad(long));
+		assert_eq!(refused(&top, &[9; MAP_ENTRY], page.offset()), bad(page));
+		assert!(page.len() < LIST_PAGE);
+		let twice = [page.to_bytes(), page.to_bytes()].concat();
+		assert_eq!(refused(&twice, &[], 0), bad(page));
+		// Short, in its place, with another after it in that one's place.
+		let next = refer(&[0; MAP_ENTRY], space_map::list_places(LIST_REGIONS)[0]);
+		let then = [page.to_bytes(), next.to_bytes()].concat();
+		assert_eq!(refused(&then, &[0; MAP_ENTRY], next.offset()), bad(page));
+		// The last, in its place, but longer than a page of the list.
+		let most = vec![0; LIST_PAGE + MAP_ENTRY];
+		let over = refer(&most, page.start);
+		assert_eq!(refused(&with(over), &most, over.offset()), bad(over));
+		assert!(named(&top, &[], 0).is_ok());
 
 		// A page past the end of the file, where the map has room.
 		let past = refer(b"page", good.len() as u64 / UNIT as u64 + 1);

@@ -1472,13 +1472,30 @@ mod tests {
 		/// network may, its sync points 4 blocks apart: with them written,
 		/// or only their root.
 		fn first(name: &str, outputs: u64, written: bool) -> Self {
+			Self::first_in(temp_dir(name), outputs, written)
+		}
+
+		/// The same, in `dir`.
+		fn first_in(dir: PathBuf, outputs: u64, written: bool) -> Self {
 			let begins = Genesis {
 				next: crate::dev::next(outputs),
 				state: crate::dev::root(outputs),
 				..begins()
 			};
 			let fill = written.then_some(outputs);
-			Self::begun(temp_dir(name), any(), Some(4), (begins, fill))
+			Self::begun(dir, any(), Some(4), (begins, fill))
+		}
+
+		/// Two nodes of a chain that begins with `MANY` outputs, both with
+		/// them written, the first with 22 blocks after them: so the second,
+		/// connected, takes the state at 16 in many units, lists and pieces.
+		fn behind(name: &str) -> Net {
+			let mut a = Self::first(&format!("{name}-a"), MANY, true);
+			a.mine(22);
+			let b = Self::first(&format!("{name}-b"), MANY, true);
+			let mut net = Net::new(vec![a, b]);
+			net.connect(0, 1);
+			net
 		}
 
 		/// A node of the chain that begins as `begins` does, with the first
@@ -1586,6 +1603,10 @@ mod tests {
 	fn challenge(of: usize, to: usize) -> [u8; 16] {
 		[(of * 16 + to) as u8 + 1; 16]
 	}
+
+	/// Outputs a chain begins with, so its state is in many units: more than
+	/// a piece below every height but the lowest.
+	const MANY: u64 = 5_000;
 
 	/// Each a host of its own, as nodes on one machine are.
 	fn host(of: usize) -> Host {
@@ -1712,7 +1733,7 @@ mod tests {
 		net.connect(0, 1);
 		// A block mined meanwhile, the point still 16, isn't fetched till
 		// the state's taken.
-		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		net.run(|net| net.nodes[1].keeper.world.taking.is_on());
 		net.nodes[0].mine(1);
 		net.run(|net| {
 			let world = &net.nodes[1].keeper.world;
@@ -1854,11 +1875,7 @@ mod tests {
 	/// toward the new one.
 	#[test]
 	fn the_point_goes_on_as_the_chain_does() {
-		let mut a = Node::spaced("keeper-on-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-on-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-on");
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		net.nodes[0].mine(4);
 		// No block is fetched meanwhile: not those told of.
@@ -1879,11 +1896,7 @@ mod tests {
 	/// (here, `sync.dat` gone in a power cut) is given up, and freed.
 	#[test]
 	fn a_false_unit_is_refused_and_a_state_not_wanted_given_up() {
-		let mut a = Node::spaced("keeper-give-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-give-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-give");
 		let point = net.nodes[0].keeper.store().header(16).unwrap().unwrap();
 		net.run(|net| !net.nodes[1].keeper.world.taking.asked().is_empty());
 		let world = &mut net.nodes[1].keeper.world;
@@ -1903,7 +1916,7 @@ mod tests {
 		let dir = b.dir.clone();
 		std::mem::forget(b);
 		fs::remove_file(dir.join("sync.dat")).unwrap();
-		let mut b = Node::of(dir, any(), Some(4));
+		let mut b = Node::first_in(dir, MANY, true);
 		let at = (0, now());
 		b.keeper.poll(at, &mut b.sent).unwrap();
 		assert!(b.logged("Gave up the state at 16"), "{:?}", b.sent.lines);
@@ -1923,11 +1936,7 @@ mod tests {
 	/// full, nothing more is asked, or the first has waited `BATCH_WAIT`.
 	#[test]
 	fn pieces_are_put_a_batch_a_commit() {
-		let mut a = Node::spaced("keeper-batch-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-batch-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-batch");
 		// The top in, and something still asked.
 		net.run(|net| {
 			let world = &net.nodes[1].keeper.world;
@@ -1939,14 +1948,15 @@ mod tests {
 		let world = &mut keeper.world;
 		let root = |world: &World<_, _>| world.store.state().taking().unwrap().1;
 		let before = root(world);
-		let piece = |k: u64| Unit::new(10, k << 20).unwrap();
+		let piece = |k: u64| Unit::new(11, k << 20).unwrap();
+		let at = |k: u64| piece(k).base();
 		let fetch = &mut keeper.fetch;
 		let mut poll = |world: &mut World<_, _>, at: Micros| {
 			world.now = at;
 			world.take_state(fetch, sent)
 		};
 		world.now = since;
-		world.piece_came(piece(1), &[(1 << 30, [1; 44])]).unwrap();
+		world.piece_came(piece(1), &[(at(1), [1; 44])]).unwrap();
 		// Waiting, it's to be polled again soon.
 		assert!(poll(world, since + take::BATCH_WAIT - 1));
 		assert_eq!(world.taking.batched().0, 1);
@@ -1959,15 +1969,15 @@ mod tests {
 		// is put, as it's polled.
 		for k in 2..2 + take::BATCH as u64 {
 			world
-				.piece_came(piece(k), &[(k << 30, [k as u8; 44])])
+				.piece_came(piece(k), &[(at(k), [k as u8; 44])])
 				.unwrap();
 		}
 		assert_eq!(world.taking.batched(), (take::BATCH, put));
 		let next = piece(0);
 		let records = [(next.base(), [7; 44])];
-		let hash = world.taking.tree().records_hash(next.base(), 10, &records);
+		let hash = world.taking.tree().records_hash(next.base(), 11, &records);
 		world.taking.ask(next, hash);
-		let mut bytes = vec![1, 0, 0, 0];
+		let mut bytes = vec![0, 1, 0, 0, 0];
 		bytes.extend_from_slice(&[7; 44]);
 		let point = world.taking.point().unwrap().id();
 		let came = |world: &mut World<_, _>| world.unit_came(&point, next, &bytes, None);
@@ -1981,7 +1991,7 @@ mod tests {
 		poll(world, since + take::BATCH_WAIT);
 		assert_eq!(world.taking.batched(), (0, put + 1 + take::BATCH as u64));
 		// What waits goes with what's taken, if that stops.
-		world.piece_came(piece(9), &[(9 << 30, [9; 44])]).unwrap();
+		world.piece_came(piece(9), &[(at(9), [9; 44])]).unwrap();
 		world.taking.stop(&mut keeper.fetch);
 		assert_eq!(world.taking.batched(), (0, 0));
 	}
@@ -1991,11 +2001,7 @@ mod tests {
 	/// banned. One from no one in particular bans no one.
 	#[test]
 	fn a_false_piece_is_fetched_again_and_its_sender_banned() {
-		let mut a = Node::spaced("keeper-false-piece-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-false-piece-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-false-piece");
 		net.run(|net| {
 			let world = &net.nodes[1].keeper.world;
 			world.store.state().taking().is_some() && !world.taking.asked().is_empty()
@@ -2006,8 +2012,8 @@ mod tests {
 		let fetch = &mut keeper.fetch;
 		let point = world.taking.point().unwrap().id();
 		let root = world.store.state().taking().unwrap().1;
-		let piece = Unit::new(10, 0).unwrap();
-		let mut bytes = vec![1, 0, 0, 0];
+		let piece = Unit::new(11, 0).unwrap();
+		let mut bytes = vec![0, 1, 0, 0, 0];
 		bytes.extend_from_slice(&[7; 44]);
 		let (put, todo) = (world.taking.batched().1, world.taking.todo().len());
 		for (from, banned) in [(None, vec![]), (Some(fetch.who_of(0)), vec![0])] {
@@ -2031,16 +2037,12 @@ mod tests {
 	/// what's taken isn't the point's, and it's done again from the top.
 	#[test]
 	fn what_is_taken_where_the_point_has_nothing_is_emptied() {
-		let mut a = Node::spaced("keeper-empty-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-empty-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-empty");
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let state = net.nodes[1].keeper.world.store.state_mut();
 		for k in 1..=6u64 {
-			let piece = Unit::new(10, k << 24).unwrap();
-			state.put_piece(piece, &[(k << 34, [k as u8; 44])]).unwrap();
+			let piece = Unit::new(11, k << 24).unwrap();
+			state.put_piece(piece, &[(k << 35, [k as u8; 44])]).unwrap();
 		}
 		net.run(|net| net.synced(1, 0));
 		let (a, b) = (&net.nodes[0], &net.nodes[1]);
@@ -2061,21 +2063,17 @@ mod tests {
 	/// chain thread is never held up for long.
 	#[test]
 	fn parts_are_emptied_a_few_at_a_time() {
-		let mut a = Node::spaced("keeper-few-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-few-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-few");
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let keeper = &mut net.nodes[1].keeper;
 		let state = keeper.world.store.state_mut();
-		let empty = crate::state_tree::StateTree::new().empty(34);
+		let empty = crate::state_tree::StateTree::new().empty(35);
 		// 6 parts of an output each, and one of 10: more than a batch (7).
 		for k in 1..=7u64 {
-			let piece = Unit::new(10, k << 24).unwrap();
+			let piece = Unit::new(11, k << 24).unwrap();
 			let outputs = if k == 7 { 10 } else { 1 };
 			let records: Vec<_> = (0..outputs)
-				.map(|i| ((k << 34) + i, [k as u8; 44]))
+				.map(|i| ((k << 35) + i, [k as u8; 44]))
 				.collect();
 			state.put_piece(piece, &records).unwrap();
 		}
@@ -2104,15 +2102,73 @@ mod tests {
 		assert_eq!(state.0.hash(), state.1.hash());
 	}
 
-	/// A list is asked one at a time, so what's yet to fetch stays within
-	/// the room made for it.
+	/// A piece of a part where what's taken has more outputs than a piece
+	/// can is emptied there first, a batch a commit, and then asked again:
+	/// so what's put never reads more than a piece holds.
 	#[test]
-	fn a_list_is_asked_one_at_a_time() {
-		let mut a = Node::spaced("keeper-lists-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-lists-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+	fn a_piece_where_more_is_taken_is_emptied_first() {
+		use crate::state_unit::{self, PIECE_OUTPUTS};
+		let mut net = Node::behind("keeper-crowded");
+		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
+		let node = &mut net.nodes[1];
+		let (keeper, sent) = (&mut node.keeper, &mut node.sent);
+		let world = &mut keeper.world;
+		let point = world.taking.point().unwrap().id();
+		keeper.fetch.forget_units(&point);
+		world.taking.forget_asked();
+		world.taking.todo().clear();
+		// What's taken has all the outputs the chain began with in the
+		// lowest part of 17 (the point's a list), and a piece of it comes,
+		// as a peer may send: not put, but emptied there first.
+		let unit = Unit::new(17, 0).unwrap();
+		assert!(world.store.state().crowded(unit).unwrap());
+		let records = [(5, [2; 44])];
+		let hash = world.taking.tree().records_hash(unit.base(), 17, &records);
+		let mut bytes = state_unit::unit_room();
+		state_unit::put_piece(unit, &records, &mut bytes);
+		world.taking.ask(unit, hash);
+		assert_eq!(world.unit_came(&point, unit, &bytes, None), Batch::Held);
+		assert_eq!(world.taking.batched().0, 0);
+		let empty = world.taking.tree().empty(17);
+		assert_eq!(world.taking.todo(), &[(unit, hash), (unit, empty)]);
+		let mut polls = 0;
+		while world.taking.todo().last() == Some(&(unit, empty)) {
+			world.take_state(&mut keeper.fetch, sent);
+			polls += 1;
+		}
+		// 7 outputs a commit, 4 commits a poll.
+		assert!(polls >= MANY as usize / (7 * take::CLEARS), "{polls}");
+		assert!(!world.store.state().crowded(unit).unwrap());
+		assert_eq!(
+			world.store.state().taking().unwrap().1,
+			crate::state_tree::empty_hash()
+		);
+		const { assert!(MANY as usize > PIECE_OUTPUTS) };
+		// Then asked again, as the same poll goes on: here let go, as it
+		// isn't the point's. What's taken isn't, so it's done again from the
+		// top.
+		assert_eq!(world.taking.asked(), &[(unit, hash)]);
+		assert!(world.taking.todo().is_empty());
+		keeper.fetch.forget_units(&point);
+		world.taking.forget_asked();
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(
+			b.logged("The state taken at 16 isn't"),
+			"{:?}",
+			b.sent.lines
+		);
+		let state = (b.keeper.store().state(), a.keeper.store().state());
+		assert_eq!(state.0.hash(), state.1.hash());
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+	}
+
+	/// Units that may be lists are asked several at once, but only with
+	/// room in what's yet to fetch for their parts: so it stays within the
+	/// room made for it. One alone always may be.
+	#[test]
+	fn lists_are_asked_with_room_for_their_parts() {
+		let mut net = Node::behind("keeper-lists");
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let point = net.nodes[0]
 			.keeper
@@ -2129,19 +2185,38 @@ mod tests {
 				.filter(|(unit, _)| unit.below().is_some())
 				.count()
 		};
-		// Nothing asked, then two lists to fetch.
+		// Nothing asked, then 40 that may be lists to fetch: asked while
+		// what's left and all their parts fit in `LISTED` (16 lists').
 		keeper.fetch.forget_units(&point);
 		keeper.world.taking.forget_asked();
+		keeper.world.taking.todo().clear();
 		let mut sent = Sent::new();
-		let todo = keeper.world.taking.todo();
-		todo.push((Unit::TOP.part(1), [1; 32]));
-		todo.push((Unit::TOP.part(2), [2; 32]));
+		let list = |k: u64| Unit::new(17, k).unwrap();
+		for k in 1..=40 {
+			keeper.world.taking.todo().push((list(k), [k as u8; 32]));
+		}
+		keeper.world.take_state(&mut keeper.fetch, &mut sent);
+		// The 15th leaves 25, and 25 + 16 lists' parts is more.
+		assert_eq!(lists(keeper), 15);
+		assert_eq!(keeper.world.taking.todo().len(), 25);
+		assert_eq!(keeper.world.taking.todo().last().unwrap().0, list(25));
+		// Pieces aren't held back by them.
+		keeper
+			.world
+			.taking
+			.todo()
+			.push((Unit::new(11, 7).unwrap(), [7; 32]));
+		keeper.world.take_state(&mut keeper.fetch, &mut sent);
+		assert_eq!(lists(keeper), 15);
+		assert_eq!(keeper.world.taking.asked().len(), 16);
+		// With what's left more than fits, one alone.
+		keeper.fetch.forget_units(&point);
+		keeper.world.taking.forget_asked();
+		for k in 41..=1000 {
+			keeper.world.taking.todo().push((list(k), [k as u8; 32]));
+		}
 		keeper.world.take_state(&mut keeper.fetch, &mut sent);
 		assert_eq!(lists(keeper), 1);
-		assert_eq!(
-			keeper.world.taking.todo().last().unwrap().0,
-			Unit::TOP.part(1)
-		);
 		// Pieces, as many as there are rooms for units: not the blocks'.
 		keeper.fetch.forget_units(&point);
 		keeper.world.taking.forget_asked();
@@ -2149,7 +2224,7 @@ mod tests {
 		let pieces = fetch::UNIT_ROOMS as u64 + 1;
 		const { assert!(fetch::UNIT_ROOMS > SIZES.rooms) };
 		for k in 1..=pieces {
-			let piece = Unit::new(10, k).unwrap();
+			let piece = Unit::new(11, k).unwrap();
 			let mut hash = [0; 32];
 			hash[..8].copy_from_slice(&k.to_le_bytes());
 			keeper.world.taking.todo().push((piece, hash));
@@ -2162,16 +2237,12 @@ mod tests {
 	/// A node restarted while taking a state goes on with what it took.
 	#[test]
 	fn a_node_restarted_while_taking_a_state_goes_on() {
-		let mut a = Node::spaced("keeper-restart-a", 4);
-		a.mine(22);
-		let b = Node::spaced("keeper-restart-b", 4);
-		let mut net = Net::new(vec![a, b]);
-		net.connect(0, 1);
+		let mut net = Node::behind("keeper-restart");
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let b = net.nodes.pop().unwrap();
 		let dir = b.dir.clone();
 		std::mem::forget(b);
-		let b = Node::of(dir, any(), Some(4));
+		let b = Node::first_in(dir, MANY, true);
 		assert!(b.keeper.store().state().taking().is_some());
 		net.nodes.push(b);
 		net.connect(0, 1);
@@ -2296,7 +2367,7 @@ mod tests {
 		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
 		let lines = |net: &mut Net, node: usize, line: &str| -> Vec<String> {
 			let request = console::Request::Line(line.into());
-			match console::answer(&mut net.nodes[node].keeper, request, now(), 3) {
+			match console::answer(&mut net.nodes[node].keeper, request, now(), 3, None) {
 				console::Reply::Text(text) => text.lines().map(String::from).collect(),
 				_ => panic!("not text"),
 			}
@@ -2518,7 +2589,7 @@ mod tests {
 		a.mine_to(2, ours[0]);
 		let reward = a.keeper.wallet().unwrap().outputs()[0].value();
 		let ask = |a: &mut Node, line: &str| {
-			console::answer(&mut a.keeper, Request::Line(line.into()), now(), 3)
+			console::answer(&mut a.keeper, Request::Line(line.into()), now(), 3, None)
 		};
 		let text = |a: &mut Node, line: &str| match ask(a, line) {
 			Reply::Text(text) => text,
@@ -2585,12 +2656,13 @@ mod tests {
 			Request::Signed(plan.clone(), bytes.clone()),
 			now(),
 			3,
+			None,
 		) {
 			Reply::Text(text) => text,
 			_ => panic!("not text"),
 		};
 		assert!(sent.starts_with("Sent, as row 2: "), "{sent}");
-		let again = console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3);
+		let again = console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3, None);
 		assert!(matches!(again, Reply::Text(text) if text == "The pool refused it: Known"));
 		// Both of address 0's spent, the change coming: in no block yet.
 		let fee = a.keeper.wallet().unwrap().row(2).unwrap().fee;
@@ -2616,7 +2688,7 @@ mod tests {
 			};
 			let bytes = keys.sign(&plan, &MAIN);
 			let Reply::Text(sent) =
-				console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3)
+				console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3, None)
 			else {
 				panic!("not text");
 			};
@@ -2690,7 +2762,13 @@ mod tests {
 		};
 		let entropy = wallet::unseal(&record, "").unwrap();
 		let locked = wallet::seal(&entropy, "pass", &mut Rng::new().unwrap());
-		let set = console::answer(&mut a.keeper, Request::Record(locked.clone()), now(), 3);
+		let set = console::answer(
+			&mut a.keeper,
+			Request::Record(locked.clone()),
+			now(),
+			3,
+			None,
+		);
 		assert!(matches!(set, Reply::Text(text) if text == "The wallet's password is set."));
 		assert_eq!(a.keeper.wallet().unwrap().record(), locked);
 		let path = a.dir.join(wallet::FILE);
@@ -2707,7 +2785,7 @@ mod tests {
 				"There's no wallet: the node was started with --no-wallet."
 			);
 		}
-		let none = console::answer(&mut b.keeper, Request::Record(locked), now(), 3);
+		let none = console::answer(&mut b.keeper, Request::Record(locked), now(), 3, None);
 		assert!(matches!(none, Reply::Text(text) if text.starts_with("There's no wallet")));
 		assert!(text(&mut b, "x").starts_with("There's no command 'x'"));
 	}

@@ -205,7 +205,7 @@ impl Room {
 	pub(super) fn new() -> Self {
 		let mut room = Self {
 			unit: UnitRoom::new(),
-			held: Vec::with_capacity(PIECE_OUTPUTS),
+			held: Vec::with_capacity(PIECE_OUTPUTS + 1),
 			outputs: Vec::with_capacity(PIECE_OUTPUTS),
 		};
 		touch::vec(&mut room.held, (1, [1; OUTPUT]));
@@ -274,6 +274,20 @@ impl<D: Disk> State<D> {
 		Ok(())
 	}
 
+	/// Whether the state taken has more outputs in the part of `unit` than a
+	/// piece can: then it's emptied (`clear`) before the piece is put, as
+	/// `put_pieces` reads what's there. Reads no more than that many.
+	pub fn crowded(&self, unit: Unit) -> Result<bool, Error> {
+		let (_, root) = self.aside.taking.expect("a state being taken");
+		let mut count = 0;
+		self.tree
+			.range_with(&self.file, &root, unit.span(), &mut |_| {
+				count += 1;
+				count <= PIECE_OUTPUTS
+			})?;
+		Ok(count > PIECE_OUTPUTS)
+	}
+
 	/// Puts the piece `unit`, with `records` (as `state_unit::take_piece`
 	/// checked them), in the state taken, in place of what it has there. In a
 	/// commit of its own. Allocates nothing.
@@ -284,7 +298,8 @@ impl<D: Disk> State<D> {
 	/// Puts each piece of `pieces`, its records the range of `records` it
 	/// gives (as `state_unit::take_piece` checked them), in the state taken,
 	/// in place of what it has there: all in one commit, so a disk's syncs
-	/// are a batch's, not a piece's. No piece twice. Allocates nothing.
+	/// are a batch's, not a piece's. No piece twice, and none where the state
+	/// taken is `crowded`. Allocates nothing.
 	pub fn put_pieces(
 		&mut self,
 		pieces: &[(Unit, Range<usize>)],
@@ -295,15 +310,17 @@ impl<D: Disk> State<D> {
 		let mut txn = self.file.begin()?;
 		let mut ignore = |_: &mut Transaction<D>, _, _: &Output| Ok(());
 		for (k, (unit, range)) in pieces.iter().enumerate() {
-			assert!(unit.below().is_none(), "a piece");
 			assert!(pieces[..k].iter().all(|(u, _)| u != unit), "once");
 			let records = &records[range.clone()];
-			let base = unit.base();
 			let held = &mut self.taking.held;
 			held.clear();
-			let piece = base..base + PIECE_OUTPUTS as u64;
 			// What the batch put before it is seen: but it's of other places.
-			self.tree.range(&txn, &root, piece, held)?;
+			self.tree
+				.range_with(&txn, &root, unit.span(), &mut |record| {
+					held.push(*record);
+					held.len() <= PIECE_OUTPUTS
+				})?;
+			assert!(held.len() <= PIECE_OUTPUTS, "not crowded");
 			// What it has that isn't so goes, and then what it hasn't comes.
 			let held = self.taking.held.as_slice();
 			for (from, to, add) in [(held, records, false), (records, held, true)] {
@@ -352,8 +369,7 @@ impl<D: Disk> State<D> {
 	/// Allocates nothing.
 	pub fn clear(&mut self, unit: Unit) -> Result<bool, Error> {
 		let (point, root) = self.aside.taking.expect("a state being taken");
-		let base = unit.base();
-		let part = base..base + (1 << unit.height());
+		let part = unit.span();
 		self.edits.clear();
 		let edits = &mut self.edits;
 		self.tree
@@ -568,10 +584,12 @@ mod tests {
 	}
 
 	/// Takes the state `at` the point being taken, from the top down, as a
-	/// node does: each list (from `at`) compared with what's taken, and each
-	/// part that differs fetched or emptied. `between` is called after each
-	/// commit. How many pieces it put. `allocated` counts what the state's
-	/// calls allocate.
+	/// node does: each unit as it's sent, a piece if it has no more outputs
+	/// than one can, else a list (from `at`) compared with what's taken, and
+	/// each part that differs fetched or emptied. A piece where what's taken
+	/// has more than one can is emptied first. `between` is called after
+	/// each commit. How many pieces it put. `allocated` counts what the
+	/// state's calls allocate.
 	fn take_from<D: Disk>(
 		state: &mut State<D>,
 		at: &Expected,
@@ -579,11 +597,38 @@ mod tests {
 		allocated: &mut usize,
 	) -> usize {
 		let empty = empty_hashes();
-		let mut lists = vec![Unit::TOP];
+		let top = simple_hash(0, Unit::TOP.height(), &at.model, &empty);
+		let mut units = vec![(Unit::TOP, top)];
 		let mut pieces = 0;
 		let mut differ = Vec::with_capacity(LIST);
-		while let Some(unit) = lists.pop() {
-			let below = unit.below().unwrap();
+		let clear = |state: &mut State<D>, unit, between: &mut dyn FnMut(&mut State<D>)| {
+			let mut allocated = 0;
+			let mut cleared = false;
+			while !cleared {
+				allocated += allocations_during(|| cleared = state.clear(unit).unwrap());
+				between(state);
+			}
+			allocated
+		};
+		while let Some((unit, hash)) = units.pop() {
+			if hash == empty[unit.height() as usize] {
+				*allocated += clear(state, unit, between);
+				continue;
+			}
+			let count = at.model.range(unit.span()).count();
+			let Some(below) = unit.below().filter(|_| count > PIECE_OUTPUTS) else {
+				let mut crowded = false;
+				*allocated += allocations_during(|| crowded = state.crowded(unit).unwrap());
+				if crowded {
+					*allocated += clear(state, unit, between);
+				}
+				let records: Vec<Record> =
+					at.model.range(unit.span()).map(|(p, o)| (*p, *o)).collect();
+				*allocated += allocations_during(|| state.put_piece(unit, &records).unwrap());
+				pieces += 1;
+				between(state);
+				continue;
+			};
 			let parts = unit.parts(at.next);
 			let hashes: Vec<Hash> = parts
 				.clone()
@@ -593,30 +638,9 @@ mod tests {
 				state.differs(unit, &hashes, &mut differ).unwrap();
 			});
 			for index in differ.clone() {
-				let part = unit.part(index);
 				let i = (index - parts.start) as usize;
 				let hash = hashes.get(i).copied().unwrap_or(empty[below as usize]);
-				if hash == empty[below as usize] {
-					let mut cleared = false;
-					while !cleared {
-						*allocated += allocations_during(|| cleared = state.clear(part).unwrap());
-						between(state);
-					}
-					continue;
-				} else if part.below().is_some() {
-					lists.push(part);
-					continue;
-				} else {
-					let base = part.base();
-					let records: Vec<Record> = at
-						.model
-						.range(base..base + PIECE_OUTPUTS as u64)
-						.map(|(p, o)| (*p, *o))
-						.collect();
-					*allocated += allocations_during(|| state.put_piece(part, &records).unwrap());
-					pieces += 1;
-				}
-				between(state);
+				units.push((unit.part(index), hash));
 			}
 		}
 		pieces
@@ -681,8 +705,12 @@ mod tests {
 			let pieces = take_from(&mut state, &at, &mut between, &mut 0);
 			assert!(pieces > 0);
 			assert_eq!(state.taking().unwrap().1, hash_of(&at.model));
-			// Taken: nothing more differs.
-			assert_eq!(take_from(&mut state, &at, &mut |_| {}, &mut 0), 0);
+			// Taken: nothing more differs, but the top, if a piece, is put
+			// again as it is.
+			let small = at.model.len() <= PIECE_OUTPUTS;
+			let again = take_from(&mut state, &at, &mut |_| {}, &mut 0);
+			assert_eq!(again, usize::from(small));
+			assert_eq!(state.taking().unwrap().1, hash_of(&at.model));
 			assert!(!state.swap(&[3; 32]).unwrap());
 			assert!(state.swap(&hash_of(&at.model)).unwrap());
 			assert!(state.taking().is_none());
@@ -806,6 +834,43 @@ mod tests {
 		state.check(true).unwrap();
 	}
 
+	/// A point whose top is a piece, where what's taken has more than one
+	/// can: emptied first, allocating nothing. As many as a piece can have
+	/// isn't more.
+	#[test]
+	fn a_piece_where_more_is_taken_is_emptied_first() {
+		let dir = temp_dir("state_crowded");
+		let path = dir.join("state.dat");
+		super::super::create(&path).unwrap();
+		let mut state = super::super::open(&path).unwrap();
+		let count = PIECE_OUTPUTS as u64 + 1;
+		let outputs: Vec<Output> = (0..count).map(output).collect();
+		state.fill(count, |i| i, |i| outputs[i as usize]).unwrap();
+		let live = Expected {
+			next: count,
+			model: (0..count).map(|i| (i, output(i))).collect(),
+		};
+		let mut at = live.clone();
+		at.model.pop_last();
+		at.next -= 1;
+		state.take(point_of(&at, 1)).unwrap();
+		assert!(state.crowded(Unit::TOP).unwrap());
+		assert!(state.crowded(Unit::new(17, 0).unwrap()).unwrap());
+		assert!(!state.crowded(Unit::new(11, 0).unwrap()).unwrap());
+		assert!(!state.crowded(Unit::new(11, 1).unwrap()).unwrap());
+		let mut allocated = 0;
+		assert_eq!(take_from(&mut state, &at, &mut |_| {}, &mut allocated), 1);
+		assert_eq!(allocated, 0);
+		assert!(state.swap(&hash_of(&at.model)).unwrap());
+		assert_eq!(state.hash(), hash_of(&at.model));
+		assert_eq!(state.check(true).unwrap(), PIECE_OUTPUTS as u64);
+		while state.tidy().unwrap() {}
+		state.take(point_of(&at, 1)).unwrap();
+		assert!(!state.crowded(Unit::TOP).unwrap());
+		drop(state);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
 	/// The block after `at`, spending a few of its outputs.
 	fn spending_few(at: &Expected, rng: &mut FuzzRng) -> (super::super::tests::Block, Expected) {
 		let positions: Vec<u64> = at.model.keys().copied().collect();
@@ -878,23 +943,27 @@ mod tests {
 		state.check(true).unwrap();
 	}
 
-	/// A new node takes a large state, spread over many lists and pieces.
+	/// A new node takes a large state, spread over many lists and pieces:
+	/// packed, so lists go down to the lowest pieces; far apart, so pieces
+	/// are high; and a few close together where there's nothing else, so a
+	/// piece is just below the top.
 	#[test]
 	fn a_new_node_takes_the_whole_state() {
 		let mut state = load(SimDisk::new(), 4);
 		let position = |i: u64| match i {
-			..1024 => i,
-			_ => 1024 + (i - 1024) * 4999 + ((i / 2000) << 34),
+			0..5000 => i,
+			5000..8000 => (1 << 35) + (i - 5000) * (1 << 22),
+			_ => (1 << 36) + (i - 8000) * (1 << 11),
 		};
-		let model: Model = (0..3000).map(|i| (position(i), output(i))).collect();
+		let model: Model = (0..10_000).map(|i| (position(i), output(i))).collect();
 		let at = Expected {
-			next: position(2999) + 1,
+			next: position(9999) + 1,
 			model,
 		};
-		assert!(at.next > 1 << 34);
 		state.take(point_of(&at, 300)).unwrap();
 		let pieces = take_from(&mut state, &at, &mut |_| {}, &mut 0);
-		assert!(pieces > 1500, "{pieces}");
+		// 3 of the lowest, 24 of 128 outputs of 29, and one of 35.
+		assert_eq!(pieces, 3 + 24 + 1);
 		assert!(state.swap(&hash_of(&at.model)).unwrap());
 		assert_is(&mut state, &at, 300);
 		// It has nothing to free but the empty tree it had.
@@ -922,7 +991,7 @@ mod tests {
 		// A batch of the first pieces, in one commit, as a node puts them.
 		let (mut records, mut batch) = (Vec::new(), Vec::new());
 		for index in 0..3 {
-			let unit = Unit::new(10, index).unwrap();
+			let unit = Unit::new(11, index).unwrap();
 			let from = records.len();
 			let piece = unit.base()..unit.base() + PIECE_OUTPUTS as u64;
 			records.extend(at.model.range(piece).map(|(p, o)| (*p, *o)));
@@ -1007,7 +1076,7 @@ mod tests {
 		// Three pieces, the first where the state has outputs.
 		let (mut records, mut batch) = (Vec::new(), Vec::new());
 		for (k, index) in [0u64, 2, 5].into_iter().enumerate() {
-			let unit = Unit::new(10, index).unwrap();
+			let unit = Unit::new(11, index).unwrap();
 			let from = records.len();
 			for j in 0..3 + 7 * k as u64 {
 				records.push((unit.base() + 5 * j, [rng.next() as u8; OUTPUT]));
@@ -1049,7 +1118,7 @@ mod tests {
 			state.apply(block.verified()).unwrap();
 		}
 		state.take(point_of(&ours[1].1, 2)).unwrap();
-		let unit = Unit::new(10, 1).unwrap();
+		let unit = Unit::new(11, 1).unwrap();
 		let records = [(unit.base(), [1; OUTPUT])];
 		state
 			.put_pieces(&[(unit, 0..1), (unit, 0..1)], &records)

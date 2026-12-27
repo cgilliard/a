@@ -12,12 +12,15 @@
 //!   As the best header goes on, so does the point: what's taken goes on
 //!   toward the new one.
 //! - **The units:** the top first, which says the next position and is held
-//!   to the point's header; then, depth-first, each part
-//!   where what's taken differs from what the list says. A list is asked one
-//!   at a time, so what's yet to fetch is at most the rest of the top's, a
-//!   list's and a list's again; pieces several at once, put a batch a
-//!   commit (`BATCH`). A part empty at the point is emptied, a batch a
-//!   commit. Each list is checked as it comes, and each piece read; the
+//!   to the point's header; then, depth-first, each part where what's taken
+//!   differs from what its list says. Any but one of the lowest height may
+//!   come as a list, and several are asked at once: each only if what's yet
+//!   to fetch has room for the parts of every list that may come
+//!   (`LISTED`), or if none is asked. So what's yet to fetch stays bounded
+//!   (`TODO`). Pieces are put a batch a commit (`BATCH`). A part empty at
+//!   the point is emptied, a batch a commit; so is one where what's taken
+//!   has more outputs than a piece can, before its piece is put (it's asked
+//!   again). Each list is checked as it comes, and each piece read; the
 //!   pieces' hashes are checked a batch at once, on the prover's threads
 //!   (`par`), as it's put. One that isn't bans its sender, and is asked
 //!   again.
@@ -36,12 +39,17 @@ use crate::page_file::Disk;
 use crate::par;
 use crate::state::Point;
 use crate::state_tree::{Record, StateTree};
-use crate::state_unit::{self, LIST, PIECE_OUTPUTS, Unit};
+use crate::state_unit::{self, Form, HEIGHTS, LIST, PIECE_OUTPUTS, Unit};
 use crate::touch;
 
-/// Parts yet to fetch, at the most: the rest of the top's, of a list's, and
-/// of a list's again; and a batch's pieces, found false, to fetch again.
-const TODO: usize = 128 + 2 * LIST + BATCH;
+/// What's yet to fetch has room, before another unit that may be a list is
+/// asked beside others, for this and the parts of every one asked that may
+/// be.
+const LISTED: usize = 16 * LIST;
+/// Parts yet to fetch, at the most: `LISTED`; then, when one list is asked
+/// at a time, those of a list of each height, depth-first; and a batch's
+/// pieces, found false, to fetch again.
+const TODO: usize = LISTED + (HEIGHTS.len() - 1) * LIST + BATCH;
 /// Commits emptying parts, at most, each time it's polled.
 pub(super) const CLEARS: usize = 4;
 /// Pieces checked are put in the state a batch a commit, so the disk syncs
@@ -336,10 +344,14 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				}
 				continue;
 			}
-			let list = unit.below().is_some();
-			let listing = self.taking.asked.iter().any(|(u, _)| u.below().is_some());
-			let full = self.taking.asked.len() == self.taking.most;
-			if full || (list && listing) || !fetch.want_unit(&id, unit) {
+			// What may come as a list, only with room for its parts and those
+			// of all that may come so: or alone.
+			let t = &self.taking;
+			let lists = t.asked.iter().filter(|(u, _)| u.below().is_some()).count();
+			let room = t.todo.len() + (lists + 1) * LIST <= LISTED;
+			let list = unit.below().is_some() && lists > 0 && !room;
+			let full = t.asked.len() == t.most;
+			if full || list || !fetch.want_unit(&id, unit) {
 				break;
 			}
 			self.taking.todo.pop();
@@ -417,24 +429,22 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let (Some(at), true) = (asked, header.id() == *point) else {
 			return Batch::Held;
 		};
-		if unit.below().is_none() && self.taking.batch.len() == BATCH {
+		let piece = state_unit::form_of(unit, bytes) == Some(Form::Piece);
+		if piece && self.taking.batch.len() == BATCH {
 			// Told again once the batch is put.
 			return Batch::Wait;
 		}
 		let hash = self.taking.asked[at].1;
-		let taken = match (unit.below(), next) {
-			(Some(_), None) => self.took_top(&header, bytes),
-			(Some(_), Some(next)) => {
+		let taken = match next {
+			_ if unit == Unit::TOP => self.took_top(&header, bytes, from),
+			Some(next) => {
 				let t = &mut self.taking;
-				let held = state_unit::take_list(&t.tree, unit, next, &hash, bytes, &mut t.hashes);
-				held.then(|| self.parts_of(unit, next))
+				let (hashes, records) = (&mut t.hashes, &mut t.records);
+				let read =
+					state_unit::read_unit(&t.tree, unit, next, &hash, bytes, hashes, records);
+				read.map(|form| self.took(unit, hash, form, next, from))
 			}
-			(None, Some(next)) => {
-				let t = &mut self.taking;
-				let read = state_unit::read_piece(unit, next, bytes, &mut t.records);
-				read.then(|| self.batch(unit, hash, from))
-			}
-			(None, None) => unreachable!("a piece before the top"),
+			None => unreachable!("a part before the top"),
 		};
 		let Some(result) = taken else {
 			return Batch::False(0);
@@ -442,6 +452,33 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		self.taking.asked.swap_remove(at);
 		self.kept(result, ());
 		Batch::Held
+	}
+
+	/// The unit `unit` of hash `hash` came from `from`, as `form`, read (a
+	/// list's hashes in `self.taking.hashes`, a piece's records in
+	/// `self.taking.records`): a list's parts that differ are yet to fetch; a
+	/// piece is batched, or if what's taken has more outputs there than a
+	/// piece can, emptied there first and asked again.
+	fn took(
+		&mut self,
+		unit: Unit,
+		hash: Hash,
+		form: Form,
+		next: u64,
+		from: Option<Who>,
+	) -> Result<(), Error> {
+		if form == Form::List {
+			return self.parts_of(unit, next);
+		}
+		if unit.below().is_some() && self.store.state().crowded(unit)? {
+			// The last pushed is first: emptied, then asked again. (Room: it
+			// was asked as one that may be a list.)
+			let t = &mut self.taking;
+			t.todo.push((unit, hash));
+			t.todo.push((unit, t.tree.empty(unit.height())));
+			return Ok(());
+		}
+		self.batch(unit, hash, from)
 	}
 
 	/// The piece `unit` came, its records read (in `self.taking.records`),
@@ -462,7 +499,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// batched as one that came.
 	#[cfg(test)]
 	pub(super) fn piece_came(&mut self, unit: Unit, records: &[Record]) -> Result<(), Error> {
-		let hash = (self.taking.tree).records_hash(unit.base(), state_unit::PIECE, records);
+		let hash = (self.taking.tree).records_hash(unit.base(), unit.height(), records);
 		self.taking.records.clear();
 		self.taking.records.extend_from_slice(records);
 		self.batch(unit, hash, None)
@@ -508,12 +545,18 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		Ok(())
 	}
 
-	/// The top came: its next position and list, if they're the point's
-	/// header's; the state taken goes toward the point; and its parts that
-	/// differ are yet to fetch.
-	fn took_top(&mut self, header: &Header, bytes: &[u8]) -> Option<Result<(), Error>> {
+	/// The top came, from `from`: its next position and list or piece, if
+	/// they're the point's header's; the state taken goes toward the point;
+	/// and it's taken as another unit is (`took`).
+	fn took_top(
+		&mut self,
+		header: &Header,
+		bytes: &[u8],
+		from: Option<Who>,
+	) -> Option<Result<(), Error>> {
 		let t = &mut self.taking;
-		let next = state_unit::take_top(&t.tree, header, bytes, &mut t.hashes)?;
+		let (next, form) =
+			state_unit::take_top(&t.tree, header, bytes, &mut t.hashes, &mut t.records)?;
 		t.point = Some((*header, Some(next)));
 		let point = Point {
 			height: u64::from(header.height),
@@ -526,7 +569,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		{
 			return Some(Err(e));
 		}
-		Some(self.parts_of(Unit::TOP, next))
+		Some(self.took(Unit::TOP, header.state, form, next, from))
 	}
 
 	/// The parts of the list `unit` (its hashes in `self.taking.hashes`) in

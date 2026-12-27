@@ -24,6 +24,7 @@ use crate::keeper::Keeper;
 use crate::mining::Hex;
 use crate::network::Network;
 use crate::page_file::Disk;
+use crate::peers::{self, Peers, Report, Shown, State};
 use crate::platform;
 use crate::rand::Rng;
 use crate::sphincs::{self, SIGNATURE_SIZE};
@@ -31,6 +32,8 @@ use crate::transaction::{self, Memo};
 use crate::wallet::{self, Amount, Entropy, Incoming, Keys, Kind, Plan, Stage, Unpaid, Wallet};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// What the prompt asks of the chain thread.
 pub enum Request {
@@ -63,6 +66,8 @@ pub enum Reply {
 pub const HELP: &str = "\
 status                          The chain's tip, the pool, and the wallet's balance
 pool                            What the pool holds
+peers [all]                     The peer table: who we're connected to and who we're trying, and
+                                who's banned; with all, the address book's other addresses too
 address [N]                     The wallet's address N (0 if not given), to be paid to
 balance                         What the wallet holds, and what of it can be spent now
 outputs [all]                   The wallet's outputs; with all, those spent too
@@ -117,15 +122,28 @@ fn memo_text(memo: &Memo) -> u32 {
 }
 
 /// The chain thread's answer to `request`, with `keeper`'s chain, pool and
-/// wallet, at `secs`; addresses given out are those below `give_out`.
+/// wallet, at `secs`, and the peer table `peers` if there's one; addresses
+/// given out are those below `give_out`.
 pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
 	request: Request,
 	secs: u64,
 	give_out: u32,
+	peers: Option<&Mutex<Peers>>,
 ) -> Reply {
 	match request {
-		Request::Line(line) => line_answer(keeper, &line, secs, give_out),
+		Request::Line(line) => match peers_line(&line) {
+			Some(all) => Reply::Text(match (all, peers) {
+				(None, _) => String::from("peers [all]"),
+				(Some(_), None) => String::from("There's no peer table."),
+				(Some(all), Some(peers)) => {
+					// The lock only to copy the table: the text is made after.
+					let report = peers.lock().unwrap().report(Instant::now(), all);
+					peers_text(&report, all)
+				}
+			}),
+			None => line_answer(keeper, &line, secs, give_out),
+		},
 		Request::Signed(plan, bytes) => Reply::Text(signed(keeper, &plan, bytes, secs)),
 		Request::Record(record) => match keeper.wallet_mut() {
 			Some(wallet) => {
@@ -141,6 +159,134 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 const NO_WALLET: &str = "There's no wallet: the node was started with --no-wallet.";
+
+/// Whether `line` is `peers`: if so, with `all` or not, or `None` for
+/// anything else after it.
+fn peers_line(line: &str) -> Option<Option<bool>> {
+	let mut words = line.split_whitespace();
+	if !words.next()?.eq_ignore_ascii_case("peers") {
+		return None;
+	}
+	Some(match (words.next(), words.next()) {
+		(None, _) => Some(false),
+		(Some(all), None) if all.eq_ignore_ascii_case("all") => Some(true),
+		_ => None,
+	})
+}
+
+/// A length of time as `peers` tells it: to the second under an hour, to
+/// the minute under a day, else to the hour.
+fn span(d: Duration) -> String {
+	let s = d.as_secs();
+	if s < 60 {
+		format!("{s}s")
+	} else if s < 3600 {
+		format!("{}m {:02}s", s / 60, s % 60)
+	} else if s < 86_400 {
+		format!("{}h {:02}m", s / 3600, s % 3600 / 60)
+	} else {
+		format!("{}d {:02}h", s / 86_400, s % 86_400 / 3600)
+	}
+}
+
+/// A round trip, in milliseconds.
+fn millis(d: Duration) -> String {
+	format!("{:.2} ms", d.as_secs_f64() * 1000.0)
+}
+
+/// What a peer table entry is, by why it's there; and where it is: active
+/// (connected, and it took us as a peer), answered (connected, but it
+/// hasn't shown it took us yet), or inactive (we're introducing ourselves
+/// to it, and it hasn't answered).
+fn kind_text(peer: &Shown) -> (&'static str, &'static str) {
+	let kind = match peer.kind {
+		peers::Kind::Fixed => "fixed",
+		peers::Kind::Dialed => "dialed",
+		peers::Kind::Seed => "seed",
+		peers::Kind::Inbound => "inbound",
+	};
+	let state = match (peer.state, peer.accepted) {
+		(State::Introducing, _) => "inactive",
+		(State::Connected, true) => "active",
+		(State::Connected, false) => "answered",
+	};
+	(kind, state)
+}
+
+/// The peer table, as `peers` tells it: a line of counts, then an entry a
+/// line, then who's banned; and with `all`, the book's other addresses.
+fn peers_text(report: &Report, all: bool) -> String {
+	let connected = |inbound: bool| {
+		let of = report.peers.iter().filter(|p| p.state == State::Connected);
+		of.filter(|p| p.kind.outbound() != inbound).count()
+	};
+	let (outbound, inbound) = (connected(false), connected(true));
+	let trying = report.peers.len() - outbound - inbound;
+	let mut said = format!(
+		"{} connected ({outbound} outbound, {inbound} inbound), {trying} inactive; \
+		 {} addresses known ({} tried); {} banned",
+		outbound + inbound,
+		report.book,
+		report.tried,
+		report.bans.len()
+	);
+	if !report.peers.is_empty() {
+		let _ = write!(
+			said,
+			"\n{:<21}  {:<7}  {:<8}  {:>7}  {:>7}  ping",
+			"address", "kind", "state", "for", "heard"
+		);
+	}
+	for peer in &report.peers {
+		let (kind, state) = kind_text(peer);
+		let connected = peer.state == State::Connected;
+		let heard = match connected {
+			true => span(peer.heard),
+			false => String::from("-"),
+		};
+		let ping = match (connected, peer.rtt) {
+			(true, Some(rtt)) => format!("{} (least {})", millis(rtt.last), millis(rtt.min)),
+			(false, _) if peer.attempts > 0 => format!("- ({} tries)", peer.attempts),
+			_ => String::from("-"),
+		};
+		let _ = write!(
+			said,
+			"\n{:<21}  {kind:<7}  {state:<8}  {:>7}  {heard:>7}  {ping}",
+			peer.addr.to_string(),
+			span(peer.since),
+		);
+	}
+	for &(ip, port, left) in &report.bans {
+		let who = match port {
+			0 => format!("{ip} (all its ports)"),
+			port => format!("{ip}:{port}"),
+		};
+		let _ = write!(said, "\nbanned {who} for {} more", span(left));
+	}
+	if all {
+		match report.known.is_empty() {
+			true => said += "\nThe address book has no other addresses.",
+			false => {
+				let _ = write!(
+					said,
+					"\nThe address book's other addresses:\n{:<21}  {:<7}  {:>7}  failed",
+					"address", "", "seen"
+				);
+			}
+		}
+		for known in &report.known {
+			let tried = if known.tried { "tried" } else { "untried" };
+			let _ = write!(
+				said,
+				"\n{:<21}  {tried:<7}  {:>7}  {}",
+				known.addr.to_string(),
+				span(known.seen),
+				known.attempts
+			);
+		}
+	}
+	said
+}
 
 fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
@@ -784,6 +930,80 @@ mod tests {
 		] {
 			assert_eq!(units(wrong), None, "{wrong}");
 		}
+	}
+
+	#[test]
+	fn peers_tells_the_table() {
+		assert_eq!(peers_line("peers"), Some(Some(false)));
+		assert_eq!(peers_line(" PEERS  All "), Some(Some(true)));
+		assert_eq!(peers_line("peers x"), Some(None));
+		assert_eq!(peers_line("peers all x"), Some(None));
+		assert_eq!(peers_line("status"), None);
+		assert_eq!(peers_line(""), None);
+		let (s, ms) = (Duration::from_secs, Duration::from_micros);
+		assert_eq!(
+			[s(0), s(59), s(61), s(3599), s(3600), s(86_399), s(90_000)].map(span),
+			[
+				"0s", "59s", "1m 01s", "59m 59s", "1h 00m", "23h 59m", "1d 01h"
+			]
+		);
+		let addr =
+			|d, port| std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(10, 0, 0, d), port);
+		let shown = |at, kind, state, accepted, attempts| Shown {
+			addr: addr(at, 3737),
+			kind,
+			state,
+			accepted,
+			since: s(125),
+			heard: s(2),
+			rtt: (at == 1).then_some(peers::RoundTrip {
+				last: ms(410),
+				min: ms(380),
+			}),
+			attempts,
+		};
+		let report = Report {
+			peers: vec![
+				shown(1, peers::Kind::Fixed, State::Connected, true, 0),
+				shown(2, peers::Kind::Inbound, State::Connected, false, 0),
+				shown(3, peers::Kind::Seed, State::Introducing, false, 3),
+			],
+			known: vec![peers::Known {
+				addr: addr(4, 3737),
+				tried: true,
+				attempts: 1,
+				seen: s(7200),
+			}],
+			book: 9,
+			tried: 4,
+			bans: vec![
+				(std::net::Ipv4Addr::new(198, 51, 100, 7), 0, s(540)),
+				(std::net::Ipv4Addr::LOCALHOST, 62003, s(30)),
+			],
+		};
+		let lines = [
+			"2 connected (1 outbound, 1 inbound), 1 inactive; 9 addresses known (4 tried); 2 banned",
+			"address                kind     state         for    heard  ping",
+			"10.0.0.1:3737          fixed    active     2m 05s       2s  0.41 ms (least 0.38 ms)",
+			"10.0.0.2:3737          inbound  answered   2m 05s       2s  -",
+			"10.0.0.3:3737          seed     inactive   2m 05s        -  - (3 tries)",
+			"banned 198.51.100.7 (all its ports) for 9m 00s more",
+			"banned 127.0.0.1:62003 for 30s more",
+		];
+		assert_eq!(peers_text(&report, false), lines.join("\n"));
+		let all = [
+			"The address book's other addresses:",
+			"address                            seen  failed",
+			"10.0.0.4:3737          tried     2h 00m  1",
+		];
+		let with_all = [&lines[..], &all[..]].concat().join("\n");
+		assert_eq!(peers_text(&report, true), with_all);
+		let empty = Report::default();
+		assert_eq!(
+			peers_text(&empty, true),
+			"0 connected (0 outbound, 0 inbound), 0 inactive; 0 addresses known (0 tried); 0 banned\n\
+			 The address book has no other addresses."
+		);
 	}
 
 	#[test]

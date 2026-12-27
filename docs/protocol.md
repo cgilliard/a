@@ -1787,7 +1787,7 @@ named on the command line with `@<file>`:
   (`log_all`); other messages, like a failed send, go to the file only
   (`log`). For now nearly everything is debug; later, events like receiving a
   block will be in the second group. At startup the node writes its whole configuration to the main log
-  and stderr, then any warnings (e.g. that `--debug` is set) and "Server is
+  and stderr, then any warnings (e.g. that `--debug` is set, or that the listener is on a loopback address, from which peers or seeds beyond this machine can't be reached: Linux refuses those sends with "Invalid argument") and "Server is
   ready! [Started in N ms]": N is all the time from the moment "Server
   starting up at" gives to that line, whatever it went on, a password typed
   included. On stderr, `WARNING` is red unless the
@@ -2040,41 +2040,62 @@ reference fetches that block's proof; ours is the tip's, already checked.)
 
 **What's sent: parts of the tree, by place, not pages.** A page's layout is
 each node's own business, and page numbers aren't the same from node to
-node, so the tree is cut at fixed heights instead:
+node, so the tree is cut at fixed heights instead: 41 (the whole tree, the
+top), 35, 29, 23, 17 and 11, six apart. A unit is the part of one of those
+heights at an index, and is one of two forms, by how many outputs the part
+has at the point (**Decided** 2026-12-27):
 
-| Unit | Covers | Holds | Most |
+| Form | When | Holds | Most |
 |---|---|---|---|
-| top | the whole tree (2^41 places) | the next position at the point, then the hashes of its 128 parts of height 34 | 4,104 bytes |
-| list at 34 | 2^34 places | the hashes of its 4,096 parts of height 22 | 128 KB |
-| list at 22 | 2^22 places | the hashes of its 4,096 pieces | 128 KB |
-| piece | 1,024 places (height 10) | its outputs: a count (2 bytes), then each output's place in the piece (2 bytes) and its 44 bytes | 47,106 bytes, 35 parts |
+| piece | the part has at most 2,048 outputs (always, at height 11: it has 2,048 places) | its outputs: a count (2 bytes), then each output's place in the part (as many bytes as its height takes: 2 at 11, 3 at 17 and 23, 4 at 29, 5 at 35, 6 at 41) and its 44 bytes | 102,403 bytes |
+| list | it has more | the hashes of its 64 parts six levels down | 2,049 bytes |
 
+- Each unit begins with a byte saying which (0 a piece, 1 a list). The top
+  is the next position at the point (8 bytes), then its piece or list: so
+  at most 102,411 bytes, 75 parts.
+- **What's sent goes by the outputs, not the positions.** A unit has as many
+  outputs as a piece can, however far apart they are: so the download is
+  about 50 bytes an output (at 180M outputs, about 9 GB), whether the chain
+  has used 200M positions or 1.9 trillion (as full blocks would for 1,007
+  years). With fixed pieces of places, as the reference has, a chain whose
+  outputs are spread thin would be sent as millions of nearly empty pieces,
+  and the lists of them would grow with every position ever used: our first
+  version (heights 34, 22 and 10, pieces of 1,024 places) did, which at full
+  blocks would have made the download and the lists grow without bound.
+  Outputs arranged to make it worst (each list's parts just over a piece's
+  worth, spread over 64) cost more units, not more bytes: about 9.6 GB at
+  180M outputs.
+- **Which form follows from the state,** so every node sends the same bytes
+  for a unit, and two peers' units fit together. A server finds which by
+  reading at most 2,049 outputs of the part, however many it has. A
+  receiver takes either form where it's valid (a list is always valid, as
+  its hashes come to the part's): a peer that sends lists where pieces are
+  due only makes more units.
 - Only what's below the next position is sent: a list stops at the last part
-  that begins below it, and the rest are empty, with hashes known.
+  that begins below it, and the rest are empty, with hashes known; a piece
+  has no output at or past it.
 - A part whose hash is that of an empty part is never asked for.
 - Each unit is checked against the hash its parent unit gave it, the top
   against the header's `state`. So a bad unit is caught when it's in, and
   costs only itself.
-- The heights are among those our tree's node pages are at, so a server
-  finds most of these hashes in its pages.
 - *Differs:* the reference sends every piece's root in one blob checked
-  whole (about 28 MB at 180M outputs, and it has no roots of its own past
-  64 MB). Lists of 128 KB fit our fixed rooms, and each is checked as it
-  comes.
+  whole, from one peer: about 28 MB at 180M outputs, and it has no room for
+  roots past 64 MB, about 2.1 billion positions. That's a flaw of the
+  reference's: a bad blob is caught only when it's all in, and is fetched
+  whole again from another peer; and past those positions it stops. Ours
+  are units of at most 100 KB, each checked as it comes, from any peer.
 - The receiver makes its own pages from the outputs, so it never takes
   another node's layout.
 - On the wire, a list is its parts' hashes in order, exactly as many as
-  begin below the next position; the top is the next position (8 bytes,
-  little-endian), then its list; a piece is its count, then its outputs by
-  place, each place above the one before it. All else is refused, so a
-  unit has one form.
+  begin below the next position; a piece is its count, then its outputs by
+  place, each place above the one before it. All else is refused.
 - **The next position comes with the top** (**Decided** 2026-12-24), as
   the reference's comes with its roots: the receiver needs it to hold each
   list to its length, and to apply the block after the point. The header
   doesn't hold it as it is, only in its `statement`, so the top's is held
   to that: one hash, of it with the header's height, state and header
-  before (`Reach`), before the top's list is taken. 8 bytes and one hash a
-  download.
+  before (`Reach`), before the rest of the top is taken. 8 bytes and one
+  hash a download.
 - **Implemented** (`src/state_unit.rs`: units, their forms and the
   receiver's checks; `State::unit` reads one at a point, from the live tree
   and the pasts, allocating nothing). Served (`GET_STATE`, below), and
@@ -2092,15 +2113,15 @@ asks), and answered in parts of 1,378 bytes, `STATE`.
 | 0 | 22 | header: `id` a new random request ID, chosen by the asker |
 | 22 | 16 | the responder's challenge |
 | 38 | 32 | the sync point's block id |
-| 70 | 1 | the unit's height: 41 (the top), 34, 22 or 10 (a piece) |
+| 70 | 1 | the unit's height: 41 (the top), 35, 29, 23, 17 or 11 |
 | 71 | 4 | the unit's index among those of its height: below 2^(41 − height) |
 | 75 | 4 | the rate to send at, in bytes a second |
 | 79 | 2 | the most packets to send back to back |
 | 81 | 1 | how many runs follow: 1 to 16 |
 | 82 | 4 each | a run: its first part (2), and how many parts (2) |
 
-A unit is at most 96 parts (a full list, 131,072 bytes), so a run past that
-is refused. **`STATE` (16)** is a part of the unit's bytes as
+A unit is at most 75 parts (102,411 bytes), so a run past that is
+refused. **`STATE` (16)** is a part of the unit's bytes as
 `BLOCK_FRAGMENT` is of a block's: `seq` the part, `count` how many, 1,378
 bytes but for the last. A unit is never empty (a piece has its count; a
 unit past the point's last output is never asked for, and isn't served).
@@ -2121,14 +2142,19 @@ lists that as open.)
   *Differs:* the reference picks peers by their tips; ours asks any, since
   `NO_STATE` answers at once.
 - Top-down: the top, then, depth-first, each part where what's taken
-  differs from the list. A list is asked one at a time, so
-  what's yet to fetch is at most the rest of the top's, a list's and a
-  list's again (8,320 hashes, made at startup); pieces up to 256 at once,
-  in rooms for units of their own (`fetch::UNIT_ROOMS`), beside the
-  blocks'. A part empty at the point is emptied in what's taken, a batch a
-  commit, a few each time the chain thread is polled.
-- **Many small units at once, bounded by bytes.** A piece is about 9.4 KB
-  as the scale test's are (205 outputs), 47 KB at the most; a list 128 KB.
+  differs from its list. Up to 256 units at once, in rooms for units of
+  their own (`fetch::UNIT_ROOMS`), beside the blocks'. Any but one of
+  height 11 may come as a list, so one of those is asked beside others only
+  if what's yet to fetch has room for its 64 parts and those of every other
+  asked that may be a list (room for 16 lists' parts), and alone if not. So
+  what's yet to fetch stays bounded: 1,376 parts, made at startup.
+- A part empty at the point is emptied in what's taken, a batch a commit, a
+  few each time the chain thread is polled. So is one where what's taken
+  has more than 2,048 outputs, before its piece is put (it's asked again,
+  as its bytes aren't kept meanwhile): so putting a piece never reads more
+  than a piece's worth of what's there.
+- **Many small units at once, bounded by bytes.** A piece is about 19 KB
+  as the scale test's are (410 outputs), 100 KB at the most; a list 2 KB.
   So a unit's room holds no bytes of its own: they're in a pool of 8 MiB
   shared by the rooms, in chunks of 4 parts, taken as its parts are asked
   and given back as its length is known and as it's done. A unit whose
@@ -2167,7 +2193,7 @@ ours, not with the state's size.
   tree together in one commit, which writes only the pages they change: up
   to 32, or what's come once nothing more is asked, or after the first has
   waited 100 ms. So the disk syncs a batch's, not a piece's: at 180M
-  outputs there are 878,907 pieces, and a commit is two syncs. A power cut
+  outputs there are 88,000 pieces or more, and a commit is two syncs. A power cut
   loses at most that batch, which is fetched again. One that comes while
   the batch is full waits in its room, and is taken once the batch is put.
 - **Pieces are checked a batch at a time, on the prover's threads**
@@ -2194,8 +2220,9 @@ ours, not with the state's size.
   a reorg, fetches only what's changed between our state and the point; a
   new node, everything.
 - **The lists aren't kept.** After a restart, those still needed are asked
-  for again: at most 28 MB at 180M outputs, and fewer, since the parts
-  already right are skipped.
+  for again: a few MB at 180M outputs (at most about 180 MB, were they
+  arranged to be the most), and fewer, since the parts already right are
+  skipped.
 - **A server still on the other chain answers `NO_STATE`,** since units are
   asked by the point's block id: no strike for being on another branch.
 
@@ -2247,8 +2274,8 @@ point: what's changed since it. **Implemented** (`src/past.rs`, kept by
   once, by the latest past before its block. The outputs at the point are
   those live now below its next position, and those spent in its past and
   the later one, since a place is never used twice.
-- **The hash at the point of every part** (pieces, and parts of heights 22
-  and 34) **a block after it changed,** written by the first block that
+- **The hash at the point of every part** (of heights 11, 17, 23, 29 and
+  35) **a block after it changed,** written by the first block that
   changes it, from the hash before. Any other part's hash is what it is now.
 - So a piece is read from the live tree and the past, a few pages; a list,
   from the live tree's node pages, with the past's hashes in place of those
@@ -2282,9 +2309,11 @@ point: what's changed since it. **Implemented** (`src/past.rs`, kept by
   about 1 s more, with the pasts' pages not in memory; the file 394 MB in
   place of 346. Serving is paced as blocks are.
 
-**Sizes.** An early chain's state is a few MB. At 180M outputs, about 880k
-pieces, 10.4 GB, and 215 lists of 22 (28 MB): about 18 minutes from one
-server at the reference's pace, less from more.
+**Sizes.** An early chain's state is a few KB: the top alone, as a piece,
+up to 2,048 outputs. At 180M outputs, about 9 GB however many positions
+the chain has used: from about 88,000 pieces (packed) to 5.6 million (each
+of a list's parts just over a 64th of a piece), and a few MB of lists.
+About 16 minutes from one server at the reference's pace, less from more.
 
 **Decided** (2026-12-24):
 
@@ -2292,7 +2321,11 @@ server at the reference's pace, less from more.
    `--sync-point`, with reorgs to the deepest (1,008 blocks) handled as
    above.
 2. Pasts on servers, not the reference's dead outputs and views.
-3. The units: heights 10, 22 and 34, each from one peer and checked whole.
+3. The units: each from one peer and checked whole. (**Decided**
+   2026-12-27, in place of heights 34, 22 and 10:) heights 41, 35, 29, 23,
+   17 and 11, each a piece if it has at most 2,048 outputs and a list of
+   its 64 parts if not, so what's sent goes by the outputs, not by the
+   positions the chain has used.
 4. `NO_STATE` for a point not served, on the `NO_BLOCK` type.
 5. The state is taken in `state.dat`, beside the live state and sharing its
    pages, a batch of pieces a commit, with the live chain going on until one
@@ -2787,8 +2820,20 @@ not at all, whenever the power goes.
 - **Memory**: four write buffers of 1 MiB, two for each area, and two bits for
   each 512 bytes of the file (6.6 MB for 13 GB), taken and used once at opening, with room for the
   file to grow by 1 GiB. A transaction allocates only when the file grows
-  past that, once for each GiB. A file can reach 16 TiB, where the list
-  of the map's pages is as long as a page can be.
+  past that, once for each GiB.
+- **The list of the map's pages** is in pages of its own, each for 512
+  regions (4 KiB, for 8 GiB of the file), with two places at the start of
+  the first of those regions, as a map page has. A commit writes only the
+  list pages of the regions it changed, each to the place the state on
+  disk doesn't use, and then the top of the list: a page with a reference
+  to each list page (16 bytes for each 8 GiB). So the list never limits
+  how large the file grows, and what a commit writes of it doesn't grow
+  with the file. (It was one page, so a file could reach only 16 TiB, and
+  each commit wrote all of it.)
+- **The most a file can be** is 512 TiB, as a page's reference has 5 bytes
+  for where it starts; a write past that fails, the file left as it was.
+  The largest state there can be, every output of full blocks to the last
+  left unspent (about 1.9 trillion), is about a quarter of that.
 - **Reading ahead** (`src/read_ahead.rs`): a block changes tens of thousands
   of pages all over the file, and reading them one after another is mostly
   waiting. So threads read them first, many at once, as soon as the pages
@@ -2804,8 +2849,10 @@ not at all, whenever the power goes.
 Root record (512 bytes at 0 or 4096, little-endian): magic (0..8), format
 version 1 (8..12), payload length (12..16), sequence number (16..24),
 checksum, the first 16 bytes of BLAKE3 of the rest of the record (24..40),
-reference to the list of the map's pages, zeros before the first commit
-(40..56), payload (56..512). The list has 8 bytes for each region: the first
+reference to the top of the list of the map's pages, zeros before the first
+commit (40..56), payload (56..512). The top has a reference to each page of
+the list, in order; each list page, but the last, is for 512 regions, and
+is at one of its two places. The list has 8 bytes for each region: the first
 8 of BLAKE3 of its page of the map, with the lowest two bits of the first byte
 replaced: bit 0 by which place is current, bit 1 by the area (0 for ordinary
 pages, 1 for those that say where others are). Reference to a page (16 bytes): where it

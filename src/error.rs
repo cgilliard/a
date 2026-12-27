@@ -87,6 +87,8 @@ pub enum StoreFileProblem {
 	PermissionDenied,
 	/// Writing it: the disk is full.
 	DiskFull,
+	/// It would grow past the most a page file can be (`page_file::MOST`).
+	TooLarge,
 	/// An earlier write failed, so nothing more is written until the file is
 	/// opened again.
 	EarlierFailure,
@@ -115,6 +117,7 @@ impl fmt::Display for StoreFileProblem {
 			Self::PermissionDenied => f.write_str("permission denied"),
 			Self::DiskFull => f.write_str("the disk is full"),
 			Self::EarlierFailure => f.write_str("an earlier write failed"),
+			Self::TooLarge => f.write_str("it would be larger than a file of this kind can be"),
 			Self::OtherNetwork => f.write_str("its chain is another network's"),
 			Self::NotInStep => f.write_str("it isn't in step with the chain's other files"),
 		}
@@ -231,6 +234,17 @@ pub enum Code {
 	OutputMissing(u64),
 	/// There's an output at this position already.
 	OutputExists(u64),
+	/// A name is revealed that's registered already.
+	NameTaken,
+	/// A name is updated that isn't registered.
+	NameNotRegistered,
+	/// A reveal's commitment isn't in its slot: never made, revealed already,
+	/// or past its time.
+	CommitmentMissing,
+	/// A block has more commits or reveals than it may.
+	NameOpsTooMany,
+	/// A block changes a name twice.
+	NameTwice,
 	/// The outputs a block spends aren't by position, or one is there twice.
 	SpentOutOfOrder,
 	/// The state after a block doesn't have the hash its header says.
@@ -451,6 +465,13 @@ impl fmt::Display for Code {
 			}
 			Code::OutputMissing(position) => write!(f, "no unspent output at {position}"),
 			Code::OutputExists(position) => write!(f, "already an output at {position}"),
+			Code::NameTaken => f.write_str("the name is registered already"),
+			Code::NameNotRegistered => f.write_str("the name isn't registered"),
+			Code::CommitmentMissing => f.write_str("no such commitment to a name is kept"),
+			Code::NameOpsTooMany => {
+				f.write_str("more commits or reveals of names than a block may have")
+			}
+			Code::NameTwice => f.write_str("a block changes a name twice"),
 			Code::SpentOutOfOrder => f.write_str("spent outputs are out of order"),
 			Code::StateHashWrong => f.write_str("the state after the block has the wrong hash"),
 			Code::NothingToUndo => f.write_str("no block that can be undone"),
@@ -811,6 +832,17 @@ mod tests {
 			),
 			(Code::OutputMissing(7), "no unspent output at 7"),
 			(Code::OutputExists(7), "already an output at 7"),
+			(Code::NameTaken, "the name is registered already"),
+			(Code::NameNotRegistered, "the name isn't registered"),
+			(
+				Code::CommitmentMissing,
+				"no such commitment to a name is kept",
+			),
+			(
+				Code::NameOpsTooMany,
+				"more commits or reveals of names than a block may have",
+			),
+			(Code::NameTwice, "a block changes a name twice"),
 			(Code::SpentOutOfOrder, "spent outputs are out of order"),
 			(
 				Code::StateHashWrong,
@@ -930,6 +962,13 @@ mod tests {
 					problem: StoreFileProblem::EarlierFailure,
 				},
 				"state file 'a.dat': an earlier write failed",
+			),
+			(
+				Code::StoreFile {
+					path: Path::new("a.dat").into(),
+					problem: StoreFileProblem::TooLarge,
+				},
+				"state file 'a.dat': it would be larger than a file of this kind can be",
 			),
 			(
 				Code::StoreFile {
@@ -1066,6 +1105,11 @@ mod tests {
 				| Code::PeersFile { .. }
 				| Code::OutputMissing(_)
 				| Code::OutputExists(_)
+				| Code::NameTaken
+				| Code::NameNotRegistered
+				| Code::CommitmentMissing
+				| Code::NameOpsTooMany
+				| Code::NameTwice
 				| Code::SpentOutOfOrder
 				| Code::StateHashWrong
 				| Code::NothingToUndo

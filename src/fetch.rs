@@ -73,7 +73,7 @@ const SPAN: usize = SECTION_PARTS as usize;
 /// next two, so an ask lost on the way leaves it something to send.
 const ASKS: usize = 3;
 /// Asks for units of the state out to a peer at once, besides: a unit is
-/// small (a piece about 12 KB, as the scale test's are), so it takes many
+/// small (a piece about 19 KB, as the scale test's are), so it takes many
 /// to keep a long way full. How many go out is the window's to say (see
 /// `ready`); this is the most.
 const UNIT_ASKS: usize = 64;
@@ -95,8 +95,8 @@ const NO_LIST: u8 = u8::MAX;
 pub const UNIT_ROOMS: usize = 256;
 /// Units' bytes are kept in a pool shared by their rooms, in chunks of a
 /// few parts, taken as a unit's parts are asked: so what's in flight is
-/// bounded by bytes, not by rooms of a unit's most (128 KiB). 8 MiB: 680
-/// pieces as the scale test's are, 140 at their most, 64 lists.
+/// bounded by bytes, not by rooms of a unit's most (100 KiB). 8 MiB: 680
+/// pieces as the scale test's are, 81 at their most, 4,000 lists.
 const CHUNK_PARTS: usize = 4;
 const CHUNK: usize = CHUNK_PARTS * PART_SIZE;
 const POOL_CHUNKS: usize = (8 << 20) / CHUNK;
@@ -111,11 +111,11 @@ const _: () = assert!(UNIT_CHUNKS * CHUNK >= state_unit::MOST);
 // A room's sections are bits of a `u64` (`verified`, `whole_from_one`).
 const _: () = assert!(packet::MAX_SECTIONS <= u64::BITS as usize);
 /// What a unit of unknown length is first taken to be, in parts, till
-/// some are seen: about a piece as the scale test's are.
-const FIRST_UNIT_PARTS: usize = 10;
+/// some are seen: about a piece as the scale test's are (410 outputs).
+const FIRST_UNIT_PARTS: usize = 14;
 
 /// How a unit of the state is asked for: its kind, with its height, and its
-/// index (below 2^31, as a piece's are at the most).
+/// index (below 2^30, as the lowest's are at the most).
 fn state_ask(unit: Unit) -> (Asked, u32) {
 	(Asked::State(unit.height() as u8), unit.index() as u32)
 }
@@ -696,10 +696,11 @@ impl Room {
 		usize::from(self.count).div_ceil(SPAN)
 	}
 
-	/// The parts it has bytes for: a unit's, its chunks'.
+	/// The parts it has bytes for: a unit's, its chunks' (but no more than
+	/// a unit has: its last chunk may be more than its last parts).
 	fn held(&self) -> usize {
 		match self.pooled {
-			true => self.chunks.len() * CHUNK_PARTS,
+			true => (self.chunks.len() * CHUNK_PARTS).min(self.asked.len()),
 			false => self.asked.len(),
 		}
 	}
@@ -2719,7 +2720,7 @@ mod tests {
 	/// Units of the state at the point `[8; 32]`: `sizes` bytes each, the
 	/// `n`th a piece at `n`.
 	fn units(sizes: &[usize]) -> Vec<(Hash, Unit, Vec<u8>)> {
-		let unit = |n: usize| Unit::new(10, n as u64).unwrap();
+		let unit = |n: usize| Unit::new(11, n as u64).unwrap();
 		let bytes = |n: usize, len: usize| (0..len).map(|at| (at * 7 + n) as u8).collect();
 		(sizes.iter().enumerate())
 			.map(|(n, &len)| ([8; 32], unit(n), bytes(n, len)))

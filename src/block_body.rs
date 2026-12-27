@@ -362,6 +362,7 @@ mod tests {
 				outputs: changes.outputs,
 				hash: hash_of(&unspent),
 				tip: [0; 32],
+				ops: &[],
 			};
 			state.apply(Verified::without_checking(change)).unwrap();
 			let all: u64 = unspent.values().map(value).sum();

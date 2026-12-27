@@ -316,8 +316,13 @@ impl AddressBook {
 		self.became_tried
 	}
 
-	/// `t` in Unix seconds, by the book's clock.
-	fn unix(&self, t: Instant) -> u64 {
+	/// Every address, and its entry: the tried ones first.
+	pub fn entries(&self) -> &[(SocketAddrV4, Entry)] {
+		&self.slots
+	}
+
+	/// `t` in Unix seconds, by the book's clock: as its entries' times are.
+	pub fn unix(&self, t: Instant) -> u64 {
 		self.base_unix + t.saturating_duration_since(self.base).as_secs()
 	}
 

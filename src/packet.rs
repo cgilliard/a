@@ -135,7 +135,7 @@ pub const BATCH_PARTS: u16 = (BATCH as usize).div_ceil(HEADERS_A_PART) as u16;
 /// it answers.
 pub const NO_BLOCK_SIZE: usize = HEADER_SIZE;
 
-/// The most parts a unit of the state is in: a full list's.
+/// The most parts a unit of the state is in: the longest's (75).
 pub const STATE_PARTS: u16 = state_unit::MOST.div_ceil(PART_SIZE) as u16;
 const _: () = assert!(STATE_PARTS <= MAX_ASKED);
 /// A `GET_STATE`'s head: a `GET_BLOCK`'s, with the unit's height besides.
@@ -1584,7 +1584,7 @@ mod tests {
 	#[test]
 	fn a_get_state_and_its_layout() {
 		let ask = GetBlock {
-			asked: Asked::State(22),
+			asked: Asked::State(17),
 			height: 0x0007_0304,
 			..asking(&[(0, 2), (40, 1)])
 		};
@@ -1598,7 +1598,7 @@ mod tests {
 		);
 		let mut expected = vec![0xC1; 16];
 		expected.extend([0xB1; 32]);
-		expected.extend([22, 0, 7, 3, 4, 0x0A, 0x0B, 0x0C, 0x0D, 5, 6, 2]);
+		expected.extend([17, 0, 7, 3, 4, 0x0A, 0x0B, 0x0C, 0x0D, 5, 6, 2]);
 		expected.extend([0, 0, 0, 2, 0, 40, 0, 1]);
 		assert_eq!(packet[HEADER_SIZE..], expected);
 		assert_eq!(read_get_block(packet), Some(ask));
@@ -1610,9 +1610,9 @@ mod tests {
 		assert!(read_get_block(&longer).is_none());
 		// Every unit there is, and only those; and no more parts than a
 		// unit may have.
-		assert_eq!(STATE_PARTS, 96);
-		assert_eq!(Type::State.max_count(), 96);
-		let asked = Asked::State(10);
+		assert_eq!(STATE_PARTS, 75);
+		assert_eq!(Type::State.max_count(), 75);
+		let asked = Asked::State(11);
 		assert_eq!((asked.kind(), asked.parts()), (Type::GetState, Type::State));
 		assert_eq!(asked.part_size(), PART_SIZE);
 		let unit = |height: u8, index: u32, runs: &[(u16, u16)]| GetBlock {
@@ -1622,18 +1622,22 @@ mod tests {
 		};
 		let good = [
 			unit(41, 0, &[(0, 3)]),
-			unit(34, 127, &[(0, 96)]),
-			unit(22, (1 << 19) - 1, &[(95, 1)]),
-			unit(10, (1 << 31) - 1, &[(0, 44)]),
+			unit(35, 63, &[(0, 75)]),
+			unit(29, (1 << 12) - 1, &[(0, 2)]),
+			unit(23, (1 << 18) - 1, &[(74, 1)]),
+			unit(17, (1 << 24) - 1, &[(0, 1)]),
+			unit(11, (1 << 30) - 1, &[(0, 44)]),
 		];
 		let bad = [
 			unit(41, 1, &[(0, 3)]),
-			unit(34, 128, &[(0, 1)]),
-			unit(10, 1 << 31, &[(0, 1)]),
-			unit(33, 0, &[(0, 1)]),
+			unit(35, 64, &[(0, 1)]),
+			unit(11, 1 << 30, &[(0, 1)]),
+			unit(34, 0, &[(0, 1)]),
+			unit(22, 0, &[(0, 1)]),
+			unit(10, 0, &[(0, 1)]),
 			unit(0, 0, &[(0, 1)]),
-			unit(34, 0, &[(95, 2)]),
-			unit(34, 0, &[(0, 97)]),
+			unit(35, 0, &[(74, 2)]),
+			unit(35, 0, &[(0, 76)]),
 		];
 		for ask in good {
 			assert!(ask.holds(), "{ask:?}");
@@ -1668,19 +1672,19 @@ mod tests {
 		let unit: Vec<u8> = (0..state_unit::MOST).map(|i| i as u8).collect();
 		let mut out = [0u8; MAX_PACKET_SIZE];
 		let mut whole: Vec<u8> = Vec::new();
-		for seq in 0..96 {
+		for seq in 0..75 {
 			let len = state_fragment(ID, &unit, seq, &mut out);
 			let header = Header::parse(&out[..len]).unwrap();
 			assert_eq!(
 				(header.kind, header.seq, header.count),
-				(Type::State, seq, 96)
+				(Type::State, seq, 75)
 			);
 			whole.extend(fragment_bytes(&header, &out[..len]).unwrap());
 		}
 		assert_eq!(whole, unit);
-		// A piece with no outputs: its count alone.
-		let len = state_fragment(ID, &[0, 0], 0, &mut out);
-		assert_eq!(out[HEADER_SIZE..len], [0, 0]);
+		// A piece with no outputs: what it is and its count alone.
+		let len = state_fragment(ID, &[0, 0, 0], 0, &mut out);
+		assert_eq!(out[HEADER_SIZE..len], [0, 0, 0]);
 		assert_eq!(Header::parse(&out[..len]).unwrap().count, 1);
 	}
 

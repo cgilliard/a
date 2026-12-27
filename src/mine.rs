@@ -500,6 +500,7 @@ mod tests {
 			outputs: &all,
 			hash: hash_of(&whole),
 			tip: [0; 32],
+			ops: &[],
 		};
 		state.apply(Verified::without_checking(change)).unwrap();
 		let gone: Vec<u64> = (0..next).filter(|at| !model.contains_key(at)).collect();
@@ -508,6 +509,7 @@ mod tests {
 			outputs: &[],
 			hash: hash_of(model),
 			tip: [0; 32],
+			ops: &[],
 		};
 		state.apply(Verified::without_checking(change)).unwrap();
 		Stored { dir, state }

@@ -268,6 +268,8 @@ struct Peer {
 	their_id: [u8; 16],
 	/// When we last heard from the peer in a way that proved it was the peer.
 	last_heard: Instant,
+	/// Since when it's been in its state: connected, or being introduced to.
+	since: Instant,
 	/// The last introduction sent while introducing, or once connected, the
 	/// last `PING` we sent: on schedule if we're the pinger, a probe if we're
 	/// the ponger (starting at the handshake).
@@ -347,6 +349,7 @@ impl Peer {
 			our_id,
 			their_id,
 			last_heard: now,
+			since: now,
 			// A new connection's PING schedule starts now; an introduction is
 			// due at once.
 			last_sent: (state == State::Connected).then_some(now),
@@ -463,6 +466,49 @@ pub struct Link {
 	pub theirs: [u8; 16],
 	pub outbound: bool,
 	pub rtt: Option<Duration>,
+}
+
+/// An entry of the table, as `peers` at the prompt shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+	pub addr: SocketAddrV4,
+	pub kind: Kind,
+	pub state: State,
+	/// Connected, and it showed it took us as a peer (see `Peer::accepted`).
+	pub accepted: bool,
+	/// How long it's been in its state.
+	pub since: Duration,
+	/// Connected: how long since we last heard from it.
+	pub heard: Duration,
+	/// Connected, and we're the pinger: its round trips.
+	pub rtt: Option<RoundTrip>,
+	/// Being introduced to: introductions sent since it last took us.
+	pub attempts: u32,
+}
+
+/// An address of the book that isn't in the table, as `peers all` shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+	pub addr: SocketAddrV4,
+	/// We've connected to it, or it was vouched for.
+	pub tried: bool,
+	/// Failed attempts to connect since the last success.
+	pub attempts: u8,
+	/// How long ago we last heard from it, or learned of it.
+	pub seen: Duration,
+}
+
+/// The peer table as `peers` at the prompt shows it: its entries,
+/// connected first; the book's addresses not in it, if asked for; how
+/// many the book has and how many are tried; and who's banned, for how much
+/// longer (an IP, with its port for a local one, else 0).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+	pub peers: Vec<Shown>,
+	pub known: Vec<Known>,
+	pub book: usize,
+	pub tried: usize,
+	pub bans: Vec<(Ipv4Addr, u16, Duration)>,
 }
 
 /// What a HELLO did, for debug logging.
@@ -1936,6 +1982,46 @@ impl Peers {
 		}
 	}
 
+	/// The table as `peers` at the prompt shows it, at `now`; with the book's
+	/// other addresses if `all`. Allocates, as the prompt may: it isn't on
+	/// any path a packet takes, and holds the lock no longer than copying.
+	pub fn report(&self, now: Instant, all: bool) -> Report {
+		let ago = |t: Instant| now.saturating_duration_since(t);
+		let mut peers: Vec<Shown> = (self.map.iter())
+			.map(|(&addr, p)| Shown {
+				addr,
+				kind: p.kind,
+				state: p.state,
+				accepted: p.accepted,
+				since: ago(p.since),
+				heard: ago(p.last_heard),
+				rtt: p.round_trip.map(StoredRoundTrip::get),
+				attempts: p.attempts,
+			})
+			.collect();
+		let order = |p: &Shown| (p.state != State::Connected, !p.kind.outbound(), p.addr);
+		peers.sort_by_key(order);
+		let unix = self.book.unix(now);
+		let known = (self.book.entries().iter())
+			.filter(|(addr, _)| all && !self.map.contains_key(addr))
+			.map(|&(addr, e)| Known {
+				addr,
+				tried: e.tried,
+				attempts: e.attempts,
+				seen: Duration::from_secs(unix.saturating_sub(e.last_seen)),
+			})
+			.collect();
+		let mut bans: Vec<_> = self.bans.each(now).collect();
+		bans.sort_by_key(|&(ip, port, _)| (ip, port));
+		Report {
+			peers,
+			known,
+			book: self.book.len(),
+			tried: self.book.tried_count(),
+			bans,
+		}
+	}
+
 	/// Our challenge to `addr`, for tests that play the peer.
 	#[cfg(test)]
 	pub fn our_id(&self, addr: &SocketAddrV4) -> Option<[u8; 16]> {
@@ -2106,6 +2192,7 @@ fn dropped(reason: &'static str) -> HelloOutcome {
 mod tests {
 	use super::*;
 	use crate::address_book::{HEADER_SIZE, RECORD_SIZE, SEEN_STEP};
+	use crate::bans;
 	use crate::test_support::allocations_during;
 
 	const A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 3737);
@@ -2200,6 +2287,43 @@ mod tests {
 		assert!(b.is_connected(&A));
 		a.settle(&B, now);
 		b.settle(&A, now);
+	}
+
+	#[test]
+	fn the_report_has_every_entry_connected_first_and_the_bans_and_the_book() {
+		let start = Instant::now();
+		let mut a = table(&[(C, A_ID), (B, A_ID)], start);
+		let mut b = table(&[], start);
+		handshake(&mut a, &mut b, start);
+		let d = public(203, 0, 113, 4, 3737);
+		assert!(a.address_book_mut().learned(d, start));
+		a.ban(public(198, 51, 100, 7, 3737), start);
+		let now = start + secs(5);
+		let report = a.report(now, false);
+		let shown: Vec<_> = (report.peers.iter())
+			.map(|p| (p.addr, p.kind, p.state, p.accepted, p.since, p.heard))
+			.collect();
+		assert_eq!(
+			shown,
+			[
+				(B, Kind::Fixed, State::Connected, true, secs(5), secs(5)),
+				(C, Kind::Fixed, State::Introducing, false, secs(5), secs(5)),
+			]
+		);
+		assert!(report.peers[1].attempts > 0);
+		assert_eq!(report.known, []);
+		assert_eq!((report.book, report.tried), (2, 1));
+		let banned = Ipv4Addr::new(198, 51, 100, 7);
+		assert_eq!(report.bans, [(banned, 0, bans::STEPS[0] - secs(5))]);
+		// All: the book's addresses not in the table too.
+		let all = a.report(now, true);
+		assert_eq!(all.known.len(), 1);
+		let known = all.known[0];
+		assert_eq!((known.addr, known.tried, known.seen), (d, false, secs(5)));
+		// An inbound one, from B's side; and once the ban runs out, none.
+		let inbound = b.report(now, false).peers;
+		assert_eq!((inbound[0].addr, inbound[0].kind), (A, Kind::Inbound));
+		assert_eq!(a.report(start + bans::STEPS[0], false).bans, []);
 	}
 
 	#[test]

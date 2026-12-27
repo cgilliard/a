@@ -3,29 +3,41 @@
 //! its own against the hash its parent unit gave it, the top against the
 //! header's state.
 //!
-//! A unit is the part of the tree of one of `HEIGHTS` at an index:
+//! A unit is the part of the tree of one of `HEIGHTS` at an index, six
+//! levels apart, and is one of two things, by how many outputs the part has
+//! at the point:
 //!
-//! - **A list** (heights 41, 34 and 22): the hashes of its parts of the next
-//!   height down, from its first, of those that begin below the next position
-//!   at the point. The rest are empty, so their hashes are known.
-//! - **The top** (height 41) is a list, after the next position at the point:
-//!   the receiver learns it from the top, and holds it to the point's
-//!   header, whose `statement` is the hash of it with the header's height,
-//!   state and header before (`Reach`). As the reference's roots are.
-//! - **A piece** (height 10, `PIECE`): its outputs.
+//! - **A piece,** if it has at most `PIECE_OUTPUTS`: its outputs. A part of
+//!   the lowest height has no more places than that, so it's always a piece.
+//! - **A list,** if it has more: the hashes of its 64 parts of the next
+//!   height down, from its first, of those that begin below the next
+//!   position at the point. The rest are empty, so their hashes are known.
+//!
+//! So a unit has as many outputs as a piece can, however far apart they
+//! are: what's sent goes by how many outputs there are, not by how many
+//! positions the chain has used. Which it is follows from the state at the
+//! point, so every node sends the same bytes for it.
+//!
+//! - **The top** (the whole tree) is the next position at the point, then
+//!   its list or piece: the receiver learns the next position from the top,
+//!   and holds it to the point's header, whose `statement` is the hash of it
+//!   with the header's height, state and header before (`Reach`). As the
+//!   reference's roots are.
 //!
 //! ```text
-//! top:   the next position (8), then the list
-//! list:  each part's hash (32), in order
-//! piece: how many outputs (2), then for each, by position:
-//!          its position less the piece's first (2) | the output (44)
+//! top:   the next position (8), then a list or a piece
+//! list:  1, then each part's hash (32), in order
+//! piece: 0, then how many outputs (2), then for each, by position:
+//!          its position less the part's first (as many bytes as its
+//!          height takes, `place_bytes`) | the output (44)
 //! ```
 //!
 //! Numbers are little-endian. A unit is checked whole: only the one that's
 //! right comes to the hash.
 //!
-//! The server reads a unit at a point with `State::unit`; the receiver checks
-//! it with `take_top`, `take_list` or `take_piece`.
+//! The server reads a unit at a point with `State::unit`; the receiver
+//! checks it with `take_top`, `take_list` or `take_piece`, or reads which it
+//! is with `read_unit`.
 
 use crate::domain::Hash;
 use crate::header::Header;
@@ -36,35 +48,47 @@ use crate::touch;
 use std::ops::Range;
 
 /// The heights of units, from the top down: the whole tree, then `LEVELS`.
-pub const HEIGHTS: [u32; 4] = [HEIGHT, LEVELS[2], LEVELS[1], LEVELS[0]];
-/// The height of a piece.
-pub const PIECE: u32 = LEVELS[0];
-/// The most outputs in a piece.
-pub const PIECE_OUTPUTS: usize = 1 << PIECE;
+pub const HEIGHTS: [u32; 6] = [
+	HEIGHT, LEVELS[4], LEVELS[3], LEVELS[2], LEVELS[1], LEVELS[0],
+];
+/// How many levels a list's parts are below it.
+const STEP: u32 = 6;
+/// The lowest height, whose units are always pieces.
+pub const LOWEST: u32 = LEVELS[0];
+/// The most outputs in a piece: as many as the lowest part has places.
+pub const PIECE_OUTPUTS: usize = 1 << LOWEST;
 /// The most parts in a list.
-pub const LIST: usize = 1 << 12;
-/// The longest a unit is: a whole list.
-pub const MOST: usize = LIST * HASH;
+pub const LIST: usize = 1 << STEP;
 
 const HASH: usize = 32;
-/// The next position, before the top's list.
+/// The next position, before the top's list or piece.
 const NEXT: usize = 8;
-/// The longest top.
-const TOP_MOST: usize = NEXT + (1 << (HEIGHTS[0] - HEIGHTS[1])) * HASH;
-const _: () = assert!(TOP_MOST == 4_104 && TOP_MOST <= MOST);
-/// Where an output is in its piece.
-const PLACE: usize = 2;
+/// What a unit is, its first byte.
+const PIECE: u8 = 0;
+const LISTED: u8 = 1;
 const COUNT: usize = 2;
-/// The longest piece.
-const PIECE_MOST: usize = COUNT + PIECE_OUTPUTS * (PLACE + OUTPUT);
+/// The longest piece: of the top's height, whose places take the most.
+const PIECE_MOST: usize = 1 + COUNT + PIECE_OUTPUTS * (place_bytes(HEIGHT) + OUTPUT);
+/// The longest list.
+const LIST_MOST: usize = 1 + LIST * HASH;
+/// The longest a unit is: the top, as a piece.
+pub const MOST: usize = NEXT + PIECE_MOST;
 
-const _: () = assert!(PIECE_MOST == 47_106 && PIECE_MOST <= MOST);
-const _: () = assert!(PIECE_OUTPUTS <= 1 << (8 * PLACE) && PIECE_OUTPUTS < 1 << (8 * COUNT));
-const _: () = assert!(
-	1 << (HEIGHTS[0] - HEIGHTS[1]) <= LIST
-		&& 1 << (HEIGHTS[1] - HEIGHTS[2]) == LIST
-		&& 1 << (HEIGHTS[2] - HEIGHTS[3]) == LIST
-);
+const _: () = assert!(PIECE_MOST == 102_403 && LIST_MOST <= PIECE_MOST && MOST == 102_411);
+const _: () = assert!(PIECE_OUTPUTS < 1 << (8 * COUNT));
+const _: () = {
+	let mut at = 0;
+	while at + 1 < HEIGHTS.len() {
+		assert!(HEIGHTS[at] - HEIGHTS[at + 1] == STEP);
+		at += 1;
+	}
+	assert!(HEIGHTS[0] == HEIGHT && LEVELS[0] + STEP == LEVELS[1]);
+};
+
+/// The bytes an output's place in a part of `height` takes.
+pub const fn place_bytes(height: u32) -> usize {
+	height.div_ceil(8) as usize
+}
 
 /// A unit: the part of the tree of `height` at `index`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,28 +123,33 @@ impl Unit {
 		self.index << self.height
 	}
 
-	/// For a list, the height of the parts it has the hashes of; `None` for a
-	/// piece.
-	pub fn below(&self) -> Option<u32> {
-		let at = HEIGHTS.iter().position(|height| *height == self.height);
-		HEIGHTS.get(at.unwrap() + 1).copied()
+	/// Its positions.
+	pub fn span(&self) -> Range<u64> {
+		self.base()..self.base() + (1 << self.height)
 	}
 
-	/// The indexes of the parts a list has at a point with `next` as the
-	/// next position: those that begin below it. None for a piece.
+	/// If it's a list, the height of the parts it has the hashes of; `None`
+	/// for one of the lowest height, always a piece.
+	pub fn below(&self) -> Option<u32> {
+		(self.height > LOWEST).then(|| self.height - STEP)
+	}
+
+	/// The indexes of the parts it has as a list at a point with `next` as
+	/// the next position: those that begin below it. None for one of the
+	/// lowest height.
 	pub fn parts(&self, next: u64) -> Range<u64> {
 		let Some(below) = self.below() else {
 			return 0..0;
 		};
-		let first = self.index << (self.height - below);
-		let all = first + (1 << (self.height - below));
+		let first = self.index << STEP;
+		let all = first + LIST as u64;
 		first..all.min(next.div_ceil(1 << below)).max(first)
 	}
 
-	/// A list's part of this index, as a unit.
+	/// Its part of this index, as a list has it, as a unit.
 	pub fn part(&self, index: u64) -> Self {
-		let below = self.below().expect("a list");
-		assert_eq!(index >> (self.height - below), self.index);
+		let below = self.below().expect("one that can be a list");
+		assert_eq!(index >> STEP, self.index);
 		Self {
 			height: below,
 			index,
@@ -132,6 +161,7 @@ impl Unit {
 pub struct UnitRoom {
 	pub(crate) bases: Vec<u64>,
 	pub(crate) hashes: Vec<Hash>,
+	/// One more than a piece has: so a part with more is found to be.
 	pub(crate) records: Vec<Record>,
 }
 
@@ -146,7 +176,7 @@ impl UnitRoom {
 		let mut room = Self {
 			bases: Vec::with_capacity(LIST),
 			hashes: Vec::with_capacity(LIST),
-			records: Vec::with_capacity(LIST),
+			records: Vec::with_capacity(PIECE_OUTPUTS + 1),
 		};
 		touch::vec(&mut room.bases, 1);
 		touch::vec(&mut room.hashes, [1; HASH]);
@@ -162,39 +192,84 @@ pub fn unit_room() -> Vec<u8> {
 	bytes
 }
 
-/// A list of `hashes`, to `out`.
-pub fn put_list(hashes: &[Hash], out: &mut Vec<u8>) {
+/// What a unit is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+	List,
+	Piece,
+}
+
+/// The list `hashes`, added to `out`.
+fn list_to(hashes: &[Hash], out: &mut Vec<u8>) {
 	assert!(hashes.len() <= LIST);
-	out.clear();
+	out.push(LISTED);
 	for hash in hashes {
 		out.extend_from_slice(hash);
 	}
 }
 
-/// The top, at a point with `next` as the next position, with `hashes` its
-/// list, to `out`.
-pub fn put_top(next: u64, hashes: &[Hash], out: &mut Vec<u8>) {
+/// The piece `unit` with `records`, which are in it, by position, added to
+/// `out`.
+fn piece_to(unit: Unit, records: &[Record], out: &mut Vec<u8>) {
+	assert!(records.len() <= PIECE_OUTPUTS);
+	let (span, place) = (unit.span(), place_bytes(unit.height));
+	out.push(PIECE);
+	out.extend_from_slice(&(records.len() as u16).to_le_bytes());
+	let mut at = span.start;
+	for (position, output) in records {
+		assert!(*position >= at && span.contains(position));
+		at = position + 1;
+		out.extend_from_slice(&(position - span.start).to_le_bytes()[..place]);
+		out.extend_from_slice(output);
+	}
+}
+
+/// A list of `hashes`, to `out`.
+pub fn put_list(hashes: &[Hash], out: &mut Vec<u8>) {
+	out.clear();
+	list_to(hashes, out);
+}
+
+/// The piece `unit` with `records`, which are in it, by position, to `out`.
+pub fn put_piece(unit: Unit, records: &[Record], out: &mut Vec<u8>) {
+	out.clear();
+	piece_to(unit, records, out);
+}
+
+/// The top, at a point with `next` as the next position, as a list of
+/// `hashes`, to `out`.
+pub fn put_top_list(next: u64, hashes: &[Hash], out: &mut Vec<u8>) {
 	assert!(hashes.len() as u64 == Unit::TOP.parts(next).end);
 	out.clear();
 	out.extend_from_slice(&next.to_le_bytes());
-	for hash in hashes {
-		out.extend_from_slice(hash);
-	}
+	list_to(hashes, out);
+}
+
+/// The top, at a point with `next` as the next position, as a piece of
+/// `records`, to `out`.
+pub fn put_top_piece(next: u64, records: &[Record], out: &mut Vec<u8>) {
+	out.clear();
+	out.extend_from_slice(&next.to_le_bytes());
+	piece_to(Unit::TOP, records, out);
 }
 
 /// Of the top at the point whose header is `header`: the next position
-/// there, and the top's parts' hashes, to `hashes`, if `bytes` are it: the
-/// next position is the one the header states, and the list hashes to its
-/// state. (If they aren't, what's in `hashes` is no use.) Allocates nothing
-/// if `hashes` has room for `LIST`.
+/// there, and what the rest is, if the next position is the one the header
+/// states and the rest is laid out as a list or a piece: a list's hashes to
+/// `hashes`, held to the header's state; a piece's outputs to `records`,
+/// read but not held to it (`piece_holds` does that). (If it isn't, what's
+/// in them is no use.) Allocates nothing if `hashes` has room for `LIST` and
+/// `records` for `PIECE_OUTPUTS`.
 pub fn take_top(
 	tree: &StateTree,
 	header: &Header,
 	bytes: &[u8],
 	hashes: &mut Vec<Hash>,
-) -> Option<u64> {
+	records: &mut Vec<Record>,
+) -> Option<(u64, Form)> {
 	hashes.clear();
-	let (next, list) = bytes.split_first_chunk::<NEXT>()?;
+	records.clear();
+	let (next, rest) = bytes.split_first_chunk::<NEXT>()?;
 	let next = u64::from_le_bytes(*next);
 	let reach = Reach {
 		height: header.height,
@@ -205,28 +280,49 @@ pub fn take_top(
 	if next > 1 << HEIGHT || reach.hash() != header.statement {
 		return None;
 	}
-	take_list(tree, Unit::TOP, next, &header.state, list, hashes).then_some(next)
+	let state = &header.state;
+	let form = read_unit(tree, Unit::TOP, next, state, rest, hashes, records)?;
+	Some((next, form))
 }
 
-/// The piece `unit` with `records`, which are in it, by position, to `out`.
-pub fn put_piece(unit: Unit, records: &[Record], out: &mut Vec<u8>) {
-	assert!(unit.below().is_none() && records.len() <= PIECE_OUTPUTS);
-	let base = unit.base();
-	out.clear();
-	out.extend_from_slice(&(records.len() as u16).to_le_bytes());
-	let mut at = base;
-	for (position, output) in records {
-		assert!(*position >= at && *position - base < PIECE_OUTPUTS as u64);
-		at = position + 1;
-		out.extend_from_slice(&((position - base) as u16).to_le_bytes());
-		out.extend_from_slice(output);
+/// Of the unit `unit` at a point with `next` as the next position, and
+/// `hash` as its hash: what it is, if `bytes` are laid out as one is, and
+/// for a list, its hashes come to `hash`. A list's hashes go to `hashes`; a
+/// piece's outputs, by position, to `records`, read but not held to `hash`
+/// (`piece_holds` does that, the costly half). (If it isn't, what's in them
+/// is no use.) Allocates nothing if `hashes` has room for `LIST` and
+/// `records` for `PIECE_OUTPUTS`.
+pub fn read_unit(
+	tree: &StateTree,
+	unit: Unit,
+	next: u64,
+	hash: &Hash,
+	bytes: &[u8],
+	hashes: &mut Vec<Hash>,
+	records: &mut Vec<Record>,
+) -> Option<Form> {
+	match bytes.first() {
+		Some(&LISTED) => take_list(tree, unit, next, hash, bytes, hashes).then_some(Form::List),
+		Some(&PIECE) => read_piece(unit, next, bytes, records).then_some(Form::Piece),
+		_ => None,
+	}
+}
+
+/// What the unit `unit`, `bytes`, says it is, if it says, unchecked: by its
+/// first byte (the top's after its next position).
+pub fn form_of(unit: Unit, bytes: &[u8]) -> Option<Form> {
+	let at = if unit == Unit::TOP { NEXT } else { 0 };
+	match bytes.get(at) {
+		Some(&LISTED) => Some(Form::List),
+		Some(&PIECE) => Some(Form::Piece),
+		_ => None,
 	}
 }
 
 /// Of the list `unit` at a point with `next` as the next position, and
 /// `hash` as its hash: its parts' hashes, to `hashes`, if `bytes` are it.
-/// (If they aren't, what's in `hashes` is no use.) Allocates nothing if
-/// `hashes` has room for `LIST`.
+/// (If they aren't, what's in `hashes` is no use.) None of the lowest height
+/// is a list. Allocates nothing if `hashes` has room for `LIST`.
 pub fn take_list(
 	tree: &StateTree,
 	unit: Unit,
@@ -235,10 +331,12 @@ pub fn take_list(
 	bytes: &[u8],
 	hashes: &mut Vec<Hash>,
 ) -> bool {
-	let below = unit.below().expect("a list");
 	hashes.clear();
+	let (Some(below), Some((&LISTED, list))) = (unit.below(), bytes.split_first()) else {
+		return false;
+	};
 	let parts = unit.parts(next);
-	let (each, rest) = bytes.as_chunks::<HASH>();
+	let (each, rest) = list.as_chunks::<HASH>();
 	if !rest.is_empty() || each.len() as u64 != parts.end - parts.start {
 		return false;
 	}
@@ -266,21 +364,27 @@ pub fn take_piece(
 /// (in order, below `next`). Whether they're its is `piece_holds`. Cheap:
 /// the hashing is all in the second half.
 pub fn read_piece(unit: Unit, next: u64, bytes: &[u8], records: &mut Vec<Record>) -> bool {
-	assert!(unit.below().is_none(), "a piece");
 	records.clear();
-	let Some((count, rest)) = bytes.split_first_chunk::<COUNT>() else {
+	let Some((&PIECE, rest)) = bytes.split_first() else {
 		return false;
 	};
-	let (each, rest) = rest.as_chunks::<{ PLACE + OUTPUT }>();
-	if !rest.is_empty() || each.len() != usize::from(u16::from_le_bytes(*count)) {
+	let Some((count, rest)) = rest.split_first_chunk::<COUNT>() else {
+		return false;
+	};
+	let count = usize::from(u16::from_le_bytes(*count));
+	let place = place_bytes(unit.height);
+	let each = place + OUTPUT;
+	if count > PIECE_OUTPUTS || rest.len() != count * each {
 		return false;
 	}
-	let base = unit.base();
-	let end = next.min(base + PIECE_OUTPUTS as u64);
-	for record in each {
-		let (place, output) = record.split_first_chunk::<PLACE>().unwrap();
-		let position = base + u64::from(u16::from_le_bytes(*place));
-		// In order, and in the piece below `next`: so there are never more
+	let span = unit.span();
+	let end = next.min(span.end);
+	for record in rest.chunks_exact(each) {
+		let (at, output) = record.split_at(place);
+		let mut wide = [0; 8];
+		wide[..place].copy_from_slice(at);
+		let position = span.start + u64::from_le_bytes(wide);
+		// In order, and in the part below `next`: so there are never more
 		// than it has room for.
 		if records.last().is_some_and(|r| r.0 >= position) || position >= end {
 			return false;
@@ -293,7 +397,7 @@ pub fn read_piece(unit: Unit, next: u64, bytes: &[u8], records: &mut Vec<Record>
 /// The second half of `take_piece`: whether `records`, as `read_piece`
 /// read them, are the piece `unit` of hash `hash`.
 pub fn piece_holds(tree: &StateTree, unit: Unit, hash: &Hash, records: &[Record]) -> bool {
-	tree.records_hash(unit.base(), PIECE, records) == *hash
+	tree.records_hash(unit.base(), unit.height, records) == *hash
 }
 
 #[cfg(test)]
@@ -304,15 +408,18 @@ pub(crate) mod tests {
 
 	#[test]
 	fn units_are_parts_at_their_heights() {
+		assert_eq!(HEIGHTS, [41, 35, 29, 23, 17, 11]);
 		assert_eq!(Unit::new(HEIGHT, 0), Some(Unit::TOP));
 		assert_eq!(Unit::new(HEIGHT, 1), None);
-		for (height, count) in [(34, 1 << 7), (22, 1 << 19), (10, 1 << 31)] {
+		for height in [35, 29, 23, 17, 11] {
+			let count = 1 << (HEIGHT - height);
 			let last = Unit::new(height, count - 1).unwrap();
 			assert_eq!((last.height(), last.index()), (height, count - 1));
 			assert_eq!(last.base(), (count - 1) << height);
+			assert_eq!(last.span(), last.base()..1 << HEIGHT);
 			assert_eq!(Unit::new(height, count), None);
 		}
-		for height in [0, 9, 11, 21, 23, 33, 35, 40, 42] {
+		for height in [0, 10, 12, 16, 22, 34, 40, 42] {
 			assert_eq!(Unit::new(height, 0), None);
 		}
 		let mut unit = Unit::TOP;
@@ -321,37 +428,43 @@ pub(crate) mod tests {
 			belows.push(below);
 			unit = unit.part(unit.parts(1 << HEIGHT).end - 1);
 		}
-		assert_eq!(belows, [34, 22, 10]);
-		assert_eq!(unit, Unit::new(10, (1 << 31) - 1).unwrap());
+		assert_eq!(belows, [35, 29, 23, 17, 11]);
+		assert_eq!(unit, Unit::new(11, (1 << 30) - 1).unwrap());
 		assert_eq!(unit.parts(1 << HEIGHT), 0..0);
+		// A place takes as many bytes as the part's height needs.
+		let places = HEIGHTS.map(place_bytes);
+		assert_eq!(places, [6, 5, 4, 3, 3, 2]);
 	}
 
 	#[test]
 	fn a_list_has_the_parts_that_begin_below_the_next_position() {
 		assert_eq!(Unit::TOP.parts(0), 0..0);
 		assert_eq!(Unit::TOP.parts(1), 0..1);
-		assert_eq!(Unit::TOP.parts(1 << 34), 0..1);
-		assert_eq!(Unit::TOP.parts((1 << 34) + 1), 0..2);
-		assert_eq!(Unit::TOP.parts(1 << HEIGHT), 0..128);
-		assert_eq!(Unit::TOP.parts(u64::MAX), 0..128);
-		let list = Unit::new(22, 3).unwrap();
-		let first = 3 << 12;
+		assert_eq!(Unit::TOP.parts(1 << 35), 0..1);
+		assert_eq!(Unit::TOP.parts((1 << 35) + 1), 0..2);
+		assert_eq!(Unit::TOP.parts(1 << HEIGHT), 0..64);
+		assert_eq!(Unit::TOP.parts(u64::MAX), 0..64);
+		let list = Unit::new(23, 3).unwrap();
+		let first = 3 << 6;
 		assert_eq!(list.parts(list.base()), first..first);
 		assert_eq!(list.parts(0), first..first);
 		assert_eq!(list.parts(list.base() + 1), first..first + 1);
-		assert_eq!(list.parts(list.base() + 1025), first..first + 2);
-		assert_eq!(list.parts(list.base() + (1 << 22)), first..first + 4096);
-		assert_eq!(list.parts(1 << 40), first..first + 4096);
-		assert_eq!(
-			list.part(first + 4095),
-			Unit::new(10, first + 4095).unwrap()
-		);
+		assert_eq!(list.parts(list.base() + (1 << 17) + 1), first..first + 2);
+		assert_eq!(list.parts(list.base() + (1 << 23)), first..first + 64);
+		assert_eq!(list.parts(1 << 40), first..first + 64);
+		assert_eq!(list.part(first + 63), Unit::new(17, first + 63).unwrap());
 	}
 
 	#[test]
 	#[should_panic]
 	fn a_part_is_in_its_list() {
-		Unit::new(22, 3).unwrap().part(4 << 12);
+		Unit::new(23, 3).unwrap().part(4 << 6);
+	}
+
+	#[test]
+	#[should_panic]
+	fn the_lowest_has_no_parts() {
+		Unit::new(11, 3).unwrap().part(3 << 6);
 	}
 
 	/// A list of hashes of parts of `below` at `unit` (of which the first
@@ -359,7 +472,7 @@ pub(crate) mod tests {
 	fn list(unit: Unit, parts: u64, rng: &mut FuzzRng) -> (Vec<u8>, Hash) {
 		let below = unit.below().unwrap();
 		let mut model = Model::new();
-		let first = unit.index << (unit.height - below);
+		let first = unit.index << STEP;
 		for i in first..first + parts {
 			// Some parts empty, the last never.
 			if i == first + parts - 1 || rng.one_in(2) {
@@ -381,15 +494,16 @@ pub(crate) mod tests {
 		let tree = StateTree::new();
 		let mut rng = FuzzRng::new(1);
 		let mut hashes = Vec::with_capacity(LIST);
+		let mut records = Vec::with_capacity(PIECE_OUTPUTS);
 		for (unit, parts) in [
 			(Unit::TOP, 1),
-			(Unit::TOP, 128),
-			(Unit::new(34, 5).unwrap(), 300),
-			(Unit::new(22, 70).unwrap(), 4096),
-			(Unit::new(22, 70).unwrap(), 2),
+			(Unit::TOP, 64),
+			(Unit::new(35, 5).unwrap(), 30),
+			(Unit::new(17, 70).unwrap(), 64),
+			(Unit::new(17, 70).unwrap(), 2),
 		] {
 			let (bytes, hash) = list(unit, parts, &mut rng);
-			assert_eq!(bytes.len() as u64, parts * 32);
+			assert_eq!(bytes.len() as u64, 1 + parts * 32);
 			let below = unit.below().unwrap();
 			// Any next position in its last part.
 			let next =
@@ -404,7 +518,9 @@ pub(crate) mod tests {
 			};
 			assert!(take(&bytes, next, &hash, &mut hashes));
 			assert_eq!(hashes.len() as u64, parts);
-			assert_eq!(hashes.as_flattened(), bytes);
+			assert_eq!(hashes.as_flattened(), &bytes[1..]);
+			let read = read_unit(&tree, unit, next, &hash, &bytes, &mut hashes, &mut records);
+			assert_eq!(read, Some(Form::List));
 			// Anything else isn't.
 			assert!(!take(&bytes, next, &[7; 32], &mut hashes));
 			let full = parts == unit.parts(u64::MAX).count() as u64;
@@ -417,6 +533,7 @@ pub(crate) mod tests {
 			));
 			assert!(!take(&bytes[..bytes.len() - 1], next, &hash, &mut hashes));
 			assert!(!take(&bytes[..bytes.len() - 32], next, &hash, &mut hashes));
+			assert!(!take(&bytes[1..], next, &hash, &mut hashes));
 			let mut longer = bytes.clone();
 			longer.push(0);
 			assert!(!take(&longer, next, &hash, &mut hashes));
@@ -427,10 +544,23 @@ pub(crate) mod tests {
 			}
 		}
 		// With nothing below the next position, it has nothing.
-		let empty = tree.empty(34);
-		let unit = Unit::new(34, 1).unwrap();
-		assert!(take_list(&tree, unit, 7, &empty, &[], &mut hashes));
-		assert!(!take_list(&tree, unit, 7, &empty, &[0; 32], &mut hashes));
+		let empty = tree.empty(35);
+		let unit = Unit::new(35, 1).unwrap();
+		assert!(take_list(&tree, unit, 7, &empty, &[LISTED], &mut hashes));
+		assert!(!take_list(&tree, unit, 7, &empty, &[], &mut hashes));
+		let mut one = vec![LISTED];
+		one.extend([0; 32]);
+		assert!(!take_list(&tree, unit, 7, &empty, &one, &mut hashes));
+		// One of the lowest height is never a list.
+		let lowest = Unit::new(11, 1).unwrap();
+		assert!(!take_list(
+			&tree,
+			lowest,
+			7,
+			&tree.empty(11),
+			&[LISTED],
+			&mut hashes
+		));
 	}
 
 	/// The header of a point at `height` with `next` as its next position
@@ -452,35 +582,39 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// The top is its next position and its list, held to the point's
-	/// header: only the next position it states, and only a list that comes
-	/// to its state.
+	/// The top is its next position and its list or piece, held to the
+	/// point's header: only the next position it states, and only a list
+	/// that comes to its state.
 	#[test]
 	fn a_top_is_taken_only_as_it_is() {
 		let tree = StateTree::new();
 		let mut rng = FuzzRng::new(4);
 		let mut hashes = Vec::with_capacity(LIST);
-		for parts in [1, 2, 128] {
+		let mut records = Vec::with_capacity(PIECE_OUTPUTS);
+		for parts in [1, 2, 64] {
 			let (list, state) = list(Unit::TOP, parts, &mut rng);
-			let next = ((parts - 1) << 34) + 1 + rng.below(1 << 34) as u64;
+			let next = ((parts - 1) << 35) + 1 + rng.below(1 << 35) as u64;
 			let header = point_header(288, next, state);
-			let each: Vec<Hash> = list.as_chunks::<HASH>().0.to_vec();
+			let each: Vec<Hash> = list[1..].as_chunks::<HASH>().0.to_vec();
 			let mut bytes = unit_room();
-			put_top(next, &each, &mut bytes);
-			assert_eq!(bytes.len() as u64, 8 + parts * 32);
+			put_top_list(next, &each, &mut bytes);
+			assert_eq!(bytes.len() as u64, 8 + 1 + parts * 32);
 			assert_eq!(bytes[..8], next.to_le_bytes());
 			let mut taken = None;
 			let allocated = allocations_during(|| {
-				taken = take_top(&tree, &header, &bytes, &mut hashes);
+				taken = take_top(&tree, &header, &bytes, &mut hashes, &mut records);
 			});
-			assert_eq!((taken, allocated), (Some(next), 0));
+			assert_eq!((taken, allocated), (Some((next, Form::List)), 0));
 			assert_eq!(hashes, each);
+			let mut take = |header: &Header, bytes: &[u8]| {
+				take_top(&tree, header, bytes, &mut hashes, &mut records)
+			};
 			// Another next position, though in the same last part, isn't the
 			// one the header states.
 			let mut other = bytes.clone();
 			other[..8].copy_from_slice(&(next - 1).max(1).to_le_bytes());
 			if next > 1 {
-				assert_eq!(take_top(&tree, &header, &other, &mut hashes), None);
+				assert_eq!(take(&header, &other), None);
 			}
 			// Nor another header's, nor a list that isn't the state's.
 			let wrong = [
@@ -495,27 +629,48 @@ pub(crate) mod tests {
 				point_header(288, next, [5; 32]),
 			];
 			for header in wrong {
-				assert_eq!(take_top(&tree, &header, &bytes, &mut hashes), None);
+				assert_eq!(take(&header, &bytes), None);
 			}
-			assert_eq!(take_top(&tree, &header, &bytes[..7], &mut hashes), None);
-			let short = &bytes[..bytes.len() - 32];
-			assert_eq!(take_top(&tree, &header, short, &mut hashes), None);
+			assert_eq!(take(&header, &bytes[..7]), None);
+			assert_eq!(take(&header, &bytes[..8]), None);
+			assert_eq!(take(&header, &bytes[..bytes.len() - 32]), None);
 		}
 		// A next position past the tree's places isn't one, whatever its
 		// header says: though its list is the state's.
 		let past = (1 << HEIGHT) + 1;
 		let header = point_header(5, past, tree.empty(HEIGHT));
 		let mut bytes = past.to_le_bytes().to_vec();
-		for _ in 0..128 {
-			bytes.extend(tree.empty(34));
+		bytes.push(LISTED);
+		for _ in 0..64 {
+			bytes.extend(tree.empty(35));
 		}
-		assert_eq!(take_top(&tree, &header, &bytes[..8], &mut hashes), None);
-		assert_eq!(take_top(&tree, &header, &bytes, &mut hashes), None);
-		// A state with no outputs: its next position alone.
+		assert_eq!(
+			take_top(&tree, &header, &bytes[..9], &mut hashes, &mut records),
+			None
+		);
+		assert_eq!(
+			take_top(&tree, &header, &bytes, &mut hashes, &mut records),
+			None
+		);
+		// A state with no outputs: its next position, and nothing.
 		let header = point_header(5, 0, tree.empty(HEIGHT));
 		let mut bytes = unit_room();
-		put_top(0, &[], &mut bytes);
-		assert_eq!(take_top(&tree, &header, &bytes, &mut hashes), Some(0));
+		put_top_list(0, &[], &mut bytes);
+		let taken = take_top(&tree, &header, &bytes, &mut hashes, &mut records);
+		assert_eq!(taken, Some((0, Form::List)));
+		put_top_piece(0, &[], &mut bytes);
+		let taken = take_top(&tree, &header, &bytes, &mut hashes, &mut records);
+		assert_eq!(taken, Some((0, Form::Piece)));
+		// A few outputs, far apart: a piece, read, then held to the state.
+		let (expected, state) = piece(Unit::TOP, &[3, 1 << 30, (1 << 40) + 7]);
+		let next = (1 << 40) + 8;
+		let header = point_header(9, next, state);
+		put_top_piece(next, &expected, &mut bytes);
+		assert_eq!(bytes.len(), 8 + 3 + 3 * 50);
+		let taken = take_top(&tree, &header, &bytes, &mut hashes, &mut records);
+		assert_eq!(taken, Some((next, Form::Piece)));
+		assert!(records == expected && piece_holds(&tree, Unit::TOP, &state, &records));
+		assert!(!piece_holds(&tree, Unit::TOP, &[7; 32], &records));
 	}
 
 	/// The piece `unit` with outputs at `places` in it.
@@ -525,80 +680,125 @@ pub(crate) mod tests {
 			.map(|place| (unit.base() + place, output(*place)))
 			.collect();
 		let records = model.iter().map(|(p, o)| (*p, *o)).collect();
-		let hash = simple_hash(unit.base(), PIECE, &model, &empty_hashes());
+		let hash = simple_hash(unit.base(), unit.height, &model, &empty_hashes());
 		(records, hash)
 	}
 
+	/// A piece of each height, its outputs packed or far apart.
 	#[test]
 	fn a_piece_is_taken_only_as_it_is() {
 		let tree = StateTree::new();
 		let mut rng = FuzzRng::new(2);
-		let all: Vec<u64> = (0..1024).collect();
-		let unit = Unit::new(10, 1 << 20).unwrap();
-		let next = unit.base() + 1024;
 		let mut records = Vec::with_capacity(PIECE_OUTPUTS);
+		let mut hashes = Vec::with_capacity(LIST);
 		let mut bytes = unit_room();
-		let take = |bytes: &[u8], next, hash: &Hash, records: &mut Vec<Record>| {
-			let mut taken = false;
-			let allocated = allocations_during(|| {
-				taken = take_piece(&tree, unit, next, hash, bytes, records);
-			});
-			assert_eq!(allocated, 0);
-			taken
-		};
-		for places in [&[][..], &[0], &[1023], &[5, 6, 900], &all] {
-			let (expected, hash) = piece(unit, places);
-			put_piece(unit, &expected, &mut bytes);
-			assert_eq!(bytes.len(), 2 + 46 * places.len());
-			assert!(take(&bytes, next, &hash, &mut records));
-			assert!(records == expected);
-			let last = places.last().map_or(0, |place| unit.base() + place + 1);
-			assert!(take(&bytes, last.max(unit.base() + 1), &hash, &mut records));
-			assert!(take(&bytes, u64::MAX, &hash, &mut records));
-			// Anything else isn't.
-			if let Some(place) = places.last() {
-				assert!(!take(&bytes, unit.base() + place, &hash, &mut records));
-			}
-			assert!(!take(&bytes, next, &[7; 32], &mut records));
-			assert!(!take(&bytes[..bytes.len() - 1], next, &hash, &mut records));
-			let mut longer = bytes.clone();
-			longer.push(0);
-			assert!(!take(&longer, next, &hash, &mut records));
-			for _ in 0..20 {
-				let mut changed = bytes.clone();
-				changed[rng.below(bytes.len())] ^= 1 << rng.below(8);
-				assert!(!take(&changed, next, &hash, &mut records));
-			}
-		}
-		assert_eq!(bytes.len(), 47_106);
-		// Out of order, twice, or past the piece: never, and no panic.
-		let (_, hash) = piece(unit, &[5, 6]);
-		let put = |places: &[u16]| {
-			let mut bytes = (places.len() as u16).to_le_bytes().to_vec();
-			for place in places {
-				bytes.extend_from_slice(&place.to_le_bytes());
-				bytes.extend_from_slice(&output(u64::from(*place)));
-			}
-			bytes
-		};
-		assert!(take(&put(&[5, 6]), next, &hash, &mut records));
-		for places in [
-			&[6, 5][..],
-			&[5, 5, 6],
-			&[5, 6, 6],
-			&[5, 6, 1024],
-			&[5, 6, 65535],
+		for unit in [
+			Unit::new(11, 1 << 20).unwrap(),
+			Unit::new(17, 5).unwrap(),
+			Unit::new(29, 1).unwrap(),
+			Unit::TOP,
 		] {
-			assert!(!take(&put(places), u64::MAX, &hash, &mut records));
+			let size = 1u64 << unit.height;
+			let all: Vec<u64> = (0..PIECE_OUTPUTS as u64).collect();
+			let spread: Vec<u64> = (0..PIECE_OUTPUTS as u64)
+				.map(|i| i * (size / PIECE_OUTPUTS as u64))
+				.collect();
+			let next = unit.base() + size;
+			let take = |bytes: &[u8], next, hash: &Hash, records: &mut Vec<Record>| {
+				let mut taken = false;
+				let allocated = allocations_during(|| {
+					taken = take_piece(&tree, unit, next, hash, bytes, records);
+				});
+				assert_eq!(allocated, 0);
+				taken
+			};
+			let place = place_bytes(unit.height);
+			for places in [&[][..], &[0], &[size - 1], &[5, 6, size / 2], &all, &spread] {
+				let (expected, hash) = piece(unit, places);
+				put_piece(unit, &expected, &mut bytes);
+				assert_eq!(bytes.len(), 3 + (place + 44) * places.len());
+				assert!(take(&bytes, next, &hash, &mut records));
+				assert!(records == expected);
+				let read = read_unit(&tree, unit, next, &hash, &bytes, &mut hashes, &mut records);
+				assert_eq!(read, Some(Form::Piece));
+				let last = places.last().map_or(0, |place| unit.base() + place + 1);
+				assert!(take(&bytes, last.max(unit.base() + 1), &hash, &mut records));
+				assert!(take(&bytes, u64::MAX, &hash, &mut records));
+				// Anything else isn't.
+				if let Some(place) = places.last() {
+					assert!(!take(&bytes, unit.base() + place, &hash, &mut records));
+				}
+				assert!(!take(&bytes, next, &[7; 32], &mut records));
+				assert!(!take(&bytes[..bytes.len() - 1], next, &hash, &mut records));
+				let mut longer = bytes.clone();
+				longer.push(0);
+				assert!(!take(&longer, next, &hash, &mut records));
+				for _ in 0..20 {
+					let mut changed = bytes.clone();
+					changed[rng.below(bytes.len())] ^= 1 << rng.below(8);
+					assert!(!take(&changed, next, &hash, &mut records));
+				}
+			}
+			// Out of order, twice, or past the part: never, and no panic.
+			let (_, hash) = piece(unit, &[5, 6]);
+			let put = |places: &[u64]| {
+				let mut bytes = vec![PIECE];
+				bytes.extend((places.len() as u16).to_le_bytes());
+				for at in places {
+					bytes.extend_from_slice(&at.to_le_bytes()[..place]);
+					bytes.extend_from_slice(&output(*at));
+				}
+				bytes
+			};
+			assert!(take(&put(&[5, 6]), next, &hash, &mut records));
+			let most = (1 << (8 * place)) - 1;
+			for places in [
+				&[6, 5][..],
+				&[5, 5, 6],
+				&[5, 6, 6],
+				&[5, 6, size],
+				&[5, 6, most],
+			] {
+				assert!(!take(&put(places), u64::MAX, &hash, &mut records));
+			}
+			assert!(!take(&[PIECE], next, &hash, &mut records));
+			assert!(!take(&[PIECE, 0], next, &hash, &mut records));
+			assert!(!take(&[], next, &hash, &mut records));
+			assert!(!take(&[LISTED, 0, 0], next, &hash, &mut records));
 		}
-		assert!(!take(&[0], next, &hash, &mut records));
-		assert!(!take(&[], next, &hash, &mut records));
+		assert_eq!(bytes.len(), PIECE_MOST);
+		// No more than a piece has room for.
+		let unit = Unit::new(17, 0).unwrap();
+		let mut over = vec![PIECE];
+		over.extend(((PIECE_OUTPUTS + 1) as u16).to_le_bytes());
+		for at in 0..=PIECE_OUTPUTS as u64 {
+			over.extend_from_slice(&at.to_le_bytes()[..3]);
+			over.extend_from_slice(&output(at));
+		}
+		assert!(!read_piece(unit, u64::MAX, &over, &mut records));
+		// Nor what's neither a list nor a piece.
+		let hash = tree.empty(17);
+		let read = read_unit(&tree, unit, 9, &hash, &[2, 0, 0], &mut hashes, &mut records);
+		assert_eq!(read, None);
+		// What each says it is, by its first byte, or the top's ninth.
+		assert_eq!(form_of(unit, &[PIECE, 9]), Some(Form::Piece));
+		assert_eq!(form_of(unit, &[LISTED]), Some(Form::List));
+		assert_eq!(form_of(unit, &[2]), None);
+		assert_eq!(form_of(unit, &[]), None);
+		let mut top = [0; 9];
+		assert_eq!(form_of(Unit::TOP, &top), Some(Form::Piece));
+		top[8] = LISTED;
+		assert_eq!(form_of(Unit::TOP, &top), Some(Form::List));
+		top[0] = LISTED;
+		top[8] = 2;
+		assert_eq!(form_of(Unit::TOP, &top), None);
+		assert_eq!(form_of(Unit::TOP, &top[..8]), None);
 	}
 
 	#[test]
 	#[should_panic]
 	fn a_piece_is_put_in_order() {
-		let unit = Unit::new(10, 3).unwrap();
+		let unit = Unit::new(11, 3).unwrap();
 		let (mut records, _) = piece(unit, &[1, 2]);
 		records.reverse();
 		put_piece(unit, &records, &mut Vec::new());
@@ -607,8 +807,8 @@ pub(crate) mod tests {
 	#[test]
 	#[should_panic]
 	fn a_piece_is_put_with_its_own() {
-		let unit = Unit::new(10, 3).unwrap();
-		let (records, _) = piece(Unit::new(10, 4).unwrap(), &[1]);
+		let unit = Unit::new(11, 3).unwrap();
+		let (records, _) = piece(Unit::new(11, 4).unwrap(), &[1]);
 		put_piece(unit, &records, &mut Vec::new());
 	}
 }
