@@ -6,11 +6,15 @@
 //! - **What it spends:** how many positions, in three bytes, and each in six,
 //!   rising.
 //! - **What it makes:** how many outputs, in two bytes, and each in 44.
+//! - **What it does to names:** how many operations, in two bytes, and each
+//!   as [`crate::name::Op`] writes it: the commit, then the reveals and then
+//!   the updates, each by the name's place.
 //! - **The chain's proof,** all the rest ([`crate::chained::Chained::write`]).
 //!
 //! Nothing else says where a part begins: the header is of one length, and
-//! so is each position and output. A count is in as few bytes as hold the
-//! most a block may have of it: 262,500 positions, and 35,795 outputs.
+//! so is each position and output, and an operation's kind says its. A
+//! count is in as few bytes as hold the most a block may have of it:
+//! 262,500 positions, 35,795 outputs, and 12,210 operations.
 //!
 //! Numbers are written their lowest byte first. What it spends and makes is
 //! at most [`MAX_BODY`] bytes, and the proof is never more than its shape
@@ -20,7 +24,8 @@
 //!
 //! The header's `body` is the hash of what the block spends and what it
 //! makes, as the reference has it ([`body_of`]): each a hash that takes in
-//! one thing after another, of the two. A node holds a block's bytes to it
+//! one thing after another, of the two. What it makes is its outputs and
+//! then its operations on names. A node holds a block's bytes to it
 //! before anything is done with them: a body that isn't the header's is no
 //! block of that header, and nothing is done to find out more. That the
 //! block does what it says, and leaves the state the header says, is for
@@ -31,8 +36,10 @@
 use crate::chained::{Chained, PROOF_MOST};
 use crate::domain::{self, Domain, Hash};
 use crate::header::{self, Header};
+use crate::name::{self, Ops};
 use crate::state::MAX_BODY;
 use crate::state_tree::{OUTPUT, Output};
+use crate::transaction;
 
 /// The bytes a position spent is written in.
 pub const SPEND: usize = 6;
@@ -41,52 +48,67 @@ pub const SPEND: usize = 6;
 /// written in: as few as hold the most a block may have.
 const SPENT_COUNT: usize = 3;
 const MADE_COUNT: usize = 2;
+const OPS_COUNT: usize = 2;
+const COUNTS: usize = SPENT_COUNT + MADE_COUNT + OPS_COUNT;
 const _: () = assert!(MAX_BODY / SPEND < 1 << (8 * SPENT_COUNT));
 const _: () = assert!(MAX_BODY / OUTPUT < 1 << (8 * MADE_COUNT));
+// A block has one commit at the most, so operations are of 129 bytes or
+// more but for one.
+const _: () = assert!(1 + MAX_BODY / name::UPDATE_BYTES < 1 << (8 * OPS_COUNT));
 
-/// The most bytes a block may be: its header, the two counts, the most it
-/// may spend and make, and the most its proof may be.
-pub const MOST: usize = header::BYTES + SPENT_COUNT + MADE_COUNT + MAX_BODY + PROOF_MOST;
+/// The most bytes a block may be: its header, the counts, the most it may
+/// spend and make, and the most its proof may be.
+pub const MOST: usize = header::BYTES + COUNTS + MAX_BODY + PROOF_MOST;
 
-/// What a header says its block does, of the positions `spent` (rising)
-/// and the outputs `outputs` it makes: the hash of the two, each a hash of
-/// one thing after another.
-pub fn body_of(spent: &[u64], outputs: &[Output]) -> Hash {
+/// What a header says its block does, of the positions `spent` (rising),
+/// and the outputs `outputs` and operations on names `ops` it makes: the
+/// hash of the two, each a hash of one thing after another.
+pub fn body_of(spent: &[u64], outputs: &[Output], ops: Ops) -> Hash {
 	let spends = spent.iter().fold([0; 32], |spends, &position| {
 		domain::hash(Domain::Spends, &[&spends, &position.to_le_bytes()[..SPEND]])
 	});
 	let makes = outputs.iter().fold([0; 32], |makes, output| {
 		domain::hash(Domain::Makes, &[&makes, output])
 	});
+	let makes = ops.each_bytes().fold(makes, |makes, op| {
+		let op = domain::hash(Domain::NameOp, &[op]);
+		domain::hash(Domain::MakesNamed, &[&makes, &op])
+	});
 	domain::hash(Domain::Body, &[&spends, &makes])
 }
 
-/// How many bytes a block of `header` that spends `spent` and makes
-/// `outputs`, with the chain's proof `chained`, is.
-pub fn len(spent: &[u64], outputs: &[Output], chained: &Chained) -> usize {
+/// How many bytes a block that spends `spent`, makes `outputs` and does
+/// `ops`, with the chain's proof `chained`, is.
+pub fn len(spent: &[u64], outputs: &[Output], ops: Ops, chained: &Chained) -> usize {
 	header::BYTES
-		+ SPENT_COUNT
-		+ MADE_COUNT
+		+ COUNTS
 		+ SPEND * spent.len()
 		+ OUTPUT * outputs.len()
+		+ ops.bytes().len()
 		+ chained.bytes()
 }
 
-/// Writes the block of `header` that spends `spent` (rising) and makes
-/// `outputs`, with the chain's proof `chained`, after what `out` has: which
-/// is to have room for it ([`len`]). The header is to say what the block
-/// does ([`body_of`]), and what it spends and makes to be no more than a
-/// block may: as a block that's been made is. Nothing allocates.
+/// Writes the block of `header` that spends `spent` (rising), makes
+/// `outputs` and does `ops` (in their order), with the chain's proof
+/// `chained`, after what `out` has: which is to have room for it ([`len`]).
+/// The header is to say what the block does ([`body_of`]), and what it
+/// spends and makes to be no more than a block may: as a block that's been
+/// made is. Nothing allocates.
 pub fn write(
 	header: &Header,
 	spent: &[u64],
 	outputs: &[Output],
+	ops: Ops,
 	chained: &Chained,
 	out: &mut Vec<u8>,
 ) {
 	assert!(
-		SPEND * spent.len() + OUTPUT * outputs.len() <= MAX_BODY,
+		SPEND * spent.len() + OUTPUT * outputs.len() + ops.bytes().len() <= MAX_BODY,
 		"more than a block may spend and make"
+	);
+	assert!(
+		transaction::check_ops(ops.iter()).is_ok(),
+		"operations out of their order"
 	);
 	assert!(
 		spent.windows(2).all(|two| two[0] < two[1]),
@@ -97,11 +119,11 @@ pub fn write(
 		"a position past the most there may be"
 	);
 	assert!(
-		header.body == body_of(spent, outputs),
+		header.body == body_of(spent, outputs, ops),
 		"a header that doesn't say what its block does"
 	);
 	assert!(
-		out.capacity() - out.len() >= len(spent, outputs, chained),
+		out.capacity() - out.len() >= len(spent, outputs, ops, chained),
 		"no room for the block"
 	);
 	out.extend_from_slice(&header.to_bytes());
@@ -114,15 +136,19 @@ pub fn write(
 	outputs
 		.iter()
 		.for_each(|output| out.extend_from_slice(output));
+	out.extend_from_slice(&count(ops.count())[..OPS_COUNT]);
+	out.extend_from_slice(ops.bytes());
 	chained.write(out);
 }
 
-/// A block, as its bytes are read: its header, the outputs it makes and the
-/// bytes of the chain's proof with it in, where they lie in its bytes.
+/// A block, as its bytes are read: its header, the outputs it makes, its
+/// operations on names and the bytes of the chain's proof with it in, where
+/// they lie in its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Block<'a> {
 	pub header: Header,
 	pub outputs: &'a [Output],
+	pub ops: Ops<'a>,
 	/// For [`crate::chained::Checking::received`].
 	pub proof: &'a [u8],
 }
@@ -131,8 +157,9 @@ pub struct Block<'a> {
 /// which is to have room for as many as a block may spend
 /// ([`crate::state::MAX_CHANGES`]). None if they're no block: cut short or
 /// with too much, of more than a block may spend and make, of positions
-/// that don't rise, of more proof than a proof may be, or of a body other
-/// than its header says. What's in `spent` is then no block's. Nothing
+/// that don't rise, of operations not in their order or more commits or
+/// reveals than a block may have, or a name twice, of more proof than a
+/// proof may be, or of a body other than its header says. What's in `spent` is then no block's. Nothing
 /// allocates.
 pub fn read<'a>(bytes: &'a [u8], spent: &mut Vec<u64>) -> Option<Block<'a>> {
 	spent.clear();
@@ -144,17 +171,26 @@ pub fn read<'a>(bytes: &'a [u8], spent: &mut Vec<u64>) -> Option<Block<'a>> {
 	// How many of `each` bytes follow, and they: no more than the body may
 	// be, with what came before.
 	let mut body = 0;
-	let mut run = |rest: &'a [u8], counted: usize, each: usize| -> Option<(&'a [u8], &'a [u8])> {
+	let count = |rest: &'a [u8], counted: usize| -> Option<(usize, &'a [u8])> {
 		let (count, rest) = rest.split_at_checked(counted)?;
 		let mut whole = [0; 4];
 		whole[..counted].copy_from_slice(count);
-		let len = u32::from_le_bytes(whole) as usize * each;
-		body += len;
+		Some((u32::from_le_bytes(whole) as usize, rest))
+	};
+	let mut run = |rest: &'a [u8], counted: usize, each: usize| -> Option<(&'a [u8], &'a [u8])> {
+		let (count, rest) = count(rest, counted)?;
+		body += count * each;
 		(body <= MAX_BODY).then_some(())?;
-		rest.split_at_checked(len)
+		rest.split_at_checked(count * each)
 	};
 	let (positions, rest) = run(rest, SPENT_COUNT, SPEND)?;
-	let (made, proof) = run(rest, MADE_COUNT, OUTPUT)?;
+	let (made, rest) = run(rest, MADE_COUNT, OUTPUT)?;
+	let (ops_count, rest) = count(rest, OPS_COUNT)?;
+	// Each is read only as far as the body's most.
+	let room = &rest[..rest.len().min(MAX_BODY - body)];
+	let (ops, _) = Ops::read(room, ops_count as u64)?;
+	let proof = &rest[ops.bytes().len()..];
+	transaction::check_ops(ops.iter()).ok()?;
 	assert!(
 		spent.capacity() >= positions.len() / SPEND,
 		"no room for what a block may spend"
@@ -170,13 +206,14 @@ pub fn read<'a>(bytes: &'a [u8], spent: &mut Vec<u64>) -> Option<Block<'a>> {
 		spent.push(position);
 	}
 	let outputs = made.as_chunks::<OUTPUT>().0;
-	if proof.len() > PROOF_MOST || header.body != body_of(spent, outputs) {
+	if proof.len() > PROOF_MOST || header.body != body_of(spent, outputs, ops) {
 		spent.clear();
 		return None;
 	}
 	Some(Block {
 		header,
 		outputs,
+		ops,
 		proof,
 	})
 }
@@ -201,18 +238,19 @@ mod tests {
 		Header {
 			height: 7,
 			time: 1_700_000_000,
-			body: body_of(spent, outputs),
+			body: body_of(spent, outputs, Ops::default()),
 			state: [4; 32],
 			..Header::default()
 		}
 	}
 
 	fn written(spent: &[u64], outputs: &[Output], chained: &Chained) -> Vec<u8> {
-		let mut bytes = Vec::with_capacity(len(spent, outputs, chained));
+		let mut bytes = Vec::with_capacity(len(spent, outputs, Ops::default(), chained));
 		write(
 			&header_of(spent, outputs),
 			spent,
 			outputs,
+			Ops::default(),
 			chained,
 			&mut bytes,
 		);
@@ -233,19 +271,145 @@ mod tests {
 		for spends in [&[][..], &[0], &[5, 9, (1 << 48) - 1]] {
 			for outputs in [&[][..], &outputs[..1], &outputs] {
 				let bytes = written(spends, outputs, &chained);
-				assert_eq!(bytes.len(), len(spends, outputs, &chained));
+				assert_eq!(bytes.len(), len(spends, outputs, Ops::default(), &chained));
 				let block = read(&bytes, &mut spent).unwrap();
 				assert_eq!(block.header, header_of(spends, outputs));
 				assert_eq!((&spent[..], block.outputs), (spends, outputs));
 				assert_eq!(block.proof, proof);
-				// Five bytes say where each part begins: the counts.
+				// Seven bytes say where each part begins: the counts.
 				let parts = header::BYTES + SPEND * spends.len() + OUTPUT * outputs.len();
-				assert_eq!(bytes.len(), parts + 5 + proof.len());
+				assert_eq!(bytes.len(), parts + 7 + proof.len());
 			}
 		}
 		// The most a block may be: the header, the counts, the body's most
 		// and the proof's.
-		assert_eq!(MOST, 236 + 5 + 1_575_000 + 440_746);
+		assert_eq!(MOST, 236 + 7 + 1_575_000 + 440_746);
+	}
+
+	fn record(name: &str) -> name::Record {
+		name::Record {
+			name: name::Name::new(name).unwrap(),
+			owner: [1; 32],
+			value: [2; 32],
+			data: [3; 32],
+		}
+	}
+
+	/// A commit, a reveal of "alice", and updates of "bob" and "carol",
+	/// in their order; and their bytes.
+	fn some_ops() -> (Vec<name::Op>, Vec<u8>) {
+		let mut ops = vec![
+			name::Op::Commit {
+				commitment: [4; 32],
+			},
+			name::Op::Reveal {
+				record: record("alice"),
+				salt: [5; 32],
+				height: 6,
+			},
+			name::Op::Update {
+				record: record("bob"),
+			},
+			name::Op::Update {
+				record: record("carol"),
+			},
+		];
+		ops.sort_by_key(transaction::op_order);
+		let mut bytes = Vec::new();
+		ops.iter().for_each(|op| op.write(&mut bytes));
+		(ops, bytes)
+	}
+
+	fn ops_of(bytes: &[u8], count: usize) -> Ops<'_> {
+		Ops::read(bytes, count as u64).unwrap().0
+	}
+
+	/// A block's operations on names are after its outputs, and read as
+	/// written; the header's body takes them in, each and in its order.
+	#[test]
+	fn a_block_with_operations_on_names() {
+		let chained = chained();
+		let (list, bytes) = some_ops();
+		let ops = ops_of(&bytes, list.len());
+		let (spends, outputs) = ([5, 9], [[1; OUTPUT]]);
+		let header = Header {
+			body: body_of(&spends, &outputs, ops),
+			..header_of(&spends, &outputs)
+		};
+		let mut block = Vec::with_capacity(len(&spends, &outputs, ops, &chained));
+		write(&header, &spends, &outputs, ops, &chained, &mut block);
+		assert_eq!(
+			block.len(),
+			len(&spends, &outputs, Ops::default(), &chained) + bytes.len()
+		);
+		let mut spent = room();
+		let read = read(&block, &mut spent).unwrap();
+		assert_eq!(
+			(read.header, read.outputs, read.ops),
+			(header, &outputs[..], ops)
+		);
+		assert!(read.ops.iter().eq(list.iter().copied()));
+		// Each operation, and their order, is in the body.
+		let none = body_of(&spends, &outputs, Ops::default());
+		let fewer = ops_of(&bytes, list.len() - 1);
+		assert!(![none, body_of(&spends, &outputs, fewer)].contains(&header.body));
+		let mut swapped = Vec::new();
+		[list[0], list[2], list[1], list[3]]
+			.iter()
+			.for_each(|op| op.write(&mut swapped));
+		let other = body_of(&spends, &outputs, ops_of(&swapped, 4));
+		assert_ne!(other, header.body);
+	}
+
+	/// Operations not in their order, or of a name twice, or more commits
+	/// than a block may have, are no block's, though the header says them.
+	#[test]
+	fn operations_that_are_no_blocks() {
+		let chained = chained();
+		let (list, _) = some_ops();
+		let twice = [list[0], list[2], list[2]];
+		let swapped = [list[0], list[2], list[1]];
+		let commits = [list[0], list[0]];
+		let mut spent = room();
+		for ops in [&twice[..], &swapped, &commits] {
+			let mut bytes = Vec::new();
+			ops.iter().for_each(|op| op.write(&mut bytes));
+			let ops = ops_of(&bytes, ops.len());
+			let header = Header {
+				body: body_of(&[], &[], ops),
+				..header_of(&[], &[])
+			};
+			let mut block = Vec::with_capacity(MOST);
+			block.extend_from_slice(&header.to_bytes());
+			block.extend_from_slice(&[0; 5]);
+			block.extend_from_slice(&(ops.count() as u16).to_le_bytes());
+			block.extend_from_slice(ops.bytes());
+			chained.write(&mut block);
+			assert!(read(&block, &mut spent).is_none());
+		}
+	}
+
+	#[test]
+	#[should_panic(expected = "operations out of their order")]
+	fn operations_written_out_of_order() {
+		let (list, _) = some_ops();
+		let mut bytes = Vec::new();
+		[list[1], list[0]]
+			.iter()
+			.for_each(|op| op.write(&mut bytes));
+		let ops = ops_of(&bytes, 2);
+		let header = Header {
+			body: body_of(&[], &[], ops),
+			..header_of(&[], &[])
+		};
+		write(
+			&header,
+			&[],
+			&[],
+			ops,
+			&chained(),
+			&mut Vec::with_capacity(MOST),
+		);
 	}
 
 	#[test]
@@ -254,14 +418,14 @@ mod tests {
 		// another's.
 		let (a, b) = ([1; OUTPUT], [2; OUTPUT]);
 		let bodies = [
-			body_of(&[], &[]),
-			body_of(&[1], &[]),
-			body_of(&[2], &[]),
-			body_of(&[1, 2], &[]),
-			body_of(&[], &[a]),
-			body_of(&[], &[a, b]),
-			body_of(&[], &[b, a]),
-			body_of(&[1], &[a]),
+			body_of(&[], &[], Ops::default()),
+			body_of(&[1], &[], Ops::default()),
+			body_of(&[2], &[], Ops::default()),
+			body_of(&[1, 2], &[], Ops::default()),
+			body_of(&[], &[a], Ops::default()),
+			body_of(&[], &[a, b], Ops::default()),
+			body_of(&[], &[b, a], Ops::default()),
+			body_of(&[1], &[a], Ops::default()),
 		];
 		for (at, body) in bodies.iter().enumerate() {
 			assert!(bodies[..at].iter().all(|other| other != body), "{at}");
@@ -276,7 +440,7 @@ mod tests {
 		let mut spent = room();
 		// Cut short before the proof: the proof is all the rest, and a proof
 		// cut short is no proof that's taken.
-		let proof_at = header::BYTES + 5 + 2 * SPEND + OUTPUT;
+		let proof_at = header::BYTES + 7 + 2 * SPEND + OUTPUT;
 		for len in 0..proof_at {
 			assert!(read(&bytes[..len], &mut spent).is_none(), "{len} bytes");
 		}
@@ -343,8 +507,17 @@ mod tests {
 		let chained = chained();
 		let (spends, outputs) = ([5, 9], [[1; OUTPUT]]);
 		let header = header_of(&spends, &outputs);
-		let mut bytes = Vec::with_capacity(len(&spends, &outputs, &chained));
-		let n = allocations_during(|| write(&header, &spends, &outputs, &chained, &mut bytes));
+		let mut bytes = Vec::with_capacity(len(&spends, &outputs, Ops::default(), &chained));
+		let n = allocations_during(|| {
+			write(
+				&header,
+				&spends,
+				&outputs,
+				Ops::default(),
+				&chained,
+				&mut bytes,
+			)
+		});
 		assert_eq!(n, 0);
 		let mut spent = room();
 		assert_eq!(
@@ -387,6 +560,8 @@ mod tests {
 					.outputs
 					.iter()
 					.for_each(|o| again.extend_from_slice(o));
+				again.extend_from_slice(&(block.ops.count() as u16).to_le_bytes());
+				again.extend_from_slice(block.ops.bytes());
 				again.extend_from_slice(block.proof);
 				assert_eq!(again, other);
 			}
@@ -398,7 +573,14 @@ mod tests {
 	fn positions_written_that_dont_rise() {
 		let chained = chained();
 		let mut bytes = Vec::with_capacity(MOST);
-		write(&header_of(&[5, 5], &[]), &[5, 5], &[], &chained, &mut bytes);
+		write(
+			&header_of(&[5, 5], &[]),
+			&[5, 5],
+			&[],
+			Ops::default(),
+			&chained,
+			&mut bytes,
+		);
 	}
 
 	#[test]
@@ -406,7 +588,14 @@ mod tests {
 	fn a_header_of_another_body() {
 		let chained = chained();
 		let mut bytes = Vec::with_capacity(MOST);
-		write(&header_of(&[5], &[]), &[6], &[], &chained, &mut bytes);
+		write(
+			&header_of(&[5], &[]),
+			&[6],
+			&[],
+			Ops::default(),
+			&chained,
+			&mut bytes,
+		);
 	}
 
 	#[test]
@@ -418,6 +607,7 @@ mod tests {
 			&header_of(&[1 << 48], &[]),
 			&[1 << 48],
 			&[],
+			Ops::default(),
 			&chained,
 			&mut bytes,
 		);
@@ -428,13 +618,27 @@ mod tests {
 	fn more_than_a_block_may_be() {
 		let chained = chained();
 		let all: Vec<u64> = (0..MAX_CHANGES as u64 + 1).collect();
-		write(&header_of(&all, &[]), &all, &[], &chained, &mut Vec::new());
+		write(
+			&header_of(&all, &[]),
+			&all,
+			&[],
+			Ops::default(),
+			&chained,
+			&mut Vec::new(),
+		);
 	}
 
 	#[test]
 	#[should_panic(expected = "no room for the block")]
 	fn no_room_for_the_block() {
-		write(&header_of(&[], &[]), &[], &[], &chained(), &mut Vec::new());
+		write(
+			&header_of(&[], &[]),
+			&[],
+			&[],
+			Ops::default(),
+			&chained(),
+			&mut Vec::new(),
+		);
 	}
 
 	#[test]

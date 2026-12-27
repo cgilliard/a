@@ -193,10 +193,11 @@ A transaction has **[agreed]**:
 
 | | Each has | Bytes |
 |---|---|---|
-| Counts | Signers, outputs | 4 + 4 |
-| Signers, by key | Public key, how many inputs | 32 + 4 |
+| Counts | Signers, outputs, operations on names | 4 + 4 + 4 |
+| Signers, by key | Public key, how many inputs, how many names it updates | 32 + 4 + 2 |
 | Inputs, by signer and then position | Position, value, memo | 6 + 8 + 4 |
 | Outputs | Address, value, memo | 32 + 8 + 4 |
+| Operations on names: the commit, then reveals by the name's place, then updates by signer and then place | A kind, and what it has ([The operations](#the-operations)) | 33, 165 or 129 |
 | Signatures, by signer | Signature | 6,208 |
 
 Numbers are little-endian.
@@ -205,7 +206,7 @@ Numbers are little-endian.
 needed a signature for each input. An input doesn't repeat the address: that's
 the signer's key.
 
-A payment with one input and two outputs is 6,358 bytes, and 94 of a block's.
+A payment with one input and two outputs is 6,364 bytes, and 94 of a block's.
 
 ### Rules
 
@@ -224,8 +225,16 @@ Nothing depends on these once it's in a block, so they needn't be proven:
 
 - Signers are in order of their keys, and each one's inputs in order of their
   positions. So there's one way to write a transaction, and nothing in it twice.
-- Each signer has an input.
+- Each signer has an input or updates a name, or both: the name's owner
+  may have no input. **[agreed 2026-12-27]** A signer's updates are under
+  it: the count in its entry says how many of the last operations are its,
+  and each is of a name it owns. (Two bytes: a block has room for fewer
+  than 2^16 updates, so that's no limit.) So a proof has the owner's key at
+  hand as the signer's, as it takes in the update.
 - It has signers or outputs.
+- **[agreed 2026-12-27]** Its operations on names are in their order, no
+  name is revealed or updated twice in it, and it has no more commits or
+  reveals than a block may.
 - **[agreed 2026-12-26]** At most 64 KiB; a fee of at least 25 units a byte
   of the whole transaction; and no output below 160,000 units (dust: about
   what spending it alone costs at that fee). Each node can set its own:
@@ -251,6 +260,12 @@ from the height alone. The sums are made so that they can't overflow.
 - **Nodes relay a transaction only if it has an input, and its inputs come to at
   least its outputs.** That's a rule for relaying, not for blocks.
   **[proposed]**
+- **A transaction with operations on names spends an input [agreed
+  2026-12-27].** That one's for blocks: a transaction is in the chain once,
+  as what it spends can be spent once, and one with only operations could
+  otherwise be put in a block again, an update undone by its own copy. The
+  input pays the fee. Most will have one input, one output for the change,
+  and the operation.
 - **The new coins [agreed]:** 1,500 a block for 183,960 blocks (three and a half
   years), 500 for as many again, then 7 for 52,560,000 (a thousand years). That's
   735.84 million in all. A coin is 10^10 units. Block 0 creates none.
@@ -268,10 +283,21 @@ from the height alone. The sums are made so that they can't overflow.
     c = H3(the network's nonce)
     for each signer:   c = H4(c || public key)
        each input:     c = H5(c || position || value || memo)
+       each update:    c = H43(c || H(record))
     for each output:   c = H6(c || H1(output))
+    the commit:        c = H40(c || commitment)
+    each reveal:       c = H42(c || H34(salt || H(record)) || height)
 
 Each `H` is BLAKE3 with a key for that use alone (`src/domain.rs`). `H1` is the output's hash
-in the state tree. Each step is a single compression, which is what a proof pays
+in the state tree; `H(record)` a record's, the leaf the tree of names has
+for it; and `H34(salt || H(record))` the commitment a reveal shows. A
+transaction with no operations has the commitment it had before they were
+added. **[built, 2026-12-27]** Each kind of operation is taken in by what
+it is, not by its bytes, so a proof takes each in as the state has it: an
+update's record by the hash its leaf will be, a reveal by the commitment
+its slot keeps.
+**[agreed 2026-12-27]** One signature for each signer covers all of it, so
+a name's owner who also spends signs once. Each step is a single compression, which is what a proof pays
 for. Counts aren't needed: each kind of thing has a hash of its own, so there's
 only one list of things that gives a commitment.
 
@@ -435,7 +461,7 @@ fee for their bytes as for any.
   transaction's signers, its signature the one it signs the transaction
   with; the name stands in for an input, so a signer may have no inputs if
   it updates a name. **[agreed]** As many a block as its bytes hold.
-  About 160 bytes: the kind, the name's hash, and the record.
+  129 bytes: the kind and the record, which has the name.
 - **No sweep [agreed].** Taking the block at height `h` empties the slot of
   height `h − 289`, whether or not its commitment was revealed, so a
   commitment not revealed in time is gone with nobody doing anything. With
@@ -467,20 +493,72 @@ payments for room and can't crowd out what pays more. As many as pay go:
 the only limits are the block's bytes, and the relay's on a transaction
 (`--max-tx`). What each costs is about what a payment does: the owner's
 signature, 6,208 bytes, is relayed and paid for though it isn't kept in the
-block, and the block keeps about 160 bytes of it. The fee comes from the
+block, and the block keeps 129 bytes of it. The fee comes from the
 transaction's inputs, the owner's or another signer's.
 
-The proof takes all of it in, as it does payments: the reference has eight
-tables for names. Ours will follow the reference's closely, with the slots
-in place of its commitments among the outputs.
+The proof takes all of it in, as it does payments. **[built, 2026-12-27]**
+As the reference has them, the operations on names are in parts of a
+block's proof, the leaves after its first: a leaf is of sixteen tables at
+the most, and the first's has fifteen without them. A table for each kind
+(commit, reveal, update) and the changes of the tree of names, with the
+items of a payment; the changes of the slots in every leaf, as the first
+empties the block's own slot as it begins. So a block with any operation
+on names has two leaves at the least. A row of an operation:
+
+- **a commit** is the block's first (the count of commits is none before
+  it), after an output; its commitment, with the block's height, is put in
+  the block's slot, which is empty;
+- **a reveal** is of a commitment of a block 6 to 288 before, one of five
+  at the most in the block, after an output; it's taken out of its slot,
+  which the row works out from its height, and the record is put at the
+  name's place, which is empty;
+- **an update** is after its signer, or an input or update of theirs; the
+  record that was, of the same name, has the signer's key for its owner,
+  and the new one takes its place.
+
+The state a header names is `H44(the outputs' root || H38(the names' root ||
+the slots' root))`. That a name changes once in a block at the most isn't
+in the proof: nodes that check blocks refuse a block with a name twice, as
+the reference's do.
 
 ### In the wallet
 
-`names` (what the wallet owns and has committed to), `register
-NAME [ADDRESS]` (commits, then reveals once it may, by itself; the address
-is the wallet's 0 if not given), `update NAME ADDRESS`, `give NAME ADDRESS`
-(hands it on), and paying to `@name` wherever an address goes, the node
-looking the name up in its state.
+**[agreed and built, 2026-12-27]** `src/wallet.rs` and `src/console.rs`.
+Each is a transaction of its own, signed as a payment is (with the
+password, if the wallet has one, as for `send`): it spends the wallet's
+largest outputs, as few as pay the fee and leave dust, and gives the rest
+back to address 0.
+
+- `commit NAME [ADDRESS] [FEE]`: a commitment to the record of `NAME`,
+  owned by the wallet's address 0 and standing for `ADDRESS` (address 0 if
+  not given). Refused if the name is registered, or the wallet's
+  commitment to it is in the state already.
+- `reveal NAME [ADDRESS] [FEE]`: the record committed to, revealed. It's
+  found by its commitment in the state's slots, which gives its block's
+  height, so from 6 blocks after that block, until 288 after. Not by
+  itself: the wallet's owner reveals it, any time in the window.
+- `update NAME ADDRESS [FEE]`: the wallet's name stands for `ADDRESS`.
+- `give NAME ADDRESS [FEE]`: the wallet's name is handed on to `ADDRESS`, to
+  own and stand for.
+- `names`: the names the wallet's addresses own, and its commitments, with
+  when each can be revealed. `name NAME`: any name's record.
+- `@NAME` wherever `send` takes an address: the address the name stands
+  for, looked up in the node's state.
+
+**The salt** of a commitment is the hash of the wallet's names key and the
+name; the names key is the hash of the seed, which is of the phrase. So a
+wallet made again from its phrase reveals what it committed to all the
+same (with `reveal NAME ADDRESS` if the commitment wasn't to address 0),
+whatever its password, which goes into neither. The names key is kept in
+`wallet.dat`, so the chain thread works out commitments without the
+password; it shows only the salts, nothing of the keys. A wallet file from
+before names has its names key made once, as it's opened.
+
+**What the wallet keeps:** the records it's committed to, let go once
+revealed (by anyone) or too old to be; and the names its addresses have
+owned, from the blocks it follows and, when it reads the state, from all
+the names in it. Who owns each now, and what it stands for, is read from
+the state when shown.
 
 ## Open questions
 

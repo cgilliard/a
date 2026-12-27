@@ -36,7 +36,7 @@ use crate::page_file::Disk;
 use crate::past::{LEVELS, SYNC_EVERY};
 use crate::state::State;
 use crate::state_tree::{HEIGHT, Output, Record, StateTree};
-use crate::state_unit::{LIST, LOWEST, PIECE_OUTPUTS};
+use crate::state_unit::{LIST, PIECE_OUTPUTS, Tree};
 use crate::store::Store;
 use crate::target::{Schedule, Target};
 use crate::work::Params;
@@ -172,7 +172,7 @@ impl Dev {
 		));
 		let genesis = self.genesis();
 		logger.log_all(format_args!(
-			"Dev network: {outputs} first outputs, the next position {}, the root {} (in {:.1} s)",
+			"Dev network: {outputs} first outputs, the next position {}, the state {} (in {:.1} s)",
 			genesis.next,
 			Hex(&genesis.state),
 			began.elapsed().as_secs_f64()
@@ -223,7 +223,7 @@ pub fn of(outputs: u64) -> Genesis {
 		schedule: Schedule::main(Target::MOST, Target::MOST),
 		work: WORK,
 		next: next(outputs),
-		state: root(outputs),
+		state: crate::state::of_outputs(&root(outputs)),
 		..genesis::genesis()
 	}
 }
@@ -260,16 +260,17 @@ pub fn root(outputs: u64) -> Hash {
 	let heights: [u32; 6] = std::array::from_fn(|at| LEVELS.get(at).copied().unwrap_or(HEIGHT));
 	let mut lists: [Vec<Hash>; 5] = std::array::from_fn(|_| Vec::with_capacity(LIST));
 	let mut records: Vec<Record> = Vec::with_capacity(PIECE_OUTPUTS);
+	let lowest = Tree::Outputs.lowest();
 	let mut i = 0;
 	for piece in 0..pieces {
-		let base = piece << LOWEST;
+		let base = piece << lowest;
 		let end = base + PIECE_OUTPUTS as u64;
 		records.clear();
 		while i < outputs && position(i) < end {
 			records.push((position(i), output(i)));
 			i += 1;
 		}
-		lists[0].push(tree.records_hash(base, LOWEST, &records));
+		lists[0].push(tree.records_hash(base, lowest, &records));
 		// A list that's whole is a part of the one above.
 		for at in 0..lists.len() - 1 {
 			if lists[at].len() == LIST {
@@ -417,14 +418,16 @@ mod tests {
 			..Dev::default()
 		};
 		let empty = dev.genesis();
-		assert_eq!((empty.next, empty.state), (0, empty_hash()));
+		let state = crate::state::of_outputs(&empty_hash());
+		assert_eq!((empty.next, empty.state), (0, state));
 		assert_eq!((empty.began, empty.named), (BEGAN, NAMED));
 		assert_eq!((empty.nonce, empty.work), (main.nonce, WORK));
 		assert_ne!(empty.identity(), main.identity());
 		assert_eq!(empty.schedule.after(BEGAN, 0, BEGAN), Target::MOST);
 		// Of first outputs: those in the first header, and where proofs begin.
 		let some = of(3);
-		assert_eq!((some.next, some.state), (2 * SPACING + 1, root(3)));
+		let state = crate::state::of_outputs(&root(3));
+		assert_eq!((some.next, some.state), (2 * SPACING + 1, state));
 		assert_eq!(some.rules().begin, some.reach().hash());
 		assert_ne!(some.reach().hash(), empty.reach().hash());
 		assert_eq!(next(1), 1);
@@ -439,7 +442,7 @@ mod tests {
 		let mut state = state::open(&path).unwrap();
 		assert!(fill(&mut state, outputs).unwrap());
 		assert_eq!(state.next_position(), next(outputs));
-		let hash = state.hash();
+		let hash = state.roots()[0];
 		drop(state);
 		fs::remove_dir_all(&dir).unwrap();
 		hash
@@ -506,7 +509,7 @@ mod tests {
 		assert!(fill(&mut state, 10).unwrap());
 		// There already: not again.
 		assert!(!fill(&mut state, 10).unwrap());
-		assert_eq!(state.hash(), root(10));
+		assert_eq!(state.hash(), state::of_outputs(&root(10)));
 		// Others than were told: half made.
 		let other = fill(&mut state, 11).unwrap_err();
 		assert_eq!(other.code(), &Code::DevStateHalfMade);

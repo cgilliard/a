@@ -1,9 +1,18 @@
-//! Changes of the state, as a table: each takes the leaf an input or output
-//! says was at a position, and the one it says is put there
-//! ([`crate::logic::Change`]), up the state's tree ([`crate::state_tree`])
-//! to the root before and the root after. It's done for whoever asks
-//! ([`crate::ask`]), and asks in its turn: every hash is the compression
-//! table's to make ([`crate::compression`]).
+//! Changes of a tree, as a table: each takes the leaf an item says was at a
+//! place, and the one it says is put there ([`crate::logic::Change`]), up
+//! the tree to the root before and the root after. It's done for whoever
+//! asks ([`crate::ask`]), and asks in its turn: every hash is the
+//! compression table's to make ([`crate::compression`]).
+//!
+//! # The trees
+//!
+//! The same table for each of the state's trees ([`Tree`]), a circuit
+//! each: the outputs' ([`crate::state_tree`]), of 41 levels, which inputs
+//! and outputs change; the names' ([`crate::names`]), of 127, which reveals
+//! and updates change; and the commitments' slots, of 9, which commits,
+//! reveals and each block change. Each has its own kind of change and its
+//! own thread, and hashes its nodes in its own domain. What's said below of
+//! 41 rows is of as many as the tree has levels.
 //!
 //! # A row
 //!
@@ -55,22 +64,54 @@
 //! each row needs only its own words and those the row before is given.
 //! After setup, nothing allocates.
 
-use crate::ask::{self, CHANGE, COMPRESSION, STATE};
+use crate::ask::{self, CHANGE, COMPRESSION, NAME_CHANGE, SLOT_CHANGE, STATE};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::compression::{Call, Compressions};
 use crate::domain::{Domain, Hash};
 use crate::field::F;
 use crate::logic::Change;
+use crate::name;
+use crate::names::SLOTS_HEIGHT;
 use crate::par;
 use crate::state_tree::HEIGHT;
 
 /// The flags of a hash of one block that's all there is.
 const ALONE: u32 = KEYED_HASH | CHUNK_START | CHUNK_END | ROOT;
-/// The levels of a change: a row each.
+/// The levels of a change of the outputs' tree: a row each.
 pub const LEVELS: usize = HEIGHT as usize;
-/// The key a node of the tree is hashed with: its domain's.
-const KEY: [u32; 8] = [Domain::StateNode as u32, 0, 0, 0, 0, 0, 0, 0];
+
+/// One of the state's trees, as the table has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tree {
+	/// Its levels: a row each, of a change.
+	pub levels: usize,
+	/// The domain its nodes are hashed in.
+	pub node: Domain,
+	/// The kind of what asks a change of it, and of its thread.
+	pub change: u32,
+	pub thread: u32,
+}
+
+/// The outputs', the names' and the commitments' slots'.
+pub const OUTPUTS: Tree = Tree {
+	levels: LEVELS,
+	node: Domain::StateNode,
+	change: CHANGE,
+	thread: STATE,
+};
+pub const NAMES: Tree = Tree {
+	levels: name::HEIGHT as usize,
+	node: Domain::NamesNode,
+	change: NAME_CHANGE,
+	thread: ask::NAMES,
+};
+pub const SLOTS: Tree = Tree {
+	levels: SLOTS_HEIGHT as usize,
+	node: Domain::SlotsNode,
+	change: SLOT_CHANGE,
+	thread: ask::SLOTS,
+};
 
 /// Where the words are that the prover gives, all at the start of a row in
 /// this order: of them, what the row after reads.
@@ -86,17 +127,17 @@ mod at {
 	/// The height; and the change's number in the thread, at its last row.
 	pub const HEIGHT: usize = 4;
 	pub const NUMBER: usize = 5;
-	/// The position, what's left of it and what's left above this level:
-	/// two words each, the lower first.
+	/// The place, what's left of it and what's left above this level: four
+	/// words each, the lowest first.
 	pub const PLACE: usize = 6;
-	pub const LEFT: usize = 8;
-	pub const UP: usize = 10;
+	pub const LEFT: usize = 10;
+	pub const UP: usize = 14;
 	/// The nodes from below, of the leaf before and of the leaf after, eight
 	/// words each; the node beside them; and what each way's hash is given.
-	pub const NODES: usize = 12;
-	pub const BESIDE: usize = 28;
-	pub const GIVEN: usize = 36;
-	pub const FREE: usize = 52;
+	pub const NODES: usize = 18;
+	pub const BESIDE: usize = 34;
+	pub const GIVEN: usize = 42;
+	pub const FREE: usize = 58;
 }
 
 /// What a row computes, as it is run: the first of the words that turn each
@@ -111,14 +152,14 @@ struct Row<V> {
 	after: V,
 }
 
-/// A row, written once.
-fn row<C: Ctx>(c: &mut C) -> Row<C::V> {
+/// A row of a change of `tree`, written once.
+fn row<C: Ctx>(c: &mut C, tree: &Tree) -> Row<C::V> {
 	let free: [C::V; at::FREE] = std::array::from_fn(|_| c.free());
 	let w = |at: usize| free[at].clone();
 	let (on, first, last, side) = (w(at::ON), w(at::FIRST), w(at::LAST), w(at::SIDE));
 	let (height, number) = (w(at::HEIGHT), w(at::NUMBER));
 	let words = |from: usize, count: usize| &free[from..from + count];
-	let (place, left, up) = (words(at::PLACE, 2), words(at::LEFT, 2), words(at::UP, 2));
+	let (place, left, up) = (words(at::PLACE, 4), words(at::LEFT, 4), words(at::UP, 4));
 	let nodes = [words(at::NODES, 8), words(at::NODES + 8, 8)];
 	let beside = words(at::BESIDE, 8);
 	let given = [words(at::GIVEN, 8), words(at::GIVEN + 8, 8)];
@@ -169,7 +210,7 @@ fn row<C: Ctx>(c: &mut C) -> Row<C::V> {
 	let was = before(c, at::HEIGHT);
 	let next = c.add(&was, &one);
 	held(c, &height, &next, &goes);
-	let levels = c.constant(LEVELS as u32);
+	let levels = c.constant(tree.levels as u32);
 	held(c, &height, &levels, &last);
 	// What's left of the position: all of it at first, and then what the row
 	// before had above its lowest bit, which is the side. Nothing is left
@@ -178,12 +219,15 @@ fn row<C: Ctx>(c: &mut C) -> Row<C::V> {
 		held(c, own, &place[word], &first);
 		same(c, own, at::UP + word, &goes);
 	}
-	let turned = [c.rotr(&left[0], 1), c.rotr(&left[1], 1)];
+	let turned: [C::V; 4] = std::array::from_fn(|word| c.rotr(&left[word], 1));
 	let (low, high) = (c.constant(!0 >> 1), c.constant(1 << 31));
-	held(c, &up[0], &turned[0], &low);
-	held(c, &up[0], &turned[1], &high);
-	held(c, &up[1], &turned[1], &low);
-	c.disjoint(&up[1], &high);
+	for word in 0..4 {
+		held(c, &up[word], &turned[word], &low);
+		match turned.get(word + 1) {
+			Some(above) => held(c, &up[word], above, &high),
+			None => c.disjoint(&up[word], &high),
+		}
+	}
 	held(c, &side, &left[0], &one);
 	for word in up {
 		c.disjoint(word, &last);
@@ -219,19 +263,19 @@ fn row<C: Ctx>(c: &mut C) -> Row<C::V> {
 	let head = masked(c, &on, COMPRESSION);
 	masked(c, &on, 64);
 	masked(c, &on, ALONE);
-	masked(c, &on, KEY[0]);
+	masked(c, &on, tree.node as u32);
 	// What the first row receives: the change.
-	let asked = masked(c, &first, CHANGE);
+	let asked = masked(c, &first, tree.change);
 	for word in place.iter().chain(nodes[0]).chain(nodes[1]) {
 		c.and(&first, word);
 	}
 	// What the last receives, and sends: the roots, numbered.
-	let received = masked(c, &last, STATE);
+	let received = masked(c, &last, tree.thread);
 	c.and(&last, &number);
 	for word in given[0] {
 		c.and(&last, word);
 	}
-	let sent = masked(c, &last, STATE);
+	let sent = masked(c, &last, tree.thread);
 	c.and(&last, &next);
 	for word in given[1] {
 		c.and(&last, word);
@@ -245,10 +289,10 @@ fn row<C: Ctx>(c: &mut C) -> Row<C::V> {
 	}
 }
 
-/// The table's circuit. Allocates: made once.
-pub fn circuit() -> Circuit {
+/// The table's circuit, for `tree`. Allocates: made once.
+pub fn circuit(tree: &Tree) -> Circuit {
 	let mut symbolic = Symbolic::new();
-	let made = row(&mut symbolic);
+	let made = row(&mut symbolic, tree);
 	let words = |word: usize, count: usize| Sum::of(Source::Row, word, count);
 	let four = |word: usize| words(word, 4);
 	let (turns, head) = (symbolic.place(&made.turns), symbolic.place(&made.head));
@@ -269,9 +313,10 @@ pub fn circuit() -> Circuit {
 	}
 	let asked = symbolic.place(&made.asked);
 	symbolic.receive(ask::change(
-		words(asked, 3),
-		[four(asked + 3), four(asked + 7)],
-		[four(asked + 11), four(asked + 15)],
+		words(asked, 4),
+		words(asked + 4, 1),
+		[four(asked + 5), four(asked + 9)],
+		[four(asked + 13), four(asked + 17)],
 	));
 	let before = symbolic.place(&made.before);
 	symbolic.receive(ask::state(
@@ -305,13 +350,29 @@ fn element(words: &[u32]) -> F {
 	F(whole.fold(0, |whole, word| whole << 32 | u128::from(*word)))
 }
 
+/// A place as four words, the lowest first.
+fn place_words(place: u128) -> [u32; 4] {
+	std::array::from_fn(|word| (place >> (32 * word)) as u32)
+}
+
 /// The list that says `change`, as an input or output asks for it on the
 /// bus.
-pub fn asked(change: &Change) -> [F; 5] {
-	let (before, after) = (words(&change.before), words(&change.after));
-	let position = [change.position as u32, (change.position >> 32) as u32];
+pub fn asked(change: &Change) -> [F; 6] {
+	asked_of(
+		&OUTPUTS,
+		change.position.into(),
+		&change.before,
+		&change.after,
+	)
+}
+
+/// The list that says a change of `tree` at `place`, from `before` to
+/// `after`, as it's asked for on the bus.
+pub fn asked_of(tree: &Tree, place: u128, before: &Hash, after: &Hash) -> [F; 6] {
+	let (before, after, place) = (words(before), words(after), place_words(place));
 	[
-		element(&[CHANGE, position[0], position[1]]),
+		element(&[tree.change, place[0], place[1], place[2]]),
+		element(&place[3..]),
 		element(&before[..4]),
 		element(&before[4..]),
 		element(&after[..4]),
@@ -322,9 +383,15 @@ pub fn asked(change: &Change) -> [F; 5] {
 /// The list that says the state's root is `root` after `number` changes, as
 /// it is on the bus.
 pub fn state(number: u32, root: &Hash) -> [F; 3] {
+	thread(&OUTPUTS, number, root)
+}
+
+/// The list that says `tree`'s root is `root` after `number` changes, as it
+/// is on the bus.
+pub fn thread(tree: &Tree, number: u32, root: &Hash) -> [F; 3] {
 	let root = words(root);
 	[
-		element(&[STATE, number]),
+		element(&[tree.thread, number]),
 		element(&root[..4]),
 		element(&root[4..]),
 	]
@@ -334,6 +401,8 @@ pub fn state(number: u32, root: &Hash) -> [F; 3] {
 /// for each level.
 #[derive(Clone, Debug)]
 pub struct Changes {
+	/// The tree they're of.
+	tree: Tree,
 	/// For each row, the words of it the prover gives.
 	rows: Vec<[u32; at::FREE]>,
 	/// The fewest rows the table is to have, as a power of two.
@@ -341,10 +410,11 @@ pub struct Changes {
 }
 
 impl Changes {
-	/// Room for `changes` changes. Allocates: made once.
-	pub fn with_room(changes: usize) -> Self {
+	/// Room for `changes` changes of `tree`. Allocates: made once.
+	pub fn with_room(tree: Tree, changes: usize) -> Self {
 		Self {
-			rows: Vec::with_capacity(changes * LEVELS),
+			tree,
+			rows: Vec::with_capacity(changes * tree.levels),
 			least: 0,
 		}
 	}
@@ -353,6 +423,11 @@ impl Changes {
 	pub fn clear(&mut self) {
 		self.rows.clear();
 		self.least = 0;
+	}
+
+	/// The levels of a change of its tree.
+	pub fn levels(&self) -> usize {
+		self.tree.levels
 	}
 
 	/// How many rows are in use.
@@ -365,10 +440,10 @@ impl Changes {
 		self.rows.is_empty()
 	}
 
-	/// One more change: `change`, the `number`th of the thread, with `path`
-	/// the nodes beside its way up at each level, from the lowest. The
-	/// compressions it asks for are put with `asked`. The roots before and
-	/// after are given.
+	/// One more change of the outputs: `change`, the `number`th of the
+	/// thread, with `path` the nodes beside its way up at each level, from
+	/// the lowest. The compressions it asks for are put with `asked`. The
+	/// roots before and after are given.
 	pub fn push(
 		&mut self,
 		change: &Change,
@@ -376,19 +451,34 @@ impl Changes {
 		path: &[Hash; LEVELS],
 		asked: &mut Compressions,
 	) -> [Hash; 2] {
+		let leaves = [change.before, change.after];
+		self.push_at(change.position.into(), leaves, number, path, asked)
+	}
+
+	/// The same, of the tree's: at `place`, the leaf `leaves[0]` becoming
+	/// `leaves[1]`, with as many nodes in `path` as the tree has levels.
+	pub fn push_at(
+		&mut self,
+		place: u128,
+		leaves: [Hash; 2],
+		number: u32,
+		path: &[Hash],
+		asked: &mut Compressions,
+	) -> [Hash; 2] {
+		let levels = self.tree.levels;
 		assert!(
-			change.position < 1 << LEVELS,
+			place >> levels == 0 && path.len() == levels,
 			"a position past the tree's places"
 		);
 		assert!(
-			self.rows.len() + LEVELS <= self.rows.capacity(),
+			self.rows.len() + levels <= self.rows.capacity(),
 			"more changes than there's room for"
 		);
-		let two = |both: u64| [both as u32, (both >> 32) as u32];
-		let mut nodes = [words(&change.before), words(&change.after)];
+		let key = [self.tree.node as u32, 0, 0, 0, 0, 0, 0, 0];
+		let mut nodes = leaves.each_ref().map(words);
 		for (at, beside) in path.iter().enumerate() {
-			let left = change.position >> at;
-			let (side, last, beside) = (left & 1 == 1, at + 1 == LEVELS, words(beside));
+			let left = place >> at;
+			let (side, last, beside) = (left & 1 == 1, at + 1 == levels, words(beside));
 			let mask = |set: bool| if set { !0 } else { 0 };
 			let mut free = [0; at::FREE];
 			for (own, set) in free.iter_mut().zip([true, at == 0, last, side]) {
@@ -396,9 +486,9 @@ impl Changes {
 			}
 			free[at::HEIGHT] = at as u32 + 1;
 			free[at::NUMBER] = if last { number } else { 0 };
-			free[at::PLACE..][..2].copy_from_slice(&two(change.position));
-			free[at::LEFT..][..2].copy_from_slice(&two(left));
-			free[at::UP..][..2].copy_from_slice(&two(left >> 1));
+			free[at::PLACE..][..4].copy_from_slice(&place_words(place));
+			free[at::LEFT..][..4].copy_from_slice(&place_words(left));
+			free[at::UP..][..4].copy_from_slice(&place_words(left >> 1));
 			free[at::BESIDE..][..8].copy_from_slice(&beside);
 			for (way, node) in nodes.iter_mut().enumerate() {
 				let (low, high) = if side {
@@ -410,7 +500,7 @@ impl Changes {
 				block[..8].copy_from_slice(&low);
 				block[8..].copy_from_slice(&high);
 				let given = asked.push(Call {
-					cv: KEY,
+					cv: key,
 					block,
 					len: 64,
 					flags: ALONE,
@@ -451,7 +541,7 @@ impl Changes {
 				// The row before the first is the last.
 				let before = self.rows.get((at + count - 1) % count).unwrap_or(&idle);
 				let mut concrete = Concrete::new(place, free, before, &[], &[]);
-				row(&mut concrete);
+				row(&mut concrete, &self.tree);
 				concrete.finish();
 			}
 		});
@@ -471,11 +561,12 @@ mod tests {
 	use crate::state_tree::tests::{Model, hash_of, output};
 	use crate::test_support::{FuzzRng, allocations_during};
 	use crate::transcript::Transcript;
+	use std::collections::BTreeMap;
 	use std::sync::OnceLock;
 
 	fn shared() -> &'static Circuit {
 		static CIRCUIT: OnceLock<Circuit> = OnceLock::new();
-		CIRCUIT.get_or_init(circuit)
+		CIRCUIT.get_or_init(|| circuit(&OUTPUTS))
 	}
 
 	fn hashing() -> &'static Circuit {
@@ -575,7 +666,7 @@ mod tests {
 
 	fn gathered(made: &Made) -> (Changes, Compressions) {
 		let count = made.changes.len();
-		let mut changes = Changes::with_room(count);
+		let mut changes = Changes::with_room(OUTPUTS, count);
 		let mut asked = Compressions::with_room(count * 2 * LEVELS);
 		for (number, (change, path)) in made.changes.iter().enumerate() {
 			changes.push(change, number as u32, path, &mut asked);
@@ -609,6 +700,7 @@ mod tests {
 		let four = |from: usize| words(from, 4);
 		symbolic.send(ask::change(
 			words(0, 3),
+			Sum::constant(F::ZERO),
 			[four(3), four(7)],
 			[four(11), four(15)],
 		));
@@ -663,20 +755,111 @@ mod tests {
 			let own = free.get(at).unwrap_or(&idle);
 			let was = free.get((at + count - 1) % count).unwrap_or(&idle);
 			let mut concrete = Concrete::new(&mut words[cols * at..][..cols], own, was, &[], &[]);
-			row(&mut concrete);
+			row(&mut concrete, &OUTPUTS);
 			concrete.finish();
 		}
+	}
+
+	/// The root of a tree of `tree`'s with the leaves `leaves`, and the
+	/// nodes beside the way up from `place`.
+	fn root_and_path(tree: &Tree, leaves: &BTreeMap<u128, Hash>, place: u128) -> (Hash, Vec<Hash>) {
+		let mut empty = vec![EMPTY];
+		for height in 1..=tree.levels {
+			let below = empty[height - 1];
+			empty.push(domain::hash(tree.node, &[&below, &below]));
+		}
+		fn node(
+			tree: &Tree,
+			leaves: &BTreeMap<u128, Hash>,
+			base: u128,
+			height: usize,
+			empty: &[Hash],
+		) -> Hash {
+			let end = base + (1u128 << height);
+			if leaves.range(base..end).next().is_none() {
+				return empty[height];
+			}
+			if height == 0 {
+				return leaves[&base];
+			}
+			let half = 1u128 << (height - 1);
+			let low = node(tree, leaves, base, height - 1, empty);
+			let high = node(tree, leaves, base + half, height - 1, empty);
+			domain::hash(tree.node, &[&low, &high])
+		}
+		let path = (0..tree.levels)
+			.map(|at| node(tree, leaves, ((place >> at) ^ 1) << at, at, &empty))
+			.collect();
+		(node(tree, leaves, 0, tree.levels, &empty), path)
+	}
+
+	/// The trees of names and of slots, as the outputs': each change from
+	/// the root before to the root after, its own kind and thread, rows that
+	/// hold, and with whoever asks, what's sent is what's received.
+	#[test]
+	fn the_trees_of_names_and_slots() {
+		use crate::names::{NamesTree, SlotsTree};
+		assert_eq!(
+			root_and_path(&NAMES, &BTreeMap::new(), 0).0,
+			NamesTree::new().empty(name::HEIGHT)
+		);
+		assert_eq!(
+			root_and_path(&SLOTS, &BTreeMap::new(), 0).0,
+			SlotsTree::new().empty(SLOTS_HEIGHT)
+		);
+		for (tree, places) in [
+			(NAMES, [5u128, u128::MAX >> 1, 1 << 100 | 3, 5]),
+			(SLOTS, [0, 288, 17, 288]),
+		] {
+			let circuit = circuit(&tree);
+			let mut leaves = BTreeMap::new();
+			let mut changes = Changes::with_room(tree, places.len());
+			let mut asked = Compressions::with_room(places.len() * 2 * tree.levels);
+			let mut lists = Vec::new();
+			let first = root_and_path(&tree, &leaves, 0).0;
+			let mut root = first;
+			for (number, place) in places.into_iter().enumerate() {
+				let (before, path) = root_and_path(&tree, &leaves, place);
+				assert_eq!(before, root);
+				let was = leaves.get(&place).copied().unwrap_or(EMPTY);
+				let now = [number as u8 + 1; 32];
+				leaves.insert(place, now);
+				let ends = changes.push_at(place, [was, now], number as u32, &path, &mut asked);
+				root = root_and_path(&tree, &leaves, place).0;
+				assert_eq!(ends, [before, root]);
+				lists.push(asked_of(&tree, place, &was, &now).to_vec());
+				lists.push(thread(&tree, number as u32, &before).to_vec());
+			}
+			assert_eq!(changes.len(), places.len() * tree.levels);
+			let mut words = vec![0; (1 << circuit.log_cols) << changes.log_rows()];
+			changes.rows(&circuit, &mut words);
+			let table = table(&circuit, &words);
+			assert_eq!(table.broken(), None);
+			assert_eq!(table.traffic().1, lists);
+			// Its last sends the root the changes leave.
+			let sent = table.traffic().0;
+			let count = places.len() as u32;
+			assert_eq!(sent.last().unwrap(), &thread(&tree, count, &root).to_vec());
+		}
+		// A place past the tree's.
+		let mut changes = Changes::with_room(SLOTS, 1);
+		let mut asked = Compressions::with_room(2 * SLOTS.levels);
+		let path = [EMPTY; SLOTS_HEIGHT as usize];
+		let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			changes.push_at(1 << SLOTS_HEIGHT, [EMPTY; 2], 0, &path, &mut asked)
+		}));
+		assert!(past.is_err());
 	}
 
 	#[test]
 	fn the_circuit() {
 		let circuit = shared();
 		assert_eq!((circuit.log_cols, circuit.program_cols), (7, 0));
-		assert_eq!(circuit.constraints.len(), 152);
+		assert_eq!(circuit.constraints.len(), 172);
 		assert!(circuit.muls.is_empty() && circuit.public_sends.is_empty());
 		let lens = |lists: &[Vec<Sum>]| lists.iter().map(Vec::len).collect::<Vec<_>>();
 		assert_eq!(lens(&circuit.sends), [9, 9, 3]);
-		assert_eq!(lens(&circuit.receives), [5, 3]);
+		assert_eq!(lens(&circuit.receives), [6, 3]);
 	}
 
 	#[test]
@@ -685,7 +868,7 @@ mod tests {
 		// after: two compressions a level.
 		let made = made(&POSITIONS);
 		for (at, (change, path)) in made.changes.iter().enumerate() {
-			let mut changes = Changes::with_room(1);
+			let mut changes = Changes::with_room(OUTPUTS, 1);
 			let mut asked = Compressions::with_room(2 * LEVELS);
 			let roots = changes.push(change, 0, path, &mut asked);
 			assert_eq!(roots, [made.roots[at], made.roots[at + 1]], "{at}");
@@ -807,7 +990,7 @@ mod tests {
 		let spent = change(&mut model, 3);
 		wrong.push((spent, path(&model, 3), hash_of(&model)));
 		for (change, beside, root) in &wrong {
-			let mut changes = Changes::with_room(1);
+			let mut changes = Changes::with_room(OUTPUTS, 1);
 			let mut asked = Compressions::with_room(2 * LEVELS);
 			let [before, _] = changes.push(change, 0, beside, &mut asked);
 			assert_ne!(before, *root, "{change:?}");
@@ -963,7 +1146,7 @@ mod tests {
 	fn nothing_allocates() {
 		let made = made(&[3]);
 		let (change, path) = &made.changes[0];
-		let mut changes = Changes::with_room(1);
+		let mut changes = Changes::with_room(OUTPUTS, 1);
 		let mut asked = Compressions::with_room(2 * LEVELS);
 		let mut words = vec![0; (1 << shared().log_cols) << 6];
 		let n = allocations_during(|| {
@@ -986,14 +1169,14 @@ mod tests {
 			after: [1; 32],
 		};
 		let mut asked = Compressions::with_room(2 * LEVELS);
-		Changes::with_room(1).push(&change, 0, &[EMPTY; LEVELS], &mut asked);
+		Changes::with_room(OUTPUTS, 1).push(&change, 0, &[EMPTY; LEVELS], &mut asked);
 	}
 
 	#[test]
 	#[should_panic(expected = "more changes than there's room for")]
 	fn more_than_there_is_room_for() {
 		let made = made(&[3, 4]);
-		let mut changes = Changes::with_room(1);
+		let mut changes = Changes::with_room(OUTPUTS, 1);
 		let mut asked = Compressions::with_room(4 * LEVELS);
 		for (change, path) in &made.changes {
 			changes.push(change, 0, path, &mut asked);

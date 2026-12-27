@@ -38,13 +38,30 @@
 //! back to the wallet ([`Wallet::cancel`]); the pool takes a replacement
 //! that pays at least the fee it replaces and its own floor besides.
 //!
+//! # Names
+//!
+//! The wallet commits to a name ([`Naming::Commit`]), reveals it 6 to 288
+//! blocks after ([`Naming::Reveal`]), and changes or hands on the names its
+//! addresses own ([`Naming::Update`]): each a transaction of its own, which
+//! spends an output for the fee and is signed as a payment is. The salt of
+//! a commitment is of the wallet's names key and the name ([`Wallet::salt`]),
+//! and the names key of its seed ([`names_key`]): so a wallet made again from
+//! its phrase can still reveal what it committed to, finding its commitment
+//! in the state's slots. The names key is kept in the file, so the chain
+//! thread works out commitments without the password; it shows only salts,
+//! and nothing of the keys. The wallet keeps the records it's committed to
+//! and the names its addresses have owned, to show them; what's so of each
+//! is read from the state.
+//!
 //! # The file
 //!
 //! `wallet.dat` in the data directory, written whole to `wallet.dat.tmp`,
 //! synced, and renamed over it ([`Wallet::save`]). In it are the secret,
 //! plain or locked under a password ([`seal`]), and what the wallet holds:
-//! its outputs, what blocks that can be undone spent, the history, and the
-//! transactions not yet beyond undoing. All of it but the secret is plain,
+//! its outputs, what blocks that can be undone spent, the history, the
+//! transactions not yet beyond undoing, and its names key, the records it's
+//! committed to and the names it's owned. A file of the version before
+//! names is read as having none, and its names key is made as it's opened. All of it but the secret is plain,
 //! as the chain is. It ends with a hash of the rest, so a file written over
 //! is found to be.
 //!
@@ -56,6 +73,7 @@ use crate::blake3;
 use crate::coins;
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
+use crate::name::{self, Name, Op};
 use crate::network::Network;
 use crate::phrase::{self, ENTROPY_BYTES};
 use crate::platform;
@@ -175,6 +193,11 @@ pub fn key<H: sphincs::Params>(seed: &Hash, number: u32) -> SecretKey<H> {
 	)
 }
 
+/// The key to the salts of the wallet's commitments to names, of its seed.
+pub fn names_key(seed: &Hash) -> Hash {
+	domain::hash(Domain::NamesKey, &[seed])
+}
+
 /// Some of the wallet's keys, made from its entropy as they're needed: making
 /// one takes about a quarter as long as signing. Whoever signs holds them,
 /// and not for longer than that.
@@ -266,6 +289,43 @@ pub enum Kind {
 	Sent = 0,
 	/// An output paid to it, by another's transaction or a block's reward.
 	Received = 1,
+	/// An operation on a name: its `to` is the name's 32 bytes, and the
+	/// first byte of its memo what's done ([`name::COMMIT`],
+	/// [`name::REVEAL`], [`name::UPDATE`], or [`GIVE`]).
+	Named = 2,
+}
+
+/// What a row of [`Kind::Named`] says of a name handed on to another owner.
+pub const GIVE: u8 = 4;
+
+/// What's done to a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Naming {
+	/// A commitment to the record, with the wallet's salt for its name.
+	Commit(name::Record),
+	/// The record revealed, committed to at `height`.
+	Reveal { record: name::Record, height: u32 },
+	/// The record put in place of the name's, which the wallet's address
+	/// `owner` owns: it signs.
+	Update { record: name::Record, owner: u32 },
+}
+
+impl Naming {
+	pub fn record(&self) -> &name::Record {
+		match self {
+			Self::Commit(record) | Self::Reveal { record, .. } | Self::Update { record, .. } => {
+				record
+			}
+		}
+	}
+}
+
+/// A record the wallet's committed to, and the block it had followed when it
+/// did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Committed {
+	pub record: name::Record,
+	pub since: u64,
 }
 
 /// Where a row's transaction is.
@@ -356,6 +416,8 @@ pub enum Unpaid {
 	NoRow,
 	/// The fee asked for is no more than the one it would replace.
 	FeeTooLow,
+	/// The wallet has no names key: it's made as the wallet's opened.
+	NoNamesKey,
 }
 
 /// A transaction chosen, for its signers to sign.
@@ -372,6 +434,8 @@ pub struct Plan {
 	/// back to the wallet.
 	pub replaces: Option<u32>,
 	pub cancels: bool,
+	/// What it does to a name, if anything.
+	pub naming: Option<Naming>,
 }
 
 /// How many bytes a transaction of these counts is.
@@ -400,6 +464,12 @@ pub struct Wallet {
 	rows: Vec<Row>,
 	next_row: u32,
 	sending: Vec<Sending>,
+	/// The key to its salts, once it's had its seed ([`names_key`]).
+	names_key: Option<Hash>,
+	/// The records it's committed to that aren't revealed, nor too old to be.
+	committed: Vec<Committed>,
+	/// The names its addresses have owned, in order.
+	names: Vec<Name>,
 	/// Whether there's what the file doesn't have, but for the block
 	/// followed last; and that block, as the file has it.
 	changed: bool,
@@ -411,7 +481,9 @@ pub struct Wallet {
 
 /// What the file begins with.
 const MAGIC: &[u8; 16] = b"tabminer wallet\n";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The version before names: read as having none, and no names key.
+const BEFORE_NAMES: u32 = 1;
 /// What a row is, in the file.
 const ROW: usize = 4 + 1 + 1 + 8 + 8 + 8 + 32 + 4 + 32 + 8;
 const OWNED: usize = 8 + 8 + OUTPUT;
@@ -433,6 +505,9 @@ impl Wallet {
 			rows: Vec::new(),
 			next_row: 0,
 			sending: Vec::new(),
+			names_key: None,
+			committed: Vec::new(),
+			names: Vec::new(),
 			changed: true,
 			saved_followed: (0, [0; 32]),
 			fresh: false,
@@ -467,6 +542,89 @@ impl Wallet {
 	pub fn set_record(&mut self, record: Vec<u8>) {
 		self.record = record;
 		self.changed = true;
+	}
+
+	/// Whether it has its names key.
+	pub fn has_names_key(&self) -> bool {
+		self.names_key.is_some()
+	}
+
+	/// Its names key, of its seed ([`names_key`]).
+	pub fn set_names_key(&mut self, key: Hash) {
+		self.names_key = Some(key);
+		self.changed = true;
+	}
+
+	/// The salt of its commitment to `name`, if it has its names key.
+	pub fn salt(&self, name: &Name) -> Option<Hash> {
+		let key = self.names_key.as_ref()?;
+		Some(domain::hash(Domain::NameSalt, &[key, name.bytes()]))
+	}
+
+	/// The records it's committed to, that aren't revealed nor too old to be.
+	pub fn committed(&self) -> &[Committed] {
+		&self.committed
+	}
+
+	/// The names its addresses have owned, in order: whose they are now is
+	/// the state's to say.
+	pub fn names(&self) -> &[Name] {
+		&self.names
+	}
+
+	/// A name one of its addresses owns now, to be shown.
+	fn owns(&mut self, name: Name) {
+		if let Err(at) = self.names.binary_search(&name) {
+			self.names.insert(at, name);
+			self.changed = true;
+		}
+	}
+
+	/// What the block at `height` did to names, `ops`: those it registered or
+	/// handed to the wallet's addresses are shown as its, and what it's
+	/// committed to is let go once revealed, by whoever, or too old to be.
+	pub fn named(&mut self, height: u64, ops: impl Iterator<Item = Op>) {
+		for op in ops {
+			let record = match op {
+				Op::Reveal { record, .. } => {
+					let len = self.committed.len();
+					self.committed.retain(|c| c.record.name != record.name);
+					self.changed |= self.committed.len() != len;
+					record
+				}
+				Op::Update { record } => record,
+				Op::Commit { .. } => continue,
+			};
+			if self.number(&record.owner).is_some() {
+				self.owns(record.name);
+			}
+		}
+		// Its block, if any, is in this many of the one it followed, and
+		// its reveal in this many more.
+		let most = 2 * u64::from(name::SLOTS);
+		let len = self.committed.len();
+		self.committed
+			.retain(|c| height <= c.since.saturating_add(most));
+		self.changed |= self.committed.len() != len;
+	}
+
+	/// Reads all of the state's names, `read`, for those its addresses own.
+	pub fn scan_names(
+		&mut self,
+		read: impl FnOnce(&mut dyn FnMut(&name::Record) -> bool) -> Result<(), Error>,
+	) -> Result<(), Error> {
+		let mut found = Vec::new();
+		let index = &self.index;
+		read(&mut |record| {
+			if number_in(index, &record.owner).is_some() {
+				found.push(record.name);
+			}
+			true
+		})?;
+		for name in found {
+			self.owns(name);
+		}
+		Ok(())
 	}
 
 	pub fn addresses(&self) -> &[Address] {
@@ -919,7 +1077,95 @@ impl Wallet {
 		if change > 0 {
 			outputs.push(transaction::output(&self.addresses[0], change, &[0; 4]));
 		}
-		self.planned(&chosen, outputs, fee, None, (to, memo, amount))
+		let paid = (to, memo, amount);
+		self.planned(&chosen, outputs, fee, None, paid, (&[], &[], None))
+	}
+
+	/// What `naming` does, paying `rate` units a byte, the rest of what it
+	/// spends back to address 0: what's to be signed. It spends the wallet's
+	/// largest outputs first, as few as pay the fee and leave at least dust.
+	pub fn plan_names(&self, naming: Naming, rate: u64, rules: &Rules) -> Result<Plan, Unpaid> {
+		let record = *naming.record();
+		let salt = || self.salt(&record.name).ok_or(Unpaid::NoNamesKey);
+		let (ops, updates) = match naming {
+			Naming::Commit(_) => {
+				let commitment = record.commit(&salt()?);
+				(vec![Op::Commit { commitment }], Vec::new())
+			}
+			Naming::Reveal { height, .. } => {
+				let salt = salt()?;
+				(
+					vec![Op::Reveal {
+						record,
+						salt,
+						height,
+					}],
+					Vec::new(),
+				)
+			}
+			Naming::Update { owner, .. } => (Vec::new(), vec![(owner, record)]),
+		};
+		let mut free: Vec<(u32, Owned)> = (self.spendable())
+			.map(|owned| {
+				let number = self.number(transaction::address(&owned.output));
+				(number.unwrap(), *owned)
+			})
+			.collect();
+		free.sort_by(|(_, a), (_, b)| {
+			(b.value().cmp(&a.value())).then(a.position.cmp(&b.position))
+		});
+		let change = |value| transaction::output(&self.addresses[0], value, &[0; 4]);
+		let fee_of = |chosen: &[(u32, Owned)]| -> Result<u64, Unpaid> {
+			// (Its length is the same whatever the change.)
+			let draft = self.draft(chosen, &[change(1)], (&ops, &updates));
+			let length = draft.as_bytes().len();
+			match length <= rules.max_tx {
+				true => Ok(rate.saturating_mul(length as u64)),
+				false => Err(Unpaid::TooMany),
+			}
+		};
+		let (mut chosen, mut have) = (Vec::new(), 0u64);
+		// (With nothing to spend: what one input of address 0 would cost.)
+		let signers = 1 + usize::from(updates.iter().any(|(owner, _)| *owner != 0));
+		let kinds = (ops.iter().map(Op::kind)).chain(updates.iter().map(|_| name::UPDATE));
+		let extra: usize = kinds.map(|kind| name::len_of(kind).expect("one")).sum();
+		let alone = rate.saturating_mul((bytes(signers, 1, 1) + extra) as u64);
+		let mut need = alone.saturating_add(rules.dust);
+		for owned in free {
+			have = have.saturating_add(owned.1.value());
+			chosen.push(owned);
+			let fee = fee_of(&chosen)?;
+			need = fee.saturating_add(rules.dust);
+			if have >= need {
+				let (to, memo) = (&self.addresses[0], &[0; 4]);
+				let outputs = vec![change(have - fee)];
+				let named = (&ops[..], &updates[..], Some(naming));
+				return self.planned(&chosen, outputs, fee, None, (to, memo, 0), named);
+			}
+		}
+		Err(Unpaid::Short { have, need })
+	}
+
+	/// The transaction spending `chosen`, making `outputs`, and doing `ops`
+	/// and `updates` (each under the wallet's address of that number).
+	fn draft(
+		&self,
+		chosen: &[(u32, Owned)],
+		outputs: &[Output],
+		(ops, updates): (&[Op], &[(u32, name::Record)]),
+	) -> Draft {
+		let inputs: Vec<(Address, Input)> = (chosen.iter())
+			.map(|(n, owned)| {
+				(
+					self.addresses[*n as usize],
+					Input::of(owned.position, &owned.output),
+				)
+			})
+			.collect();
+		let updates: Vec<(Address, name::Record)> = (updates.iter())
+			.map(|(n, record)| (self.addresses[*n as usize], *record))
+			.collect();
+		Draft::with_names(&inputs, outputs, ops, &updates).expect("a transaction")
 	}
 
 	fn planned(
@@ -929,17 +1175,11 @@ impl Wallet {
 		fee: u64,
 		replaces: Option<u32>,
 		(to, memo, amount): (&Address, &Memo, u64),
+		(ops, updates, naming): (&[Op], &[(u32, name::Record)], Option<Naming>),
 	) -> Result<Plan, Unpaid> {
-		let inputs: Vec<(Address, Input)> = (chosen.iter())
-			.map(|(n, owned)| {
-				(
-					self.addresses[*n as usize],
-					Input::of(owned.position, &owned.output),
-				)
-			})
-			.collect();
-		let draft = Draft::new(&inputs, &outputs).expect("a transaction");
+		let draft = self.draft(chosen, &outputs, (ops, updates));
 		let mut signers: Vec<u32> = chosen.iter().map(|(n, _)| *n).collect();
+		signers.extend(updates.iter().map(|(n, _)| *n));
 		signers.sort_unstable();
 		signers.dedup();
 		Ok(Plan {
@@ -951,6 +1191,7 @@ impl Wallet {
 			fee,
 			replaces,
 			cancels: false,
+			naming,
 		})
 	}
 
@@ -967,9 +1208,9 @@ impl Wallet {
 	}
 
 	fn replace(&self, number: u32, rate: u64, rules: &Rules, cancel: bool) -> Result<Plan, Unpaid> {
-		let row = self
-			.row(number)
-			.filter(|row| row.kind == Kind::Sent && row.stage == Stage::Pending);
+		let row = self.row(number).filter(|row| {
+			matches!(row.kind, Kind::Sent | Kind::Named) && row.stage == Stage::Pending
+		});
 		let row = row.ok_or(Unpaid::NoRow)?;
 		let sending = self
 			.sending
@@ -990,8 +1231,17 @@ impl Wallet {
 			})
 			.collect();
 		let have: u64 = chosen.iter().map(|(_, owned)| owned.value()).sum();
-		let signers = transaction.signers().count();
 		let old_fee = transaction.fee().unwrap_or(0);
+		// What it does to names it does still, unless it's cancelled.
+		let (ops, updates, naming) = match cancel {
+			true => (Vec::new(), Vec::new(), None),
+			false => self.named_of(&transaction, row),
+		};
+		let mut signers: Vec<u32> = chosen.iter().map(|(n, _)| *n).collect();
+		signers.extend(updates.iter().map(|(n, _)| *n));
+		signers.sort_unstable();
+		signers.dedup();
+		let signers = signers.len();
 		let (to, memo) = match cancel {
 			true => (self.addresses[0], [0; 4]),
 			false => (row.to, row.memo),
@@ -1001,7 +1251,9 @@ impl Wallet {
 		} else {
 			transaction.outputs().len()
 		};
-		let length = bytes(signers, chosen.len(), count) as u64;
+		let kinds = (ops.iter().map(Op::kind)).chain(updates.iter().map(|_| name::UPDATE));
+		let extra: usize = kinds.map(|kind| name::len_of(kind).expect("one")).sum();
+		let length = (bytes(signers, chosen.len(), count) + extra) as u64;
 		// The pool's rule: the fee it replaces, and its own floor besides.
 		let fee = rate
 			.saturating_mul(length)
@@ -1025,7 +1277,9 @@ impl Wallet {
 				// one of the wallet's.
 				let more = fee - old_fee;
 				let mut kept: Vec<Output> = transaction.outputs().to_vec();
-				let change = (kept.len() > 1).then(|| kept.len() - 1);
+				// (One on a name's has only its change.)
+				let least = usize::from(row.kind != Kind::Named);
+				let change = (kept.len() > least).then(|| kept.len() - 1);
 				let Some(change) = change else {
 					return Err(Unpaid::Short {
 						have: 0,
@@ -1043,9 +1297,43 @@ impl Wallet {
 				row.amount
 			}
 		};
-		let mut plan = self.planned(&chosen, outputs, fee, Some(number), (&to, &memo, amount))?;
+		let paid = (&to, &memo, amount);
+		let named = (&ops[..], &updates[..], naming);
+		let mut plan = self.planned(&chosen, outputs, fee, Some(number), paid, named)?;
 		plan.cancels = cancel;
 		Ok(plan)
+	}
+
+	/// What `transaction`, of row `row`, does to names: its commit and
+	/// reveals, its updates (each with the number of its owner's address),
+	/// and what that is.
+	fn named_of(
+		&self,
+		transaction: &Transaction<'_>,
+		row: &Row,
+	) -> (Vec<Op>, Vec<(u32, name::Record)>, Option<Naming>) {
+		let ops: Vec<Op> = transaction.named().iter().collect();
+		let updates: Vec<(u32, name::Record)> = (transaction.updates())
+			.filter_map(|(key, op)| match op {
+				Op::Update { record } => Some((self.number(key).expect("its own"), record)),
+				_ => None,
+			})
+			.collect();
+		let naming = match (ops.first(), updates.first()) {
+			(Some(Op::Reveal { record, height, .. }), _) => Some(Naming::Reveal {
+				record: *record,
+				height: *height,
+			}),
+			(Some(Op::Commit { .. }), _) => (self.committed.iter())
+				.find(|c| c.record.name.bytes() == &row.to)
+				.map(|c| Naming::Commit(c.record)),
+			(_, Some((owner, record))) => Some(Naming::Update {
+				record: *record,
+				owner: *owner,
+			}),
+			_ => None,
+		};
+		(ops, updates, naming)
 	}
 
 	/// `plan`, signed as `bytes`, was taken by the pool: a row for it, and
@@ -1054,13 +1342,37 @@ impl Wallet {
 		let id = Transaction::read(&bytes)
 			.expect("taken by the pool")
 			.commitment(&self.network);
+		let (kind, to, memo) = match plan.naming.filter(|_| !plan.cancels) {
+			None => (Kind::Sent, plan.to, plan.memo),
+			Some(naming) => {
+				let record = naming.record();
+				let done = match naming {
+					Naming::Commit(_) => name::COMMIT,
+					Naming::Reveal { .. } => name::REVEAL,
+					Naming::Update { owner, .. }
+						if record.owner == self.addresses[owner as usize] =>
+					{
+						name::UPDATE
+					}
+					Naming::Update { .. } => GIVE,
+				};
+				(Kind::Named, *record.name.bytes(), [done, 0, 0, 0])
+			}
+		};
+		if let Some(Naming::Commit(record)) = plan.naming.filter(|_| plan.replaces.is_none()) {
+			self.committed.retain(|c| c.record.name != record.name);
+			self.committed.push(Committed {
+				record,
+				since: self.followed.0,
+			});
+		}
 		let number = self.add_row(Row {
 			number: 0,
-			kind: Kind::Sent,
+			kind,
 			amount: plan.amount,
 			fee: plan.fee,
-			to: plan.to,
-			memo: plan.memo,
+			to,
+			memo,
 			id,
 			stage: Stage::Pending,
 			secs,
@@ -1182,6 +1494,22 @@ impl Wallet {
 			out.extend((sending.bytes.len() as u32).to_le_bytes());
 			out.extend(&sending.bytes);
 		}
+		match &self.names_key {
+			None => out.push(0),
+			Some(key) => {
+				out.push(1);
+				out.extend(key);
+			}
+		}
+		out.extend((self.committed.len() as u32).to_le_bytes());
+		for committed in &self.committed {
+			out.extend(committed.record.to_bytes());
+			out.extend(committed.since.to_le_bytes());
+		}
+		out.extend((self.names.len() as u32).to_le_bytes());
+		for name in &self.names {
+			out.extend(name.bytes());
+		}
 		let check = blake3::hash(out);
 		out.extend(check);
 	}
@@ -1195,7 +1523,11 @@ impl Wallet {
 			return Err(corrupt());
 		}
 		let mut r = Reader(body);
-		if r.take(16)? != MAGIC || r.u32()? != VERSION {
+		if r.take(16)? != MAGIC {
+			return Err(corrupt());
+		}
+		let version = r.u32()?;
+		if version != VERSION && version != BEFORE_NAMES {
 			return Err(corrupt());
 		}
 		if r.take(32)? != self.network.nonce {
@@ -1250,6 +1582,7 @@ impl Wallet {
 			let kind = match r.u8()? {
 				0 => Kind::Sent,
 				1 => Kind::Received,
+				2 => Kind::Named,
 				_ => return Err(corrupt()),
 			};
 			let (stage, value) = (r.u8()?, r.u64()?);
@@ -1290,6 +1623,25 @@ impl Wallet {
 				return Err(corrupt());
 			}
 			self.sending.push(Sending { row, height, bytes });
+		}
+		if version == VERSION {
+			self.names_key = match r.u8()? {
+				0 => None,
+				1 => Some(r.array()?),
+				_ => return Err(corrupt()),
+			};
+			for _ in 0..r.count(name::RECORD + 8)? {
+				let record = name::Record::from_bytes(&r.array()?).ok_or_else(corrupt)?;
+				let since = r.height()?;
+				self.committed.push(Committed { record, since });
+			}
+			for _ in 0..r.count(name::MOST)? {
+				self.names
+					.push(Name::from_bytes(&r.array()?).ok_or_else(corrupt)?);
+			}
+			if !self.names.is_sorted_by(|a, b| a < b) {
+				return Err(corrupt());
+			}
 		}
 		match r.0.is_empty() {
 			true => Ok(()),
@@ -1418,7 +1770,9 @@ pub fn open<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 ) -> Result<(Wallet, Option<String>), Error> {
 	if let Some(mut wallet) = Wallet::read(path, network)? {
 		let has = wallet.addresses.len() as u32;
-		if count > has {
+		// Its seed is needed for more addresses, or for a names key of a
+		// file from before names: once.
+		if count > has || !wallet.has_names_key() {
 			let password = match locked(wallet.record()) {
 				true => password(Ask::Unlock)?,
 				false => String::new(),
@@ -1427,7 +1781,7 @@ pub fn open<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 			let more = Keys::<H>::of(&entropy, network, has..count).addresses();
 			wallet.addresses.extend(more);
 			wallet.reindex();
-			wallet.changed = true;
+			wallet.set_names_key(names_key(&phrase::seed(&entropy, network)));
 			wallet.save()?;
 		}
 		return Ok((wallet, None));
@@ -1464,6 +1818,7 @@ fn made<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 ) -> Result<Wallet, Error> {
 	let addresses = Keys::<H>::new(entropy, network, count).addresses();
 	let mut wallet = Wallet::new(path, network, seal(entropy, password, rng), addresses);
+	wallet.set_names_key(names_key(&phrase::seed(entropy, network)));
 	wallet.save()?;
 	Ok(wallet)
 }
@@ -2092,6 +2447,238 @@ mod tests {
 		);
 		assert!(all.draft.as_bytes().len() <= RULES.max_tx);
 		world.send(&all).unwrap();
+	}
+
+	/// A record of `name`, owned by and standing for `owner`.
+	fn record(name: &str, owner: Address) -> name::Record {
+		name::Record {
+			name: Name::new(name).unwrap(),
+			owner,
+			value: owner,
+			data: [0; 32],
+		}
+	}
+
+	/// `plan` signed by the world's keys and kept, not given to any pool: the
+	/// transaction's bytes, and its row.
+	fn kept(world: &mut World, plan: &Plan) -> (Vec<u8>, u32) {
+		let bytes = world.keys.sign(plan, &DEV);
+		Transaction::read(&bytes)
+			.unwrap()
+			.verify_with::<Quick>(&DEV)
+			.unwrap();
+		let row = world.wallet.sent(plan, bytes.clone(), 0);
+		(bytes, row)
+	}
+
+	#[test]
+	fn a_name_is_committed_revealed_and_changed_by_its_owner() {
+		let mut world = World::new("wallet-names");
+		let a = world.address(0);
+		let coin = transaction::output(&a, COIN, &[0; 4]);
+		world.block(&[], &[coin; 4]);
+		let alice = record("alice", a);
+		// No names key, no commitment.
+		let commit = Naming::Commit(alice);
+		assert_eq!(
+			world.wallet.plan_names(commit, 30, &RULES).unwrap_err(),
+			Unpaid::NoNamesKey
+		);
+		let seed = phrase::seed(&[3; 16], &DEV);
+		world.wallet.set_names_key(names_key(&seed));
+		// The salt is of the seed and the name, and of nothing else.
+		let salt = world.wallet.salt(&alice.name).unwrap();
+		assert_eq!(
+			salt,
+			domain::hash(Domain::NameSalt, &[&names_key(&seed), alice.name.bytes()])
+		);
+		assert_ne!(salt, world.wallet.salt(&Name::new("bob").unwrap()).unwrap());
+		assert_ne!(names_key(&seed), names_key(&phrase::seed(&[4; 16], &DEV)));
+		// Committed: one input for the fee, the rest back to address 0.
+		let plan = world.wallet.plan_names(commit, 30, &RULES).unwrap();
+		let length = plan.draft.as_bytes().len() as u64;
+		assert_eq!(
+			(plan.fee, plan.amount, &plan.signers[..]),
+			(30 * length, 0, &[0][..])
+		);
+		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
+		let commitment = alice.commit(&salt);
+		assert_eq!(
+			transaction.named().iter().collect::<Vec<_>>(),
+			[Op::Commit { commitment }]
+		);
+		assert_eq!(
+			transaction.outputs(),
+			[transaction::output(&a, COIN - plan.fee, &[0; 4])]
+		);
+		let (_, row) = kept(&mut world, &plan);
+		let shown = *world.wallet.row(row).unwrap();
+		assert_eq!(
+			(shown.kind, shown.to, shown.memo[0]),
+			(Kind::Named, *alice.name.bytes(), name::COMMIT)
+		);
+		assert_eq!(
+			world.wallet.committed(),
+			[Committed {
+				record: alice,
+				since: 1
+			}]
+		);
+		// Paying more, it commits still; cancelled, it doesn't.
+		let bumped = world.wallet.bump(row, 60, &RULES).unwrap();
+		assert_eq!((bumped.naming, bumped.replaces), (Some(commit), Some(row)));
+		let transaction = Transaction::read(bumped.draft.as_bytes()).unwrap();
+		assert_eq!(transaction.named().iter().count(), 1);
+		assert_eq!(bumped.draft.as_bytes().len() as u64, length);
+		let (_, again) = kept(&mut world, &bumped);
+		assert_eq!(world.wallet.row(again).unwrap().kind, Kind::Named);
+		assert_eq!(world.wallet.committed().len(), 1);
+		let cancel = world.wallet.cancel(again, 90, &RULES).unwrap();
+		let transaction = Transaction::read(cancel.draft.as_bytes()).unwrap();
+		assert_eq!((transaction.ops().iter().count(), cancel.naming), (0, None));
+		let (_, cancelled) = kept(&mut world, &cancel);
+		assert_eq!(world.wallet.row(cancelled).unwrap().kind, Kind::Sent);
+		// Revealed: the record, the salt and the commitment's height.
+		let reveal = Naming::Reveal {
+			record: alice,
+			height: 7,
+		};
+		let plan = world.wallet.plan_names(reveal, 30, &RULES).unwrap();
+		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
+		assert_eq!(
+			transaction.named().iter().collect::<Vec<_>>(),
+			[Op::Reveal {
+				record: alice,
+				salt,
+				height: 7
+			}]
+		);
+		// Changed by its owner, address 3, which has nothing to spend: it signs
+		// besides the one that pays the fee.
+		let owned = name::Record {
+			owner: world.address(3),
+			..alice
+		};
+		let given = name::Record {
+			owner: TO,
+			value: TO,
+			..owned
+		};
+		let update = Naming::Update {
+			record: given,
+			owner: 3,
+		};
+		let plan = world.wallet.plan_names(update, 30, &RULES).unwrap();
+		assert_eq!(plan.signers, [0, 3]);
+		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
+		let updates: Vec<_> = transaction.updates().map(|(key, op)| (*key, op)).collect();
+		assert_eq!(updates, [(world.address(3), Op::Update { record: given })]);
+		let (_, row) = kept(&mut world, &plan);
+		assert_eq!(world.wallet.row(row).unwrap().memo[0], GIVE);
+		let own = name::Record { value: TO, ..owned };
+		let plan = world.wallet.plan_names(
+			Naming::Update {
+				record: own,
+				owner: 3,
+			},
+			30,
+			&RULES,
+		);
+		let (_, row) = kept(&mut world, &plan.unwrap());
+		assert_eq!(world.wallet.row(row).unwrap().memo[0], name::UPDATE);
+		// Too little to pay the fee and leave dust.
+		let mut poor = World::new("wallet-names-poor");
+		poor.wallet.set_names_key(names_key(&seed));
+		let short = poor.wallet.plan_names(commit, 30, &RULES);
+		assert!(
+			matches!(short, Err(Unpaid::Short { have: 0, .. })),
+			"{short:?}"
+		);
+		poor.block(&[], &[transaction::output(&a, 1000, &[0; 4])]);
+		let short = poor.wallet.plan_names(commit, 30, &RULES);
+		assert!(
+			matches!(short, Err(Unpaid::Short { have: 1000, .. })),
+			"{short:?}"
+		);
+	}
+
+	#[test]
+	fn a_wallet_follows_its_names_and_keeps_them() {
+		let mut world = World::new("wallet-names-kept");
+		let a = world.address(0);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4]); 2]);
+		let seed = phrase::seed(&[3; 16], &DEV);
+		world.wallet.set_names_key(names_key(&seed));
+		let (alice, bob) = (record("alice", a), record("bob", a));
+		for record in [alice, bob] {
+			let plan = world
+				.wallet
+				.plan_names(Naming::Commit(record), 30, &RULES)
+				.unwrap();
+			kept(&mut world, &plan);
+		}
+		assert_eq!(world.wallet.committed().len(), 2);
+		// Revealed, alice is its; one handed to it is too; another's isn't.
+		let theirs = record("carol", TO);
+		let handed = record("dave", world.address(2));
+		let salt = [0; 32];
+		let ops = [
+			Op::Reveal {
+				record: alice,
+				salt,
+				height: 1,
+			},
+			Op::Reveal {
+				record: theirs,
+				salt,
+				height: 1,
+			},
+			Op::Update { record: handed },
+		];
+		world.wallet.named(8, ops.into_iter());
+		let names: Vec<&str> = world.wallet.names().iter().map(Name::as_str).collect();
+		assert_eq!(names, ["alice", "dave"]);
+		assert_eq!(
+			world.wallet.committed(),
+			[Committed {
+				record: bob,
+				since: 1
+			}]
+		);
+		// The file has it all.
+		world.wallet.save().unwrap();
+		let path = world.wallet.path.clone();
+		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
+		assert_eq!(
+			(read.names(), read.committed()),
+			(world.wallet.names(), world.wallet.committed())
+		);
+		assert_eq!(read.salt(&bob.name), world.wallet.salt(&bob.name));
+		// Too old to be revealed, bob's is let go.
+		let most = 1 + 2 * u64::from(name::SLOTS);
+		world.wallet.named(most, std::iter::empty());
+		assert_eq!(world.wallet.committed().len(), 1);
+		world.wallet.named(most + 1, std::iter::empty());
+		assert!(world.wallet.committed().is_empty());
+		// A file of the version before names: read with none, and its names
+		// key made as it's opened.
+		let mut fresh = World::new("wallet-names-old");
+		fresh.wallet.save().unwrap();
+		let path = fresh.wallet.path.clone();
+		let bytes = fs::read(&path).unwrap();
+		let body = &bytes[..bytes.len() - 32 - (1 + 4 + 4)];
+		let mut old = body.to_vec();
+		old[16..20].copy_from_slice(&BEFORE_NAMES.to_le_bytes());
+		let check = blake3::hash(&old);
+		old.extend(check);
+		fs::write(&path, &old).unwrap();
+		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
+		assert!(!read.has_names_key() && read.names().is_empty());
+		let mut asked = |_| -> Result<String, Error> { panic!("no password") };
+		let (opened, _) = open::<Quick>(&path, &DEV, 4, &mut asked, &mut rng()).unwrap();
+		assert_eq!(opened.salt(&bob.name), world.wallet.salt(&bob.name));
+		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
+		assert!(read.has_names_key());
 	}
 
 	#[test]

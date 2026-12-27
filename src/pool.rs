@@ -11,7 +11,9 @@
 //!   together, in their order, and the rest of the room is free again.
 //! - An entry for each, found by its ID; and each input it spends, found by
 //!   the position, so a transaction spending the same as one held is seen
-//!   at once.
+//!   at once. The same for each name it reveals or updates: a name, as an
+//!   output, is changed by one transaction at a time, and another changes
+//!   it only once a block has the first.
 //! - A heap of the entries, the one paying least a byte on top: the next to
 //!   go when there's no room.
 //! - The IDs seen lately ([`BYTES_AN_ID_SEEN`]): taken, refused, let go, or
@@ -26,18 +28,26 @@
 //! less: whether it's known; that it reads and holds to the relay rules
 //! ([`Rules`]); what it spends that the pool's transactions spend too, which
 //! it takes the place of only if it pays for them and for itself
-//! (replacement by fee); room, made by letting go of those paying less a
-//! byte; the state, which must have each output it spends as it says; and
-//! last its signatures. A refusal says whether a peer that sent it is to be
+//! (replacement by fee), and the names it changes that theirs do too;
+//! room, made by letting go of those paying less a byte; the state, which
+//! must have each output it spends as it says, the commitment each reveal
+//! is of in its time and its name free, and each name it updates
+//! registered to one of its signers; and last its signatures. A refusal says whether a peer that sent it is to be
 //! banned ([`Refusal::bans`]): only for what no honest node sends.
 
+use crate::block_body::{View, changes, names_hold};
 use crate::domain::Hash;
+use crate::error::Code;
 use crate::error::Error;
+use crate::name::{self, Ops};
+use crate::names;
 use crate::network::Network;
+use crate::page_file::Disk;
 use crate::sphincs::{self, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
+use crate::state::State;
 use crate::state_tree::{OUTPUT, Output};
 use crate::table::Table;
-use crate::transaction::{self, COUNTS, INPUT, SIGNER, Transaction};
+use crate::transaction::{self, Address, COUNTS, INPUT, SIGNER, Transaction};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 
@@ -65,9 +75,13 @@ pub const DEFAULT_SIZE: usize = 128 << 20;
 /// The smallest transaction a node relays: one signer, an input and an
 /// output.
 pub const SMALLEST: usize = COUNTS + SIGNER + INPUT + OUTPUT + SIGNATURE_SIZE;
-const _: () = assert!(SMALLEST == 6_314 && SIGNER == PUBLIC_KEY_SIZE + 4);
+const _: () = assert!(SMALLEST == 6_320 && SIGNER == PUBLIC_KEY_SIZE + 6);
 /// Room for an input spent for this many bytes of the pool's.
 pub const BYTES_AN_INPUT: usize = 256;
+/// Room for a name revealed or updated for this many bytes of the pool's:
+/// 131,072 for the default. A transaction that changes one is 6,405 bytes
+/// at the least.
+pub const BYTES_A_NAME: usize = 1024;
 /// How long a transaction is held, in seconds: 14 days.
 pub const EXPIRY: u64 = 14 * 24 * 60 * 60;
 /// An ID is kept of those seen lately for this many bytes of the pool's:
@@ -105,6 +119,14 @@ pub enum Refusal {
 	Mismatch,
 	/// A signature doesn't hold.
 	Unsigned,
+	/// A name it reveals is registered already.
+	NameTaken,
+	/// A reveal's commitment isn't kept, or it isn't its time.
+	NoCommitment,
+	/// A name it updates isn't registered.
+	NotRegistered,
+	/// A name it updates isn't any signer's.
+	NotOwner,
 }
 
 impl Refusal {
@@ -127,6 +149,8 @@ struct Entry {
 	at: usize,
 	len: usize,
 	inputs: usize,
+	/// How many names it reveals or updates.
+	names: usize,
 	fee: u64,
 	/// When it was taken, in seconds.
 	arrived: u64,
@@ -140,6 +164,7 @@ impl Entry {
 		at: 0,
 		len: 0,
 		inputs: 0,
+		names: 0,
 		fee: 0,
 		arrived: 0,
 		heap: NOWHERE,
@@ -253,6 +278,11 @@ pub struct Pool<H = sphincs::Blake3> {
 	/// How many inputs the held spend, and the most they may.
 	inputs: usize,
 	inputs_most: usize,
+	/// The names the held reveal or update, by place; how many, and the
+	/// most.
+	named: Table<u128, u32>,
+	names: usize,
+	names_most: usize,
 	heap: Vec<u32>,
 	seen: Seen,
 	shelf: Shelf,
@@ -283,8 +313,35 @@ impl<H> crate::relay::Held for Pool<H> {
 	}
 }
 
-/// How a transaction's spends come out against the state.
-pub type Unspent<'a> = &'a mut dyn FnMut(u64) -> Result<Option<Output>, Error>;
+/// The state at the tip, for the block after it, at `next`.
+pub struct AtTip<'a, D: Disk> {
+	pub state: &'a State<D>,
+	pub next: u32,
+}
+
+impl<D: Disk> View for AtTip<'_, D> {
+	fn unspent(&mut self, position: u64) -> Result<Option<Output>, Error> {
+		self.state.get(position)
+	}
+
+	fn owner(&mut self, place: u128) -> Result<Option<Address>, Error> {
+		let held = self.state.name(place)?;
+		Ok(held
+			.and_then(|held| name::Record::from_bytes(&held))
+			.map(|r| r.owner))
+	}
+
+	fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+		Ok(self.state.slot(slot)?.map(|kept| names::of_kept(&kept)))
+	}
+
+	fn height(&self) -> u32 {
+		self.next
+	}
+}
+
+/// How a transaction comes out against the state.
+pub type Unspent<'a> = &'a mut dyn View;
 
 impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	/// Room for `size` bytes of transactions, of `network`, held to `rules`.
@@ -295,6 +352,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		);
 		let most = (size / SMALLEST).max(1);
 		let inputs_most = (size / BYTES_AN_INPUT).max(1);
+		let names_most = (size / BYTES_A_NAME).max(1);
 		let spent_most = inputs_most.max(rules.max_tx / INPUT);
 		Self {
 			rules,
@@ -308,10 +366,15 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			spent: Table::new(inputs_most),
 			inputs: 0,
 			inputs_most,
+			named: Table::new(names_most),
+			names: 0,
+			names_most,
 			heap: Vec::with_capacity(most),
 			seen: Seen::new((size / BYTES_AN_ID_SEEN).max(1024)),
 			shelf: Shelf::new(size / SHELF_PART),
-			replaced: Vec::with_capacity(spent_most.min(most)),
+			replaced: Vec::with_capacity(
+				(spent_most + rules.max_tx / name::UPDATE_BYTES).min(most),
+			),
 			evicted: Vec::with_capacity(most),
 			order: Vec::with_capacity(most),
 			again: Vec::with_capacity(rules.max_tx),
@@ -400,7 +463,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		}
 		let refused = match self.check(&transaction, bytes.len(), unspent)? {
 			Ok(fee) => {
-				self.put(id, bytes, fee, transaction.positions(), now);
+				self.put(id, bytes, fee, &transaction, now);
 				return Ok(Ok(id));
 			}
 			Err(refused) => refused,
@@ -416,6 +479,10 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 				| Refusal::Unsigned
 				| Refusal::Missing
 				| Refusal::Mismatch
+				| Refusal::NameTaken
+				| Refusal::NoCommitment
+				| Refusal::NotRegistered
+				| Refusal::NotOwner
 		) {
 			self.seen.add(id);
 		}
@@ -433,6 +500,11 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	) -> Result<Result<u64, Refusal>, Error> {
 		let rules = self.rules;
 		let inputs = transaction.positions().len();
+		let names = transaction
+			.ops()
+			.iter()
+			.filter_map(|op| changes(&op))
+			.count();
 		if inputs == 0 {
 			return Ok(Err(Refusal::NoInput));
 		}
@@ -461,6 +533,14 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 				theirs = theirs.saturating_add(self.entries[entry as usize].fee);
 			}
 		}
+		for place in transaction.ops().iter().filter_map(|op| changes(&op)) {
+			if let Some(entry) = self.named.get(&place)
+				&& !self.replaced.contains(&entry)
+			{
+				self.replaced.push(entry);
+				theirs = theirs.saturating_add(self.entries[entry as usize].fee);
+			}
+		}
 		if !self.replaced.is_empty() && fee < theirs.saturating_add(floor) {
 			return Ok(Err(Refusal::ReplacementTooCheap));
 		}
@@ -475,15 +555,17 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			arrived: u64::MAX,
 			..Entry::FREE
 		};
-		let (mut bytes, mut spends) = (self.held, self.inputs);
+		let (mut bytes, mut spends, mut named) = (self.held, self.inputs, self.names);
 		for &at in &self.replaced {
 			let entry = &self.entries[at as usize];
 			(bytes, spends) = (bytes - entry.len, spends - entry.inputs);
+			named -= entry.names;
 		}
 		self.evicted.clear();
 		while self.heap.len() == self.entries.len()
 			|| bytes + len > self.bytes.len()
 			|| spends + inputs > self.inputs_most
+			|| named + names > self.names_most
 		{
 			match self.heap.first() {
 				Some(&least) if self.entries[least as usize].below(&new) => {
@@ -491,6 +573,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 					self.evicted.push(least);
 					let entry = &self.entries[least as usize];
 					(bytes, spends) = (bytes - entry.len, spends - entry.inputs);
+					named -= entry.names;
 				}
 				_ => {
 					self.restore();
@@ -499,8 +582,23 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			}
 		}
 		// The state, and the signatures.
+		let refused = match names_hold(transaction, unspent) {
+			Ok(Ok(())) => None,
+			Ok(Err(Code::NameTaken)) => Some(Refusal::NameTaken),
+			Ok(Err(Code::CommitmentMissing)) => Some(Refusal::NoCommitment),
+			Ok(Err(Code::NameNotRegistered)) => Some(Refusal::NotRegistered),
+			Ok(Err(_)) => Some(Refusal::NotOwner),
+			Err(e) => {
+				self.restore();
+				return Err(e);
+			}
+		};
+		if let Some(refused) = refused {
+			self.restore();
+			return Ok(Err(refused));
+		}
 		for (position, output) in transaction.spends() {
-			let refused = match unspent(position) {
+			let refused = match unspent.unspent(position) {
 				Ok(Some(there)) if there == output => continue,
 				Ok(Some(_)) => Refusal::Mismatch,
 				Ok(None) => Refusal::Missing,
@@ -534,14 +632,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 
 	/// Takes a transaction that passed `check`: in place of those it
 	/// replaces, and those evicted gone.
-	fn put(
-		&mut self,
-		id: Hash,
-		bytes: &[u8],
-		fee: u64,
-		positions: impl Iterator<Item = u64>,
-		now: u64,
-	) {
+	fn put(&mut self, id: Hash, bytes: &[u8], fee: u64, transaction: &Transaction, now: u64) {
 		for at in 0..self.replaced.len() {
 			let entry = self.replaced[at];
 			self.seen.add(self.entries[entry as usize].id);
@@ -563,16 +654,23 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		self.end += bytes.len();
 		self.held += bytes.len();
 		let mut inputs = 0;
-		for position in positions {
+		for position in transaction.positions() {
 			assert!(self.spent.insert(position, at), "room was made");
 			inputs += 1;
 		}
 		self.inputs += inputs;
+		let mut names = 0;
+		for place in transaction.ops().iter().filter_map(|op| changes(&op)) {
+			assert!(self.named.insert(place, at), "room was made");
+			names += 1;
+		}
+		self.names += names;
 		self.entries[at as usize] = Entry {
 			id,
 			at: start,
 			len: bytes.len(),
 			inputs,
+			names,
 			fee,
 			arrived: now,
 			heap: NOWHERE,
@@ -591,9 +689,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		for position in transaction.positions() {
 			self.spent.remove(&position);
 		}
+		for place in transaction.ops().iter().filter_map(|op| changes(&op)) {
+			self.named.remove(&place);
+		}
 		self.ids.remove(&entry.id);
 		self.held -= entry.len;
 		self.inputs -= entry.inputs;
+		self.names -= entry.names;
 		self.entries[at as usize] = Entry::FREE;
 		self.free.push(at);
 	}
@@ -631,6 +733,16 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	pub fn taken(&mut self, spent: impl IntoIterator<Item = u64>) {
 		for position in spent {
 			if let Some(at) = self.spent.get(&position) {
+				self.remove(at, true);
+			}
+		}
+	}
+
+	/// A block was taken that changed the names `ops` do: what changes any
+	/// of them goes, to the shelf, as it was made for the record before.
+	pub fn named(&mut self, ops: Ops) {
+		for place in ops.iter().filter_map(|op| changes(&op)) {
+			if let Some(at) = self.named.get(&place) {
 				self.remove(at, true);
 			}
 		}
@@ -678,11 +790,12 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	pub fn clear(&mut self) {
 		self.ids.clear();
 		self.spent.clear();
+		self.named.clear();
 		self.heap.clear();
 		self.entries.fill(Entry::FREE);
 		self.free.clear();
 		self.free.extend((0..self.entries.len() as u32).rev());
-		(self.end, self.held, self.inputs) = (0, 0, 0);
+		(self.end, self.held, self.inputs, self.names) = (0, 0, 0, 0);
 		self.shelf.kept.clear();
 	}
 
@@ -784,6 +897,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::name::Op;
 	use crate::network::DEV;
 	use crate::rand::Rng;
 	use crate::sphincs::SecretKey;
@@ -798,8 +912,33 @@ mod tests {
 	struct World {
 		pool: Pool<Quick>,
 		state: BTreeMap<u64, Output>,
+		/// The names' owners, by place; the slots; the next block's height.
+		owners: BTreeMap<u128, Address>,
+		slots: BTreeMap<u32, (Hash, u32)>,
+		height: u32,
 		keys: Vec<SecretKey<Quick>>,
 		next: u64,
+	}
+
+	/// The state of a world, as the pool sees it.
+	struct Ahead<'a>(&'a World);
+
+	impl View for Ahead<'_> {
+		fn unspent(&mut self, position: u64) -> Result<Option<Output>, Error> {
+			Ok(self.0.state.get(&position).copied())
+		}
+
+		fn owner(&mut self, place: u128) -> Result<Option<Address>, Error> {
+			Ok(self.0.owners.get(&place).copied())
+		}
+
+		fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+			Ok(self.0.slots.get(&slot).copied())
+		}
+
+		fn height(&self) -> u32 {
+			self.0.height
+		}
 	}
 
 	impl World {
@@ -808,6 +947,9 @@ mod tests {
 			Self {
 				pool: Pool::new(DEV, rules, size),
 				state: BTreeMap::new(),
+				owners: BTreeMap::new(),
+				slots: BTreeMap::new(),
+				height: 1,
 				keys: (0..4).map(|_| SecretKey::generate(&mut rng)).collect(),
 				next: 0,
 			}
@@ -836,6 +978,38 @@ mod tests {
 			draft.as_bytes().to_vec()
 		}
 
+		/// The same, doing `ops` to names, signed by `owners` besides.
+		fn name(
+			&self,
+			spends: &[(usize, u64)],
+			outputs: &[(usize, u64)],
+			ops: &[Op],
+			owners: &[usize],
+		) -> Vec<u8> {
+			let inputs: Vec<_> = spends
+				.iter()
+				.map(|&(key, at)| (self.address(key), Input::of(at, &self.state[&at])))
+				.collect();
+			let outputs: Vec<_> = outputs
+				.iter()
+				.map(|&(key, value)| output(&self.address(key), value, &[0; MEMO]))
+				.collect();
+			// Updates are under the first of `owners`, or the first spender.
+			let owner = self.address(owners.first().copied().unwrap_or(spends[0].0));
+			let mut draft = Draft::owned(&inputs, &outputs, ops, owner).unwrap();
+			for key in &self.keys {
+				draft.sign(&DEV, key);
+			}
+			draft.as_bytes().to_vec()
+		}
+
+		/// Spends a new coin of `COIN` for `ops`, paying `fee`, signed by
+		/// `owners` besides.
+		fn naming(&mut self, ops: &[Op], owners: &[usize], fee: u64) -> Vec<u8> {
+			let at = self.coin(0, COIN);
+			self.name(&[(0, at)], &[(0, COIN - fee)], ops, owners)
+		}
+
 		fn draft(&self, spends: &[(usize, u64)], outputs: &[(usize, u64)]) -> Draft {
 			let inputs: Vec<_> = spends
 				.iter()
@@ -860,22 +1034,23 @@ mod tests {
 		}
 
 		fn offer(&mut self, bytes: &[u8]) -> Result<Hash, Refusal> {
-			let state = &self.state;
-			let mut unspent = |at| Ok(state.get(&at).copied());
-			self.pool.offer(bytes, None, 1000, &mut unspent).unwrap()
+			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
+			let offered = pool.offer(bytes, None, 1000, &mut Ahead(self)).unwrap();
+			self.pool = pool;
+			offered
 		}
 
 		fn undone(&mut self, next: u64) {
-			let state = &self.state;
-			let mut unspent = |at| Ok(state.get(&at).copied());
-			self.pool.undone(next, 2000, &mut unspent).unwrap();
+			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
+			pool.undone(next, 2000, &mut Ahead(self)).unwrap();
+			self.pool = pool;
 		}
 
 		/// What's held holds together: each where its entry says, its
 		/// spends indexed, and the counts right.
 		fn check(&self) {
 			let pool = &self.pool;
-			let (mut held, mut inputs, mut n) = (0, 0, 0);
+			let (mut held, mut inputs, mut n, mut names) = (0, 0, 0, 0);
 			for entry in pool.entries.iter().filter(|entry| entry.len > 0) {
 				let bytes = &pool.bytes[entry.at..entry.at + entry.len];
 				assert!(entry.at + entry.len <= pool.end);
@@ -887,8 +1062,16 @@ mod tests {
 				for position in transaction.positions() {
 					assert_eq!(pool.spent.get(&position), Some(at));
 				}
+				let places = transaction.ops().iter().filter_map(|op| changes(&op));
+				assert_eq!(places.clone().count(), entry.names);
+				for place in places {
+					assert_eq!(pool.named.get(&place), Some(at));
+				}
 				(held, inputs, n) = (held + entry.len, inputs + entry.inputs, n + 1);
+				names += entry.names;
 			}
+			assert_eq!((names, pool.named.len()), (pool.names, pool.names));
+			assert!(names <= pool.names_most);
 			assert_eq!((held, inputs, n), (pool.held, pool.inputs, pool.len()));
 			assert_eq!((pool.ids.len(), pool.spent.len()), (n, inputs));
 			assert_eq!(pool.free.len() + n, pool.entries.len());
@@ -903,14 +1086,211 @@ mod tests {
 		World::new(Rules::DEFAULT, DEFAULT_SIZE)
 	}
 
+	fn record(name: &str, owner: Address) -> name::Record {
+		name::Record {
+			name: name::Name::new(name).unwrap(),
+			owner,
+			value: [3; 32],
+			data: [4; 32],
+		}
+	}
+
+	fn place(name: &str) -> u128 {
+		name::Name::new(name).unwrap().place()
+	}
+
+	/// A world where key 1 owns "taken", and "free" is committed to at
+	/// height 10 with the salt [9; 32], for key 0: the reveal of it.
+	fn named() -> (World, Op) {
+		let mut world = world();
+		world.owners.insert(place("taken"), world.address(1));
+		let record = record("free", world.address(0));
+		let salt = [9; 32];
+		world
+			.slots
+			.insert(name::slot(10), (record.commit(&salt), 10));
+		world.height = 16;
+		let reveal = Op::Reveal {
+			record,
+			salt,
+			height: 10,
+		};
+		(world, reveal)
+	}
+
+	/// A reveal holds if its commitment is kept and it's its time, and the
+	/// name is free; an update, if the name's owner signs. What's refused
+	/// for the state can come again.
+	#[test]
+	fn operations_on_names_are_held_to_the_state() {
+		let (mut world, reveal) = named();
+		let fee = 1_000_000;
+		let Op::Reveal {
+			record: revealed,
+			salt,
+			..
+		} = reveal
+		else {
+			unreachable!()
+		};
+		let update = |name: &str, to: Address| Op::Update {
+			record: record(name, to),
+		};
+		let (a, b) = (world.address(0), world.address(2));
+		// The commitment's not kept: another salt, or another height.
+		let other = Op::Reveal {
+			record: revealed,
+			salt: [8; 32],
+			height: 10,
+		};
+		let early = Op::Reveal {
+			record: revealed,
+			salt,
+			height: 11,
+		};
+		for (ops, owners, refused) in [
+			(&[other][..], &[][..], Refusal::NoCommitment),
+			(&[early], &[], Refusal::NoCommitment),
+			(&[update("free", b)], &[], Refusal::NotRegistered),
+			(&[update("taken", b)], &[], Refusal::NotOwner),
+			(&[update("taken", b)], &[2], Refusal::NotOwner),
+		] {
+			let bytes = world.naming(ops, owners, fee);
+			assert_eq!(world.offer(&bytes), Err(refused), "{ops:?}");
+		}
+		// Too soon, and too late; then in its time.
+		let bytes = world.naming(&[reveal], &[], fee);
+		for height in [15, 10 + name::REVEAL_UNTIL + 1] {
+			world.height = height;
+			assert_eq!(world.offer(&bytes), Err(Refusal::NoCommitment));
+		}
+		for height in [16, 10 + name::REVEAL_UNTIL] {
+			world.height = height;
+			let id = world.offer(&bytes).unwrap();
+			assert!(world.pool.get(&id).is_some());
+			world.pool.clear();
+		}
+		// What the state refused can come again, once it's changed: the
+		// name handed to whoever signs.
+		let theirs = world.naming(&[update("taken", b)], &[2], fee);
+		assert_eq!(world.offer(&theirs), Err(Refusal::NotOwner));
+		let was = world.owners.insert(place("taken"), b).unwrap();
+		world.offer(&theirs).unwrap();
+		world.owners.insert(place("taken"), was);
+		world.pool.clear();
+		// Taken already.
+		world.owners.insert(place("free"), a);
+		assert_eq!(world.offer(&bytes), Err(Refusal::NameTaken));
+		// The owner signs, with no input of its own; or as the spender.
+		let handed = world.naming(&[update("taken", a)], &[1], fee);
+		world.offer(&handed).unwrap();
+		world.owners.insert(place("taken"), a);
+		world.pool.clear();
+		let again = world.naming(&[update("taken", b)], &[], fee);
+		world.offer(&again).unwrap();
+		world.check();
+	}
+
+	/// A name is changed by one transaction at a time, as an output is
+	/// spent: another takes its place only by paying for it and itself.
+	/// Commits don't stand in each other's way.
+	#[test]
+	fn a_name_is_changed_by_one_at_a_time() {
+		let (mut world, reveal) = named();
+		let (fee, floor) = (1_000_000, 25 * 6_600);
+		let update = |to: Address| Op::Update {
+			record: record("taken", to),
+		};
+		let (a, b) = (world.address(0), world.address(2));
+		let first = world.naming(&[update(a)], &[1], fee);
+		let first = world.offer(&first).unwrap();
+		let cheap = world.naming(&[update(b)], &[1], fee + floor - 1);
+		assert_eq!(world.offer(&cheap), Err(Refusal::ReplacementTooCheap));
+		let second = world.naming(&[update(b)], &[1], 2 * fee + floor);
+		let second = world.offer(&second).unwrap();
+		assert!(world.pool.get(&first).is_none() && world.pool.get(&second).is_some());
+		// A reveal the same.
+		let one = world.naming(&[reveal], &[], fee);
+		world.offer(&one).unwrap();
+		let two = world.naming(&[reveal], &[], fee);
+		assert_eq!(world.offer(&two), Err(Refusal::ReplacementTooCheap));
+		// Commits, any number.
+		for k in 0..3 {
+			let commit = Op::Commit {
+				commitment: [k; 32],
+			};
+			let bytes = world.naming(&[commit], &[], fee);
+			world.offer(&bytes).unwrap();
+		}
+		assert_eq!(world.pool.len(), 5);
+		world.check();
+		// What a block took lets the name go.
+		let spent: Vec<_> = Transaction::read(world.pool.get(&second).unwrap())
+			.unwrap()
+			.positions()
+			.collect();
+		world.pool.taken(spent);
+		assert_eq!(world.pool.named.get(&place("taken")), None);
+		let third = world.naming(&[update(a)], &[1], fee);
+		let third = world.offer(&third).unwrap();
+		world.check();
+		// A block of another's that changes the name: what changes it here
+		// goes, though what it spends is unspent still.
+		let theirs = world.naming(&[update(b)], &[1], fee);
+		let theirs = Transaction::read(&theirs).unwrap();
+		let other = Op::Update {
+			record: record("other", a),
+		};
+		let others = world.naming(&[other], &[1], fee);
+		let others = Transaction::read(&others).unwrap();
+		world.pool.named(others.ops());
+		assert!(world.pool.get(&third).is_some());
+		world.pool.named(theirs.ops());
+		assert!(world.pool.get(&third).is_none());
+		assert_eq!(world.pool.named.get(&place("taken")), None);
+		world.check();
+	}
+
+	/// There's room for so many names, as for inputs: one that would go
+	/// past it takes the place of those paying less a byte, or isn't taken.
+	#[test]
+	fn names_have_room_of_their_own() {
+		let size = 52_000;
+		let mut world = World::new(Rules::DEFAULT, size);
+		assert_eq!(world.pool.names_most, 50);
+		let owner = world.address(0);
+		let mut updates = |from: usize| -> Vec<Op> {
+			(from..from + 30)
+				.map(|k| {
+					let name = format!("n{k}");
+					world.owners.insert(place(&name), owner);
+					Op::Update {
+						record: record(&name, owner),
+					}
+				})
+				.collect()
+		};
+		let (low, high, higher) = (updates(0), updates(30), updates(60));
+		let first = world.naming(&low, &[], 1_000_000);
+		let first = world.offer(&first).unwrap();
+		// Bytes and inputs there's room for, but not names.
+		let less = world.naming(&high, &[], 500_000);
+		assert_eq!(world.offer(&less), Err(Refusal::Full));
+		let more = world.naming(&higher, &[], 2_000_000);
+		let more = world.offer(&more).unwrap();
+		assert!(world.pool.get(&first).is_none() && world.pool.get(&more).is_some());
+		assert!(world.pool.held() < size / 2);
+		world.check();
+	}
+
 	#[test]
 	fn a_payment_that_holds_is_taken() {
 		let mut world = world();
 		let bytes = world.paying(COIN / 10);
-		assert_eq!(bytes.len(), 6_314);
+		assert_eq!(bytes.len(), 6_320);
 		let id = world.offer(&bytes).unwrap();
 		assert_eq!(world.pool.get(&id), Some(&bytes[..]));
-		assert_eq!((world.pool.len(), world.pool.held()), (1, 6_314));
+		assert_eq!((world.pool.len(), world.pool.held()), (1, 6_320));
 		assert!(world.pool.knows(&id));
 		assert_eq!(world.offer(&bytes), Err(Refusal::Known));
 		let state = &world.state;
@@ -949,7 +1329,7 @@ mod tests {
 	fn what_doesnt_hold_to_the_rules_is_refused() {
 		let mut world = world();
 		// At the floor and at dust, and one below.
-		let floor = 25 * 6_314;
+		let floor = 25 * 6_320;
 		assert!(world.pays(floor).is_ok());
 		assert_eq!(world.pays(floor - 1), Err(Refusal::FeeTooLow));
 		let at = world.coin(0, COIN);
@@ -1067,8 +1447,8 @@ mod tests {
 		let first = world.offer(&first).unwrap();
 		let second = world.offer(&second).unwrap();
 		// Spending both: it has to pay their 2,000,000, and the floor on its
-		// own 6,332 bytes.
-		let floor = 25 * 6_332;
+		// own 6,338 bytes.
+		let floor = 25 * 6_338;
 		let cheap = world.pay(&[(0, a), (0, b)], &[(2, 2 * COIN - 2_000_000 - floor + 1)]);
 		assert_eq!(world.offer(&cheap), Err(Refusal::ReplacementTooCheap));
 		assert!(world.pool.get(&first).is_some() && world.pool.get(&second).is_some());
@@ -1083,7 +1463,7 @@ mod tests {
 	#[test]
 	fn when_full_the_least_paying_goes() {
 		// Room for 3.
-		let mut world = World::new(Rules::DEFAULT, 3 * 6_314);
+		let mut world = World::new(Rules::DEFAULT, 3 * 6_320);
 		let ids: Vec<_> = [2, 1, 3]
 			.map(|fee| world.pays(fee * COIN / 10).unwrap())
 			.into();
@@ -1113,7 +1493,7 @@ mod tests {
 	fn bytes_are_moved_up_as_they_go() {
 		// Room for 8, and many more through it: the end is passed again
 		// and again, and what's held stays as it was.
-		let mut world = World::new(Rules::DEFAULT, 8 * 6_314 + 100);
+		let mut world = World::new(Rules::DEFAULT, 8 * 6_320 + 100);
 		let mut held = Vec::new();
 		for round in 0..60 {
 			let bytes = world.paying(COIN / 10 + round * 1000);
@@ -1241,7 +1621,7 @@ mod tests {
 
 	#[test]
 	fn nothing_allocates() {
-		let mut world = World::new(Rules::DEFAULT, 4 * 6_314);
+		let mut world = World::new(Rules::DEFAULT, 4 * 6_320);
 		let payments: Vec<_> = (0..12).map(|i| world.paying(COIN / 10 + i)).collect();
 		let state = world.state.clone();
 		let mut unspent = |at| Ok(state.get(&at).copied());
@@ -1265,7 +1645,7 @@ mod tests {
 	/// expiry, on a small pool: it always holds together.
 	fn round(seed: u64) {
 		let mut rng = FuzzRng::new(seed);
-		let size = 6_314 * (1 + rng.below(10)) + rng.below(6_314);
+		let size = 6_320 * (1 + rng.below(10)) + rng.below(6_320);
 		let mut world = World::new(Rules::DEFAULT, size);
 		let coins: Vec<_> = (0..16).map(|i| world.coin(i % 2, COIN)).collect();
 		for step in 0..40u64 {

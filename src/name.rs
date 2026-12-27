@@ -283,6 +283,58 @@ impl Op {
 	}
 }
 
+/// Operations one after another, as their bytes: a transaction's, or a
+/// block's. Each is whole, of a kind there is (`Ops::read` makes sure).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ops<'a>(&'a [u8]);
+
+impl<'a> Ops<'a> {
+	/// The `count` operations at the front of `bytes`, and the bytes after
+	/// them: none, if they aren't there.
+	pub fn read(bytes: &'a [u8], count: u64) -> Option<(Self, &'a [u8])> {
+		let mut rest = bytes;
+		for _ in 0..count {
+			(_, rest) = Op::read(rest)?;
+		}
+		Some((Self(&bytes[..bytes.len() - rest.len()]), rest))
+	}
+
+	/// Each, in order.
+	pub fn iter(&self) -> impl Iterator<Item = Op> + Clone + use<'a> {
+		let mut rest = self.0;
+		std::iter::from_fn(move || {
+			let (op, after) = Op::read(rest)?;
+			rest = after;
+			Some(op)
+		})
+	}
+
+	/// Each one's bytes, in order.
+	pub fn each_bytes(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+		let mut rest = self.0;
+		std::iter::from_fn(move || {
+			let (&kind, _) = rest.split_first()?;
+			let (op, after) = rest.split_at(len_of(kind).expect("read"));
+			rest = after;
+			Some(op)
+		})
+	}
+
+	/// All their bytes.
+	pub fn bytes(&self) -> &'a [u8] {
+		self.0
+	}
+
+	/// How many there are.
+	pub fn count(&self) -> usize {
+		self.each_bytes().count()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+}
+
 /// How many bytes an operation of `kind` is: none, for no kind.
 pub fn len_of(kind: u8) -> Option<usize> {
 	match kind {

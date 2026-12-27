@@ -4,7 +4,7 @@ use crate::blake3;
 use crate::block_bytes;
 use crate::domain::{Domain, Hash};
 use crate::header::{self, Header as BlockHeader};
-use crate::state_unit::{self, Unit};
+use crate::state_unit::{self, Tree, Unit};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -138,8 +138,11 @@ pub const NO_BLOCK_SIZE: usize = HEADER_SIZE;
 /// The most parts a unit of the state is in: the longest's (75).
 pub const STATE_PARTS: u16 = state_unit::MOST.div_ceil(PART_SIZE) as u16;
 const _: () = assert!(STATE_PARTS <= MAX_ASKED);
-/// A `GET_STATE`'s head: a `GET_BLOCK`'s, with the unit's height besides.
-const GET_STATE_HEAD: usize = GET_BLOCK_HEAD + 1;
+/// A `GET_STATE`'s head: a `GET_BLOCK`'s, with the unit's tree (1), height
+/// (1) and index (16) in place of the block's height (4).
+const GET_STATE_HEAD: usize = GET_BLOCK_HEAD - 4 + UNIT;
+/// A unit as a `GET_STATE` names it.
+const UNIT: usize = 1 + 1 + 16;
 const _: () = assert!(NO_BLOCK_SIZE < GET_BLOCK_HEAD + RUN_SIZE);
 
 /// The most parts a transaction is in, as `GET_TX` asks for it and
@@ -189,8 +192,8 @@ pub enum Type {
 	Headers = 14,
 	/// Asks for runs of parts of a unit of the state at a sync point (see
 	/// `state_unit`), at a pace: laid out as `GET_BLOCK` is, but for the
-	/// unit's height and index in place of the block's height. Answered
-	/// `NO_BLOCK` if it isn't served.
+	/// unit's tree, height and index in place of the block's height.
+	/// Answered `NO_BLOCK` if it isn't served.
 	GetState = 15,
 	/// A part of a unit of the state: as a `BLOCK_FRAGMENT` is of a block.
 	State = 16,
@@ -638,10 +641,9 @@ pub enum Asked {
 	/// `GET_HEADERS`: of the batch of the headers of the chain to the tip
 	/// whose id is asked, from the height asked.
 	Headers,
-	/// `GET_STATE`: of the unit of this height (one of
-	/// `state_unit::HEIGHTS`), and of the index asked, of the state at the
-	/// sync point whose block's id is asked.
-	State(u8),
+	/// `GET_STATE`: of this unit of the state at the sync point whose
+	/// block's id is asked.
+	State(Unit),
 	/// `GET_TX`: of the transaction whose id is asked, from a pool.
 	Tx,
 }
@@ -685,7 +687,7 @@ pub struct GetBlock {
 	pub challenge: [u8; ECHO_SIZE],
 	/// The block's id, its header's, and its height; or the tip's id, and
 	/// the height of the batch's first header (a multiple of [`BATCH`]); or
-	/// the sync point's block id, and the unit's index.
+	/// the sync point's block id, and 0.
 	pub block: Hash,
 	pub height: u32,
 	/// How fast to send: bytes a second, and the most packets back to back.
@@ -728,10 +730,7 @@ impl GetBlock {
 		let (most, from) = match self.asked {
 			Asked::Block => (MAX_BLOCK_FRAGMENTS, true),
 			Asked::Headers => (BATCH_PARTS, self.height.is_multiple_of(BATCH)),
-			Asked::State(height) => {
-				let unit = Unit::new(u32::from(height), u64::from(self.height));
-				(STATE_PARTS, unit.is_some())
-			}
+			Asked::State(_) => (STATE_PARTS, self.height == 0),
 			Asked::Tx => (TX_PARTS, self.height == 0),
 		};
 		!runs.is_empty()
@@ -745,7 +744,7 @@ impl GetBlock {
 
 /// A `GET_BLOCK`, `GET_HEADERS` or `GET_STATE`, into `out`, with the
 /// request's ID `id`: the header, the responder's challenge, the block's (or
-/// tip's) id and height (or the point's id, and the unit's height and
+/// tip's) id and height (or the point's id, and the unit's tree, height and
 /// index), the rate and the burst, then the runs. Returns its length. A
 /// request that isn't one to send ([`GetBlock::holds`]) is a mistake of the
 /// caller's.
@@ -759,10 +758,13 @@ pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) 
 	};
 	put(&ask.challenge);
 	put(&ask.block);
-	if let Asked::State(height) = ask.asked {
-		put(&[height]);
+	match ask.asked {
+		Asked::State(unit) => {
+			put(&[unit.tree() as u8, unit.height() as u8]);
+			put(&unit.index().to_le_bytes());
+		}
+		_ => put(&ask.height.to_be_bytes()),
 	}
-	put(&ask.height.to_be_bytes());
 	put(&ask.rate.to_be_bytes());
 	put(&ask.burst.to_be_bytes());
 	put(&[ask.len]);
@@ -797,11 +799,19 @@ pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 	let asked = match kind {
 		Type::GetBlock => Asked::Block,
 		Type::GetHeaders => Asked::Headers,
-		Type::GetState => Asked::State(take(1)[0]),
+		Type::GetState => {
+			let named = take(UNIT);
+			let tree = Tree::from_byte(named[0])?;
+			let index = u128::from_le_bytes(array(&named[2..]));
+			Asked::State(Unit::new(tree, u32::from(named[1]), index)?)
+		}
 		Type::GetTx => Asked::Tx,
 		_ => return None,
 	};
-	let height = u32::from_be_bytes(array(take(4)));
+	let height = match asked {
+		Asked::State(_) => 0,
+		_ => u32::from_be_bytes(array(take(4))),
+	};
 	let rate = u32::from_be_bytes(array(take(4)));
 	let burst = u16::from_be_bytes(array(take(2)));
 	let mut runs = [Run::default(); MAX_RUNS];
@@ -1579,18 +1589,19 @@ mod tests {
 		}
 	}
 
-	/// A `GET_STATE`: a `GET_BLOCK` but for the unit's height before its
-	/// index, so one byte longer.
+	/// A `GET_STATE`: a `GET_BLOCK` but for the unit's tree, height and
+	/// index in place of the height, so fourteen bytes longer.
 	#[test]
 	fn a_get_state_and_its_layout() {
+		let unit = Unit::new(Tree::Names, 13, 0x0102_0304_0506_0708_090A_0B0C_0D0E).unwrap();
 		let ask = GetBlock {
-			asked: Asked::State(17),
-			height: 0x0007_0304,
+			asked: Asked::State(unit),
+			height: 0,
 			..asking(&[(0, 2), (40, 1)])
 		};
 		let mut out = [0u8; MAX_PACKET_SIZE];
 		let len = get_block(ID, &ask, &mut out);
-		assert_eq!(len, 82 + 2 * 4);
+		assert_eq!(len, 95 + 2 * 4);
 		let packet = &out[..len];
 		assert_eq!(
 			Header::parse(packet).unwrap(),
@@ -1598,7 +1609,9 @@ mod tests {
 		);
 		let mut expected = vec![0xC1; 16];
 		expected.extend([0xB1; 32]);
-		expected.extend([17, 0, 7, 3, 4, 0x0A, 0x0B, 0x0C, 0x0D, 5, 6, 2]);
+		expected.extend([1, 13]);
+		expected.extend(unit.index().to_le_bytes());
+		expected.extend([0x0A, 0x0B, 0x0C, 0x0D, 5, 6, 2]);
 		expected.extend([0, 0, 0, 2, 0, 40, 0, 1]);
 		assert_eq!(packet[HEADER_SIZE..], expected);
 		assert_eq!(read_get_block(packet), Some(ask));
@@ -1608,61 +1621,75 @@ mod tests {
 		let mut longer = packet.to_vec();
 		longer.push(0);
 		assert!(read_get_block(&longer).is_none());
-		// Every unit there is, and only those; and no more parts than a
-		// unit may have.
+		// No more parts than a unit may have.
 		assert_eq!(STATE_PARTS, 75);
 		assert_eq!(Type::State.max_count(), 75);
-		let asked = Asked::State(11);
+		let asked = Asked::State(Unit::TOP);
 		assert_eq!((asked.kind(), asked.parts()), (Type::GetState, Type::State));
 		assert_eq!(asked.part_size(), PART_SIZE);
-		let unit = |height: u8, index: u32, runs: &[(u16, u16)]| GetBlock {
-			asked: Asked::State(height),
-			height: index,
+		let state = |tree: Tree, height: u32, index: u128, runs: &[(u16, u16)]| GetBlock {
+			asked: Asked::State(Unit::new(tree, height, index).unwrap()),
+			height: 0,
 			..asking(runs)
 		};
 		let good = [
-			unit(41, 0, &[(0, 3)]),
-			unit(35, 63, &[(0, 75)]),
-			unit(29, (1 << 12) - 1, &[(0, 2)]),
-			unit(23, (1 << 18) - 1, &[(74, 1)]),
-			unit(17, (1 << 24) - 1, &[(0, 1)]),
-			unit(11, (1 << 30) - 1, &[(0, 44)]),
-		];
-		let bad = [
-			unit(41, 1, &[(0, 3)]),
-			unit(35, 64, &[(0, 1)]),
-			unit(11, 1 << 30, &[(0, 1)]),
-			unit(34, 0, &[(0, 1)]),
-			unit(22, 0, &[(0, 1)]),
-			unit(10, 0, &[(0, 1)]),
-			unit(0, 0, &[(0, 1)]),
-			unit(35, 0, &[(74, 2)]),
-			unit(35, 0, &[(0, 76)]),
+			state(Tree::Outputs, 41, 0, &[(0, 3)]),
+			state(Tree::Outputs, 35, 63, &[(0, 75)]),
+			state(Tree::Outputs, 11, (1 << 30) - 1, &[(0, 44)]),
+			state(Tree::Names, 127, 0, &[(74, 1)]),
+			state(Tree::Names, 7, (1 << 120) - 1, &[(0, 1)]),
+			state(Tree::Slots, 9, 0, &[(0, 9)]),
 		];
 		for ask in good {
 			assert!(ask.holds(), "{ask:?}");
 			let len = get_block(ID, &ask, &mut out);
 			assert_eq!(read_get_block(&out[..len]), Some(ask));
 		}
-		let mut packet = [0u8; MAX_PACKET_SIZE];
-		let len = get_block(ID, &good[1], &mut packet);
+		// Not with a height besides, nor more parts than a unit may have.
+		let bad = [
+			GetBlock {
+				height: 1,
+				..good[0]
+			},
+			state(Tree::Outputs, 35, 0, &[(74, 2)]),
+			state(Tree::Outputs, 35, 0, &[(0, 76)]),
+		];
 		for ask in bad {
 			assert!(!ask.holds(), "{ask:?}");
-			// As it would be sent.
-			let mut sent = packet[..GET_STATE_HEAD].to_vec();
-			sent[70] = match ask.asked {
-				Asked::State(height) => height,
-				_ => unreachable!(),
-			};
-			sent[71..75].copy_from_slice(&ask.height.to_be_bytes());
-			sent[GET_STATE_HEAD - 1] = ask.len;
-			for run in ask.runs() {
-				sent.extend(run.first.to_be_bytes());
-				sent.extend(run.count.to_be_bytes());
-			}
-			assert!(read_get_block(&sent).is_none(), "{ask:?}");
 		}
+		// Every unit there is, and only those, as they'd be sent.
+		let mut packet = [0u8; MAX_PACKET_SIZE];
+		let len = get_block(ID, &good[1], &mut packet);
 		assert_eq!(len, GET_STATE_HEAD + 4);
+		let sent = |tree: u8, height: u8, index: u128| {
+			let mut sent = packet[..len].to_vec();
+			sent[70] = tree;
+			sent[71] = height;
+			sent[72..88].copy_from_slice(&index.to_le_bytes());
+			read_get_block(&sent)
+		};
+		assert!(sent(0, 35, 63).is_some());
+		assert!(sent(1, 13, 5).is_some());
+		for (tree, height, index) in [
+			(0, 41, 1),
+			(0, 35, 64),
+			(0, 11, 1 << 30),
+			(0, 34, 0),
+			(0, 10, 0),
+			(0, 0, 0),
+			(1, 7, 1 << 120),
+			(1, 1, 0),
+			(1, 128, 0),
+			(2, 9, 1),
+			(2, 3, 0),
+			(3, 41, 0),
+			(255, 41, 0),
+		] {
+			assert!(
+				sent(tree, height, index).is_none(),
+				"{tree} {height} {index}"
+			);
+		}
 	}
 
 	/// A unit is sent in parts as a block is, under its own type; and every

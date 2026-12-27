@@ -1450,10 +1450,14 @@ pub(crate) mod tests {
 			signers: 1,
 			inputs: 2,
 			outputs: 4,
+			commits: 0,
+			reveals: 0,
+			updates: 0,
 		};
 		let most = block_proof::Proving::with_room(&network, &circuits, room).most();
 		let nothing = [0; 2 * WORDS];
-		let stated: Vec<Stated> = (circuits.circuits.iter().zip(most).enumerate())
+		let root = block_proof::Leaf::Root;
+		let stated: Vec<Stated> = (circuits.of(root).zip(most).enumerate())
 			.map(|(at, (circuit, rows))| Stated {
 				circuit,
 				rows,

@@ -107,6 +107,28 @@ pub enum Domain {
 	SlotsNode = 37,
 	/// The names' part of the state: the roots of the names and the slots.
 	NamesState = 38,
+	/// An operation on names, its bytes ([`crate::name::Op`]).
+	NameOp = 39,
+	/// What a transaction's signers sign of a commit: the hash so far, and
+	/// the commitment.
+	Committed = 40,
+	/// What a block makes, after its outputs: the hash so far, and an
+	/// operation's hash ([`crate::block_bytes::body_of`]).
+	MakesNamed = 41,
+	/// What a transaction's signers sign of a reveal: the hash so far, the
+	/// commitment it reveals and the height of its block; and of an update:
+	/// the hash so far and the record's hash.
+	Revealed = 42,
+	Updated = 43,
+	/// The state: the root of the tree of outputs, and the names' part
+	/// ([`crate::state::State::hash`]).
+	State = 44,
+	/// A wallet's key to the salts of its commitments to names: of its seed
+	/// ([`crate::wallet::names_key`]).
+	NamesKey = 45,
+	/// The salt of a wallet's commitment to a name: its names key, and the
+	/// name.
+	NameSalt = 46,
 }
 
 impl Domain {

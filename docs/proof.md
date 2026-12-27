@@ -662,6 +662,24 @@ error type, our tests.
    15.0 s. Committing to the programs is 0.7 s more (2.4 s on one thread):
    it's of the text and the cache alone. Nearly all of the rows are the
    work's: 18.3 of 19.4 million words. Next, the step (step 8).*
+
+   **Names [built, 2026-12-27].** The state a header names, and so how far
+   the chain has come, is now of three trees: `H44(outputs' root ||
+   H38(names' root || slots' root))` (`reach::state_of`). Twenty tables in
+   all, of which a leaf has sixteen at the most: the root's leaf has all
+   but the names' four (the commit's, the reveal's and the update's items,
+   and the changes of the names); a part has all but the work's five. Each
+   tree's changes are a thread of their own, numbered, begun at the roots
+   the block had come to and ended at the ones its leaf leaves. The root
+   also works out the block's slot (its height, less 289 as often as it
+   goes) and asks it emptied of what it kept, the first change of the
+   slots. How far a block has come within it (`reach::Within`, 80 words)
+   has the three roots and their counts. The root is 187 constraints and
+   twenty compressions; a part's row 85 and fourteen. *Tested: each rule
+   of the operations broken in a row, and any word of one changed; a block
+   of a commit, a reveal and an update proven in parts, each leaf holding
+   and chaining, to the state its changes leave; and made by the miner
+   from a state on disk, proven, then checked and applied by a node.*
 8. **The step:** proofs that check proofs, the wrap and the join, the list of names.
 
    *Begun, in the reference's order. So far:*

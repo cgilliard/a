@@ -22,10 +22,11 @@
 //! [`ASKS`] compressions, asked of the hashing table. The row allocates
 //! nothing.
 
-use crate::ask::{COMPRESSION, LOGIC, REACH, STATE};
+use crate::ask::{COMPRESSION, LOGIC, REACH};
 use crate::block::{
-	self, FIRST_64, HEADS, LAST_12, LAST_64, Laid, MIDDLE_64, PUBLIC, compress, fix, mask, said,
-	same, same_if, within, within_hashed, words_of,
+	self, ALONE_64, FIRST_64, HEADS, LAST_12, LAST_64, Laid, MIDDLE_64, PUBLIC, THREADS, compress,
+	fix, mask, reg, registers, said, same, same_if, state_of, trees_hashed, within, within_hashed,
+	words_of,
 };
 use crate::bus::{Bus, Gathered, Part, Silent};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
@@ -33,16 +34,21 @@ use crate::compression::{Call, Compressions};
 use crate::domain::{Domain, Hash};
 use crate::field::F;
 use crate::logic::Registers;
-use crate::reach::{self, WITHIN, Within};
+use crate::reach::{self, Trees, WITHIN, Within};
 
 /// The heads of the compressions the row asks for, of the root's.
-const OWN_HEADS: [usize; 4] = [FIRST_64, MIDDLE_64, LAST_64, LAST_12];
+const OWN_HEADS: [usize; 5] = [FIRST_64, MIDDLE_64, LAST_64, LAST_12, ALONE_64];
 
 /// The domains the row hashes in.
-const KEYS: [Domain; 2] = [Domain::Within, Domain::Reach];
+const KEYS: [Domain; 4] = [
+	Domain::Within,
+	Domain::Reach,
+	Domain::NamesState,
+	Domain::State,
+];
 
 /// How many compressions the row asks for.
-pub const ASKS: usize = 10;
+pub const ASKS: usize = 14;
 
 /// Where the words of the row are: all of them the prover's to give.
 pub mod at {
@@ -52,25 +58,29 @@ pub mod at {
 	/// hash.
 	pub const CAME: usize = 0;
 	pub const BEGIN_CVS: usize = CAME + crate::reach::WITHIN;
-	pub const BEGIN: usize = BEGIN_CVS + 24;
+	pub const BEGIN: usize = BEGIN_CVS + 32;
 	/// The logic's kind, and its last registers ([`crate::items::said`]).
 	pub const LOGIC_KIND: usize = BEGIN + 8;
 	pub const LAST: usize = LOGIC_KIND + 1;
-	/// The state's kind and how many changes it begins after; and its kind
-	/// and how many it ends after.
-	pub const STATE_BEGINS: usize = LAST + 38;
-	pub const STATE_KIND: usize = STATE_BEGINS + 2;
-	pub const CHANGES: usize = STATE_KIND + 1;
+	/// The threads of the trees: each one's kind and how many changes it
+	/// begins after, and its kind and how many it ends after; how many of
+	/// each, together; and the roots they end with, one after another.
+	pub const BEGINS: usize = LAST + crate::items::REGISTERS;
+	pub const ENDS: usize = BEGINS + 6;
+	pub const COUNTS: usize = ENDS + 6;
+	pub const TREES: usize = COUNTS + 3;
+	/// The names' part of the state they're of.
+	pub const NAMED: usize = TREES + 24;
 	/// How far the chain has come, if the block ends here; its hash, and its
 	/// first block's.
-	pub const AFTER: usize = CHANGES + 1;
+	pub const AFTER: usize = NAMED + 8;
 	pub const END_HALF: usize = AFTER + WORDS;
 	pub const END: usize = END_HALF + 8;
 	/// Whether the block ends here: all ones, or nothing. How far the block
 	/// has come, hashed. The second hash stated.
 	pub const CLOSES: usize = END + 8;
 	pub const WITHIN_CVS: usize = CLOSES + 1;
-	pub const WITHIN: usize = WITHIN_CVS + 24;
+	pub const WITHIN: usize = WITHIN_CVS + 32;
 	pub const SAID: usize = WITHIN + 8;
 	/// The kind of what the row asks of itself.
 	pub const REACH_KIND: usize = SAID + 8;
@@ -78,18 +88,6 @@ pub mod at {
 	pub const HEADS: usize = REACH_KIND + 1;
 	pub const KEYS: usize = HEADS + 3 * super::OWN_HEADS.len();
 	pub const FREE: usize = KEYS + super::KEYS.len();
-}
-
-/// Where the logic's registers are within the words of a list
-/// ([`crate::items::said`]).
-mod reg {
-	pub const ID: usize = 2;
-	pub const BODY: usize = 10;
-	pub const KEY: usize = 18;
-	pub const FIRST: usize = 26;
-	pub const NEXT: usize = 28;
-	pub const SPENT: usize = 30;
-	pub const MADE: usize = 34;
 }
 
 /// The words of what's fixed in the row: the kinds of its lists, and the
@@ -106,31 +104,30 @@ fn fixed() -> impl Iterator<Item = (usize, u32)> {
 		.iter()
 		.enumerate()
 		.map(|(at, domain)| (at::KEYS + at, *domain as u32));
-	let kinds = [
-		(at::LOGIC_KIND, LOGIC),
-		(at::STATE_BEGINS, STATE),
-		(at::STATE_KIND, STATE),
-		(at::REACH_KIND, REACH),
-	];
-	kinds.into_iter().chain(heads).chain(keys)
+	let threads = THREADS
+		.into_iter()
+		.enumerate()
+		.flat_map(|(tree, kind)| [(at::BEGINS + 2 * tree, kind), (at::ENDS + 2 * tree, kind)]);
+	let kinds = [(at::LOGIC_KIND, LOGIC), (at::REACH_KIND, REACH)];
+	kinds.into_iter().chain(threads).chain(heads).chain(keys)
 }
 
 /// Where the row has how far the block had come, and has.
 const CAME: Laid = Laid {
 	registers: at::CAME + reach::within::REGISTERS,
-	height: at::CAME + reach::within::HEIGHT,
-	changes: at::CAME + reach::within::CHANGES,
+	counts: at::CAME + reach::within::COUNTS,
 	state: at::CAME + reach::within::STATE,
 	tip: at::CAME + reach::within::TIP,
+	names: at::CAME + reach::within::NAMES,
 	cvs: at::BEGIN_CVS,
 	hash: at::BEGIN,
 };
 const AFTER: Laid = Laid {
 	registers: at::LAST,
-	height: CAME.height,
-	changes: at::CHANGES,
-	state: at::AFTER + 3,
+	counts: at::COUNTS,
+	state: at::TREES,
 	tip: CAME.tip,
+	names: at::TREES + 8,
 	cvs: at::WITHIN_CVS,
 	hash: at::WITHIN,
 };
@@ -152,43 +149,19 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	// How far the block had come, hashed.
 	within(bus, &w, CAME, (key(0), heads.0, heads.1, heads.2));
 	// The logic: from the registers the items before left, to the last.
-	let logic = Some(words(at::LOGIC_KIND, 1));
-	let first = |of: usize, count: usize| Some(words(CAME.registers + of, count));
-	bus.send(&[
-		logic,
-		first(0, 2),
-		first(reg::ID, 4),
-		first(reg::ID + 4, 4),
-		first(reg::BODY, 4),
-		first(reg::BODY + 4, 4),
-		first(reg::KEY, 4),
-		first(reg::KEY + 4, 4),
-		first(reg::FIRST, 2),
-		first(reg::NEXT, 2),
-		first(reg::SPENT, 4),
-		first(reg::MADE, 4),
-	]);
-	let last = |of: usize, count: usize| Some(words(at::LAST + of, count));
-	bus.receive(&[
-		logic,
-		last(0, 2),
-		last(reg::ID, 4),
-		last(reg::ID + 4, 4),
-		last(reg::BODY, 4),
-		last(reg::BODY + 4, 4),
-		last(reg::KEY, 4),
-		last(reg::KEY + 4, 4),
-		last(reg::FIRST, 2),
-		last(reg::NEXT, 2),
-		last(reg::SPENT, 4),
-		last(reg::MADE, 4),
-	]);
-	// The state: from the root after the changes before, to the last.
-	same(c, words(at::STATE_BEGINS + 1, 1), words(CAME.changes, 1));
-	let [low, high] = halves(CAME.state);
-	bus.send(&[Some(words(at::STATE_BEGINS, 2)), low, high]);
-	let [low, high] = halves(at::AFTER + 3);
-	bus.receive(&[Some(words(at::STATE_KIND, 2)), low, high]);
+	bus.send(&registers(&w, at::LOGIC_KIND, CAME.registers));
+	bus.receive(&registers(&w, at::LOGIC_KIND, at::LAST));
+	// The trees: from the roots after the changes before, to the last. The
+	// roots of the outputs and of the names aren't side by side in what the
+	// block had come to, so the outputs' thread is begun on its own.
+	for tree in 0..3 {
+		let count = CAME.counts + tree;
+		same(c, words(at::BEGINS + 2 * tree + 1, 1), words(count, 1));
+	}
+	let ends = (at::ENDS, at::COUNTS, at::TREES);
+	threads_from(c, bus, &w, ends);
+	let laid = (at::TREES, at::NAMED, at::AFTER + 3);
+	state_of(bus, &w, laid, ([key(2), key(3)], head(4)));
 	// Where the block ends, if it does here: whole, and as much made as
 	// spent and given.
 	let closes = &w[at::CLOSES];
@@ -206,8 +179,12 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 		words(at::LAST + reg::SPENT, 4),
 	);
 	// How far the chain has come then: the height the block is of, the
-	// position the logic left, the state's root, the tip.
-	same(c, words(at::AFTER, 1), words(CAME.height, 1));
+	// position the logic left, the state, the tip.
+	same(
+		c,
+		words(at::AFTER, 1),
+		words(CAME.registers + reg::HEIGHT, 1),
+	);
 	same(c, words(at::AFTER + 1, 2), words(at::LAST + reg::NEXT, 2));
 	same(c, words(at::AFTER + 11, 8), words(CAME.tip, 8));
 	compress(
@@ -233,6 +210,29 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	]);
 }
 
+/// The trees' threads, begun where the block had come to, and ended as
+/// [`block::threads`] ends them.
+fn threads_from<C: Ctx, B: Bus<C::V>>(
+	c: &mut C,
+	bus: &mut B,
+	w: &[C::V],
+	ends: (usize, usize, usize),
+) {
+	let words = |at: usize, count: usize| &w[at..at + count];
+	let roots = [CAME.state, CAME.names, CAME.names + 8];
+	for (tree, root) in roots.into_iter().enumerate() {
+		let head = Some(words(at::BEGINS + 2 * tree, 2));
+		bus.send(&[head, Some(words(root, 4)), Some(words(root + 4, 4))]);
+	}
+	let (ends, counts, after) = ends;
+	for tree in 0..3 {
+		let root = after + 8 * tree;
+		let head = Some(words(ends + 2 * tree, 2));
+		bus.receive(&[head, Some(words(root, 4)), Some(words(root + 4, 4))]);
+		same(c, words(ends + 2 * tree + 1, 1), words(counts + tree, 1));
+	}
+}
+
 /// The circuit of the row.
 pub fn circuit() -> Circuit {
 	let mut symbolic = Symbolic::new();
@@ -251,9 +251,8 @@ pub struct Given<'a> {
 	pub came: &'a Within,
 	/// The logic's last registers, and their number.
 	pub last: (u32, &'a Registers),
-	/// How many changes there have been in the block, and the state's root
-	/// they left.
-	pub changed: (u32, &'a Hash),
+	/// The trees after the changes.
+	pub changed: &'a Trees,
 	/// Whether the block ends here.
 	pub closes: bool,
 }
@@ -280,8 +279,7 @@ pub fn within_after(given: &Given) -> Within {
 	Within {
 		number: given.last.0,
 		registers: *given.last.1,
-		changes: given.changed.0,
-		state: *given.changed.1,
+		trees: *given.changed,
 		..*given.came
 	}
 }
@@ -312,17 +310,28 @@ pub fn part(given: &Given, asked: &mut Compressions) -> Row {
 	let came = given.came.words();
 	w[at::CAME..at::CAME + WITHIN].copy_from_slice(&came);
 	let begin = within_hashed(&mut w, given.came, CAME, &mut hashed);
-	// The logic and the state.
+	// The logic and the trees.
 	let (number, last) = given.last;
-	w[at::LAST..at::LAST + 38].copy_from_slice(&crate::items::register_words(number, last));
-	w[at::STATE_BEGINS + 1] = given.came.changes;
-	let (changes, state) = given.changed;
-	w[at::CHANGES] = changes;
+	w[at::LAST..at::LAST + crate::items::REGISTERS]
+		.copy_from_slice(&crate::items::register_words(number, last));
+	let came = &given.came.trees;
+	for (tree, count) in [came.changes, came.named, came.slotted]
+		.into_iter()
+		.enumerate()
+	{
+		w[at::BEGINS + 2 * tree + 1] = count;
+	}
+	let (_, counts) = block::tree_words(given.changed);
+	w[at::COUNTS..at::COUNTS + 3].copy_from_slice(&counts);
+	for (tree, count) in counts.into_iter().enumerate() {
+		w[at::ENDS + 2 * tree + 1] = count;
+	}
+	let state = trees_hashed(&mut w, given.changed, (at::TREES, at::NAMED), &mut hashed);
 	// How far the chain has come, if the block ends here.
 	let mut after = [0; reach::WORDS];
-	after[0] = given.came.height;
+	after[0] = given.came.height();
 	after[1..3].copy_from_slice(&w[at::LAST + reg::NEXT..at::LAST + reg::NEXT + 2]);
-	after[3..11].copy_from_slice(&words_of(state));
+	after[3..11].copy_from_slice(&state);
 	after[11..].copy_from_slice(&words_of(&given.came.tip));
 	w[at::AFTER..at::AFTER + reach::WORDS].copy_from_slice(&after);
 	let mut key = [0; 8];
@@ -361,6 +370,7 @@ pub fn stated(before: &Hash, after: &Hash) -> [u32; PUBLIC] {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::block::tests::{LOGIC_PARTS, TREE_PARTS, layout};
 	use crate::circuit::{Table, balanced};
 	use crate::coins::new_coins;
 	use crate::compression;
@@ -375,14 +385,11 @@ mod tests {
 		MADE.get_or_init(|| [circuit(), compression::circuit(), others()])
 	}
 
-	/// The sizes of the elements of the lists the row sends and receives.
-	const LOGIC_PARTS: [usize; 12] = [1, 2, 4, 4, 4, 4, 4, 4, 2, 2, 4, 4];
-	const STATE_PARTS: [usize; 3] = [2, 4, 4];
-	const OTHERS: usize = 2 * 39 + 2 * 10;
+	const OTHERS: usize = 2 * 43 + 6 * 10;
 
 	/// A table that stands for the rest of a part's: its one row receives
-	/// the logic's first registers and sends its last, and receives the
-	/// state's first root and sends its last.
+	/// the logic's first registers and sends its last, and receives each
+	/// tree's first root and sends its last.
 	fn others() -> Circuit {
 		let mut symbolic = Symbolic::new();
 		let first = symbolic.free();
@@ -390,30 +397,22 @@ mod tests {
 			symbolic.free();
 		}
 		let mut at = symbolic.place(&first);
-		let mut layout = |sizes: &[usize]| -> Vec<Sum> {
-			let list = sizes.iter().map(|count| {
-				let sum = Sum::of(Source::Row, at, *count);
-				at += count;
-				sum
-			});
-			list.collect()
-		};
-		let (begins, ends) = (layout(&LOGIC_PARTS), layout(&LOGIC_PARTS));
-		let (from, to) = (layout(&STATE_PARTS), layout(&STATE_PARTS));
-		symbolic.receive(begins);
-		symbolic.send(ends);
-		symbolic.receive(from);
-		symbolic.send(to);
+		symbolic.receive(layout(&mut at, &LOGIC_PARTS));
+		symbolic.send(layout(&mut at, &LOGIC_PARTS));
+		for _ in 0..3 {
+			symbolic.receive(layout(&mut at, &TREE_PARTS));
+			symbolic.send(layout(&mut at, &TREE_PARTS));
+		}
 		symbolic.finish(0, 0)
 	}
 
 	/// A part of a block, of a reward alone: from how far the block had
-	/// come, with the registers `first`, to the registers `last` after
-	/// `items` items and `changes` changes.
+	/// come, to the registers `last` (of the number it has), and the trees
+	/// `changed`.
 	struct Of {
 		came: Within,
 		last: (u32, Registers),
-		changed: (u32, Hash),
+		changed: Trees,
 	}
 
 	impl Of {
@@ -421,7 +420,7 @@ mod tests {
 			Given {
 				came: &self.came,
 				last: (self.last.0, &self.last.1),
-				changed: (self.changed.0, &self.changed.1),
+				changed: &self.changed,
 				closes,
 			}
 		}
@@ -433,10 +432,14 @@ mod tests {
 			words.extend(crate::items::register_words(came.number, &came.registers));
 			words.push(LOGIC);
 			words.extend(crate::items::register_words(self.last.0, &self.last.1));
-			words.extend([STATE, came.changes]);
-			words.extend(words_of(&came.state));
-			words.extend([STATE, self.changed.0]);
-			words.extend(words_of(&self.changed.1));
+			for (tree, kind) in THREADS.into_iter().enumerate() {
+				let (roots, counts) = block::tree_words(&came.trees);
+				words.extend([kind, counts[tree]]);
+				words.extend(&roots[8 * tree..8 * tree + 8]);
+				let (roots, counts) = block::tree_words(&self.changed);
+				words.extend([kind, counts[tree]]);
+				words.extend(&roots[8 * tree..8 * tree + 8]);
+			}
 			words.resize(1 << circuits()[2].log_cols, 0);
 			words
 		}
@@ -444,9 +447,9 @@ mod tests {
 		/// How far the chain has come, if the block ends with the part.
 		fn reach(&self) -> Reach {
 			Reach {
-				height: self.came.height,
+				height: self.came.height(),
 				next: self.last.1.next,
-				state: self.changed.1,
+				state: self.changed.state(),
 				tip: self.came.tip,
 			}
 		}
@@ -465,7 +468,7 @@ mod tests {
 		head.head(&DEV, &reward.transaction().commitment(&DEV))
 			.unwrap();
 		let mut end = begin;
-		end.transaction(&DEV, &reward, |_| ()).unwrap();
+		end.paying(&DEV, &reward, |_| ()).unwrap();
 		[begin, head, end]
 	}
 
@@ -474,15 +477,21 @@ mod tests {
 		let [_, head, end] = registers();
 		Of {
 			came: Within {
-				height: 15,
 				number: 1,
 				registers: head,
-				changes: 0,
-				state: [3; 32],
+				trees: Trees {
+					slotted: 1,
+					..Trees::of(&[3; 32], &[10; 32], &[11; 32])
+				},
 				tip: std::array::from_fn(|at| at as u8),
 			},
 			last: (2, end),
-			changed: (1, [8; 32]),
+			changed: Trees {
+				changes: 1,
+				outputs: [8; 32],
+				slotted: 1,
+				..Trees::of(&[3; 32], &[10; 32], &[11; 32])
+			},
 		}
 	}
 
@@ -496,7 +505,7 @@ mod tests {
 				..last().came
 			},
 			last: (1, head),
-			changed: (0, [3; 32]),
+			changed: last().came.trees,
 		}
 	}
 
@@ -545,14 +554,14 @@ mod tests {
 	#[test]
 	fn the_circuit() {
 		let circuit = &circuits()[0];
-		assert_eq!((circuit.log_cols, circuit.constraints.len()), (8, 71));
+		assert_eq!((circuit.log_cols, circuit.constraints.len()), (9, 85));
 		assert_eq!(
 			(
 				circuit.sends.len(),
 				circuit.receives.len(),
 				circuit.public_sends.len()
 			),
-			(12, 3, 1)
+			(18, 5, 1)
 		);
 		assert_eq!((circuit.public_words, circuit.program_cols), (PUBLIC, 0));
 		assert!(circuit.muls.is_empty());
@@ -640,10 +649,16 @@ mod tests {
 			assert!(!forced(&of, closes, |w| w[at] ^= 1), "word {at}");
 			assert!(forced(&of, !closes, |w| w[at] ^= 1), "word {at}");
 		}
-		// The state's thread begun after other than the changes before; the
-		// chain after of another height, next position or tip.
+		// A tree's thread begun after other than the changes before, or
+		// ended after other than it counts; the chain after of another
+		// height, next position or tip. (Its state is a hash's, which the
+		// hashing's table binds.)
 		for at in [
-			at::STATE_BEGINS + 1,
+			at::BEGINS + 1,
+			at::BEGINS + 3,
+			at::BEGINS + 5,
+			at::ENDS + 1,
+			at::ENDS + 5,
 			at::AFTER,
 			at::AFTER + 2,
 			at::AFTER + 11,

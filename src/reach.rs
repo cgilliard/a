@@ -64,46 +64,92 @@ impl Reach {
 	}
 }
 
+/// The state a header names: of the root of the tree of outputs, and the
+/// names' part, of the roots of the names and of the commitments' slots
+/// ([`crate::names::digest`]).
+pub fn state_of(outputs: &Hash, names: &Hash, slots: &Hash) -> Hash {
+	let named = crate::names::digest(names, slots);
+	domain::hash(Domain::State, &[outputs, &named])
+}
+
+/// The state's trees, as a block has changed them: how many changes each
+/// has had in it, and its root after them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trees {
+	pub changes: u32,
+	pub outputs: Hash,
+	pub named: u32,
+	pub names: Hash,
+	pub slotted: u32,
+	pub slots: Hash,
+}
+
+impl Trees {
+	/// Of none, from the roots `outputs`, `names` and `slots`.
+	pub fn of(outputs: &Hash, names: &Hash, slots: &Hash) -> Self {
+		Self {
+			outputs: *outputs,
+			names: *names,
+			slots: *slots,
+			..Self::default()
+		}
+	}
+
+	/// The state they're of.
+	pub fn state(&self) -> Hash {
+		state_of(&self.outputs, &self.names, &self.slots)
+	}
+}
+
 /// How far a block has come, part way through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Within {
-	pub height: u32,
-	/// The logic's registers, as the last item left them, and the number of
-	/// the item after it.
+	/// The logic's registers, as the last item left them (the height among
+	/// them), and the number of the item after it.
 	pub number: u32,
 	pub registers: Registers,
-	/// How many changes the state has had in the block, and its root after
-	/// them.
-	pub changes: u32,
-	pub state: Hash,
+	/// The state's trees after the changes so far.
+	pub trees: Trees,
 	/// The id of the header before the block's.
 	pub tip: Hash,
 }
 
 /// How many words that is, as hashed.
-pub const WITHIN: usize = 64;
+pub const WITHIN: usize = 80;
 
 /// Where each thing is among those words: four of them to a part, so that
 /// each part is words a row has side by side.
 pub mod within {
 	pub const REGISTERS: usize = 0;
-	pub const HEIGHT: usize = 40;
-	pub const CHANGES: usize = 44;
+	/// How many changes of the outputs, of the names and of the slots.
+	pub const COUNTS: usize = 44;
 	pub const STATE: usize = 48;
 	pub const TIP: usize = 56;
+	pub const NAMES: usize = 64;
+	pub const SLOTS: usize = 72;
 }
 
 impl Within {
+	/// The block's height.
+	pub fn height(&self) -> u32 {
+		self.registers.height
+	}
+
 	/// Its words, as hashed: the registers as the logic's lists have them
-	/// ([`crate::items`]); the height; how many changes; the state's root;
-	/// the tip. Each of the second and the third alone in its four words.
+	/// ([`crate::items`]); how many changes of each tree, together; the
+	/// root of the outputs; the tip; the roots of the names and the slots.
 	pub fn words(&self) -> [u32; WITHIN] {
 		let mut words = [0; WITHIN];
 		let registers = register_words(self.number, &self.registers);
 		words[within::REGISTERS..][..registers.len()].copy_from_slice(&registers);
-		words[within::HEIGHT] = self.height;
-		words[within::CHANGES] = self.changes;
-		for (at, hash) in [(within::STATE, &self.state), (within::TIP, &self.tip)] {
+		let trees = &self.trees;
+		words[within::COUNTS..][..3].copy_from_slice(&[trees.changes, trees.named, trees.slotted]);
+		for (at, hash) in [
+			(within::STATE, &trees.outputs),
+			(within::TIP, &self.tip),
+			(within::NAMES, &trees.names),
+			(within::SLOTS, &trees.slots),
+		] {
 			let (fours, _) = hash.as_chunks::<4>();
 			for (word, four) in words[at..at + 8].iter_mut().zip(fours) {
 				*word = u32::from_le_bytes(*four);
@@ -163,35 +209,37 @@ mod tests {
 		// Its hash is of its words, in a domain of its own: each thing is in
 		// it, and none of it is a reach's.
 		let registers = Registers::begin(3, 1 << 33).unwrap();
+		let trees = Trees {
+			changes: 9,
+			outputs: [4; 32],
+			named: 10,
+			names: [6; 32],
+			slotted: 11,
+			slots: [7; 32],
+		};
 		let within = Within {
-			height: 3,
 			number: 7,
 			registers,
-			changes: 9,
-			state: [4; 32],
+			trees,
 			tip: std::array::from_fn(|at| at as u8),
 		};
 		let words = within.words();
-		assert_eq!(&words[..38], &register_words(7, &registers));
-		assert_eq!(
-			words[38..].iter().filter(|word| **word != 0).count(),
-			2 + 8 + 8
-		);
-		assert_eq!((words[within::HEIGHT], words[within::CHANGES]), (3, 9));
+		assert_eq!(&words[..42], &register_words(7, &registers));
+		assert_eq!(within.height(), 3);
+		assert_eq!(&words[within::COUNTS..][..4], &[9, 10, 11, 0]);
+		assert_eq!(words[42..44], [0, 0]);
 		assert_eq!(
 			&words[within::TIP..within::TIP + 2],
 			&[0x0302_0100, 0x0706_0504]
 		);
+		assert_eq!(words[within::NAMES], 0x0606_0606);
+		assert_eq!(words[within::SLOTS + 7], 0x0707_0707);
 		let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
 		assert_eq!(within.hash(), domain::hash(Domain::Within, &[&bytes]));
 		assert_ne!(within.hash(), domain::hash(Domain::Reach, &[&bytes]));
 		let mut spent = registers;
 		spent.spent += 1;
-		let others = [
-			Within {
-				height: 4,
-				..within
-			},
+		let mut others = vec![
 			Within {
 				number: 8,
 				..within
@@ -201,20 +249,57 @@ mod tests {
 				..within
 			},
 			Within {
-				changes: 8,
-				..within
-			},
-			Within {
-				state: [5; 32],
-				..within
-			},
-			Within {
 				tip: [5; 32],
 				..within
 			},
 		];
+		for changed in [
+			Trees {
+				changes: 8,
+				..trees
+			},
+			Trees {
+				outputs: [5; 32],
+				..trees
+			},
+			Trees { named: 8, ..trees },
+			Trees {
+				names: [5; 32],
+				..trees
+			},
+			Trees {
+				slotted: 8,
+				..trees
+			},
+			Trees {
+				slots: [5; 32],
+				..trees
+			},
+		] {
+			others.push(Within {
+				trees: changed,
+				..within
+			});
+		}
 		for other in others {
 			assert_ne!(other.hash(), within.hash());
+		}
+	}
+
+	/// The state a header names is of all three roots.
+	#[test]
+	fn the_state_is_of_the_three_trees() {
+		let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
+		let state = state_of(&a, &b, &c);
+		let named = crate::names::digest(&b, &c);
+		assert_eq!(state, domain::hash(Domain::State, &[&a, &named]));
+		assert_eq!(Trees::of(&a, &b, &c).state(), state);
+		for other in [
+			state_of(&b, &b, &c),
+			state_of(&a, &a, &c),
+			state_of(&a, &b, &b),
+		] {
+			assert_ne!(other, state);
 		}
 	}
 }

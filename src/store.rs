@@ -45,7 +45,7 @@ use crate::packet;
 use crate::page_file::Disk;
 use crate::past::Past;
 use crate::state::{self, MAX_REORG, State, Verified};
-use crate::state_unit::{self, Unit, UnitRoom};
+use crate::state_unit::{self, Tree, Unit, UnitRoom};
 use crate::target::{Schedule, Work};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -122,10 +122,15 @@ fn open_with(
 }
 
 /// Whether `past` serves the unit `unit` of the state at the sync point
-/// `point`: it's of that point, and the unit begins below its next position.
-/// (One that doesn't would be empty: a list of no parts.)
+/// `point`: it's of that point, and of the outputs, the unit is their top or
+/// begins below its next position. (One that doesn't would be empty: a list
+/// of no parts.)
 fn serves(past: &Past, point: &Hash, unit: Unit) -> bool {
-	past.tip == *point && unit.base() < past.next
+	let there = match unit.tree() {
+		Tree::Outputs => unit.is_top() || unit.base() < u128::from(past.next),
+		Tree::Names | Tree::Slots => true,
+	};
+	past.tip == *point && there
 }
 
 /// The headers of the chain a state was taken at, by height: those of
@@ -767,10 +772,11 @@ impl<D: Disk> Store<D> {
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
+	use crate::name::Ops;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
 	use crate::state::StateChange;
 	use crate::state_tree::Output;
-	use crate::state_tree::tests::{Model, hash_of, output};
+	use crate::state_tree::tests::{Model, output, state_of};
 	use crate::target::Target;
 	use crate::test_support::{FuzzRng, temp_dir};
 	use std::fs;
@@ -857,7 +863,7 @@ pub(crate) mod tests {
 				before: tip.id(),
 				height,
 				time: tip.time + 7,
-				state: hash_of(&model),
+				state: state_of(&model),
 				nonce: [branch; 32],
 				..Header::default()
 			};
@@ -879,7 +885,7 @@ pub(crate) mod tests {
 				outputs: &outputs,
 				hash: header.state,
 				tip: header.id(),
-				ops: &[],
+				ops: Ops::default(),
 			};
 			store.extend(&header, &bytes, Verified::without_checking(change))?;
 			self.headers.push(header);
@@ -913,7 +919,7 @@ pub(crate) mod tests {
 			store.state().tip(),
 			if tip.height == 0 { [0; 32] } else { tip.id() }
 		);
-		assert_eq!(store.state().hash(), hash_of(chain.models.last().unwrap()));
+		assert_eq!(store.state().hash(), state_of(chain.models.last().unwrap()));
 		let finals = (tip.height as usize + 1).saturating_sub(REORG);
 		assert!(store.headers.len() as usize >= finals);
 		assert_eq!(
@@ -1340,17 +1346,25 @@ pub(crate) mod tests {
 		));
 	}
 
-	/// A unit is served only if it begins below the point's next position:
-	/// the top not of a state with no outputs, a piece not at the next.
+	/// A unit of the outputs is served only if it's their top or begins
+	/// below the point's next position: a piece not at the next. Every unit
+	/// of the names and the slots is.
 	#[test]
 	fn units_served_begin_below_the_next_position() {
-		let piece = |index| Unit::new(11, index).unwrap();
+		let piece = |index| Unit::new(Tree::Outputs, 11, index).unwrap();
 		let past = Past::at(4, [1; 32], 1024);
 		assert!(serves(&past, &[1; 32], Unit::TOP));
 		assert!(serves(&past, &[1; 32], piece(0)));
 		assert!(!serves(&past, &[1; 32], piece(1)));
 		assert!(!serves(&past, &[2; 32], piece(0)));
-		assert!(!serves(&Past::at(4, [1; 32], 0), &[1; 32], Unit::TOP));
+		let empty = Past::at(4, [1; 32], 0);
+		assert!(serves(&empty, &[1; 32], Unit::TOP));
+		assert!(!serves(&empty, &[1; 32], piece(0)));
+		let last = Unit::new(Tree::Names, 7, (1 << 120) - 1).unwrap();
+		for unit in [Unit::top(Tree::Names), last, Unit::top(Tree::Slots)] {
+			assert!(serves(&empty, &[1; 32], unit));
+			assert!(!serves(&empty, &[2; 32], unit));
+		}
 	}
 
 	/// The headers of a chain from `from`, as `sync.dat` has them.
@@ -1396,9 +1410,9 @@ pub(crate) mod tests {
 		let state = store.state_mut();
 		state.take(point).unwrap();
 		let records: Vec<_> = model.iter().map(|(p, o)| (*p, *o)).collect();
-		let piece = crate::state_unit::Unit::new(11, 0).unwrap();
+		let piece = crate::state_unit::Unit::new(Tree::Outputs, 11, 0).unwrap();
 		state.put_piece(piece, &records).unwrap();
-		assert_eq!(state.taking().unwrap().1, hash_of(model));
+		assert_eq!(state.taking().unwrap().1, state_of(model));
 	}
 
 	/// `chain` to `height`, with no blocks at or below it: as a store that
@@ -1434,7 +1448,7 @@ pub(crate) mod tests {
 		let mut store = on(fresh()).unwrap();
 		take(&mut store, &target, 11);
 		// Not whole: no.
-		let piece = crate::state_unit::Unit::new(11, 0).unwrap();
+		let piece = crate::state_unit::Unit::new(Tree::Outputs, 11, 0).unwrap();
 		store.state_mut().put_piece(piece, &[]).unwrap();
 		assert!(!store.swap(&along).unwrap());
 		take(&mut store, &target, 11);
@@ -1525,8 +1539,8 @@ pub(crate) mod tests {
 		let other = longer(&taken(&target, 7), 5, 1);
 		assert_eq!(store.state().undoable(), 2);
 		// What the first swap left goes first.
-		assert!(!store.state().can_take());
 		while store.state_mut().tidy().unwrap() {}
+		assert!(store.state().can_take());
 		let along = Synced {
 			chain: &other,
 			from: 8,
@@ -1730,7 +1744,7 @@ pub(crate) mod tests {
 			before: first.id(),
 			height: 1,
 			time: 200,
-			state: hash_of(&Model::from([(0, output(5))])),
+			state: state_of(&Model::from([(0, output(5))])),
 			..Header::default()
 		};
 		let outputs = [output(5)];
@@ -1739,7 +1753,7 @@ pub(crate) mod tests {
 			outputs: &outputs,
 			hash: next.state,
 			tip: next.id(),
-			ops: &[],
+			ops: Ops::default(),
 		};
 		store
 			.extend(&next, b"one", Verified::without_checking(change))

@@ -19,45 +19,103 @@
 //! All memory is taken when a miner is made, but for laying out the wrap
 //! of a chain's first leaf (`chained::Chaining::take`).
 
-use crate::block_body::BlockBody;
+use crate::block_body::{BlockBody, View};
 use crate::block_bytes::{self, body_of};
 use crate::block_check::Tip;
-use crate::block_proof::{Circuits, Proving};
+use crate::block_proof::{Circuits, Proving, Ways};
 use crate::chained::{Chained, Chaining};
 use crate::change::LEVELS;
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
 use crate::header::Header;
-use crate::logic::{Change, EMPTY};
+use crate::logic::{Change, EMPTY, Named, Of, slot_leaf};
+use crate::name::{self, Op, Record};
+use crate::names::{self, SLOTS_HEIGHT};
 use crate::network::Network;
 use crate::page_file::Disk;
 use crate::reach::Reach;
+use crate::reach::Trees;
 use crate::state::State;
 use crate::state_tree::{OUTPUT, Output};
 use crate::target::Target;
 use crate::touch;
-use crate::transaction::{Address, Input, Memo, Signed, Transaction, output};
+use crate::transaction::{Address, COUNTS, Input, Memo, Signed, Transaction, output};
 use crate::work::{self, Params};
 
-/// The hashes beside the way up from a place, the lowest first.
+/// The hashes beside the way up from a place, the lowest first: in the
+/// tree of outputs, of names, and of slots.
 pub type Path = [Hash; LEVELS];
+pub type NamePath = [Hash; name::HEIGHT as usize];
+pub type SlotPath = [Hash; SLOTS_HEIGHT as usize];
 
 /// What making a block reads of the state as it is at the tip: the state
 /// itself, or what of it a block of no transactions reads ([`AtTip`]).
 pub trait Reads {
 	/// The state's hash.
 	fn hash(&self) -> Hash;
+	/// The roots of its trees: the outputs', the names' and the slots'.
+	fn roots(&self) -> [Hash; 3];
 	/// The position the next output takes.
 	fn next_position(&self) -> u64;
 	/// The output at `position`, if there's one that isn't spent.
 	fn get(&self, position: u64) -> Result<Option<Output>, Error>;
 	/// The hashes beside the way up from `position`.
 	fn path(&self, position: u64) -> Result<Path, Error>;
+	/// The record of the name at `place`, if it's registered.
+	fn record(&self, _place: u128) -> Result<Option<Record>, Error> {
+		Ok(None)
+	}
+	/// Its owner.
+	fn owner(&self, place: u128) -> Result<Option<Address>, Error> {
+		Ok(self.record(place)?.map(|record| record.owner))
+	}
+	/// The hashes beside the way up from the name at `place`.
+	fn name_path(&self, _place: u128) -> Result<NamePath, Error> {
+		unreachable!("no operations on names")
+	}
+	/// The commitment slot `slot` keeps, and its block's height.
+	fn slot(&self, _slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+		Ok(None)
+	}
+	/// The hashes beside the way up from slot `slot`.
+	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error>;
+}
+
+/// The leaf slot `slot` of `state` keeps.
+fn kept_leaf(state: &(impl Reads + ?Sized), slot: u32) -> Result<Hash, Error> {
+	let kept = state.slot(slot)?;
+	Ok(kept.map_or(EMPTY, |(commitment, height)| slot_leaf(&commitment, height)))
+}
+
+/// What a block at `.1` reads of the state `.0`, as the block's rules have
+/// it.
+struct Before<'a, R: ?Sized>(&'a R, u32);
+
+impl<R: Reads + ?Sized> View for Before<'_, R> {
+	fn unspent(&mut self, position: u64) -> Result<Option<Output>, Error> {
+		self.0.get(position)
+	}
+
+	fn owner(&mut self, place: u128) -> Result<Option<Address>, Error> {
+		self.0.owner(place)
+	}
+
+	fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+		self.0.slot(slot)
+	}
+
+	fn height(&self) -> u32 {
+		self.1
+	}
 }
 
 impl<D: Disk> Reads for State<D> {
 	fn hash(&self) -> Hash {
 		State::hash(self)
+	}
+
+	fn roots(&self) -> [Hash; 3] {
+		State::roots(self)
 	}
 
 	fn next_position(&self) -> u64 {
@@ -71,33 +129,59 @@ impl<D: Disk> Reads for State<D> {
 	fn path(&self, position: u64) -> Result<Path, Error> {
 		State::path(self, position)
 	}
+
+	fn record(&self, place: u128) -> Result<Option<Record>, Error> {
+		let held = State::name(self, place)?;
+		Ok(held.and_then(|held| Record::from_bytes(&held)))
+	}
+
+	fn name_path(&self, place: u128) -> Result<NamePath, Error> {
+		State::name_path(self, place)
+	}
+
+	fn slot(&self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+		Ok(State::slot(self, slot)?.map(|kept| names::of_kept(&kept)))
+	}
+
+	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error> {
+		State::slot_path(self, slot)
+	}
 }
 
 /// What a block of no transactions reads of the state at the tip: its
 /// hash, and the next position, with the path there, where the reward
 /// goes. So a miner can be handed it, and needn't have the state.
+/// And the roots of the trees, and the slot the block writes: what it
+/// keeps, and the path there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtTip {
 	pub hash: Hash,
+	pub roots: [Hash; 3],
 	pub next: u64,
 	pub path: Path,
+	pub own: (u32, Option<(Hash, u32)>, SlotPath),
 }
 
 impl AtTip {
 	/// Of nothing yet: room.
 	pub const NONE: Self = Self {
 		hash: [0; 32],
+		roots: [[0; 32]; 3],
 		next: 0,
 		path: [[0; 32]; LEVELS],
+		own: (0, None, [[0; 32]; SLOTS_HEIGHT as usize]),
 	};
 
-	/// Of `state`, as it is.
-	pub fn of(state: &impl Reads) -> Result<Self, Error> {
+	/// Of `state`, as it is, for the block at `height` after it.
+	pub fn of(state: &impl Reads, height: u32) -> Result<Self, Error> {
 		let next = state.next_position();
+		let slot = name::slot(height);
 		Ok(Self {
 			hash: state.hash(),
+			roots: state.roots(),
 			next,
 			path: state.path(next)?,
+			own: (slot, state.slot(slot)?, state.slot_path(slot)?),
 		})
 	}
 }
@@ -105,6 +189,20 @@ impl AtTip {
 impl Reads for AtTip {
 	fn hash(&self) -> Hash {
 		self.hash
+	}
+
+	fn roots(&self) -> [Hash; 3] {
+		self.roots
+	}
+
+	fn slot(&self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+		assert_eq!(slot, self.own.0, "the block's own slot");
+		Ok(self.own.1)
+	}
+
+	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error> {
+		assert_eq!(slot, self.own.0, "the block's own slot");
+		Ok(self.own.2)
 	}
 
 	fn next_position(&self) -> u64 {
@@ -214,6 +312,96 @@ impl Paths {
 	}
 }
 
+/// The most names a block this node makes changes: its prover is for small
+/// blocks.
+pub const NAMES_MOST: usize = 64;
+
+/// The paths of the changes of the names, or of the slots, as [`Paths`] has
+/// the outputs': in the order they're to be made, each made right by those
+/// before it.
+pub struct TreePaths<const L: usize> {
+	node: Domain,
+	paths: Vec<(u128, [Hash; L])>,
+	given: usize,
+}
+
+impl<const L: usize> TreePaths<L> {
+	/// Room for `changes`, of a tree whose nodes are hashed in `node`.
+	/// Allocates: made once.
+	pub fn new(node: Domain, changes: usize) -> Self {
+		let mut paths = Vec::with_capacity(changes);
+		touch::vec(&mut paths, (0, [EMPTY; L]));
+		Self {
+			node,
+			paths,
+			given: 0,
+		}
+	}
+
+	fn clear(&mut self) {
+		self.paths.clear();
+		self.given = 0;
+	}
+
+	fn push(&mut self, place: u128, path: [Hash; L]) {
+		let room = self.paths.len() < self.paths.capacity();
+		assert!(room, "more changes than there's room for");
+		self.paths.push((place, path));
+	}
+
+	/// The path of the next change, at `place`, which leaves `after` there;
+	/// and the root after it. As [`Paths::made`].
+	pub fn made(&mut self, place: u128, after: &Hash) -> ([Hash; L], Hash) {
+		let (read, path) = self.paths[self.given];
+		assert_eq!(read, place, "a change of another place than was read");
+		self.given += 1;
+		let mut node = *after;
+		for (height, beside) in path.iter().enumerate() {
+			let at = place >> height;
+			for (later, its) in &mut self.paths[self.given..] {
+				if (*later >> height) ^ 1 == at {
+					its[height] = node;
+				}
+			}
+			node = match at & 1 {
+				0 => domain::hash(self.node, &[&node, beside]),
+				_ => domain::hash(self.node, &[beside, &node]),
+			};
+		}
+		(path, node)
+	}
+}
+
+/// What the miner's prover is given of the state, as it's changed: the
+/// paths read, and the state at the tip.
+struct Given<'a, R: ?Sized> {
+	outputs: &'a mut Paths,
+	names: &'a mut TreePaths<{ name::HEIGHT as usize }>,
+	slots: &'a mut TreePaths<{ SLOTS_HEIGHT as usize }>,
+	state: &'a R,
+}
+
+impl<R: Reads + ?Sized> Ways for Given<'_, R> {
+	fn output(&mut self, change: &Change) -> Path {
+		self.outputs.next(change).0
+	}
+
+	fn named(&mut self, named: &Named, path: &mut [Hash]) {
+		match named.of {
+			Of::Names => path.copy_from_slice(&self.names.made(named.place, &named.after).0),
+			Of::Slots => path.copy_from_slice(&self.slots.made(named.place, &named.after).0),
+		}
+	}
+
+	fn record(&mut self, place: u128) -> Option<Record> {
+		self.state.record(place).ok().flatten()
+	}
+
+	fn kept(&mut self, slot: u32) -> Hash {
+		kept_leaf(self.state, slot).unwrap_or(EMPTY)
+	}
+}
+
 /// `list`, emptied, of another lifetime: in the same room, as collecting
 /// from a list's own iterator into one of the same layout is.
 fn recycle<'a>(mut list: Vec<Signed<'_>>) -> Vec<Signed<'a>> {
@@ -222,7 +410,7 @@ fn recycle<'a>(mut list: Vec<Signed<'_>>) -> Vec<Signed<'a>> {
 }
 
 /// What a reward is as a transaction: no signers, and one output.
-const REWARD: usize = 8 + OUTPUT;
+const REWARD: usize = COUNTS + OUTPUT;
 
 /// The reward of `bytes`, as a transaction, if `rewards`.
 fn reward<'a>(bytes: &'a [u8; REWARD], rewards: bool, network: &Network) -> Option<Signed<'a>> {
@@ -259,6 +447,8 @@ pub struct Miner {
 	network: Network,
 	body: BlockBody,
 	paths: Paths,
+	names: TreePaths<{ name::HEIGHT as usize }>,
+	slots: TreePaths<{ SLOTS_HEIGHT as usize }>,
 	/// The reward of the block being made, as a transaction: if there's
 	/// anything to reward.
 	reward: [u8; REWARD],
@@ -287,6 +477,8 @@ impl Miner {
 			network,
 			body: BlockBody::new(),
 			paths: Paths::new(changes),
+			names: TreePaths::new(Domain::NamesNode, NAMES_MOST),
+			slots: TreePaths::new(Domain::SlotsNode, 2 + name::REVEALS),
 			reward: [0; REWARD],
 			rewards: false,
 			list: Vec::with_capacity(changes),
@@ -318,13 +510,14 @@ impl Miner {
 		let height = tip.header.height + 1;
 		self.body.clear();
 		for signed in transactions {
-			self.body.add(signed, |position| state.get(position))?;
+			self.body.add(signed, Before(state, height))?;
 		}
 		let left = self.body.left_over(height)?;
 		self.rewards = left > 0;
 		let pays = output(&making.to, left, &making.memo);
-		self.reward[..8].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
-		self.reward[8..].copy_from_slice(&pays);
+		// No signers, one output, no operations.
+		self.reward[..COUNTS].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+		self.reward[COUNTS..].copy_from_slice(&pays);
 		if let Some(reward) = reward(&self.reward, self.rewards, &self.network) {
 			let body = &mut self.body;
 			body.add(&reward, |_| unreachable!("a reward spends nothing"))?;
@@ -343,6 +536,42 @@ impl Miner {
 			let made = domain::hash(Domain::Output, &[output]);
 			after = self.paths.made(position, &made).1;
 		}
+		// The names after it, and the slots: likewise, in any order, each
+		// place once. The block's own slot keeps its commit, or nothing.
+		let [_, mut names, _] = state.roots();
+		self.names.clear();
+		self.slots.clear();
+		let own = name::slot(height);
+		self.slots.push(own.into(), state.slot_path(own)?);
+		let mut committed = EMPTY;
+		for op in changes.ops.iter() {
+			match op {
+				Op::Commit { commitment } => committed = slot_leaf(&commitment, height),
+				Op::Reveal { record, height, .. } => {
+					let slot = name::slot(height);
+					self.slots.push(slot.into(), state.slot_path(slot)?);
+					let place = record.name.place();
+					self.names.push(place, state.name_path(place)?);
+				}
+				Op::Update { record } => {
+					let place = record.name.place();
+					self.names.push(place, state.name_path(place)?);
+				}
+			}
+		}
+		let mut slots = self.slots.made(own.into(), &committed).1;
+		for op in changes.ops.iter() {
+			let record = match op {
+				Op::Commit { .. } => continue,
+				Op::Reveal { record, height, .. } => {
+					slots = self.slots.made(name::slot(height).into(), &EMPTY).1;
+					record
+				}
+				Op::Update { record } => record,
+			};
+			names = self.names.made(record.name.place(), &record.hash()).1;
+		}
+		let after = crate::reach::state_of(&after, &names, &slots);
 		let came = Reach {
 			height,
 			next: tip.next + changes.outputs.len() as u64,
@@ -353,7 +582,7 @@ impl Miner {
 			before: tip.header.id(),
 			height,
 			time: making.time,
-			body: body_of(changes.spent, changes.outputs),
+			body: body_of(changes.spent, changes.outputs, changes.ops),
 			state: after,
 			statement: came.hash(),
 			aux: making.aux,
@@ -377,36 +606,87 @@ impl Miner {
 		chained: &mut Chained,
 	) -> Result<(), Error> {
 		let not_proven = || Error::new(Code::BlockNotProven);
+		let Provers {
+			circuits,
+			proving,
+			chaining,
+		} = provers;
+		let mut taken = true;
+		let mut take = |proving: &mut Proving| {
+			taken &= chaining.take(&proving.tables(circuits), chained).is_some();
+		};
+		let after = self.gather((tip, state), transactions, proving, &mut take)?;
+		let said = chained.said.end == after.hash();
+		(taken && said).then_some(()).ok_or_else(not_proven)
+	}
+
+	/// The same block gathered by `proving`, each leaf given to `take`: how
+	/// far the chain comes with it.
+	fn gather(
+		&mut self,
+		(tip, state): (&Tip, &impl Reads),
+		transactions: &[Signed],
+		proving: &mut Proving,
+		take: &mut impl FnMut(&mut Proving),
+	) -> Result<Reach, Error> {
+		let not_proven = || Error::new(Code::BlockNotProven);
 		let reward = reward(&self.reward, self.rewards, &self.network);
 		let all = || transactions.iter().chain(reward.as_ref());
 		self.paths.read_made(state, all(), tip.next)?;
+		// The names' and the slots', in the order the proof makes them: the
+		// block's own slot emptied first, and then each transaction's
+		// updates, commit and reveals.
+		let height = tip.header.height + 1;
+		let own = name::slot(height);
+		self.names.clear();
+		self.slots.clear();
+		self.slots.push(own.into(), state.slot_path(own)?);
+		for signed in all() {
+			let transaction = signed.transaction();
+			for (_, op) in transaction.updates() {
+				let Op::Update { record } = op else {
+					unreachable!("an update")
+				};
+				let place = record.name.place();
+				self.names.push(place, state.name_path(place)?);
+			}
+			for op in transaction.named().iter() {
+				match op {
+					Op::Commit { .. } => self.slots.push(own.into(), state.slot_path(own)?),
+					Op::Reveal { record, height, .. } => {
+						let slot = name::slot(height);
+						self.slots.push(slot.into(), state.slot_path(slot)?);
+						let place = record.name.place();
+						self.names.push(place, state.name_path(place)?);
+					}
+					Op::Update { .. } => unreachable!("the updates are the signers'"),
+				}
+			}
+		}
 		let came = Reach {
 			height: tip.header.height,
 			next: tip.next,
 			state: state.hash(),
 			tip: tip.header.before,
 		};
-		let Provers {
-			circuits,
-			proving,
-			chaining,
-		} = provers;
-		proving
-			.begin(&came, &tip.header)
-			.map_err(|_| not_proven())?;
-		let mut taken = true;
-		let mut take = |proving: &mut Proving| {
-			taken &= chaining.take(&proving.tables(circuits), chained).is_some();
+		let [outputs, names, slots] = state.roots();
+		let trees = Trees::of(&outputs, &names, &slots);
+		let mut given = Given {
+			outputs: &mut self.paths,
+			names: &mut self.names,
+			slots: &mut self.slots,
+			state,
 		};
-		let paths = &mut self.paths;
+		proving
+			.begin(&came, &tip.header, &trees, &mut given)
+			.map_err(|_| not_proven())?;
 		for signed in all() {
-			let path = |change: &Change| paths.next(change).0;
-			(proving.transaction_in_parts(signed, path, &mut take)).map_err(|_| not_proven())?;
+			let gathered = proving.transaction_in_parts(signed, &mut given, take);
+			gathered.map_err(|_| not_proven())?;
 		}
 		let after = proving.end().map_err(|_| not_proven())?;
 		take(proving);
-		let said = chained.said.end == after.hash();
-		(taken && said).then_some(()).ok_or_else(not_proven)
+		Ok(after)
 	}
 
 	/// Into `out`, the bytes of the block of `header`, which is the one
@@ -414,7 +694,14 @@ impl Miner {
 	/// `chained` ([`block_bytes::write`]). Allocates nothing.
 	pub fn write(&self, header: &Header, chained: &Chained, out: &mut Vec<u8>) {
 		let changes = self.body.changes();
-		block_bytes::write(header, changes.spent, changes.outputs, chained, out);
+		block_bytes::write(
+			header,
+			changes.spent,
+			changes.outputs,
+			changes.ops,
+			chained,
+			out,
+		);
 	}
 }
 
@@ -451,10 +738,11 @@ mod tests {
 	use crate::chained::{MAIN, main_nodes};
 	use crate::coins::new_coins;
 	use crate::header::MEDIAN;
+	use crate::name::Ops;
 	use crate::network::DEV;
 	use crate::state::{self, MAX_CHANGES, StateChange, Verified};
 	use crate::state_tree::Output;
-	use crate::state_tree::tests::{Model, hash_of, output as junk};
+	use crate::state_tree::tests::{Model, output as junk, state_of};
 	use crate::target::Schedule;
 	use crate::test_support::{FuzzRng, allocations_during, temp_dir};
 	use crate::transaction::Draft;
@@ -498,18 +786,18 @@ mod tests {
 		let change = StateChange {
 			spent: &[],
 			outputs: &all,
-			hash: hash_of(&whole),
+			hash: state_of(&whole),
 			tip: [0; 32],
-			ops: &[],
+			ops: Ops::default(),
 		};
 		state.apply(Verified::without_checking(change)).unwrap();
 		let gone: Vec<u64> = (0..next).filter(|at| !model.contains_key(at)).collect();
 		let change = StateChange {
 			spent: &gone,
 			outputs: &[],
-			hash: hash_of(model),
+			hash: state_of(model),
 			tip: [0; 32],
-			ops: &[],
+			ops: Ops::default(),
 		};
 		state.apply(Verified::without_checking(change)).unwrap();
 		Stored { dir, state }
@@ -565,16 +853,14 @@ mod tests {
 		paths
 			.read(&stored.state, changes.iter().map(|c| c.position))
 			.unwrap();
-		let mut expected = leaves.paths();
 		let mut hashes = Vec::new();
 		for change in &changes {
 			let (path, after) = paths.next(change);
-			assert_eq!(path, expected(change), "{}", change.position);
+			assert_eq!(path, leaves.changed(change), "{}", change.position);
 			hashes.push(after);
 		}
-		drop(expected);
-		assert_eq!(hashes.last(), Some(&leaves.root()));
-		assert_eq!(leaves.root(), hash_of(&there));
+		assert_eq!(hashes.last(), Some(&leaves.outputs()));
+		assert_eq!(leaves.root(), state_of(&there));
 		// Nothing allocates, read or given.
 		let n = allocations_during(|| {
 			paths
@@ -682,8 +968,8 @@ mod tests {
 		after.extend((9..).zip(made));
 		assert_eq!(header.before, tip.header.id());
 		assert_eq!((header.height, header.time, header.aux), (6, NOW, [6; 32]));
-		assert_eq!(header.body, body_of(&[3, 5], &made));
-		assert_eq!(header.state, hash_of(&after));
+		assert_eq!(header.body, body_of(&[3, 5], &made, Ops::default()));
+		assert_eq!(header.state, state_of(&after));
 		let reach = Reach {
 			height: 6,
 			next: 12,
@@ -719,6 +1005,123 @@ mod tests {
 		assert_eq!((block.header, &spent[..]), (header, &[3, 5][..]));
 	}
 
+	/// Applies a block of no outputs and `ops` to `state`, as the next.
+	fn named(state: &mut state::State<std::fs::File>, ops: &[Op]) {
+		let mut bytes = Vec::new();
+		for op in ops {
+			op.write(&mut bytes);
+		}
+		let change = StateChange {
+			spent: &[],
+			outputs: &[],
+			hash: [0; 32],
+			tip: [0; 32],
+			ops: Ops::read(&bytes, ops.len() as u64).unwrap().0,
+		};
+		state.apply(Verified::without_a_hash(change)).unwrap();
+	}
+
+	#[test]
+	fn a_block_of_operations_on_names_made_is_one_a_node_takes() {
+		// A payment that commits to a name, reveals another and hands a
+		// third to another owner. The header says the state after it, of
+		// the names and the slots too; its proof, in parts, holds; and a
+		// node takes it, and is left with the state the header says.
+		use crate::block_proof::tests::{LITTLE, PARTS, SMALL, circuits, header, leafed, record};
+		let model: Model = [(3, paid(&A, 100)), (5, paid(&B, 300))].into();
+		let mut stored = stored("mine_names", &model, 9);
+		let (alice, bob) = (record("alice", A), record("bob", B));
+		let salt = [8; 32];
+		// B registers bob; A commits to alice, which is kept.
+		named(
+			&mut stored.state,
+			&[Op::Commit {
+				commitment: bob.commit(&salt),
+			}],
+		);
+		named(
+			&mut stored.state,
+			&[Op::Commit {
+				commitment: alice.commit(&salt),
+			}],
+		);
+		while stored.state.blocks() < 9 {
+			named(&mut stored.state, &[]);
+		}
+		let reveal = |record, height| Op::Reveal {
+			record,
+			salt,
+			height,
+		};
+		named(&mut stored.state, &[reveal(bob, 3)]);
+		assert_eq!(stored.state.blocks(), 10);
+		let came = Reach {
+			height: 10,
+			next: stored.state.next_position(),
+			state: stored.state.hash(),
+			tip: [4; 32],
+		};
+		let times = [1000; MEDIAN];
+		let tip = Tip {
+			header: header(&came, &SMALL),
+			times: &times,
+			next: came.next,
+		};
+		let ops = [
+			Op::Commit {
+				commitment: [7; 32],
+			},
+			reveal(alice, 4),
+		];
+		let inputs = [
+			(A, crate::transaction::Input::of(3, &model[&3])),
+			(B, crate::transaction::Input::of(5, &model[&5])),
+		];
+		let handed = record("bob", A);
+		let draft = Draft::with_names(&inputs, &[paid(&A, 350)], &ops, &[(B, handed)]).unwrap();
+		let payment = Signed::without_checking(Transaction::read(draft.as_bytes()).unwrap());
+		let mut miner = Miner::new(DEV, 64);
+		let mut header = miner
+			.header(&tip, &stored.state, &[payment], &making())
+			.unwrap();
+		assert_ne!(header.state, came.state);
+		// Proven: each leaf holds, and the block comes to the header's state.
+		let mut proving = Proving::with_rooms(&DEV, circuits(), LITTLE, &PARTS);
+		let mut leaves = 0;
+		let mut take = |proving: &mut Proving| {
+			leafed(proving);
+			leaves += 1;
+		};
+		let after = miner
+			.gather((&tip, &stored.state), &[payment], &mut proving, &mut take)
+			.unwrap();
+		assert!(leaves > 1);
+		assert_eq!(
+			(after.state, after.hash()),
+			(header.state, header.statement)
+		);
+		// Worked, and written with a chain's proof, it's checked as any.
+		assert!(search(&QUICK, &Target::MOST, &mut header, 0, 1));
+		let mut chained = Chained::of(&main_nodes());
+		chained.name = Some(MAIN[1]);
+		let mut bytes = Vec::with_capacity(MOST);
+		miner.write(&header, &chained, &mut bytes);
+		let rules = Rules {
+			begin: [8; 32],
+			began: 0,
+			schedule: Schedule::main(Target::MOST, Target::MOST),
+			work: QUICK,
+		};
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		let checked = check(&rules, &tip, NOW, &bytes, &mut spent, |_, _, _| true).unwrap();
+		stored.state.apply(checked.change).unwrap();
+		assert_eq!(stored.state.hash(), header.state);
+		for (name, owner) in [(alice, A), (handed, A)] {
+			let held = stored.state.name(name.name.place()).unwrap().unwrap();
+			assert_eq!(Record::from_bytes(&held).unwrap().owner, owner);
+		}
+	}
+
 	#[test]
 	fn blocks_that_cant_be_made() {
 		// Of an output that isn't there, or that pays more than it spends:
@@ -742,7 +1145,10 @@ mod tests {
 		// Of nothing but the reward, it's a block.
 		let header = miner.header(&tip, &stored.state, &[], &making()).unwrap();
 		assert_eq!(miner.body.changes().outputs.len(), 1);
-		assert_eq!(header.body, body_of(&[], miner.body.changes().outputs));
+		assert_eq!(
+			header.body,
+			body_of(&[], miner.body.changes().outputs, Ops::default())
+		);
 	}
 
 	#[test]
@@ -753,7 +1159,7 @@ mod tests {
 		let stored = stored("mine_at_tip", &model, 4);
 		let times = [NOW - 100; MEDIAN];
 		let tip = tip(&stored, &times);
-		let at = AtTip::of(&stored.state).unwrap();
+		let at = AtTip::of(&stored.state, tip.header.height + 1).unwrap();
 		assert_eq!((at.hash, at.next), (stored.state.hash(), 4));
 		assert_eq!(at.path, stored.state.path(4).unwrap());
 		let mut miner = Miner::new(DEV, 64);
@@ -845,7 +1251,7 @@ mod tests {
 		use crate::node::Nodes;
 		use crate::sphincs::SecretKey;
 		use crate::state::{self, MAX_CHANGES};
-		use crate::state_tree::tests::{Model, hash_of};
+		use crate::state_tree::tests::{Model, state_of};
 		use crate::test_support::temp_dir;
 		use std::fs;
 
@@ -875,7 +1281,7 @@ mod tests {
 			let began = Reach {
 				height: 0,
 				next: 0,
-				state: hash_of(&Model::new()),
+				state: state_of(&Model::new()),
 				tip: [0; 32],
 			};
 			let first = worked_at(&began, &SMALL);
@@ -940,7 +1346,7 @@ mod tests {
 				for position in &spent {
 					model.remove(position);
 				}
-				assert_eq!(state.hash(), hash_of(&model));
+				assert_eq!(state.hash(), state_of(&model));
 				assert!(received.proof == chained.proof);
 				times.push(header.time);
 				tip = Tip {

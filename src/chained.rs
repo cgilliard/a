@@ -878,7 +878,10 @@ pub(crate) mod tests {
 				let taken = || chaining.take(&proving.tables(circuits), chained).unwrap();
 				allocated += allocations_during(taken);
 			};
-			proving.begin(came, &header(came, &SMALL)).unwrap();
+			let trees = state.trees();
+			proving
+				.begin(came, &header(came, &SMALL), &trees, state.paths())
+				.unwrap();
 			for transaction in signed {
 				proving
 					.transaction_in_parts(transaction, state.paths(), &mut take)

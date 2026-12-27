@@ -173,7 +173,7 @@ any state:
 | 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not on that chain", repeating the `GET_HEADERS`'; or "I don't serve that point" (`NO_STATE`), repeating the `GET_STATE`'s. *(Decided.)* |
 | 13 | `GET_HEADERS` | 1, 85 to 145 bytes | The asker sends; the responder sends `HEADERS` | Asks for runs of parts of a batch of 2,048 headers of the chain to a tip, laid out as `GET_BLOCK` is; see [Header sync](#header-sync). *(Decided.)* |
 | 14 | `HEADERS` | 1..410 | The asker | A part of a batch: 5 whole headers (the last part fewer), answering a `GET_HEADERS`. *(Decided.)* |
-| 15 | `GET_STATE` | 1, 86 to 146 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's height before its index; see [State download](#state-download). *(Implemented: served.)* |
+| 15 | `GET_STATE` | 1, 99 to 159 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's tree, height and index in place of the height; see [State download](#state-download). *(Implemented: served.)* |
 | 16 | `STATE` | 1..96 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
 | 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 18 | `HAVE` | 1, at most 1,390 bytes | Chain thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
@@ -1440,8 +1440,8 @@ its own.
 | Rule | Default | |
 |---|---|---|
 | Size | at most 64 KiB (`--max-tx`, which may lower it, not raise it: 64 KiB is what `GET_TX` carries, 48 parts) | one signer and about 1,480 outputs, or about 3,600 inputs, or 10 signers. Bitcoin's is 100 kvB, about 500 typical payments; ours is about ten. |
-| Floor | 25 units a byte of the transaction (`--min-fee`) | a payment of one input and two outputs, 6,358 bytes, pays about 159,000 units (0.000016 coin) |
-| Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 8 + 6,244 + 18 bytes |
+| Floor | 25 units a byte of the transaction (`--min-fee`) | a payment of one input and two outputs, 6,364 bytes, pays about 159,000 units (0.000016 coin) |
+| Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 12 + 6,246 + 18 bytes |
 | Inputs | at least one, and they come to at least the outputs | |
 
 **The fee is by the byte** of the whole transaction, signatures and all:
@@ -1464,10 +1464,12 @@ to; all its memory made at startup.
 
 - **Size:** `--pool-size`, by default 128 MiB of transactions' bytes: about
   20,000 payments, more than a full block. **Proposed:** besides it, room
-  for as many transactions as the smallest relayable one leaves (6,314
-  bytes: 21,257 by default), and for a pool's inputs, at most one for every
+  for as many transactions as the smallest relayable one leaves (6,320
+  bytes: 21,236 by default), and for a pool's inputs, at most one for every
   256 bytes of it (524,288 by default), indexed by the position they spend.
-  The pool is full when either is.
+  **[agreed 2026-12-27]** And for the names its transactions reveal or
+  update, at most one for every 1 KiB of it (131,072 by default), indexed
+  by the name. The pool is full when any is.
 - **Admission,** cheapest first:
   1. not known already: in the pool, or seen lately (**Proposed:** one id
      for every 2 KiB of the pool, 65,536 by default, of those taken,
@@ -1479,9 +1481,18 @@ to; all its memory made at startup.
   4. what it spends: if it shares an input with any in the pool, it takes
      their place only if its fee is at least theirs together, and the
      floor's on its own bytes besides (replacement by fee, as in Bitcoin
-     and the reference); otherwise it's refused;
-  5. against the state at the tip: each input there, unspent, of its
-     signer's key, of the value and memo it says;
+     and the reference); otherwise it's refused. **[agreed 2026-12-27]**
+     The same for a name it reveals or updates that one in the pool does:
+     a name, like an output, is changed by one transaction at a time, and
+     changed again only once a block has the first, as the record it
+     changes is the one the state has. Commits don't stand in each
+     other's way: a block takes one, the best paying;
+  5. against the state at the tip, as the next block would be held to it:
+     each input there, unspent, of its signer's key, of the value and memo
+     it says; each reveal's commitment kept in its slot, in its time, and
+     its name not registered; each name it updates registered, its owner
+     one of the signers. What's refused for the state isn't kept as seen,
+     as a block may change it;
   6. its signatures: 0.06 ms each, so checked on the chain thread.
 - **No chains of unconfirmed transactions:** a block can't spend what it
   makes, so the pool doesn't keep what spends what's in it.
@@ -2051,8 +2062,9 @@ has at the point (**Decided** 2026-12-27):
 | list | it has more | the hashes of its 64 parts six levels down | 2,049 bytes |
 
 - Each unit begins with a byte saying which (0 a piece, 1 a list). The top
-  is the next position at the point (8 bytes), then its piece or list: so
-  at most 102,411 bytes, 75 parts.
+  is the next position at the point (8 bytes) and the roots of the names
+  and the slots there (32 each), then its piece or list: so at most 102,475
+  bytes, 75 parts.
 - **What's sent goes by the outputs, not the positions.** A unit has as many
   outputs as a piece can, however far apart they are: so the download is
   about 50 bytes an output (at 180M outputs, about 9 GB), whether the chain
@@ -2076,8 +2088,9 @@ has at the point (**Decided** 2026-12-27):
   has no output at or past it.
 - A part whose hash is that of an empty part is never asked for.
 - Each unit is checked against the hash its parent unit gave it, the top
-  against the header's `state`. So a bad unit is caught when it's in, and
-  costs only itself.
+  against the header's `state` (with the names' and the slots' roots it
+  carries: `H44(outputs || H38(names || slots))`). So a bad unit is caught
+  when it's in, and costs only itself.
 - *Differs:* the reference sends every piece's root in one blob checked
   whole, from one peer: about 28 MB at 180M outputs, and it has no room for
   roots past 64 MB, about 2.1 billion positions. That's a flaw of the
@@ -2101,9 +2114,55 @@ has at the point (**Decided** 2026-12-27):
   and the pasts, allocating nothing). Served (`GET_STATE`, below), and
   asked for by the chain thread.
 
+**The names and the slots** (**Decided** and **Implemented** 2026-12-27:
+`src/state_unit.rs`, `src/past.rs`, `src/state.rs`, `src/state/take.rs`).
+The state is three trees: the outputs, the names, and the commitments'
+slots (see [Names](transactions.md#names)); a header's `state` is of their three roots.
+So the names and the slots are sent too, as units of their own trees:
+
+- **The roots come with the outputs' top,** held to the header's `state`
+  with the outputs' root that top comes to. Then the names' top and the
+  slots are asked against the roots it gave.
+- **The names** go as the outputs do: units of heights 127 (the whole
+  tree), 121, … down to 7, six apart; a piece if the part has at most 512
+  names (a name's place, as many bytes as its height takes, 16 at the top,
+  and its 128-byte record: at most 73,731 bytes), else a list of the
+  hashes of all its 64 parts (there's no next position: none is known
+  empty). A part of height 7 has 128 places, so it's always a piece. Which
+  form follows from the state, so every server sends the same bytes.
+  Grinding names to crowd a part costs units, not bytes.
+- **The slots** are one unit: the whole tree of 289 slots, always a piece
+  (each slot's place, 2 bytes, and what it keeps, 36: at most 10,985
+  bytes). It's taken whole, in a commit of its own.
+- **Taking them:** the names taken begin as the live names, sharing every
+  page, as the outputs do, and the same rule holds: a change to either
+  never frees a page the other has. The slots taken share nothing: they're
+  put whole each time. The swap is when the three trees' hash is the
+  header's `state`; what goes then is the live names and slots and the
+  pasts' trees, freed a batch at a time with the rest.
+- **Serving them at a point:** a past also keeps (in the names page, not
+  the root record) the names' and the slots' roots at its point; each
+  name changed since, with its record there (zeros for one revealed since:
+  no record is zeros), only in the latest past before the block, from what
+  it had before the first block that changed it; the hash at the point of
+  each part of the names (heights 7 to 121) a block after it changed, in a
+  tree of its own of 32-byte hashes; and the slots' piece at the point, in
+  a page of its own (about 11 KB). A name's record at a point is the first
+  past's from its on, by height, that has the name, else the record now:
+  names are only ever taken out by undoing the block that revealed them,
+  so every name at the point is there now. A piece of the names is read
+  from the live names, skipping those revealed since (at most 5 a block),
+  so it reads no more than a piece's worth and those.
+- **Sizes:** at most about 264 million names in 1,007 years (5 reveals a
+  block), about 38 GB to send at the very most; the slots, 11 KB. A past's
+  names are bounded by the blocks since its point: under full blocks of
+  updates (about 12,200 a block), a past of 288 blocks keeps about 500 MB
+  of records and about 3 GB of hashes, as the outputs' would under full
+  blocks of spends.
+
 **Fetching.** Each unit is asked of one peer, `GET_STATE` (the sync point's
-block id, the unit's height and index, and runs of parts, as `GET_BLOCK`
-asks), and answered in parts of 1,378 bytes, `STATE`.
+block id, the unit's tree, height and index, and runs of parts, as
+`GET_BLOCK` asks), and answered in parts of 1,378 bytes, `STATE`.
 
 **`GET_STATE` (15)** (**Implemented**: `src/packet.rs`; served by
 `src/serve.rs` from `Store::state_unit`, at the pace asked, as blocks are):
@@ -2113,18 +2172,20 @@ asks), and answered in parts of 1,378 bytes, `STATE`.
 | 0 | 22 | header: `id` a new random request ID, chosen by the asker |
 | 22 | 16 | the responder's challenge |
 | 38 | 32 | the sync point's block id |
-| 70 | 1 | the unit's height: 41 (the top), 35, 29, 23, 17 or 11 |
-| 71 | 4 | the unit's index among those of its height: below 2^(41 − height) |
-| 75 | 4 | the rate to send at, in bytes a second |
-| 79 | 2 | the most packets to send back to back |
-| 81 | 1 | how many runs follow: 1 to 16 |
-| 82 | 4 each | a run: its first part (2), and how many parts (2) |
+| 70 | 1 | the unit's tree: 0 the outputs, 1 the names, 2 the slots |
+| 71 | 1 | the unit's height: of the outputs 41 (the top), 35, 29, 23, 17 or 11; of the names 127, 121, … 7; of the slots 9 |
+| 72 | 16 | the unit's index among those of its height, little-endian: below 2^(the tree's height − height) |
+| 88 | 4 | the rate to send at, in bytes a second |
+| 92 | 2 | the most packets to send back to back |
+| 94 | 1 | how many runs follow: 1 to 16 |
+| 95 | 4 each | a run: its first part (2), and how many parts (2) |
 
-A unit is at most 75 parts (102,411 bytes), so a run past that is
-refused. **`STATE` (16)** is a part of the unit's bytes as
+A unit that isn't one of a tree's is refused. A unit is at most 75 parts
+(102,475 bytes), so a run past that is refused. **`STATE` (16)** is a part of the unit's bytes as
 `BLOCK_FRAGMENT` is of a block's: `seq` the part, `count` how many, 1,378
 bytes but for the last. A unit is never empty (a piece has its count; a
-unit past the point's last output is never asked for, and isn't served).
+unit of the outputs past the point's last output is never asked for, and
+isn't served; their top always is).
 The responder serves a point it keeps a past of; else it answers
 `NO_BLOCK` at once. When all its parts
 are in it's checked whole; a bad one is a strike against its sender, and is

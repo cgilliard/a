@@ -20,6 +20,24 @@
 //! were outputs (`hash_output`), at places of their own (`key`). Undoing the
 //! block at the point drops its past.
 //!
+//! Of the names and the slots (`Named`), kept in the names page, not the
+//! root record:
+//!
+//! - **Their roots** at the point.
+//! - **Names:** each name a block after the point changed, by place, with
+//!   its record at the point; zeros if it had none (it was revealed
+//!   since). Only in the latest past before the block, from what it had
+//!   before the first that did: so the record at a point is the first of
+//!   the pasts from its on, by height, that has the name; or if none
+//!   does, the record now. Names are never taken out but by undoing the
+//!   block that revealed them, so every name at the point is there now. An
+//!   undone block's leave what they had: it's still what the point had.
+//! - **Name hashes:** as the outputs' hashes, of the names' parts of the
+//!   heights in `NAME_LEVELS`, in a tree of their own shape
+//!   ([`NameHashes`]), at places of their own (`name_key`).
+//! - **Slots:** the piece of the slots' whole tree at the point, as it's
+//!   sent (see `state_unit`), in a page of its own: none if they're empty.
+//!
 //! ```text
 //! a past in the root record (zeros if there's none):
 //!    0..8    its height: how many blocks the state had at it (never 0)
@@ -29,8 +47,12 @@
 //!   97..146  the root of the hashes
 //! ```
 
-use crate::domain::Hash;
-use crate::state_tree::{HEIGHT, OUTPUT, Output, Root};
+use crate::domain::{self, Domain, Hash};
+use crate::error::{Code, Error};
+use crate::name::{self, RECORD};
+use crate::names::{Held, NamesRoot};
+use crate::page_file::PageRef;
+use crate::state_tree::{HEIGHT, OUTPUT, Output, Root, RootOf, Shape, TreeOf};
 
 /// How far apart sync points are, in blocks: a day. Part of the protocol, so
 /// that every node serves the same ones.
@@ -43,6 +65,19 @@ pub const SYNC_EVERY: u64 = 144;
 /// hashes a past keeps.
 pub const LEVELS: [u32; 5] = [11, 17, 23, 29, 35];
 
+/// The heights of the names' parts sent, below their whole tree, six apart
+/// (see `state_unit`): the hashes a past keeps of the names.
+pub const NAME_LEVELS: [u32; 20] = {
+	let mut levels = [0; 20];
+	let mut at = 0;
+	while at < levels.len() {
+		levels[at] = 7 + 6 * at as u32;
+		at += 1;
+	}
+	levels
+};
+const _: () = assert!(NAME_LEVELS[19] + 6 == name::HEIGHT);
+
 /// How many pasts are kept: the one served and the next.
 pub const PASTS: usize = 2;
 
@@ -53,6 +88,8 @@ pub struct Past {
 	pub next: u64,
 	pub spent: Root,
 	pub hashes: Root,
+	/// What it has of the names and the slots: not in the root record.
+	pub named: Named,
 }
 
 impl Past {
@@ -67,9 +104,11 @@ impl Past {
 			next,
 			spent: Root::default(),
 			hashes: Root::default(),
+			named: Named::default(),
 		}
 	}
 
+	/// What the root record has of it: all but `named`.
 	pub fn to_bytes(past: Option<&Self>) -> [u8; Self::SIZE] {
 		let mut bytes = [0; Self::SIZE];
 		if let Some(past) = past {
@@ -90,8 +129,94 @@ impl Past {
 			next: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
 			spent: Root::from_bytes(bytes[48..97].try_into().unwrap()),
 			hashes: Root::from_bytes(bytes[97..].try_into().unwrap()),
+			named: Named::default(),
 		})
 	}
+}
+
+/// The shape of a past's tree of name hashes: a part's hash at each place.
+/// It's never hashed itself (it's kept unhashed), but a shape has a way to
+/// be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NameHashes;
+
+impl Shape for NameHashes {
+	type Key = u128;
+	type Value = Hash;
+	const HEIGHT: u32 = name::HEIGHT;
+	const ZERO: Hash = [0; 32];
+
+	fn leaf(value: &Hash) -> Hash {
+		*value
+	}
+
+	fn node(left: &Hash, right: &Hash) -> Hash {
+		domain::hash(Domain::NamesNode, &[left, right])
+	}
+
+	// Only a bug could take out what isn't there, or add what is.
+	fn missing(_: u128) -> Error {
+		Error::new(Code::NameNotRegistered)
+	}
+
+	fn exists(_: u128) -> Error {
+		Error::new(Code::NameTaken)
+	}
+}
+
+/// What works with trees of name hashes, and their roots.
+pub type NameHashesTree = TreeOf<NameHashes>;
+pub type NameHashesRoot = RootOf<NameHashes>;
+
+/// What a past keeps of the names and the slots (see the module's doc).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+	/// The names' root at the point, and the slots'.
+	pub names_at: Hash,
+	pub slots_at: Hash,
+	pub names: NamesRoot,
+	pub hashes: NameHashesRoot,
+	pub slots: Option<PageRef>,
+}
+
+impl Named {
+	pub const SIZE: usize = 2 * 32 + 2 * NamesRoot::SIZE + PageRef::SIZE;
+
+	pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+		let mut bytes = [0; Self::SIZE];
+		let r = NamesRoot::SIZE;
+		bytes[..32].copy_from_slice(&self.names_at);
+		bytes[32..64].copy_from_slice(&self.slots_at);
+		bytes[64..64 + r].copy_from_slice(&self.names.to_bytes());
+		bytes[64 + r..64 + 2 * r].copy_from_slice(&self.hashes.to_bytes());
+		if let Some(page) = self.slots {
+			bytes[64 + 2 * r..].copy_from_slice(&page.to_bytes());
+		}
+		bytes
+	}
+
+	pub fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+		let r = NamesRoot::SIZE;
+		let page = PageRef::from_bytes(bytes[64 + 2 * r..].try_into().unwrap());
+		Self {
+			names_at: bytes[..32].try_into().unwrap(),
+			slots_at: bytes[32..64].try_into().unwrap(),
+			names: NamesRoot::from_bytes(bytes[64..64 + r].try_into().unwrap()),
+			hashes: NameHashesRoot::from_bytes(bytes[64 + r..64 + 2 * r].try_into().unwrap()),
+			slots: (page.len() > 0).then_some(page),
+		}
+	}
+}
+
+/// What a past keeps of a name revealed since its point: zeros, which no
+/// record is (its first byte is a name's).
+pub const NO_RECORD: Held = [0; RECORD];
+
+/// Where the hash of the `index`th part of the names' level `level` (of
+/// `NAME_LEVELS`) is in a past's tree of name hashes.
+pub fn name_key(level: usize, index: u128) -> u128 {
+	assert!(index < 1 << (name::HEIGHT - NAME_LEVELS[level]));
+	((level as u128) << (name::HEIGHT - NAME_LEVELS[0])) | index
 }
 
 /// Where the hash of the `index`th part of `level` (one of `LEVELS`) is in a
@@ -131,6 +256,52 @@ mod tests {
 		past.spent = Root::from_bytes(&[3; Root::SIZE]);
 		past.hashes = Root::from_bytes(&[4; Root::SIZE]);
 		assert_eq!(Past::from_bytes(&Past::to_bytes(Some(&past))), Some(past));
+		// What it has of the names isn't in the root record.
+		let mut named = past;
+		named.named.names_at = [5; 32];
+		assert_eq!(Past::to_bytes(Some(&named)), Past::to_bytes(Some(&past)));
+	}
+
+	#[test]
+	fn what_a_past_has_of_the_names_is_kept_as_it_is() {
+		let none = Named::default();
+		assert_eq!(Named::from_bytes(&none.to_bytes()), none);
+		assert_eq!(none.to_bytes(), [0; Named::SIZE]);
+		let named = Named {
+			names_at: [1; 32],
+			slots_at: [2; 32],
+			names: NamesRoot::from_bytes(&[3; NamesRoot::SIZE]),
+			hashes: NameHashesRoot::from_bytes(&[4; NamesRoot::SIZE]),
+			slots: Some(PageRef::from_bytes(&[5; PageRef::SIZE])),
+		};
+		assert_eq!(Named::from_bytes(&named.to_bytes()), named);
+	}
+
+	/// Each level's name hashes have places of their own, all in the tree.
+	#[test]
+	fn name_hashes_have_places_of_their_own() {
+		assert_eq!(NAME_LEVELS[0], 7);
+		assert_eq!(NAME_LEVELS[19], 121);
+		let mut seen = Vec::new();
+		for (level, height) in NAME_LEVELS.into_iter().enumerate() {
+			let last = (1u128 << (name::HEIGHT - height)) - 1;
+			for index in [0, 1, last] {
+				let key = name_key(level, index);
+				assert!(key < 1 << name::HEIGHT);
+				seen.push(key);
+			}
+		}
+		let count = seen.len();
+		seen.sort_unstable();
+		seen.dedup();
+		assert_eq!(seen.len(), count);
+		assert!(name::Record::from_bytes(&NO_RECORD).is_none());
+	}
+
+	#[test]
+	#[should_panic]
+	fn a_name_hash_is_of_a_part_there_is() {
+		name_key(19, 64);
 	}
 
 	#[test]

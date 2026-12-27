@@ -1428,7 +1428,7 @@ mod tests {
 		};
 		assert_eq!(answer, packet::no_block([3; 16]));
 		let state = packet::GetBlock {
-			asked: packet::Asked::State(41),
+			asked: packet::Asked::State(crate::state_unit::Unit::TOP),
 			height: 0,
 			..ask
 		};
@@ -1704,10 +1704,10 @@ mod tests {
 		}
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
 		let count = |line: &str| log.lines().filter(|l| l.contains(line)).count();
-		let root = crate::dev::root(300);
+		let state_hash = crate::state::of_outputs(&crate::dev::root(300));
 		let said = format!(
-			"Dev network: 300 first outputs, the next position 1496, the root {}",
-			crate::mining::Hex(&root)
+			"Dev network: 300 first outputs, the next position 1496, the state {}",
+			crate::mining::Hex(&state_hash)
 		);
 		assert_eq!(count(&said), 2, "{log}");
 		assert_eq!(
@@ -1715,9 +1715,9 @@ mod tests {
 			1,
 			"{log}"
 		);
-		let state = crate::state::open(&dir.join("state").join("state.dat")).unwrap();
-		assert_eq!((state.hash(), state.next_position()), (root, 1496));
-		drop(state);
+		let opened = crate::state::open(&dir.join("state").join("state.dat")).unwrap();
+		assert_eq!((opened.hash(), opened.next_position()), (state_hash, 1496));
+		drop(opened);
 		let _ = fs::remove_dir_all(dir);
 	}
 

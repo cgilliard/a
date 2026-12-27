@@ -24,6 +24,7 @@
 //! - **A `TIP`** of our tip goes to each peer as it connects, to all when
 //!   the tip moves, and to all every [`TIPS_EVERY`].
 
+use crate::block_body;
 use crate::block_bytes;
 use crate::block_check::{self, Refused, Rules, Tip as After};
 use crate::domain::Hash;
@@ -35,7 +36,7 @@ use crate::mining::{Hex, Job, Made};
 use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
 use crate::page_file::Disk;
 use crate::peers::Link;
-use crate::pool::{self, Pool};
+use crate::pool::{self, AtTip, Pool};
 use crate::relay::{Came, Relay};
 use crate::serve::{self, Host, Serve};
 use crate::state::MAX_CHANGES;
@@ -358,9 +359,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		world.wallet = Some(wallet);
 		world.catch_up(out)?;
 		let wallet = world.wallet.as_ref().expect("given");
-		let state = world.store.state();
+		let (state, next) = (world.store.state(), world.store.tip().height + 1);
 		for bytes in wallet.pending_bytes() {
-			let mut unspent = |position| state.get(position);
+			let mut unspent = AtTip { state, next };
 			// One that isn't taken is let go, as the pool's dropped are.
 			if let Ok(id) = world.pool.offer(bytes, None, world.secs, &mut unspent)? {
 				world.relay.taken(&id, bytes.len() as u32);
@@ -419,8 +420,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	pub fn offer(&mut self, bytes: &[u8], secs: u64) -> Result<Result<Hash, pool::Refusal>, Error> {
 		let world = &mut self.world;
 		world.secs = secs;
-		let state = world.store.state();
-		let mut unspent = |position| state.get(position);
+		let (state, next) = (world.store.state(), world.store.tip().height + 1);
+		let mut unspent = AtTip { state, next };
 		let offered = world.pool.offer(bytes, None, secs, &mut unspent)?;
 		if let Ok(id) = offered {
 			world.relay.taken(&id, bytes.len() as u32);
@@ -529,8 +530,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				Came::Nothing => false,
 				Came::Whole(room) => {
 					let (id, tx) = world.relay.whole(room);
-					let state = world.store.state();
-					let mut unspent = |position| state.get(position);
+					let (state, next) = (world.store.state(), world.store.tip().height + 1);
+					let mut unspent = AtTip { state, next };
 					let offered = world.pool.offer(tx, Some(id), secs, &mut unspent)?;
 					let len = tx.len() as u32;
 					match offered {
@@ -698,7 +699,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			let bytes = self.pool.get(id).expect("an ID of the pool's");
 			let transaction = Transaction::read(bytes).expect("held");
 			let (spends, outputs) = (transaction.positions().len(), transaction.outputs().len());
-			let more = spends * block_bytes::SPEND + outputs * OUTPUT;
+			let more = block_body::body_bytes(&transaction);
 			let mut after = leaves;
 			after.add(&transaction);
 			let mut with_reward = after;
@@ -774,6 +775,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			let block = block_bytes::read(bytes, &mut spent).expect("read just now");
 			let at = (u64::from(height), &block.header.id());
 			wallet.taken(at, &spent, (first, block.outputs), undoable, self.secs);
+			wallet.named(u64::from(height), block.ops.iter());
 			first += count;
 		}
 		if tip.height > from {
@@ -796,6 +798,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let state = self.store.state();
 		let at = (u64::from(tip.height), &tip.id());
 		wallet.scan_with(at, |each| state.each(&mut |record| each(record)))?;
+		wallet.scan_names(|each| state.each_name(&mut |record| each(record)))?;
 		out.log(format_args!(
 			"The wallet read the state at {}: {} outputs are its",
 			tip.height,
@@ -1178,8 +1181,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			}
 			// What the block took can come back, and what spent its outputs
 			// goes.
-			let state = self.store.state();
-			let mut unspent = |position| state.get(position);
+			let (state, next) = (self.store.state(), self.store.tip().height + 1);
+			let mut unspent = AtTip { state, next };
 			let followed = self
 				.pool
 				.undone(state.next_position(), self.secs, &mut unspent);
@@ -1200,7 +1203,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					}
 				};
 				for bytes in again {
-					let mut unspent = |position| state.get(position);
+					let next = self.store.tip().height + 1;
+					let mut unspent = AtTip { state, next };
 					let offered = self.pool.offer(&bytes, None, self.secs, &mut unspent);
 					match offered {
 						Ok(Ok(id)) => self.relay.taken(&id, bytes.len() as u32),
@@ -1268,11 +1272,12 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			Ok(checked) => checked,
 			Err(refused) => return Ok(Err(refused)),
 		};
-		let (header, outputs) = (checked.header, checked.outputs.len());
+		let (header, outputs, ops) = (checked.header, checked.outputs.len(), checked.ops);
 		match self.store.extend(&header, bytes, checked.change) {
 			Err(e) if block_check::is_false_change(&e) => return Ok(Err(Refused::Change)),
 			extended => extended?,
 		}
+		self.pool.named(ops);
 		self.pool.taken(self.spent.iter().copied());
 		if let Some(wallet) = &mut self.wallet {
 			// (Read again for its outputs: what was checked held `spent`.)
@@ -1286,6 +1291,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				undoable,
 				self.secs,
 			);
+			wallet.named(at.0, block.ops.iter());
 		}
 		self.sync.check(&self.store)?;
 		self.refresh_tip()?;
@@ -1336,6 +1342,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acti
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The outputs' unit of `height` at `index`.
+	fn out_unit(height: u32, index: u64) -> Option<Unit> {
+		Unit::new(crate::state_unit::Tree::Outputs, height, u128::from(index))
+	}
 	use crate::genesis::Genesis;
 	use crate::mine::Miner;
 	use crate::mining::tests::{Quick, begins};
@@ -1344,7 +1355,7 @@ mod tests {
 	use crate::pool::Refusal;
 	use crate::rand::Rng;
 	use crate::sphincs::SecretKey;
-	use crate::state_unit::Unit;
+	use crate::state_unit::{self, Unit};
 	use crate::store;
 	use crate::sync_file;
 	use crate::test_support::{allocations_during, temp_dir};
@@ -1479,7 +1490,7 @@ mod tests {
 		fn first_in(dir: PathBuf, outputs: u64, written: bool) -> Self {
 			let begins = Genesis {
 				next: crate::dev::next(outputs),
-				state: crate::dev::root(outputs),
+				state: crate::state::of_outputs(&crate::dev::root(outputs)),
 				..begins()
 			};
 			let fill = written.then_some(outputs);
@@ -1842,6 +1853,67 @@ mod tests {
 		assert!(b.keeper.pool().is_empty());
 	}
 
+	/// `key`'s coin at `at` spent, less a fee, back to it, for `ops`.
+	fn naming(node: &Node, key: &SecretKey<Signing>, at: u64, ops: &[crate::name::Op]) -> Vec<u8> {
+		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
+		let from = key.public_key().to_bytes();
+		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
+		let paid = output(&from, value - 1_000_000, &[1, 2, 3, 4]);
+		let inputs = [(from, Input::of(at, &coin))];
+		let mut draft = Draft::with_names(&inputs, &[paid], ops, &[]).unwrap();
+		assert!(draft.sign(&MAIN, key));
+		draft.as_bytes().to_vec()
+	}
+
+	/// The names and the commitments' slots are taken with the outputs: a
+	/// name revealed before the point, and a commitment kept at it, are the
+	/// taker's.
+	#[test]
+	fn a_node_takes_the_names_and_slots_at_a_point() {
+		use crate::block_proof::tests::record;
+		use crate::name::Op;
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let me = key.public_key().to_bytes();
+		let mut a = Node::spaced("keeper-names-a", 4);
+		a.mine_to(3, me);
+		let (alice, bob, salt) = (record("alice", me), record("bob", me), [8; 32]);
+		let offer = |a: &mut Node, at, op| {
+			let bytes = naming(a, &key, at, &[op]);
+			a.keeper.offer(&bytes, now()).unwrap().unwrap();
+			a.mine(1);
+		};
+		let commitment = alice.commit(&salt);
+		offer(&mut a, 0, Op::Commit { commitment });
+		assert_eq!(a.keeper.tip().height, 4);
+		a.mine(6);
+		let height = 4;
+		offer(
+			&mut a,
+			1,
+			Op::Reveal {
+				record: alice,
+				salt,
+				height,
+			},
+		);
+		let commitment = bob.commit(&salt);
+		offer(&mut a, 2, Op::Commit { commitment });
+		a.mine(10);
+		let place = alice.name.place();
+		assert!(a.keeper.store().state().name(place).unwrap().is_some());
+		let b = Node::spaced("keeper-names-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		assert!(b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
+		assert!(!b.logged("Took block 12 "));
+		let state = (b.keeper.store().state(), a.keeper.store().state());
+		assert_eq!(state.0.hash(), state.1.hash());
+		assert_eq!(state.0.name(place).unwrap(), Some(alice.to_bytes()));
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+	}
+
 	/// A node fetching the blocks after its tip, less than two spacings
 	/// behind, that falls further behind takes the state: the blocks it was
 	/// fetching are let go.
@@ -1948,8 +2020,8 @@ mod tests {
 		let world = &mut keeper.world;
 		let root = |world: &World<_, _>| world.store.state().taking().unwrap().1;
 		let before = root(world);
-		let piece = |k: u64| Unit::new(11, k << 20).unwrap();
-		let at = |k: u64| piece(k).base();
+		let piece = |k: u64| out_unit(11, k << 20).unwrap();
+		let at = |k: u64| piece(k).base() as u64;
 		let fetch = &mut keeper.fetch;
 		let mut poll = |world: &mut World<_, _>, at: Micros| {
 			world.now = at;
@@ -1973,9 +2045,26 @@ mod tests {
 				.unwrap();
 		}
 		assert_eq!(world.taking.batched(), (take::BATCH, put));
+		// A list isn't held back by it: it's no piece, and its parts are
+		// to fetch at once.
+		let list = out_unit(17, 0).unwrap();
+		let parts = list.parts(world.taking.next().unwrap());
+		let hashes: Vec<Hash> = parts.clone().map(|k| [k as u8 + 1; 32]).collect();
+		let hash = world.taking.tree().list_hash(11, 17, &hashes);
+		world.taking.ask(list, hash);
+		let mut listed = Vec::new();
+		state_unit::put_list(&hashes, &mut listed);
+		let point = world.taking.point().unwrap().id();
+		let todo = world.taking.todo().len();
+		assert_eq!(world.unit_came(&point, list, &listed, None), Batch::Held);
+		assert_eq!(world.taking.todo().len(), todo + hashes.len());
+		world.taking.todo().truncate(todo);
 		let next = piece(0);
-		let records = [(next.base(), [7; 44])];
-		let hash = world.taking.tree().records_hash(next.base(), 11, &records);
+		let records = [(next.base() as u64, [7; 44])];
+		let hash = world
+			.taking
+			.tree()
+			.records_hash(next.base() as u64, 11, &records);
 		world.taking.ask(next, hash);
 		let mut bytes = vec![0, 1, 0, 0, 0];
 		bytes.extend_from_slice(&[7; 44]);
@@ -2012,7 +2101,7 @@ mod tests {
 		let fetch = &mut keeper.fetch;
 		let point = world.taking.point().unwrap().id();
 		let root = world.store.state().taking().unwrap().1;
-		let piece = Unit::new(11, 0).unwrap();
+		let piece = out_unit(11, 0).unwrap();
 		let mut bytes = vec![0, 1, 0, 0, 0];
 		bytes.extend_from_slice(&[7; 44]);
 		let (put, todo) = (world.taking.batched().1, world.taking.todo().len());
@@ -2041,7 +2130,7 @@ mod tests {
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let state = net.nodes[1].keeper.world.store.state_mut();
 		for k in 1..=6u64 {
-			let piece = Unit::new(11, k << 24).unwrap();
+			let piece = out_unit(11, k << 24).unwrap();
 			state.put_piece(piece, &[(k << 35, [k as u8; 44])]).unwrap();
 		}
 		net.run(|net| net.synced(1, 0));
@@ -2070,7 +2159,7 @@ mod tests {
 		let empty = crate::state_tree::StateTree::new().empty(35);
 		// 6 parts of an output each, and one of 10: more than a batch (7).
 		for k in 1..=7u64 {
-			let piece = Unit::new(11, k << 24).unwrap();
+			let piece = out_unit(11, k << 24).unwrap();
 			let outputs = if k == 7 { 10 } else { 1 };
 			let records: Vec<_> = (0..outputs)
 				.map(|i| ((k << 35) + i, [k as u8; 44]))
@@ -2120,12 +2209,15 @@ mod tests {
 		// What's taken has all the outputs the chain began with in the
 		// lowest part of 17 (the point's a list), and a piece of it comes,
 		// as a peer may send: not put, but emptied there first.
-		let unit = Unit::new(17, 0).unwrap();
+		let unit = out_unit(17, 0).unwrap();
 		assert!(world.store.state().crowded(unit).unwrap());
 		let records = [(5, [2; 44])];
-		let hash = world.taking.tree().records_hash(unit.base(), 17, &records);
+		let hash = world
+			.taking
+			.tree()
+			.records_hash(unit.base() as u64, 17, &records);
 		let mut bytes = state_unit::unit_room();
-		state_unit::put_piece(unit, &records, &mut bytes);
+		state_unit::put_piece::<crate::state_tree::Outputs>(unit, &records, &mut bytes);
 		world.taking.ask(unit, hash);
 		assert_eq!(world.unit_came(&point, unit, &bytes, None), Batch::Held);
 		assert_eq!(world.taking.batched().0, 0);
@@ -2141,7 +2233,7 @@ mod tests {
 		assert!(!world.store.state().crowded(unit).unwrap());
 		assert_eq!(
 			world.store.state().taking().unwrap().1,
-			crate::state_tree::empty_hash()
+			crate::state::of_outputs(&crate::state_tree::empty_hash())
 		);
 		const { assert!(MANY as usize > PIECE_OUTPUTS) };
 		// Then asked again, as the same poll goes on: here let go, as it
@@ -2191,7 +2283,7 @@ mod tests {
 		keeper.world.taking.forget_asked();
 		keeper.world.taking.todo().clear();
 		let mut sent = Sent::new();
-		let list = |k: u64| Unit::new(17, k).unwrap();
+		let list = |k: u64| out_unit(17, k).unwrap();
 		for k in 1..=40 {
 			keeper.world.taking.todo().push((list(k), [k as u8; 32]));
 		}
@@ -2205,7 +2297,7 @@ mod tests {
 			.world
 			.taking
 			.todo()
-			.push((Unit::new(11, 7).unwrap(), [7; 32]));
+			.push((out_unit(11, 7).unwrap(), [7; 32]));
 		keeper.world.take_state(&mut keeper.fetch, &mut sent);
 		assert_eq!(lists(keeper), 15);
 		assert_eq!(keeper.world.taking.asked().len(), 16);
@@ -2224,7 +2316,7 @@ mod tests {
 		let pieces = fetch::UNIT_ROOMS as u64 + 1;
 		const { assert!(fetch::UNIT_ROOMS > SIZES.rooms) };
 		for k in 1..=pieces {
-			let piece = Unit::new(11, k).unwrap();
+			let piece = out_unit(11, k).unwrap();
 			let mut hash = [0; 32];
 			hash[..8].copy_from_slice(&k.to_le_bytes());
 			keeper.world.taking.todo().push((piece, hash));
@@ -2282,7 +2374,10 @@ mod tests {
 		let path = node.dir.join(wallet::FILE);
 		let wallet = Wallet::read(&path, &MAIN).unwrap().unwrap_or_else(|| {
 			let record = wallet::seal(&[entropy; 16], "", &mut Rng::new().unwrap());
-			Wallet::new(&path, &MAIN, record, keys.addresses())
+			let mut wallet = Wallet::new(&path, &MAIN, record, keys.addresses());
+			let seed = crate::phrase::seed(&[entropy; 16], &MAIN);
+			wallet.set_names_key(wallet::names_key(&seed));
+			wallet
 		});
 		node.keeper
 			.with_wallet(wallet, now(), &mut node.sent)
@@ -2326,6 +2421,165 @@ mod tests {
 		let wallet = a.keeper.wallet().unwrap();
 		assert_eq!((wallet.balance(), wallet.rows().len()), ((0, 0), 0));
 		assert_eq!(wallet.followed(), Some((5, a.keeper.tip().id())));
+	}
+
+	/// What `node`'s prompt answers `line`.
+	fn said(node: &mut Node, line: &str) -> crate::console::Reply {
+		let request = crate::console::Request::Line(line.into());
+		crate::console::answer(&mut node.keeper, request, now(), 3, None)
+	}
+
+	/// The text `node`'s prompt answers `line`.
+	fn said_text(node: &mut Node, line: &str) -> String {
+		match said(node, line) {
+			crate::console::Reply::Text(text) => text,
+			_ => panic!("not text: {line}"),
+		}
+	}
+
+	/// What `node`'s prompt answers `line`, signed by `keys` and sent: what
+	/// it says then.
+	fn said_signed(node: &mut Node, keys: &Keys<Signing>, line: &str) -> String {
+		use crate::console::{Reply, Request};
+		let (plan, ask) = match said(node, line) {
+			Reply::Sign { plan, ask, .. } => (plan, ask),
+			Reply::Text(text) => panic!("{line}: {text}"),
+			_ => panic!("{line}: not a plan"),
+		};
+		let bytes = keys.sign(&plan, &MAIN);
+		match crate::console::answer(
+			&mut node.keeper,
+			Request::Signed(plan, bytes),
+			now(),
+			3,
+			None,
+		) {
+			Reply::Text(text) => format!("{ask}\n{text}"),
+			_ => panic!("not text"),
+		}
+	}
+
+	/// A wallet commits to a name, reveals it in its time, makes it stand for
+	/// another of its addresses, and hands it on to another's wallet, which
+	/// follows it; it's paid by name. One whose file is lost reveals what it
+	/// committed to all the same.
+	#[test]
+	fn a_wallet_registers_a_name_and_hands_it_on() {
+		let mut a = Node::new("keeper-names-wallet-a");
+		let keys = with_wallet(&mut a, 1);
+		let ours = keys.addresses();
+		a.mine_to(3, ours[0]);
+		let sent = said_signed(&mut a, &keys, "commit alice");
+		let to = crate::address::encode(&ours[0]);
+		assert!(
+			sent.starts_with(&format!(
+				"Commit to registering alice, to stand for {to}, fee: "
+			)),
+			"{sent}"
+		);
+		assert!(sent.contains("\nSent, as row "), "{sent}");
+		a.mine(1);
+		assert_eq!(
+			said_text(&mut a, "names"),
+			"alice  committed to in block 4: it can be revealed from block 10"
+		);
+		assert_eq!(
+			said_text(&mut a, "reveal alice"),
+			"alice was committed to in block 4: it can be revealed from block 10"
+		);
+		assert_eq!(
+			said_text(&mut a, "commit alice"),
+			"The wallet committed to alice in block 4: reveal it, from block 10"
+		);
+		a.mine(5);
+		// Its file lost: made again from its phrase, it finds what it
+		// committed to in the state.
+		std::fs::remove_file(a.dir.join(wallet::FILE)).unwrap();
+		let keys = with_wallet(&mut a, 1);
+		assert!(a.keeper.wallet().unwrap().committed().is_empty());
+		assert_eq!(
+			said_text(&mut a, "names"),
+			"The wallet has no names, nor commitments to any"
+		);
+		let other = crate::address::encode(&ours[1]);
+		assert!(
+			said_text(&mut a, &format!("reveal alice {other}"))
+				.starts_with("The state has no commitment of the wallet's to alice standing for ")
+		);
+		let sent = said_signed(&mut a, &keys, "reveal alice");
+		assert!(
+			sent.starts_with(&format!("Register alice, to stand for {to}, fee: ")),
+			"{sent}"
+		);
+		a.mine(1);
+		assert_eq!(
+			said_text(&mut a, "names"),
+			format!("alice  stands for {to}, owned by address 0")
+		);
+		assert_eq!(
+			said_text(&mut a, "commit alice"),
+			"alice is registered already"
+		);
+		// Made again from its phrase, it reads its names from the state.
+		std::fs::remove_file(a.dir.join(wallet::FILE)).unwrap();
+		let keys = with_wallet(&mut a, 1);
+		assert_eq!(
+			said_text(&mut a, "names"),
+			format!("alice  stands for {to}, owned by address 0")
+		);
+		let record = said_text(&mut a, "name alice");
+		assert!(
+			record.starts_with(&format!("alice\nowner  {to}\nvalue  {to}\n")),
+			"{record}"
+		);
+		assert_eq!(said_text(&mut a, "name bob"), "bob isn't registered");
+		assert!(said_text(&mut a, "name Bob").starts_with("'Bob' isn't a name"));
+		// It stands for another of its addresses, and is paid there by name.
+		said_signed(&mut a, &keys, &format!("update alice {other}"));
+		a.mine(1);
+		assert_eq!(
+			said_text(&mut a, "names"),
+			format!("alice  stands for {other}, owned by address 0")
+		);
+		match said(&mut a, "send 1 @alice") {
+			crate::console::Reply::Sign { plan, .. } => assert_eq!(plan.to, ours[1]),
+			_ => panic!("not a plan"),
+		}
+		assert_eq!(said_text(&mut a, "send 1 @bob"), "bob isn't registered");
+		// Handed on to another's wallet, which follows it.
+		let mut b = Node::new("keeper-names-wallet-b");
+		let theirs = with_wallet(&mut b, 2).addresses();
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let given = crate::address::encode(&theirs[2]);
+		let sent = said_signed(&mut net.nodes[0], &keys, &format!("give alice {given}"));
+		assert!(
+			sent.starts_with(&format!("Give alice to {given}, fee: ")),
+			"{sent}"
+		);
+		net.nodes[0].mine(1);
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(
+			said_text(&mut net.nodes[0], "names"),
+			"The wallet has no names, nor commitments to any"
+		);
+		assert_eq!(
+			said_text(&mut net.nodes[1], "names"),
+			format!("alice  stands for {given}, owned by address 2")
+		);
+		assert!(
+			said_text(&mut net.nodes[0], &format!("update alice {to}"))
+				.starts_with("alice isn't the wallet's: its owner is ")
+		);
+		// Its history says what it did.
+		let rows = said_text(&mut net.nodes[0], "txs");
+		// (Of the wallet made again: what it did after.)
+		for what in ["update    alice", "give      alice"] {
+			assert!(rows.contains(what), "{rows}");
+		}
+		let a = &net.nodes[0];
+		assert!(a.sent.bans.is_empty() && net.nodes[1].sent.bans.is_empty());
 	}
 
 	#[test]

@@ -1779,6 +1779,12 @@ pub(crate) mod tests {
 		simple_hash(0, HEIGHT, model, &empty_hashes())
 	}
 
+	/// The hash of a state of `model`'s outputs, and no names: as a header
+	/// names it.
+	pub(crate) fn state_of(model: &Model) -> Hash {
+		crate::state::of_outputs(&hash_of(model))
+	}
+
 	pub(crate) fn empty_hashes() -> Vec<Hash> {
 		let above = |below: &Hash| Some(domain::hash(Domain::StateNode, &[below, below]));
 		std::iter::successors(Some([0; 32]), above)

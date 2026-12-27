@@ -238,13 +238,21 @@ pub enum Code {
 	NameTaken,
 	/// A name is updated that isn't registered.
 	NameNotRegistered,
+	/// A name is updated by a transaction its owner doesn't sign.
+	NameNotOwned,
 	/// A reveal's commitment isn't in its slot: never made, revealed already,
 	/// or past its time.
 	CommitmentMissing,
-	/// A block has more commits or reveals than it may.
+	/// A block, or a transaction, has more commits or reveals than a block
+	/// may.
 	NameOpsTooMany,
-	/// A block changes a name twice.
+	/// A block, or a transaction, changes a name twice.
 	NameTwice,
+	/// A transaction's operations on names aren't in their order.
+	NameOpsOutOfOrder,
+	/// A transaction has operations on names but spends nothing, so it
+	/// could be put in a block again.
+	NamesWithoutInput,
 	/// The outputs a block spends aren't by position, or one is there twice.
 	SpentOutOfOrder,
 	/// The state after a block doesn't have the hash its header says.
@@ -418,7 +426,7 @@ impl fmt::Display for Code {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
 			Code::InvalidPoolSize => f.write_str("--pool-size expects a size from 1M to 64G"),
-			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6314 to 64K"),
+			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6320 to 64K"),
 			Code::InvalidUnits(option) => write!(f, "{option} expects a whole number of units"),
 			Code::InvalidMineLeaves => f.write_str("--mine-leaves expects a number from 1 to 16"),
 			Code::InvalidMaxAddresses => {
@@ -468,10 +476,15 @@ impl fmt::Display for Code {
 			Code::NameTaken => f.write_str("the name is registered already"),
 			Code::NameNotRegistered => f.write_str("the name isn't registered"),
 			Code::CommitmentMissing => f.write_str("no such commitment to a name is kept"),
+			Code::NameNotOwned => f.write_str("a name is updated without its owner"),
 			Code::NameOpsTooMany => {
 				f.write_str("more commits or reveals of names than a block may have")
 			}
-			Code::NameTwice => f.write_str("a block changes a name twice"),
+			Code::NameTwice => f.write_str("a name is changed twice"),
+			Code::NameOpsOutOfOrder => f.write_str("operations on names are out of order"),
+			Code::NamesWithoutInput => {
+				f.write_str("a transaction with operations on names spends nothing")
+			}
 			Code::SpentOutOfOrder => f.write_str("spent outputs are out of order"),
 			Code::StateHashWrong => f.write_str("the state after the block has the wrong hash"),
 			Code::NothingToUndo => f.write_str("no block that can be undone"),
@@ -770,7 +783,7 @@ mod tests {
 			),
 			(
 				Code::InvalidMaxTx,
-				"--max-tx expects a size from 6314 to 64K",
+				"--max-tx expects a size from 6320 to 64K",
 			),
 			(
 				Code::InvalidUnits("--dust"),
@@ -838,11 +851,20 @@ mod tests {
 				Code::CommitmentMissing,
 				"no such commitment to a name is kept",
 			),
+			(Code::NameNotOwned, "a name is updated without its owner"),
 			(
 				Code::NameOpsTooMany,
 				"more commits or reveals of names than a block may have",
 			),
-			(Code::NameTwice, "a block changes a name twice"),
+			(Code::NameTwice, "a name is changed twice"),
+			(
+				Code::NameOpsOutOfOrder,
+				"operations on names are out of order",
+			),
+			(
+				Code::NamesWithoutInput,
+				"a transaction with operations on names spends nothing",
+			),
 			(Code::SpentOutOfOrder, "spent outputs are out of order"),
 			(
 				Code::StateHashWrong,
@@ -1108,8 +1130,11 @@ mod tests {
 				| Code::NameTaken
 				| Code::NameNotRegistered
 				| Code::CommitmentMissing
+				| Code::NameNotOwned
 				| Code::NameOpsTooMany
 				| Code::NameTwice
+				| Code::NameOpsOutOfOrder
+				| Code::NamesWithoutInput
 				| Code::SpentOutOfOrder
 				| Code::StateHashWrong
 				| Code::NothingToUndo

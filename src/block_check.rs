@@ -40,6 +40,7 @@
 use crate::block_bytes;
 use crate::domain::Hash;
 use crate::header::{Header, Invalid};
+use crate::name::Ops;
 use crate::reach::Reach;
 use crate::state::{StateChange, Verified};
 use crate::state_tree::Output;
@@ -103,6 +104,7 @@ pub fn is_false_change(error: &crate::error::Error) -> bool {
 pub struct Checked<'a> {
 	pub header: Header,
 	pub outputs: &'a [Output],
+	pub ops: Ops<'a>,
 	pub change: Verified<'a>,
 }
 
@@ -148,11 +150,12 @@ pub fn check<'a>(
 		outputs: block.outputs,
 		hash: header.state,
 		tip: header.id(),
-		ops: &[],
+		ops: block.ops,
 	};
 	Ok(Checked {
 		header,
 		outputs: block.outputs,
+		ops: block.ops,
 		change: Verified::checked(change),
 	})
 }
@@ -164,7 +167,7 @@ mod tests {
 	use crate::chained::{Chained, Checking, MAIN, main_nodes};
 	use crate::header::{AHEAD, MEDIAN};
 	use crate::state::{self, MAX_CHANGES};
-	use crate::state_tree::tests::{Model, hash_of, output};
+	use crate::state_tree::tests::{Model, output, state_of};
 	use crate::target::Target;
 	use crate::test_support::{allocations_during, temp_dir};
 	use crate::work;
@@ -243,7 +246,7 @@ mod tests {
 			before: tip.header.id(),
 			height: tip.header.height + 1,
 			time: NOW - 5,
-			body: body_of(spent, outputs),
+			body: body_of(spent, outputs, Ops::default()),
 			state,
 			aux: [6; 32],
 			nonce: [7; 32],
@@ -260,8 +263,15 @@ mod tests {
 		let header = worked(header);
 		let mut chained = Chained::of(&main_nodes());
 		chained.name = Some(MAIN[1]);
-		let mut bytes = Vec::with_capacity(len(spent, outputs, &chained));
-		write(&header, spent, outputs, &chained, &mut bytes);
+		let mut bytes = Vec::with_capacity(len(spent, outputs, Ops::default(), &chained));
+		write(
+			&header,
+			spent,
+			outputs,
+			Ops::default(),
+			&chained,
+			&mut bytes,
+		);
 		bytes
 	}
 
@@ -308,7 +318,7 @@ mod tests {
 			for (at, made) in outputs.iter().enumerate() {
 				model.insert(tip.next + at as u64, *made);
 			}
-			let bytes = block(&tip, (spends, outputs), hash_of(&model), |_| {});
+			let bytes = block(&tip, (spends, outputs), state_of(&model), |_| {});
 			let header = Header::from_bytes(bytes[..236].try_into().unwrap());
 			let proof = proof_of(&bytes, header.statement);
 			let checked = check(&rules(), &tip, NOW, &bytes, &mut spent, proof).unwrap();

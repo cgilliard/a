@@ -11,9 +11,11 @@
 //!   chains part, the highest at all (a fork below a point taken lately).
 //!   As the best header goes on, so does the point: what's taken goes on
 //!   toward the new one.
-//! - **The units:** the top first, which says the next position and is held
-//!   to the point's header; then, depth-first, each part where what's taken
-//!   differs from what its list says. Any but one of the lowest height may
+//! - **The units:** the outputs' top first, which says the next position
+//!   and the roots of the names and the slots, and is held to the point's
+//!   header; then, depth-first, each part where what's taken differs from
+//!   what its list says, of the outputs and of the names; and the slots,
+//!   whole, put in a commit of their own. Any but one of the lowest height may
 //!   come as a list, and several are asked at once: each only if what's yet
 //!   to fetch has room for the parts of every list that may come
 //!   (`LISTED`), or if none is asked. So what's yet to fetch stays bounded
@@ -35,11 +37,12 @@ use crate::error::Error;
 use crate::fetch::{Batch, Fetch, MILLI, Micros, Who};
 use crate::header::Header;
 use crate::mining::Hex;
+use crate::names::{Names, NamesTree, Slots, SlotsTree};
 use crate::page_file::Disk;
 use crate::par;
 use crate::state::Point;
-use crate::state_tree::{Record, StateTree};
-use crate::state_unit::{self, Form, HEIGHTS, LIST, PIECE_OUTPUTS, Unit};
+use crate::state_tree::{Record, RecordOf, StateTree};
+use crate::state_unit::{self, Form, LIST, MOST_HEIGHTS, PIECE_NAMES, PIECE_OUTPUTS, Tree, Unit};
 use crate::touch;
 
 /// What's yet to fetch has room, before another unit that may be a list is
@@ -47,9 +50,10 @@ use crate::touch;
 /// be.
 const LISTED: usize = 16 * LIST;
 /// Parts yet to fetch, at the most: `LISTED`; then, when one list is asked
-/// at a time, those of a list of each height, depth-first; and a batch's
-/// pieces, found false, to fetch again.
-const TODO: usize = LISTED + (HEIGHTS.len() - 1) * LIST + BATCH;
+/// at a time, those of a list of each height, depth-first, of the tree with
+/// the most; a batch's pieces, found false, to fetch again; and the names'
+/// and the slots' tops.
+const TODO: usize = LISTED + (MOST_HEIGHTS - 1) * LIST + BATCH + 2;
 /// Commits emptying parts, at most, each time it's polled.
 pub(super) const CLEARS: usize = 4;
 /// Pieces checked are put in the state a batch a commit, so the disk syncs
@@ -112,17 +116,23 @@ pub(super) struct Taking {
 	/// How many pieces have been put in.
 	pieces: u64,
 	/// Pieces read, to check and put in the next commit: each its unit and
-	/// its records' range in `batched`; and in `checks`, the hash they must
-	/// have, and who sent it if one did.
+	/// its records' range in `batched` (of the outputs) or `batched_names`;
+	/// and in `checks`, the hash they must have, and who sent it if one did.
 	batch: Vec<(Unit, std::ops::Range<usize>)>,
 	checks: Vec<(Hash, Option<Who>)>,
 	batched: Vec<Record>,
+	batched_names: Vec<RecordOf<Names>>,
 	/// When the batch's first came.
 	batch_since: Option<Micros>,
 	tree: StateTree,
+	names_tree: NamesTree,
+	slots_tree: SlotsTree,
 	hashes: Vec<Hash>,
-	differ: Vec<u64>,
+	differ: Vec<u128>,
+	/// A piece's records, as read: of the outputs, the names, the slots.
 	records: Vec<Record>,
+	names: Vec<RecordOf<Names>>,
+	slots: Vec<RecordOf<Slots>>,
 }
 
 impl Taking {
@@ -137,11 +147,16 @@ impl Taking {
 			batch: Vec::with_capacity(BATCH),
 			checks: Vec::with_capacity(BATCH),
 			batched: Vec::with_capacity(BATCH * PIECE_OUTPUTS),
+			batched_names: Vec::with_capacity(BATCH * PIECE_NAMES),
 			batch_since: None,
 			tree: StateTree::new(),
+			names_tree: NamesTree::new(),
+			slots_tree: SlotsTree::new(),
 			hashes: Vec::with_capacity(LIST),
 			differ: Vec::with_capacity(LIST),
 			records: Vec::with_capacity(PIECE_OUTPUTS),
+			names: Vec::with_capacity(PIECE_NAMES),
+			slots: Vec::with_capacity(Tree::Slots.piece()),
 		};
 		touch::vec(&mut taking.todo, (Unit::TOP, [1; 32]));
 		touch::vec(&mut taking.asked, (Unit::TOP, [1; 32]));
@@ -150,7 +165,19 @@ impl Taking {
 		touch::vec(&mut taking.records, (1, [1; crate::state_tree::OUTPUT]));
 		touch::vec(&mut taking.batch, (Unit::TOP, 1..1));
 		touch::vec(&mut taking.batched, (1, [1; crate::state_tree::OUTPUT]));
+		touch::vec(&mut taking.batched_names, (1, [1; crate::name::RECORD]));
+		touch::vec(&mut taking.names, (1, [1; crate::name::RECORD]));
+		touch::vec(&mut taking.slots, (1, [1; 36]));
 		taking
+	}
+
+	/// The hash of the part of `unit`, empty.
+	fn empty(&self, unit: Unit) -> Hash {
+		match unit.tree() {
+			Tree::Outputs => self.tree.empty(unit.height()),
+			Tree::Names => self.names_tree.empty(unit.height()),
+			Tree::Slots => self.slots_tree.empty(unit.height()),
+		}
 	}
 
 	/// Whether a state is being taken.
@@ -193,6 +220,12 @@ impl Taking {
 		self.point.map(|(header, _)| header)
 	}
 
+	/// The point's next position, once its top is taken.
+	#[cfg(test)]
+	pub(super) fn next(&self) -> Option<u64> {
+		self.point.and_then(|(_, next)| next)
+	}
+
 	/// The parts yet to fetch or empty, the last first.
 	#[cfg(test)]
 	pub(super) fn todo(&mut self) -> &mut Vec<(Unit, Hash)> {
@@ -210,6 +243,7 @@ impl Taking {
 		self.batch.clear();
 		self.checks.clear();
 		self.batched.clear();
+		self.batched_names.clear();
 		self.batch_since = None;
 	}
 }
@@ -329,7 +363,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let mut clears = 0;
 		let mut more = !self.taking.batch.is_empty();
 		while let Some(&(unit, hash)) = self.taking.todo.last() {
-			if hash == self.taking.tree.empty(unit.height()) {
+			if hash == self.taking.empty(unit) {
 				// Emptied here, nothing fetched: as many rooms or none.
 				let cleared = self.store.state_mut().clear(unit);
 				clears += 1;
@@ -439,9 +473,31 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			_ if unit == Unit::TOP => self.took_top(&header, bytes, from),
 			Some(next) => {
 				let t = &mut self.taking;
-				let (hashes, records) = (&mut t.hashes, &mut t.records);
-				let read =
-					state_unit::read_unit(&t.tree, unit, next, &hash, bytes, hashes, records);
+				let hashes = &mut t.hashes;
+				let read = match unit.tree() {
+					Tree::Outputs => {
+						let records = &mut t.records;
+						state_unit::read_unit(&t.tree, unit, next, &hash, bytes, hashes, records)
+					}
+					Tree::Names => {
+						let names = &mut t.names;
+						state_unit::read_unit(
+							&t.names_tree,
+							unit,
+							next,
+							&hash,
+							bytes,
+							hashes,
+							names,
+						)
+					}
+					// Taken whole, at once: so held to its hash here.
+					Tree::Slots => {
+						let (tree, slots) = (&t.slots_tree, &mut t.slots);
+						let piece = state_unit::take_piece(tree, unit, next, &hash, bytes, slots);
+						piece.then_some(Form::Piece)
+					}
+				};
 				read.map(|form| self.took(unit, hash, form, next, from))
 			}
 			None => unreachable!("a part before the top"),
@@ -470,12 +526,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		if form == Form::List {
 			return self.parts_of(unit, next);
 		}
+		if unit.tree() == Tree::Slots {
+			self.taking.pieces += 1;
+			return self.store.state_mut().put_slots(&self.taking.slots);
+		}
 		if unit.below().is_some() && self.store.state().crowded(unit)? {
 			// The last pushed is first: emptied, then asked again. (Room: it
 			// was asked as one that may be a list.)
 			let t = &mut self.taking;
+			let empty = t.empty(unit);
 			t.todo.push((unit, hash));
-			t.todo.push((unit, t.tree.empty(unit.height())));
+			t.todo.push((unit, empty));
 			return Ok(());
 		}
 		self.batch(unit, hash, from)
@@ -487,9 +548,20 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	fn batch(&mut self, unit: Unit, hash: Hash, from: Option<Who>) -> Result<(), Error> {
 		let t = &mut self.taking;
 		assert!(t.batch.len() < BATCH, "room in the batch");
-		let start = t.batched.len();
-		t.batched.extend_from_slice(&t.records);
-		t.batch.push((unit, start..t.batched.len()));
+		let range = match unit.tree() {
+			Tree::Outputs => {
+				let start = t.batched.len();
+				t.batched.extend_from_slice(&t.records);
+				start..t.batched.len()
+			}
+			Tree::Names => {
+				let start = t.batched_names.len();
+				t.batched_names.extend_from_slice(&t.names);
+				start..t.batched_names.len()
+			}
+			Tree::Slots => unreachable!("the slots aren't batched"),
+		};
+		t.batch.push((unit, range));
 		t.checks.push((hash, from));
 		t.batch_since.get_or_insert(self.now);
 		Ok(())
@@ -499,7 +571,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// batched as one that came.
 	#[cfg(test)]
 	pub(super) fn piece_came(&mut self, unit: Unit, records: &[Record]) -> Result<(), Error> {
-		let hash = (self.taking.tree).records_hash(unit.base(), unit.height(), records);
+		let hash = (self.taking.tree).records_hash(unit.base() as u64, unit.height(), records);
 		self.taking.records.clear();
 		self.taking.records.extend_from_slice(records);
 		self.batch(unit, hash, None)
@@ -511,10 +583,21 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	fn put_batch(&mut self, fetch: &mut Fetch, out: &mut impl Out) -> Result<(), Error> {
 		let t = &mut self.taking;
 		let mut holds = [false; BATCH];
-		let (tree, batch, checks, batched) = (&t.tree, &t.batch, &t.checks, &t.batched);
+		let (batch, checks) = (&t.batch, &t.checks);
+		let (tree, names_tree) = (&t.tree, &t.names_tree);
+		let (batched, batched_names) = (&t.batched, &t.batched_names);
 		par::fill(&mut holds[..batch.len()], 1, |k| {
 			let ((unit, records), (hash, _)) = (&batch[k], &checks[k]);
-			state_unit::piece_holds(tree, *unit, hash, &batched[records.clone()])
+			match unit.tree() {
+				Tree::Outputs => {
+					state_unit::piece_holds(tree, *unit, hash, &batched[records.clone()])
+				}
+				Tree::Names => {
+					let names = &batched_names[records.clone()];
+					state_unit::piece_holds(names_tree, *unit, hash, names)
+				}
+				Tree::Slots => unreachable!("the slots aren't batched"),
+			}
 		});
 		// Those that don't hold: fetched again, their senders banned.
 		let mut banned = [0; BATCH];
@@ -533,11 +616,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				bans += 1;
 			}
 		}
-		self.store.state_mut().put_pieces(&t.batch, &t.batched)?;
+		let state = self.store.state_mut();
+		state.put_pieces(&t.batch, &t.batched, &t.batched_names)?;
 		t.pieces += t.batch.len() as u64;
 		t.batch.clear();
 		t.checks.clear();
 		t.batched.clear();
+		t.batched_names.clear();
 		t.batch_since = None;
 		for &peer in &banned[..bans] {
 			self.ban(peer, out);
@@ -545,9 +630,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		Ok(())
 	}
 
-	/// The top came, from `from`: its next position and list or piece, if
-	/// they're the point's header's; the state taken goes toward the point;
-	/// and it's taken as another unit is (`took`).
+	/// The outputs' top came, from `from`: its next position, the names' and
+	/// the slots' roots, and its list or piece, if they're the point's
+	/// header's; the state taken goes toward the point; the names' and the
+	/// slots' tops are yet to fetch; and it's taken as another unit is
+	/// (`took`).
 	fn took_top(
 		&mut self,
 		header: &Header,
@@ -555,9 +642,12 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		from: Option<Who>,
 	) -> Option<Result<(), Error>> {
 		let t = &mut self.taking;
-		let (next, form) =
-			state_unit::take_top(&t.tree, header, bytes, &mut t.hashes, &mut t.records)?;
+		let top = state_unit::take_top(&t.tree, header, bytes, &mut t.hashes, &mut t.records)?;
+		let next = top.head.next;
 		t.point = Some((*header, Some(next)));
+		// (Room: it was asked as one that may be a list.)
+		t.todo.push((Unit::top(Tree::Slots), top.head.slots));
+		t.todo.push((Unit::top(Tree::Names), top.head.names));
 		let point = Point {
 			height: u64::from(header.height),
 			tip: header.id(),
@@ -569,7 +659,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		{
 			return Some(Err(e));
 		}
-		Some(self.took(Unit::TOP, header.state, form, next, from))
+		Some(self.took(Unit::TOP, top.outputs, top.form, next, from))
 	}
 
 	/// The parts of the list `unit` (its hashes in `self.taking.hashes`) in
@@ -580,9 +670,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		self.store
 			.state_mut()
 			.differs(unit, &t.hashes, &mut t.differ)?;
-		let below = unit.below().expect("a list");
 		let first = unit.parts(next).start;
-		let empty = t.tree.empty(below);
+		let empty = t.empty(unit.part(first));
 		for &index in &t.differ {
 			let hash = t.hashes.get((index - first) as usize).copied();
 			t.todo.push((unit.part(index), hash.unwrap_or(empty)));

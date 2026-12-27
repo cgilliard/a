@@ -11,27 +11,42 @@
 //!   32..40  value
 //!   40..44  memo
 //! transaction:
-//!   how many signers (4) | how many outputs (4)
-//!   for each signer, by key:   public key (32) | how many inputs (4)
+//!   how many signers (4) | how many outputs (4) | how many operations on
+//!   names (4)
+//!   for each signer, by key:   public key (32) | how many inputs (4) |
+//!                              how many names it updates (2)
 //!   for each input, by signer and then position:
 //!                              position (6) | value (8) | memo (4)
 //!   for each output:           the output (44)
+//!   for each operation:        as `name` has it: the commit, then the
+//!                              reveals by the name's place, and then the
+//!                              updates, by signer and then the name's
+//!                              place
 //!   for each signer:           signature (6,208)
 //! ```
 //!
-//! Signers and inputs have one order they can be in, so none is there twice.
+//! Signers, inputs and operations have one order they can be in, so none is
+//! there twice. A transaction with operations spends an input, so it can't
+//! be put in a block again: its fee comes from it. A signer has inputs, or
+//! names it updates as their owner, or both. (Two bytes for how many: a
+//! block has room for fewer than 2^16 updates, so it's no limit.)
 //!
 //! # What's signed
 //!
 //! The commitment: a hash that takes in one thing after another, starting from
-//! the network's nonce. For each signer it takes in the key and then their
-//! inputs; after all of them, the outputs. Each kind of thing is hashed for a
-//! use of its own (see `domain`), so what's what is never in doubt, and no
-//! counts are needed. Each takes one compression of BLAKE3, as that's what a
-//! proof pays for (and an output one more, for its hash as in the state).
+//! the network's nonce. For each signer it takes in the key, their inputs and
+//! the names they update; after all of them, the outputs, and then the
+//! commit and the reveals. So a proof has a name's owner's key at hand as it
+//! takes in the update, as the signer's whose it is. A payment's is as it
+//! was before there were names: the counts aren't taken in.
+//! Each kind of thing is hashed for a use of its own (see `domain`), so
+//! what's what is never in doubt, and no counts are needed. Each takes one
+//! compression of BLAKE3, as that's what a proof pays for (and an output, or
+//! an operation, more, for its own hash first).
 
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
+use crate::name::{self, Op, Ops};
 use crate::network::Network;
 use crate::sphincs::{self, PUBLIC_KEY_SIZE, PublicKey, SIGNATURE_SIZE, SecretKey};
 use crate::state_tree::{OUTPUT, Output};
@@ -44,8 +59,8 @@ pub const MEMO: usize = 4;
 /// tell their payments apart, or zeros. The chain doesn't look at it.
 pub type Memo = [u8; MEMO];
 
-pub(crate) const COUNTS: usize = 8;
-pub(crate) const SIGNER: usize = PUBLIC_KEY_SIZE + 4;
+pub(crate) const COUNTS: usize = 12;
+pub(crate) const SIGNER: usize = PUBLIC_KEY_SIZE + 4 + 2;
 pub(crate) const POSITION: usize = 6;
 pub(crate) const INPUT: usize = POSITION + 8 + MEMO;
 
@@ -124,6 +139,11 @@ pub struct Transaction<'a> {
 	signers: &'a [[u8; SIGNER]],
 	inputs: &'a [[u8; INPUT]],
 	outputs: &'a [Output],
+	/// The operations on names: all of them, and then the commit and
+	/// reveals, and the updates.
+	ops: Ops<'a>,
+	named: Ops<'a>,
+	updated: Ops<'a>,
 	signatures: &'a [[u8; SIGNATURE_SIZE]],
 }
 
@@ -142,6 +162,55 @@ fn records<'a, const N: usize>(bytes: &mut &'a [u8], count: u64) -> Result<&'a [
 	Ok(records.as_chunks().0)
 }
 
+/// Where an operation goes among a transaction's, or a block's: the commit
+/// first, then the reveals and then the updates, each by the name's place.
+pub(crate) fn op_order(op: &Op) -> (u8, u128) {
+	match op {
+		Op::Commit { .. } => (0, 0),
+		Op::Reveal { record, .. } => (1, record.name.place()),
+		Op::Update { record } => (2, record.name.place()),
+	}
+}
+
+/// That `ops` are in their order, no name twice among them, and no more
+/// commits or reveals than a block may have: as a transaction's, or a
+/// block's, have to be.
+pub(crate) fn check_ops(ops: impl Iterator<Item = Op>) -> Result<(), Error> {
+	let (mut commits, mut reveals) = (0, [0; name::REVEALS]);
+	let mut revealed = 0;
+	let mut last: Option<(u8, u128)> = None;
+	for op in ops {
+		let at = op_order(&op);
+		match op {
+			Op::Commit { .. } => commits += 1,
+			Op::Reveal { .. } if revealed < name::REVEALS => {
+				reveals[revealed] = at.1;
+				revealed += 1;
+			}
+			Op::Reveal { .. } => return Err(Error::new(Code::NameOpsTooMany)),
+			// Reveals and updates are each by place, so neither has a name
+			// twice; one revealed and updated has.
+			Op::Update { .. } if reveals[..revealed].contains(&at.1) => {
+				return Err(Error::new(Code::NameTwice));
+			}
+			Op::Update { .. } => {}
+		}
+		if commits > name::COMMITS {
+			return Err(Error::new(Code::NameOpsTooMany));
+		}
+		if let Some(last) = last {
+			if at == last && at.0 > 0 {
+				return Err(Error::new(Code::NameTwice));
+			}
+			if at <= last {
+				return Err(Error::new(Code::NameOpsOutOfOrder));
+			}
+		}
+		last = Some(at);
+	}
+	Ok(())
+}
+
 fn count(bytes: &[u8]) -> u64 {
 	u64::from(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
@@ -151,7 +220,34 @@ fn key_of(signer: &[u8; SIGNER]) -> &Address {
 }
 
 fn inputs_of(signer: &[u8; SIGNER]) -> u64 {
-	count(&signer[PUBLIC_KEY_SIZE..])
+	count(&signer[PUBLIC_KEY_SIZE..PUBLIC_KEY_SIZE + 4])
+}
+
+/// How many names a signer updates.
+fn updates_of(signer: &[u8; SIGNER]) -> usize {
+	usize::from(u16::from_le_bytes(
+		signer[PUBLIC_KEY_SIZE + 4..].try_into().unwrap(),
+	))
+}
+
+/// What's signed after `hash` of `op`: the commitment, of a commit; the
+/// commitment and its block's height, of a reveal; the record's hash, of
+/// an update. Each word for word as it's hashed, so a proof takes it in as
+/// one compression, or two for a reveal ([`crate::logic`]).
+pub(crate) fn signed_op(hash: &Hash, op: Op) -> Hash {
+	match op {
+		Op::Commit { commitment } => domain::hash(Domain::Committed, &[hash, &commitment]),
+		Op::Reveal {
+			record,
+			salt,
+			height,
+		} => {
+			let commitment = record.commit(&salt);
+			let height = height.to_le_bytes();
+			domain::hash(Domain::Revealed, &[hash, &commitment, &height])
+		}
+		Op::Update { record } => domain::hash(Domain::Updated, &[hash, &record.hash()]),
+	}
 }
 
 impl<'a> Transaction<'a> {
@@ -160,13 +256,33 @@ impl<'a> Transaction<'a> {
 		let Some((counts, mut rest)) = bytes.split_at_checked(COUNTS) else {
 			return Err(Error::new(Code::TransactionLength));
 		};
-		let (signer_count, output_count) = (count(&counts[..4]), count(&counts[4..]));
+		let (signer_count, output_count) = (count(&counts[..4]), count(&counts[4..8]));
+		let op_count = count(&counts[8..]);
 		let signers: &[[u8; SIGNER]] = records(&mut rest, signer_count)?;
 		let input_count = signers.iter().map(inputs_of).sum();
+		let inputs = records(&mut rest, input_count)?;
+		let outputs = records(&mut rest, output_count)?;
+		let Some((ops, after)) = Ops::read(rest, op_count) else {
+			return Err(Error::new(Code::TransactionLength));
+		};
+		rest = after;
+		// The updates are the last, as many as the signers say.
+		let updates: u64 = signers.iter().map(|s| updates_of(s) as u64).sum();
+		let Some(first) = op_count.checked_sub(updates) else {
+			return Err(Error::new(Code::NameOpsOutOfOrder));
+		};
+		let (named, tail) = Ops::read(ops.bytes(), first).expect("read");
+		let (updated, _) = Ops::read(tail, updates).expect("read");
+		if updated.iter().any(|op| !matches!(op, Op::Update { .. })) {
+			return Err(Error::new(Code::NameOpsOutOfOrder));
+		}
 		let transaction = Self {
 			signers,
-			inputs: records(&mut rest, input_count)?,
-			outputs: records(&mut rest, output_count)?,
+			inputs,
+			outputs,
+			ops,
+			named,
+			updated,
 			signatures: records(&mut rest, signer_count)?,
 		};
 		if !rest.is_empty() {
@@ -183,8 +299,13 @@ impl<'a> Transaction<'a> {
 		if !self.signers.is_sorted_by(|a, b| key_of(a) < key_of(b)) {
 			return Err(Error::new(Code::SignersOutOfOrder));
 		}
-		for (_, inputs) in self.signers() {
-			if inputs.is_empty() {
+		self.check_ops()?;
+		if !self.ops.is_empty() && self.inputs.is_empty() {
+			return Err(Error::new(Code::NamesWithoutInput));
+		}
+		for (signer, (_, inputs)) in self.signers.iter().zip(self.signers()) {
+			// A name's owner may have none: it's the name that's its.
+			if inputs.is_empty() && updates_of(signer) == 0 {
 				return Err(Error::new(Code::SignerWithoutInputs));
 			}
 			if !inputs.is_sorted_by(|a, b| position(a) < position(b)) {
@@ -195,6 +316,54 @@ impl<'a> Transaction<'a> {
 			return Err(Error::new(Code::OutputWithoutValue));
 		}
 		Ok(())
+	}
+
+	/// Its operations: the commit and the reveals, in their order, and
+	/// none an update; then each signer's updates, by place.
+	fn check_ops(&self) -> Result<(), Error> {
+		check_ops(self.named.iter())?;
+		if self.named.iter().any(|op| matches!(op, Op::Update { .. })) {
+			return Err(Error::new(Code::NameOpsOutOfOrder));
+		}
+		let mut last: Option<(&Address, u128)> = None;
+		for (key, op) in self.updates() {
+			let Op::Update { record } = op else {
+				unreachable!("updates, as read")
+			};
+			let place = record.name.place();
+			match last {
+				Some((was, at)) if was == key && at == place => {
+					return Err(Error::new(Code::NameTwice));
+				}
+				Some((was, at)) if was == key && at > place => {
+					return Err(Error::new(Code::NameOpsOutOfOrder));
+				}
+				_ => {}
+			}
+			last = Some((key, place));
+		}
+		Ok(())
+	}
+
+	/// Its commit and reveals, in their order.
+	pub fn named(&self) -> Ops<'a> {
+		self.named
+	}
+
+	/// Each name it updates, with its signer's key, which is to be the
+	/// owner's: by signer, and then by place.
+	pub fn updates(&self) -> impl Iterator<Item = (&'a Address, Op)> + use<'a> {
+		let mut signers = self.signers.iter();
+		let mut ops = self.updated.iter();
+		let (mut key, mut left) = (None, 0);
+		std::iter::from_fn(move || {
+			while left == 0 {
+				let signer = signers.next()?;
+				(key, left) = (Some(key_of(signer)), updates_of(signer));
+			}
+			left -= 1;
+			Some((key.expect("a signer"), ops.next()?))
+		})
 	}
 
 	/// Each signer's key and inputs.
@@ -226,6 +395,11 @@ impl<'a> Transaction<'a> {
 		self.outputs
 	}
 
+	/// Its operations on names, in order.
+	pub fn ops(&self) -> Ops<'a> {
+		self.ops
+	}
+
 	/// Its signatures, a signer's each, in its signers' order.
 	pub(crate) fn signatures(&self) -> &'a [[u8; SIGNATURE_SIZE]] {
 		self.signatures
@@ -245,15 +419,22 @@ impl<'a> Transaction<'a> {
 	/// What its signers sign: all of it but the signatures. Also its ID.
 	pub fn commitment(&self, network: &Network) -> Hash {
 		let mut hash = domain::hash(Domain::Transaction, &[&network.nonce]);
-		for (key, inputs) in self.signers() {
+		let mut updates = self.updated.iter();
+		for (signer, (key, inputs)) in self.signers.iter().zip(self.signers()) {
 			hash = domain::hash(Domain::Signer, &[&hash, key]);
 			for input in inputs {
 				hash = domain::hash(Domain::Input, &[&hash, input]);
+			}
+			for op in updates.by_ref().take(updates_of(signer)) {
+				hash = signed_op(&hash, op);
 			}
 		}
 		for output in self.outputs {
 			let output = domain::hash(Domain::Output, &[output]);
 			hash = domain::hash(Domain::NewOutput, &[&hash, &output]);
+		}
+		for op in self.named.iter() {
+			hash = signed_op(&hash, op);
 		}
 		hash
 	}
@@ -301,24 +482,70 @@ impl Draft {
 	/// Spends `inputs`, each owned by the key it comes with, and makes
 	/// `outputs`. The inputs can be in any order.
 	pub fn new(inputs: &[(Address, Input)], outputs: &[Output]) -> Result<Self, Error> {
+		Self::with_names(inputs, outputs, &[], &[])
+	}
+
+	/// The same, and does `ops` to names, in any order: commits and
+	/// reveals; and `updates`, each the name's owner's key and the record
+	/// it's to have, in any order. Each owner signs.
+	pub fn with_names(
+		inputs: &[(Address, Input)],
+		outputs: &[Output],
+		ops: &[Op],
+		updates: &[(Address, name::Record)],
+	) -> Result<Self, Error> {
 		let mut inputs = inputs.to_vec();
 		inputs.sort_by_key(|(key, input)| (*key, input.position));
-		let signers = || inputs.chunk_by(|a, b| a.0 == b.0);
+		let mut updates = updates.to_vec();
+		updates.sort_by_key(|(key, record)| (*key, record.name.place()));
+		let mut keys: Vec<Address> = inputs.iter().map(|(key, _)| *key).collect();
+		keys.extend(updates.iter().map(|(key, _)| *key));
+		keys.sort();
+		keys.dedup();
+		let mut ops = ops.to_vec();
+		ops.sort_by_key(op_order);
 		let count = |n: usize| (n as u32).to_le_bytes();
 		let mut bytes = Vec::new();
-		bytes.extend(count(signers().count()));
+		bytes.extend(count(keys.len()));
 		bytes.extend(count(outputs.len()));
-		for inputs in signers() {
-			bytes.extend(inputs[0].0);
-			bytes.extend(count(inputs.len()));
+		bytes.extend(count(ops.len() + updates.len()));
+		for key in &keys {
+			bytes.extend(key);
+			bytes.extend(count(inputs.iter().filter(|(k, _)| k == key).count()));
+			let theirs = updates.iter().filter(|(k, _)| k == key).count();
+			bytes.extend(&count(theirs)[..2]);
 		}
 		for (_, input) in &inputs {
 			bytes.extend(input.to_bytes());
 		}
 		bytes.extend(outputs.as_flattened());
-		bytes.resize(bytes.len() + signers().count() * SIGNATURE_SIZE, 0);
+		for op in &ops {
+			op.write(&mut bytes);
+		}
+		for (_, record) in &updates {
+			Op::Update { record: *record }.write(&mut bytes);
+		}
+		bytes.resize(bytes.len() + keys.len() * SIGNATURE_SIZE, 0);
 		Transaction::read(&bytes)?;
 		Ok(Self { bytes })
+	}
+
+	/// The same, with `ops`' updates `owner`'s: for tests.
+	#[cfg(test)]
+	pub(crate) fn owned(
+		inputs: &[(Address, Input)],
+		outputs: &[Output],
+		ops: &[Op],
+		owner: Address,
+	) -> Result<Self, Error> {
+		let (mut named, mut updates) = (Vec::new(), Vec::new());
+		for op in ops {
+			match op {
+				Op::Update { record } => updates.push((owner, *record)),
+				_ => named.push(*op),
+			}
+		}
+		Self::with_names(inputs, outputs, &named, &updates)
 	}
 
 	/// Signs it with `key`. Whether that's one of its signers.
@@ -415,7 +642,7 @@ mod tests {
 	fn reading_gives_what_was_written() {
 		let draft = example();
 		let bytes = draft.as_bytes();
-		assert_eq!(bytes.len(), 8 + 2 * 36 + 3 * 18 + 2 * 44 + 2 * 6208);
+		assert_eq!(bytes.len(), 12 + 2 * 38 + 3 * 18 + 2 * 44 + 2 * 6208);
 		let transaction = Transaction::read(bytes).unwrap();
 		let spends: Vec<_> = transaction.spends().collect();
 		assert_eq!(
@@ -458,17 +685,33 @@ mod tests {
 
 	/// The bytes of a transaction, unchecked, with zeros for signatures.
 	fn raw(signers: &[(Address, &[Input])], outputs: &[Output]) -> Vec<u8> {
+		named(signers, outputs, &[])
+	}
+
+	/// The same, with `ops`, in the order given: its updates the last
+	/// signer's, as many as there are.
+	fn named(signers: &[(Address, &[Input])], outputs: &[Output], ops: &[Op]) -> Vec<u8> {
+		let updates = ops
+			.iter()
+			.filter(|op| matches!(op, Op::Update { .. }))
+			.count();
 		let mut bytes = Vec::new();
 		bytes.extend((signers.len() as u32).to_le_bytes());
 		bytes.extend((outputs.len() as u32).to_le_bytes());
-		for (key, inputs) in signers {
+		bytes.extend((ops.len() as u32).to_le_bytes());
+		for (at, (key, inputs)) in signers.iter().enumerate() {
 			bytes.extend(key);
 			bytes.extend((inputs.len() as u32).to_le_bytes());
+			let theirs = if at + 1 == signers.len() { updates } else { 0 };
+			bytes.extend((theirs as u16).to_le_bytes());
 		}
 		for input in signers.iter().flat_map(|s| s.1) {
 			bytes.extend(input.to_bytes());
 		}
 		bytes.extend(outputs.as_flattened());
+		for op in ops {
+			op.write(&mut bytes);
+		}
 		bytes.resize(bytes.len() + signers.len() * SIGNATURE_SIZE, 0);
 		bytes
 	}
@@ -513,12 +756,16 @@ mod tests {
 		}
 		let longer = [bytes, &[0]].concat();
 		assert_eq!(error(Transaction::read(&longer)), Code::TransactionLength);
-		// Counts as high as they go: how many signers, outputs, inputs.
-		for at in [0, 4, 40] {
+		// Counts as high as they go: how many signers, outputs, operations,
+		// inputs; and how many updates, which are more than the operations.
+		for at in [0, 4, 8, 44] {
 			let mut bytes = bytes.to_vec();
 			bytes[at..at + 4].fill(0xFF);
 			assert_eq!(error(Transaction::read(&bytes)), Code::TransactionLength);
 		}
+		let mut many = bytes.to_vec();
+		many[48..50].fill(0xFF);
+		assert_eq!(error(Transaction::read(&many)), Code::NameOpsOutOfOrder);
 	}
 
 	/// Every byte that isn't a signature is signed.
@@ -547,6 +794,183 @@ mod tests {
 				assert_eq!(transaction.commitment(&DEV), commitment);
 			}
 		}
+	}
+
+	/// A record of `name`, owned by `owner`.
+	fn record(name: &str, owner: Address) -> name::Record {
+		name::Record {
+			name: name::Name::new(name).unwrap(),
+			owner,
+			value: [5; 32],
+			data: [6; 32],
+		}
+	}
+
+	fn commit(k: u8) -> Op {
+		Op::Commit {
+			commitment: [k; 32],
+		}
+	}
+
+	fn reveal(name: &str) -> Op {
+		Op::Reveal {
+			record: record(name, A),
+			salt: [8; 32],
+			height: 9,
+		}
+	}
+
+	fn update(name: &str) -> Op {
+		Op::Update {
+			record: record(name, B),
+		}
+	}
+
+	/// A transaction's operations on names come after its outputs, in their
+	/// order whatever order they're given in; are read as written; and are
+	/// signed.
+	#[test]
+	fn operations_on_names() {
+		let ops = [reveal("alice"), commit(1), reveal("carol")];
+		let bob = record("bob", B);
+		let inputs = [(A, input(4, 3000, 5))];
+		let change = [output(&A, 2000, &[6; MEMO])];
+		let draft = Draft::with_names(&inputs, &change, &ops, &[(A, bob)]).unwrap();
+		let bytes = draft.as_bytes();
+		let all = name::COMMIT_BYTES + 2 * name::REVEAL_BYTES + name::UPDATE_BYTES;
+		assert_eq!(bytes.len(), 12 + 38 + 18 + 44 + all + 6208);
+		let transaction = Transaction::read(bytes).unwrap();
+		let mut sorted = ops.to_vec();
+		sorted.sort_by_key(op_order);
+		assert!(transaction.named().iter().eq(sorted.iter().copied()));
+		sorted.push(Op::Update { record: bob });
+		assert!(transaction.ops().iter().eq(sorted.iter().copied()));
+		assert!(transaction.updates().eq([(&A, Op::Update { record: bob })]));
+		assert_eq!(sorted[0], commit(1));
+		assert_eq!(transaction.ops().bytes().len(), all);
+		assert_eq!(transaction.fee(), Some(1000));
+		// Each operation's bytes are signed.
+		let commitment = transaction.commitment(&DEV);
+		let start = 12 + 38 + 18 + 44;
+		for at in start..start + all {
+			let mut bytes = bytes.to_vec();
+			bytes[at] ^= 1;
+			if let Ok(other) = Transaction::read(&bytes) {
+				assert_ne!(other.commitment(&DEV), commitment, "byte {at}");
+			}
+		}
+		// None, and the commitment is as it was without them: so a payment's
+		// is as before.
+		let plain = Draft::with_names(&inputs, &change, &[], &[]).unwrap();
+		let plain = Transaction::read(plain.as_bytes()).unwrap();
+		let paid = Draft::new(&inputs, &change).unwrap();
+		let paid = Transaction::read(paid.as_bytes()).unwrap();
+		assert_eq!(plain.commitment(&DEV), paid.commitment(&DEV));
+		assert_ne!(plain.commitment(&DEV), commitment);
+		// An owner signs, with no inputs of its own; its updates are
+		// signed under it, so another's are another transaction's.
+		let owned = Draft::with_names(&inputs, &change, &[], &[(B, bob)]).unwrap();
+		let owned = Transaction::read(owned.as_bytes()).unwrap();
+		let signers: Vec<_> = owned
+			.signers()
+			.map(|(key, inputs)| (*key, inputs.len()))
+			.collect();
+		assert_eq!(signers, [(A, 1), (B, 0)]);
+		assert!(owned.updates().eq([(&B, Op::Update { record: bob })]));
+		let with_b = [(A, input(4, 3000, 5)), (B, input(5, 1, 0))];
+		let ours = Draft::with_names(&with_b, &change, &[], &[(A, bob)]).unwrap();
+		let ours = Transaction::read(ours.as_bytes()).unwrap();
+		let theirs = Draft::with_names(&with_b, &change, &[], &[(B, bob)]).unwrap();
+		let theirs = Transaction::read(theirs.as_bytes()).unwrap();
+		assert_eq!(ours.ops(), theirs.ops());
+		assert_ne!(ours.commitment(&DEV), theirs.commitment(&DEV));
+	}
+
+	fn two_input() -> Input {
+		input(2, 10, 0)
+	}
+
+	/// What a transaction's operations may be: in their order, no name
+	/// twice, no more commits or reveals than a block may have, and with an
+	/// input to spend.
+	#[test]
+	fn each_rule_of_the_operations() {
+		let one = input(1, 10, 0);
+		let out = output(&A, 5, &[0; MEMO]);
+		let read = |signers: &[(Address, &[Input])], ops: &[Op]| {
+			Transaction::read(&named(signers, &[out], ops)).map(|_| ())
+		};
+		let paid: &[(Address, &[Input])] = &[(A, &[one])];
+		// Names by place: whichever is lower.
+		let (low, high) = {
+			let (a, b) = (reveal("alice"), reveal("bob"));
+			match op_order(&a) < op_order(&b) {
+				true => ("alice", "bob"),
+				false => ("bob", "alice"),
+			}
+		};
+		let five = ["a", "b", "c", "d", "e"].map(reveal);
+		let mut five = five.to_vec();
+		five.sort_by_key(op_order);
+		let mut six = five.clone();
+		six.push(reveal("f"));
+		six.sort_by_key(op_order);
+		let good: [&[Op]; 5] = [
+			&[commit(1)],
+			&[commit(1), reveal(low), reveal(high)],
+			&five,
+			&[reveal(low), update(high)],
+			&[update(low), update(high)],
+		];
+		for ops in good {
+			assert!(read(paid, ops).is_ok(), "{ops:?}");
+		}
+		// A name revealed and updated is refused for the state: it's free,
+		// or registered.
+		assert!(read(paid, &[reveal(low), reveal(high), update(low)]).is_ok());
+		let bad: [(&[Op], Code); 8] = [
+			(&[commit(1), commit(2)], Code::NameOpsTooMany),
+			(&six, Code::NameOpsTooMany),
+			(&[reveal(low), commit(1)], Code::NameOpsOutOfOrder),
+			(&[update(low), reveal(high)], Code::NameOpsOutOfOrder),
+			(&[reveal(high), reveal(low)], Code::NameOpsOutOfOrder),
+			(&[update(high), update(low)], Code::NameOpsOutOfOrder),
+			(&[reveal(low), reveal(low)], Code::NameTwice),
+			(&[update(low), update(low)], Code::NameTwice),
+		];
+		for (ops, code) in bad {
+			assert_eq!(error(read(paid, ops)), code, "{ops:?}");
+		}
+		// Nothing spent: it could be put in a block again.
+		let free: &[(Address, &[Input])] = &[];
+		assert_eq!(error(read(free, &[commit(1)])), Code::NamesWithoutInput);
+		// A signer with no inputs only as a name's owner.
+		let owner: &[(Address, &[Input])] = &[(A, &[one]), (B, &[])];
+		assert!(read(owner, &[update(low)]).is_ok());
+		assert_eq!(error(read(owner, &[commit(1)])), Code::SignerWithoutInputs);
+		let alone: &[(Address, &[Input])] = &[(B, &[])];
+		assert_eq!(error(read(alone, &[update(low)])), Code::NamesWithoutInput);
+		// More updates than operations.
+		let mut bytes = named(paid, &[out], &[commit(1)]);
+		bytes[12 + 36] = 2;
+		assert_eq!(error(Transaction::read(&bytes)), Code::NameOpsOutOfOrder);
+		// Each signer's by place, each beginning again.
+		let two: &[(Address, &[Input])] = &[(A, &[one]), (B, &[two_input()])];
+		let mut bytes = named(two, &[out], &[update(high), update(low)]);
+		bytes[12 + 36] = 1;
+		bytes[12 + 38 + 36] = 1;
+		assert!(Transaction::read(&bytes).is_ok());
+		let both = Transaction::read(&bytes).unwrap();
+		let owners: Vec<_> = both.updates().map(|(key, _)| *key).collect();
+		assert_eq!(owners, [A, B]);
+		// An operation cut short, or of no kind, is no transaction.
+		let mut bytes = named(paid, &[out], &[commit(1)]);
+		let at = 12 + 38 + 18 + 44;
+		bytes[at] = 9;
+		assert_eq!(error(Transaction::read(&bytes)), Code::TransactionLength);
+		let bytes = named(paid, &[out], &[commit(1)]);
+		let cut = [&bytes[..at + 10], &bytes[bytes.len() - SIGNATURE_SIZE..]].concat();
+		assert_eq!(error(Transaction::read(&cut)), Code::TransactionLength);
 	}
 
 	/// The same inputs shared out among the signers otherwise, or a signer or

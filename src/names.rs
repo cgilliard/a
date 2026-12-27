@@ -117,6 +117,17 @@ pub type SlotsTree = TreeOf<Slots>;
 /// The root of a tree of slots.
 pub type SlotsRoot = RootOf<Slots>;
 
+/// The roots of an empty tree of names, and of slots.
+pub fn empty_roots() -> [Hash; 2] {
+	let empty = |levels: u32, node: Domain| {
+		(0..levels).fold([0; 32], |below, _| domain::hash(node, &[&below, &below]))
+	};
+	[
+		empty(name::HEIGHT, Domain::NamesNode),
+		empty(SLOTS_HEIGHT, Domain::SlotsNode),
+	]
+}
+
 /// The names' part of the state: of the roots of the names and the slots.
 pub fn digest(names: &Hash, slots: &Hash) -> Hash {
 	domain::hash(Domain::NamesState, &[names, slots])

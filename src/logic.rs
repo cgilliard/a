@@ -26,6 +26,12 @@
 //!   owner is that signer's key. It spends an output made in an earlier block:
 //!   one at a position below the block's first.
 //! - An output has a value, and takes the next position.
+//! - An update of a name comes after a signer, or an input or update of
+//!   theirs: the name's record was that signer's. So the owner signed it.
+//! - A commit and a reveal come where an output may, and then are as an
+//!   output for what may follow. A block has one commit at the most, and
+//!   five reveals; a reveal is of a commitment of its window
+//!   ([`name::in_time`]).
 //! - At the end, the block's outputs are worth exactly its inputs and its new
 //!   coins.
 //!
@@ -42,13 +48,23 @@
 //! puts one finds the place empty. So an output that isn't there can't be
 //! spent, and none can be spent twice.
 //!
+//! The names are the same: an operation says what it changes in the tree
+//! of names or of the commitments' slots ([`Named`]), and whoever keeps
+//! those trees makes it. A reveal takes its commitment out of its slot,
+//! which finds it there, and puts its record where no name is; an update
+//! takes the record that was there out, and puts its own. The block's own
+//! slot is emptied as it begins (by whoever begins it: in a proof, the
+//! root), and a commit puts its commitment there.
+//!
 //! Positions stay below 2^41, the places of the state's tree, by the size of
 //! blocks.
 
 use crate::coins::new_coins;
 use crate::domain::{self, Domain, Hash};
+use crate::name::{self, Op, Record};
+use crate::names::{self, Slots};
 use crate::network::Network;
-use crate::state_tree::Output;
+use crate::state_tree::{Output, Shape};
 use crate::transaction::{self, Address, Input, Signed};
 
 /// A place in the state with nothing there, or nothing put.
@@ -79,6 +95,35 @@ pub enum Broken {
 	Unbalanced,
 	/// There's no block at this height.
 	PastLast,
+	/// A second commit in the block, or a sixth reveal.
+	TooMany,
+	/// A reveal of a commitment of a height out of its window.
+	OutOfTime,
+	/// An update of a name that isn't registered, or that isn't the
+	/// signer's.
+	NotOwned,
+}
+
+/// Which of the names' trees a change is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+	Names,
+	Slots,
+}
+
+/// What an operation on names does: in the tree `of`, at `place`, the
+/// leaf `before` becomes `after`, either being [`EMPTY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+	pub of: Of,
+	pub place: u128,
+	pub before: Hash,
+	pub after: Hash,
+}
+
+/// The leaf of a slot that keeps `commitment`, of the block at `height`.
+pub fn slot_leaf(commitment: &Hash, height: u32) -> Hash {
+	Slots::leaf(&names::kept(commitment, height))
 }
 
 /// What an input or output does to the state: at `position`, the leaf
@@ -106,6 +151,12 @@ pub struct Registers {
 	/// What has been spent, with the new coins; and what made.
 	pub spent: u128,
 	pub made: u128,
+	/// The block's height, and the slot it writes ([`name::slot`]).
+	pub height: u32,
+	pub slot: u32,
+	/// How many commits and reveals the block has had.
+	pub commits: u32,
+	pub reveals: u32,
 }
 
 impl Registers {
@@ -122,6 +173,97 @@ impl Registers {
 			next: first,
 			spent: new.into(),
 			made: 0,
+			height,
+			slot: name::slot(height),
+			commits: 0,
+			reveals: 0,
+		})
+	}
+
+	/// What the block's beginning does to its own slot, which keeps
+	/// `kept`'s leaf: empties it, for a commit of its own.
+	pub fn emptied(&self, kept: &Hash) -> Named {
+		Named {
+			of: Of::Slots,
+			place: self.slot.into(),
+			before: *kept,
+			after: EMPTY,
+		}
+	}
+
+	/// A commit of `commitment`: kept in the block's slot.
+	pub fn commit(&mut self, commitment: &Hash) -> Result<Named, Broken> {
+		if self.commits as usize >= name::COMMITS {
+			return Err(Broken::TooMany);
+		}
+		self.body = transaction::signed_op(
+			&self.body,
+			Op::Commit {
+				commitment: *commitment,
+			},
+		);
+		self.commits += 1;
+		self.last = Last::Output;
+		Ok(Named {
+			of: Of::Slots,
+			place: self.slot.into(),
+			before: EMPTY,
+			after: slot_leaf(commitment, self.height),
+		})
+	}
+
+	/// A reveal of `record` with `salt`, of the commitment of the block at
+	/// `at`: out of its slot, and the record put where no name is.
+	pub fn reveal(&mut self, record: &Record, salt: &Hash, at: u32) -> Result<[Named; 2], Broken> {
+		if !name::in_time(at, self.height) {
+			return Err(Broken::OutOfTime);
+		}
+		if self.reveals as usize >= name::REVEALS {
+			return Err(Broken::TooMany);
+		}
+		let op = Op::Reveal {
+			record: *record,
+			salt: *salt,
+			height: at,
+		};
+		self.body = transaction::signed_op(&self.body, op);
+		self.reveals += 1;
+		self.last = Last::Output;
+		Ok([
+			Named {
+				of: Of::Slots,
+				place: name::slot(at).into(),
+				before: slot_leaf(&record.commit(salt), at),
+				after: EMPTY,
+			},
+			Named {
+				of: Of::Names,
+				place: record.name.place(),
+				before: EMPTY,
+				after: record.hash(),
+			},
+		])
+	}
+
+	/// An update of `record`'s name to it, of the signer in hand, whose the
+	/// name's record `was` is: of the same name.
+	pub fn update(&mut self, record: &Record, was: &Record) -> Result<Named, Broken> {
+		if self.last != Last::Signer {
+			return Err(Broken::OutOfPlace);
+		}
+		if was.owner != self.key {
+			return Err(Broken::NotOwned);
+		}
+		let was = Record {
+			name: record.name,
+			..*was
+		};
+		self.body = transaction::signed_op(&self.body, Op::Update { record: *record });
+		Ok(Named {
+			of: Of::Names,
+			place: record.name.place(),
+			before: was.hash(),
+			after: record.hash(),
 		})
 	}
 
@@ -205,26 +347,65 @@ impl Registers {
 		Ok(self.next)
 	}
 
-	/// All of `transaction`'s items, each change given to `change`. Its
-	/// signatures are checked, so what its signers ask for is signed; and as
-	/// it was read, its signers come where they may and its outputs have
-	/// values. So only its head and its inputs can be refused.
+	/// All of `transaction`'s items, which has no operations on names, each
+	/// change given to `change`: for tests.
+	#[cfg(test)]
+	pub fn paying(
+		&mut self,
+		network: &Network,
+		transaction: &Signed,
+		change: impl FnMut(Change),
+	) -> Result<(), Broken> {
+		let none = |_| unreachable!("no operations on names");
+		self.transaction(network, transaction, change, none, |_| None)
+	}
+
+	/// All of `transaction`'s items, each change given to `change` and each
+	/// of the names to `named`; `record` gives the record of the name at a
+	/// place, as the names are then. Its signatures are checked, so what
+	/// its signers ask for is signed; and as it was read, its signers come
+	/// where they may and its outputs have values. So only its head, its
+	/// inputs and its operations on names can be refused.
 	pub fn transaction(
 		&mut self,
 		network: &Network,
 		transaction: &Signed,
 		mut change: impl FnMut(Change),
+		mut named: impl FnMut(Named),
+		mut record: impl FnMut(u128) -> Option<Record>,
 	) -> Result<(), Broken> {
 		let transaction = transaction.transaction();
 		self.head(network, &transaction.commitment(network))?;
+		let mut updates = transaction.updates().peekable();
 		for (key, inputs) in transaction.signers() {
 			self.signed_by(key);
 			for input in inputs {
 				change(self.input(&Input::from_bytes(input))?);
 			}
+			while let Some((_, op)) = updates.next_if(|(owner, _)| *owner == key) {
+				let Op::Update { record: new } = op else {
+					unreachable!("an update")
+				};
+				let was = record(new.name.place()).ok_or(Broken::NotOwned)?;
+				named(self.update(&new, &was)?);
+			}
 		}
 		for output in transaction.outputs() {
 			change(self.put(output));
+		}
+		for op in transaction.named().iter() {
+			match op {
+				Op::Commit { commitment } => named(self.commit(&commitment)?),
+				Op::Reveal {
+					record,
+					salt,
+					height,
+				} => self
+					.reveal(&record, &salt, height)?
+					.into_iter()
+					.for_each(&mut named),
+				Op::Update { .. } => unreachable!("the updates are the signers'"),
+			}
 		}
 		Ok(())
 	}
@@ -318,7 +499,7 @@ mod tests {
 		let mut made = Vec::new();
 		for draft in [&first, &second, &reward] {
 			registers
-				.transaction(&DEV, &signed(draft), |change| made.push(change))
+				.paying(&DEV, &signed(draft), |change| made.push(change))
 				.unwrap();
 			let id = signed(draft).transaction().commitment(&DEV);
 			assert_eq!((registers.id, registers.body), (id, id));
@@ -346,6 +527,152 @@ mod tests {
 		assert_eq!(put.len(), changes.outputs.len());
 	}
 
+	fn record(name: &str, owner: Address) -> Record {
+		Record {
+			name: name::Name::new(name).unwrap(),
+			owner,
+			value: [5; 32],
+			data: [6; 32],
+		}
+	}
+
+	/// A transaction's operations on names: taken into its parts as its
+	/// signers signed them, so it comes to be whole; and each says what it
+	/// changes in the names' trees.
+	#[test]
+	fn operations_on_names() {
+		let unspent: Unspent = [(3, paid(&A, 100)), (5, paid(&B, 100))].into();
+		let commitment = [7; 32];
+		let reveal = Op::Reveal {
+			record: record("alice", A),
+			salt: [8; 32],
+			height: 10,
+		};
+		let ops = [Op::Commit { commitment }, reveal];
+		let inputs = [
+			(A, Input::of(3, &unspent[&3])),
+			(B, Input::of(5, &unspent[&5])),
+		];
+		let change = [paid(&A, 150)];
+		// B hands bob, which is theirs, to A.
+		let bob = record("bob", A);
+		let draft = Draft::with_names(&inputs, &change, &ops, &[(B, bob)]).unwrap();
+		let mut registers = Registers::begin(20, 30).unwrap();
+		let (mut changes, mut named) = (Vec::new(), Vec::new());
+		let theirs = |place| (place == bob.name.place()).then_some(record("bob", B));
+		registers
+			.transaction(
+				&DEV,
+				&signed(&draft),
+				|change| changes.push(change),
+				|change| named.push(change),
+				theirs,
+			)
+			.unwrap();
+		let id = signed(&draft).transaction().commitment(&DEV);
+		assert_eq!((registers.id, registers.body), (id, id));
+		assert_eq!(
+			(changes.len(), registers.commits, registers.reveals),
+			(3, 1, 1)
+		);
+		let alice = record("alice", A);
+		assert_eq!(
+			named,
+			[
+				Named {
+					of: Of::Names,
+					place: bob.name.place(),
+					before: record("bob", B).hash(),
+					after: bob.hash(),
+				},
+				Named {
+					of: Of::Slots,
+					place: 20 % u128::from(name::SLOTS),
+					before: EMPTY,
+					after: slot_leaf(&commitment, 20),
+				},
+				Named {
+					of: Of::Slots,
+					place: 10,
+					before: slot_leaf(&alice.commit(&[8; 32]), 10),
+					after: EMPTY,
+				},
+				Named {
+					of: Of::Names,
+					place: alice.name.place(),
+					before: EMPTY,
+					after: alice.hash(),
+				},
+			]
+		);
+		// A name that isn't the signer's, or isn't registered.
+		for was in [Some(record("bob", A)), None] {
+			let mut block = Registers::begin(20, 30).unwrap();
+			let broken = block.transaction(&DEV, &signed(&draft), |_| (), |_| (), |_| was);
+			assert_eq!(broken, Err(Broken::NotOwned));
+		}
+		// The block begins by emptying its own slot.
+		assert_eq!(
+			registers.emptied(&[4; 32]),
+			Named {
+				of: Of::Slots,
+				place: 20,
+				before: [4; 32],
+				after: EMPTY,
+			}
+		);
+	}
+
+	/// What a block's operations on names are held to: one commit, five
+	/// reveals, each in its window; an update of the signer in hand's.
+	#[test]
+	fn each_rule_of_the_names() {
+		let mut registers = after(Last::Signer);
+		registers.height = 300;
+		let reveal = |registers: &mut Registers, at: u32| {
+			registers.reveal(&record("carol", A), &[1; 32], at)
+		};
+		// Its window: from six blocks before, to 288.
+		for at in [295, 299, 300, 301, 11] {
+			assert_eq!(
+				refused(&mut registers, |r| reveal(r, at)),
+				Broken::OutOfTime,
+				"{at}"
+			);
+		}
+		for at in [294, 290, 12, 13, 100] {
+			reveal(&mut registers, at).unwrap();
+		}
+		assert_eq!(refused(&mut registers, |r| reveal(r, 200)), Broken::TooMany);
+		registers.commit(&[1; 32]).unwrap();
+		assert_eq!(
+			refused(&mut registers, |r| r.commit(&[2; 32])),
+			Broken::TooMany
+		);
+		// An update after a signer, of theirs: not after an output.
+		let mut registers = after(Last::Signer);
+		let mine = record("dave", A);
+		registers.update(&record("dave", B), &mine).unwrap();
+		registers.input(&Input::of(1, &paid(&A, 5))).unwrap();
+		registers
+			.update(&record("erin", B), &record("erin", A))
+			.unwrap();
+		let theirs = record("dave", B);
+		let broken = refused(&mut registers, |r| r.update(&mine, &theirs));
+		assert_eq!(broken, Broken::NotOwned);
+		let mut later = after(Last::Output);
+		let broken = refused(&mut later, |r| r.update(&theirs, &mine));
+		assert_eq!(broken, Broken::OutOfPlace);
+		let mut later = after(Last::Signer);
+		later.commit(&[3; 32]).unwrap();
+		let broken = refused(&mut later, |r| r.update(&theirs, &mine));
+		assert_eq!(broken, Broken::OutOfPlace);
+		// An update's old leaf is of its own name, whatever the record says.
+		let mut registers = after(Last::Signer);
+		let named = registers.update(&theirs, &record("frank", A)).unwrap();
+		assert_eq!(named.before, record("dave", A).hash());
+	}
+
 	#[test]
 	fn a_signer_asks_for_its_key_to_have_signed_the_id() {
 		let mut registers = after(Last::Head);
@@ -363,13 +690,13 @@ mod tests {
 		let mut registers = Registers::begin(0, 10).unwrap();
 		assert_eq!(registers.end(), Ok(10), "nothing is whole");
 		let mut wrong = registers;
-		wrong.transaction(&DEV, &signed(&draft), |_| ()).unwrap();
+		wrong.paying(&DEV, &signed(&draft), |_| ()).unwrap();
 		wrong.id[0] ^= 1;
 		assert_eq!(
 			refused(&mut wrong, |r| r.head(&DEV, &[0; 32])),
 			Broken::NotWhole
 		);
-		let again = |r: &mut Registers| r.transaction(&DEV, &signed(&draft), |_| ());
+		let again = |r: &mut Registers| r.paying(&DEV, &signed(&draft), |_| ());
 		assert_eq!(refused(&mut wrong, again), Broken::NotWhole);
 		assert_eq!(wrong.end(), Err(Broken::NotWhole));
 		// And one cut short.
@@ -386,9 +713,7 @@ mod tests {
 		// On another network, it's another transaction.
 		let other = Network { nonce: [3; 32] };
 		let mut elsewhere = registers;
-		elsewhere
-			.transaction(&other, &signed(&draft), |_| ())
-			.unwrap();
+		elsewhere.paying(&other, &signed(&draft), |_| ()).unwrap();
 		elsewhere.id = signed(&draft).transaction().commitment(&DEV);
 		assert_eq!(elsewhere.end(), Err(Broken::NotWhole));
 		// An output before any head is never whole.
@@ -471,7 +796,7 @@ mod tests {
 		let draft = spend(&unspent, &[3, 10], &[paid(&B, 200)]);
 		let mut block = Registers::begin(1, 10).unwrap();
 		let mut changes = 0;
-		let broken = block.transaction(&DEV, &signed(&draft), |_| changes += 1);
+		let broken = block.paying(&DEV, &signed(&draft), |_| changes += 1);
 		assert_eq!((broken, changes), (Err(Broken::NotEarlier), 1));
 		// Nor one this block makes: it's at the first position or after.
 		let made = registers.output(&paid(&A, 5)).unwrap();
@@ -509,9 +834,7 @@ mod tests {
 				let mut registers = Registers::begin(height, 0).unwrap();
 				if made > 0 {
 					let reward = Draft::new(&[], &[paid(&A, made)]).unwrap();
-					registers
-						.transaction(&DEV, &signed(&reward), |_| ())
-						.unwrap();
+					registers.paying(&DEV, &signed(&reward), |_| ()).unwrap();
 				}
 				let expected = match made == new {
 					true => Ok(u64::from(made > 0)),
@@ -552,7 +875,7 @@ mod tests {
 			for draft in &drafts {
 				body.add(&signed(draft), there).unwrap();
 				registers
-					.transaction(&DEV, &signed(draft), |c| changes.push(c))
+					.paying(&DEV, &signed(draft), |c| changes.push(c))
 					.unwrap();
 			}
 			// Mostly with whoever makes the block taking what's left.
@@ -562,7 +885,7 @@ mod tests {
 				let reward = Draft::new(&[], &[paid(&A, left)]).unwrap();
 				body.add(&signed(&reward), there).unwrap();
 				registers
-					.transaction(&DEV, &signed(&reward), |c| changes.push(c))
+					.paying(&DEV, &signed(&reward), |c| changes.push(c))
 					.unwrap();
 				drafts.push(reward);
 			}
@@ -597,9 +920,7 @@ mod tests {
 		let n = allocations_during(|| {
 			let mut registers = Registers::begin(1, 20).unwrap();
 			let mut count = 0;
-			registers
-				.transaction(&DEV, &signed, |_| count += 1)
-				.unwrap();
+			registers.paying(&DEV, &signed, |_| count += 1).unwrap();
 			assert_eq!(count, 3);
 			assert_eq!(registers.end(), Err(Broken::Unbalanced));
 		});

@@ -113,9 +113,9 @@ const ROOT_HEAD: usize = 56;
 /// taken beside it.
 pub const MOST: u64 = 1 << 40;
 
-/// Whether a page of `units` from `start` is within `MOST`.
-fn within(start: u64, units: u64) -> bool {
-	start.checked_add(units).is_some_and(|end| end <= MOST)
+/// Whether a page of `units` from `start` is within `most` units.
+fn within(start: u64, units: u64, most: u64) -> bool {
+	start.checked_add(units).is_some_and(|end| end <= most)
 }
 
 /// The longest payload of a root record.
@@ -417,6 +417,8 @@ pub struct PageFile<D> {
 	blocks: Vec<PageRef>,
 	/// A sync or a root record's write failed, so what's on disk isn't known.
 	failed: bool,
+	/// The most units it may have: `MOST`, or fewer in tests.
+	most: u64,
 }
 
 /// Pages waiting to be written.
@@ -571,6 +573,7 @@ impl<D: Disk> PageFile<D> {
 				blocks
 			},
 			failed: false,
+			most: MOST,
 		};
 		file.load_map()?;
 		Ok(file)
@@ -744,7 +747,7 @@ impl<D: Disk> PageFile<D> {
 		let pages = |regions: u64| regions.div_ceil(LIST_REGIONS) as usize * PageRef::SIZE;
 		let most = pages(self.space.regions() + 1);
 		let start = self.space.take(Area::Index, units(most));
-		if !within(start, units(most)) {
+		if !within(start, units(most), self.most) {
 			return Err(problem(&self.path, StoreFileProblem::TooLarge));
 		}
 		// If it wasn't, the top may be a unit shorter: that's given back.
@@ -964,7 +967,7 @@ impl<D: Disk> Transaction<'_, D> {
 		let file = &mut *self.file;
 		let units = units(contents.len());
 		let start = file.space.take(area, units);
-		if !within(start, units) {
+		if !within(start, units, file.most) {
 			return Err(problem(&file.path, StoreFileProblem::TooLarge));
 		}
 		let page = PageRef {
@@ -1646,8 +1649,9 @@ pub(crate) mod tests {
 	/// past it: the file is too large, and isn't written to.
 	#[test]
 	fn no_page_is_past_the_most_units() {
-		assert!(within(MOST - 1, 1) && within(0, MOST));
-		assert!(!within(MOST - 1, 2) && !within(MOST, 1) && !within(u64::MAX, 2));
+		assert!(within(MOST - 1, 1, MOST) && within(0, MOST, MOST));
+		assert!(!within(MOST - 1, 2, MOST) && !within(MOST, 1, MOST));
+		assert!(!within(u64::MAX, 2, MOST));
 		let page = PageRef {
 			start: MOST - 1,
 			len: UNIT as u32,
@@ -1659,6 +1663,22 @@ pub(crate) mod tests {
 			..page
 		};
 		assert_ne!(PageRef::from_bytes(&past.to_bytes()), past);
+		// A file at its most: a page that would go past is refused, and
+		// the commit with it; what was there stays. (So small a most only
+		// here: a file can't be written to `MOST` in a test.)
+		let mut file = PageFile::open(SimDisk::new(), Path::new("test"), MAGIC).unwrap();
+		let mut txn = file.begin().unwrap();
+		let kept = txn.write(b"kept").unwrap();
+		txn.commit(b"").unwrap();
+		file.most = kept.start;
+		let mut txn = file.begin().unwrap();
+		let e = txn.write(&[7; UNIT]).unwrap_err();
+		assert_eq!(store_problem(&e), StoreFileProblem::TooLarge);
+		drop(txn);
+		let file = PageFile::open(file.disk, Path::new("test"), MAGIC).unwrap();
+		let mut buf = vec![0; 4];
+		assert_eq!(file.read(kept, &mut buf).unwrap(), b"kept");
+		file.check().unwrap();
 	}
 
 	#[test]

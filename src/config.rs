@@ -482,7 +482,7 @@ options:
                                   e.g. 512K or 10M (default: no limit)
       --pool-size <size>          bytes of transactions kept for a block, 1M to 64G
                                   (default 128M)
-      --max-tx <size>             largest transaction relayed and kept (6314 to 64K,
+      --max-tx <size>             largest transaction relayed and kept (6320 to 64K,
                                   default 64K)
       --min-fee <units>           least fee relayed, in units a byte, where a coin
                                   is 10000000000 units (default 25)
@@ -1576,7 +1576,7 @@ mod tests {
 		assert_eq!((c.pool_size, c.relay), (1 << 30, relay));
 		assert_eq!(parse(&["--pool-size", "1M"]).unwrap().pool_size, 1 << 20);
 		assert_eq!(parse(&["--pool-size", "64G"]).unwrap().pool_size, 64 << 30);
-		assert_eq!(parse(&["--max-tx", "6314"]).unwrap().relay.max_tx, 6_314);
+		assert_eq!(parse(&["--max-tx", "6320"]).unwrap().relay.max_tx, 6_320);
 		assert_eq!(parse(&["--max-tx", "64K"]).unwrap().relay.max_tx, 65_536);
 		assert_eq!(parse(&[]).unwrap().mine_leaves, 4);
 		assert_eq!(parse(&["--mine-leaves", "16"]).unwrap().mine_leaves, 16);

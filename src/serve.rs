@@ -127,10 +127,10 @@ impl<D: Disk> Source for Store<D> {
 /// The unit of the state `what` names. It's one there is: the ask was
 /// checked (`GetBlock::holds`).
 pub fn unit_of(what: &What) -> Unit {
-	let Asked::State(height) = what.asked else {
+	let Asked::State(unit) = what.asked else {
 		panic!("a unit of the state");
 	};
-	Unit::new(u32::from(height), u64::from(what.height)).expect("a unit there is")
+	unit
 }
 
 /// How much room there is.
@@ -970,11 +970,12 @@ mod tests {
 	}
 
 	/// The store serves the units of the state at the sync points it keeps
-	/// pasts of, by the point's block id; and answers `NO_STATE` (`NO_BLOCK`)
-	/// for others, and for units past the point's last output.
+	/// pasts of, by the point's block id, of each of its trees; and answers
+	/// `NO_STATE` (`NO_BLOCK`) for others, and for units of the outputs past
+	/// the point's last output.
 	#[test]
 	fn the_store_serves_the_state_at_its_points() {
-		use crate::state_unit::{self, UnitRoom};
+		use crate::state_unit::{self, Tree, UnitRoom};
 		use crate::store::{self, tests as stored};
 		let dir = crate::test_support::temp_dir("serve-state");
 		let store = store::open(&dir, &stored::first(), &stored::rules()).unwrap();
@@ -984,22 +985,25 @@ mod tests {
 			chain.extend(&mut store, 0).unwrap();
 		}
 		let point = chain.headers[4].id();
-		let state = |height: u8, index: u32| What {
-			asked: Asked::State(height),
+		let state = |tree: Tree, height: u32, index: u128| What {
+			asked: Asked::State(Unit::new(tree, height, index).unwrap()),
 			id: point,
-			height: index,
+			height: 0,
 		};
 		let asks = [
-			state(41, 0),
-			state(11, 0),
-			state(35, 1),
+			state(Tree::Outputs, 41, 0),
+			state(Tree::Outputs, 11, 0),
+			state(Tree::Names, 127, 0),
+			state(Tree::Names, 7, 5),
+			state(Tree::Slots, 9, 0),
+			state(Tree::Outputs, 35, 1),
 			What {
 				id: [7; 32],
-				..state(41, 0)
+				..state(Tree::Outputs, 41, 0)
 			},
 			What {
 				id: chain.headers[5].id(),
-				..state(41, 0)
+				..state(Tree::Outputs, 41, 0)
 			},
 		];
 		let mut serve = Serve::new(SIZES, None);
@@ -1019,7 +1023,7 @@ mod tests {
 			let [(_, _, packet)] = packets[..] else {
 				panic!("{n}: {packets:?}");
 			};
-			if n >= 2 {
+			if n >= 5 {
 				assert_eq!(*packet, packet::no_block([n as u8; 16]), "{n}");
 				continue;
 			}
@@ -1035,7 +1039,7 @@ mod tests {
 		}
 		// A point that goes while its ask waits (a reorg undid its block):
 		// NO_STATE when its turn comes.
-		let ask = ask(&state(41, 0), &[(0, 1)], 1_000_000, 4);
+		let ask = ask(&state(Tree::Outputs, 41, 0), &[(0, 1)], 1_000_000, 4);
 		let mut sent = Sent::default();
 		let mut serve = Serve::new(SIZES, None);
 		serve
@@ -1049,7 +1053,7 @@ mod tests {
 		assert_eq!(sent.packets[0].2, packet::no_block([9; 16]));
 		// Reading a unit to serve allocates nothing.
 		let mut buf = vec![0; ROOM];
-		let full = unit_of(&state(23, 0));
+		let full = unit_of(&state(Tree::Outputs, 23, 0));
 		let earlier = chain.headers[2].id();
 		let allocated = crate::test_support::allocations_during(|| {
 			assert!(

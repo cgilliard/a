@@ -42,14 +42,16 @@
 //! A row is written once, for its constraints and for its words: its lists
 //! are gathered only for its constraints, so making rows allocates nothing.
 
-use crate::ask::{CHANGE, COMPRESSION, LOGIC, SIGNED};
+use crate::ask::{CHANGE, COMPRESSION, LOGIC, NAME_CHANGE, SIGNED, SLOT_CHANGE};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
+use crate::block::{FIRST, LAST};
 use crate::bus::{Bus, Gathered, Part, Silent};
 use crate::circuit::{Circuit, Concrete, Ctx, Symbolic};
 use crate::compression::{Call, Compressions};
 use crate::domain::{self, Domain, Hash};
 use crate::field::F;
-use crate::logic::{Broken, Change, Last, Registers};
+use crate::logic::{Broken, Change, Last, Named, Registers};
+use crate::name::{self, Record};
 use crate::network::Network;
 use crate::par;
 use crate::state_tree::{OUTPUT, Output};
@@ -65,9 +67,20 @@ pub enum Kind {
 	Signer,
 	Input,
 	Output,
+	Commit,
+	Reveal,
+	Update,
 }
 
+/// How many words the registers are, with the item's number.
+pub const REGISTERS: usize = reg::WORDS;
+
+/// The kinds every leaf of a block's proof has, and those of the operations
+/// on names, which only a part has ([`crate::block_proof`]).
 pub const KINDS: [Kind; 4] = [Kind::Head, Kind::Signer, Kind::Input, Kind::Output];
+pub const NAMED_KINDS: [Kind; 3] = [Kind::Commit, Kind::Reveal, Kind::Update];
+/// How many kinds there are.
+pub const ALL: usize = 7;
 
 /// What the item before was, as a word: a bit each.
 fn code(last: Last) -> u32 {
@@ -95,7 +108,13 @@ mod reg {
 	/// Four words each: what's spent and what's made.
 	pub const SPENT: usize = 30;
 	pub const MADE: usize = 34;
-	pub const WORDS: usize = 38;
+	/// The block's height, the slot it writes, how many commits and how many
+	/// reveals it has had: four words, as one part.
+	pub const HEIGHT: usize = 38;
+	pub const SLOT: usize = 39;
+	pub const COMMITS: usize = 40;
+	pub const REVEALS: usize = 41;
+	pub const WORDS: usize = 42;
 }
 
 /// Where the words are that the prover gives, at the start of a row: what
@@ -155,8 +174,71 @@ mod at {
 		pub const FREE: usize = OWN + 35;
 	}
 
+	/// A commit's: the commitment; the leaf of its slot; the body after it.
+	pub mod commit {
+		use super::OWN;
+		pub const COMMITMENT: usize = OWN;
+		pub const LEAF: usize = OWN + 8;
+		pub const BODY: usize = OWN + 16;
+		pub const FREE: usize = OWN + 24;
+	}
+
+	/// A reveal's: the record (the name's characters, the owner, the value
+	/// and the data), the salt and the commitment's height; the name's hash,
+	/// the record's (and its first block's), the commitment, its slot's leaf
+	/// and the body after it (and its first block's); how many blocks
+	/// before the commitment is, and how far that is from each end of its
+	/// window; its slot, and whether that's counted from the block's own
+	/// slot back past the first; how far the slot is from the last, and the
+	/// reveals from the most.
+	pub mod reveal {
+		use super::OWN;
+		pub const NAME: usize = OWN;
+		pub const OWNER: usize = OWN + 8;
+		pub const VALUE: usize = OWN + 16;
+		pub const DATA: usize = OWN + 24;
+		pub const SALT: usize = OWN + 32;
+		pub const AT: usize = OWN + 40;
+		pub const NAMED: usize = OWN + 41;
+		pub const HALF: usize = OWN + 49;
+		pub const RECORD: usize = OWN + 57;
+		pub const COMMITMENT: usize = OWN + 65;
+		pub const LEAF: usize = OWN + 73;
+		pub const BODY_HALF: usize = OWN + 81;
+		pub const BODY: usize = OWN + 89;
+		pub const AGO: usize = OWN + 97;
+		pub const FROM: usize = OWN + 98;
+		pub const UNTIL: usize = OWN + 99;
+		pub const SLOT: usize = OWN + 100;
+		pub const WRAP: usize = OWN + 101;
+		pub const BELOW: usize = OWN + 102;
+		pub const LEFT: usize = OWN + 103;
+		pub const FREE: usize = OWN + 104;
+	}
+
+	/// An update's: the record it's to be (as a reveal's); the value and
+	/// the data of the one that was, whose owner is the signer; the name's
+	/// hash, the record's (and its first block's), the one that was's
+	/// (likewise), and the body after it.
+	pub mod update {
+		use super::OWN;
+		pub const NAME: usize = OWN;
+		pub const OWNER: usize = OWN + 8;
+		pub const VALUE: usize = OWN + 16;
+		pub const DATA: usize = OWN + 24;
+		pub const WAS_VALUE: usize = OWN + 32;
+		pub const WAS_DATA: usize = OWN + 40;
+		pub const NAMED: usize = OWN + 48;
+		pub const HALF: usize = OWN + 56;
+		pub const RECORD: usize = OWN + 64;
+		pub const WAS_HALF: usize = OWN + 72;
+		pub const WAS: usize = OWN + 80;
+		pub const BODY: usize = OWN + 88;
+		pub const FREE: usize = OWN + 96;
+	}
+
 	/// The most a kind has.
-	pub const MOST: usize = output::FREE;
+	pub const MOST: usize = reveal::FREE;
 }
 
 /// How many words the prover gives a row of `kind`.
@@ -166,6 +248,9 @@ fn free_of(kind: Kind) -> usize {
 		Kind::Signer => at::signer::FREE,
 		Kind::Input => at::input::FREE,
 		Kind::Output => at::output::FREE,
+		Kind::Commit => at::commit::FREE,
+		Kind::Reveal => at::reveal::FREE,
+		Kind::Update => at::update::FREE,
 	}
 }
 
@@ -255,7 +340,7 @@ fn hash<C: Ctx, B: Bus<C::V>>(
 /// The registers as a list says them, of `regs`: the number and what the
 /// item before was, then the ID, the body and the key, two parts each, the
 /// first position, the next, what's spent and what's made.
-fn parts<V>(regs: &[V]) -> [&[V]; 11] {
+fn parts<V>(regs: &[V]) -> [&[V]; 12] {
 	let words = |from: usize, count: usize| &regs[from..from + count];
 	[
 		words(reg::NUMBER, 2),
@@ -269,6 +354,7 @@ fn parts<V>(regs: &[V]) -> [&[V]; 11] {
 		words(reg::NEXT, 2),
 		words(reg::SPENT, 4),
 		words(reg::MADE, 4),
+		words(reg::HEIGHT, 4),
 	]
 }
 
@@ -281,6 +367,7 @@ struct Left<'a, V> {
 	next: &'a [V],
 	spent: &'a [V],
 	made: &'a [V],
+	named: &'a [V],
 }
 
 impl<'a, V> Left<'a, V> {
@@ -293,6 +380,7 @@ impl<'a, V> Left<'a, V> {
 			next: words(reg::NEXT, 2),
 			spent: words(reg::SPENT, 4),
 			made: words(reg::MADE, 4),
+			named: words(reg::HEIGHT, 4),
 		}
 	}
 }
@@ -322,8 +410,8 @@ fn begun<C: Ctx, B: Bus<C::V>>(
 	held(c, &free[at::AFTER + 1], &this, &on);
 	let kind = [gated(c, &on, LOGIC)];
 	let [head, rest @ ..] = parts(regs);
-	let [a, b, d, e, f, g, h, i, j, k] = rest;
-	let list = [&kind[..], head, a, b, d, e, f, g, h, i, j, k].map(Some);
+	let [a, b, d, e, f, g, h, i, j, k, l] = rest;
+	let list = [&kind[..], head, a, b, d, e, f, g, h, i, j, k, l].map(Some);
 	bus.receive(&list);
 	(Common { on, one }, kind[0].clone())
 }
@@ -351,6 +439,7 @@ fn ended<B: Bus<V>, V: Clone>(bus: &mut B, kind: &V, free: &[V], left: Left<V>) 
 		left.next,
 		left.spent,
 		left.made,
+		left.named,
 	];
 	bus.send(&list.map(Some));
 }
@@ -475,7 +564,14 @@ fn input<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 		c.and(&k.on, &position[0]),
 		c.and(&k.on, &position[1]),
 	];
-	bus.send(&[Some(&head), Some(&leaf[..4]), Some(&leaf[4..]), None, None]);
+	bus.send(&[
+		Some(&head),
+		None,
+		Some(&leaf[..4]),
+		Some(&leaf[4..]),
+		None,
+		None,
+	]);
 	let mut left = Left::kept(regs);
 	(left.body, left.spent) = (body, words(SPENT, 4));
 	ended(bus, &kind, &free, left);
@@ -522,9 +618,320 @@ fn output<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 		c.and(&k.on, &position[0]),
 		c.and(&k.on, &position[1]),
 	];
-	bus.send(&[Some(&head), None, None, Some(&leaf[..4]), Some(&leaf[4..])]);
+	bus.send(&[
+		Some(&head),
+		None,
+		None,
+		None,
+		Some(&leaf[..4]),
+		Some(&leaf[4..]),
+	]);
 	let mut left = Left::kept(regs);
 	(left.body, left.next, left.made) = (body, words(NEXT, 2), words(MADE, 4));
+	ended(bus, &kind, &free, left);
+}
+
+/// Asks for the two compressions of a hash, keyed by `domain`, of 64 bytes
+/// and then `len` more: of `first`, given as `half`, and then of `second`
+/// from that, given as `given`.
+fn hash_two<C: Ctx, B: Bus<C::V>>(
+	c: &mut C,
+	bus: &mut B,
+	on: &C::V,
+	(domain, len): (Domain, u32),
+	[first, second]: [[Part<C::V>; 4]; 2],
+	[half, given]: [&[C::V]; 2],
+) {
+	let head = [
+		gated(c, on, COMPRESSION),
+		gated(c, on, 64),
+		gated(c, on, FIRST),
+	];
+	let key = [gated(c, on, domain as u32)];
+	let [a, b, d, e] = first;
+	let (low, high) = half.split_at(4);
+	bus.send(&[
+		Some(&head),
+		Some(&key),
+		None,
+		a,
+		b,
+		d,
+		e,
+		Some(low),
+		Some(high),
+	]);
+	let head = [
+		gated(c, on, COMPRESSION),
+		gated(c, on, len),
+		gated(c, on, LAST),
+	];
+	let [a, b, d, e] = second;
+	let (given_low, given_high) = given.split_at(4);
+	bus.send(&[
+		Some(&head),
+		Some(low),
+		Some(high),
+		a,
+		b,
+		d,
+		e,
+		Some(given_low),
+		Some(given_high),
+	]);
+}
+
+/// That `a + b` is `sum`, with nothing carried out of the top.
+fn added<C: Ctx>(c: &mut C, a: &C::V, b: &C::V, sum: &C::V) {
+	let (made, carries) = c.carried(a, b);
+	let differs = c.xor(&made, sum);
+	c.zero(&differs);
+	let (top, one) = (c.rotr(&carries, 31), c.constant(1));
+	let out = c.and(&top, &one);
+	c.zero(&out);
+}
+
+/// That `mask` is all ones or nothing.
+fn mask<C: Ctx>(c: &mut C, mask: &C::V) {
+	let turned = c.rotr(mask, 1);
+	let uneven = c.xor(mask, &turned);
+	c.zero(&uneven);
+}
+
+/// The hash of a name's characters, `name`, given as `named`; and the hash
+/// of its record, of `owner`, `value` and `data` and that, given as `record`
+/// (its first block's as `half`).
+fn record<C: Ctx, B: Bus<C::V>>(
+	c: &mut C,
+	bus: &mut B,
+	on: &C::V,
+	named: &[C::V],
+	[owner, value, data]: [&[C::V]; 3],
+	[half, record]: [&[C::V]; 2],
+) {
+	let fours = |of| halves(Some(of));
+	let ([n0, n1], [o0, o1]) = (fours(named), fours(owner));
+	let ([v0, v1], [d0, d1]) = (fours(value), fours(data));
+	hash_two(
+		c,
+		bus,
+		on,
+		(Domain::Record, 64),
+		[[n0, n1, o0, o1], [v0, v1, d0, d1]],
+		[half, record],
+	);
+}
+
+/// A hash's eight words as two parts, or nothing.
+fn halves<V>(hash: Option<&[V]>) -> [Part<'_, V>; 2] {
+	match hash {
+		Some(hash) => [Some(&hash[..4]), Some(&hash[4..])],
+		None => [None, None],
+	}
+}
+
+/// What asks a change of the tree of names, or of the slots: the kind,
+/// and the place's words, each nothing in a row not in use; and the leaves
+/// before and after, two parts each, or nothing for none.
+fn ask_change<C: Ctx, B: Bus<C::V>>(
+	c: &mut C,
+	bus: &mut B,
+	on: &C::V,
+	kind: u32,
+	place: [&C::V; 4],
+	[before, after]: [Option<&[C::V]>; 2],
+) {
+	let head = [
+		gated(c, on, kind),
+		c.and(on, place[0]),
+		c.and(on, place[1]),
+		c.and(on, place[2]),
+	];
+	let top = [c.and(on, place[3])];
+	let ([b0, b1], [a0, a1]) = (halves(before), halves(after));
+	bus.send(&[Some(&head), Some(&top), b0, b1, a0, a1]);
+}
+
+/// A commit ([`Registers::commit`]): the block's first. Its commitment is
+/// taken into the body, and asked to be put in the block's slot, with the
+/// block's height, which is empty: the block emptied it as it began.
+fn commit<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
+	use at::commit::*;
+	let free: [C::V; FREE] = std::array::from_fn(|_| c.free());
+	let (k, kind) = begun(c, bus, &free, Last::Output);
+	let regs = &free[at::IN..at::IN + reg::WORDS];
+	let words = |from: usize, count: usize| &free[from..from + count];
+	c.disjoint(&regs[reg::COMMITS], &k.on);
+	let (commitment, leaf, body) = (words(COMMITMENT, 8), words(LEAF, 8), words(BODY, 8));
+	let before = regs[reg::BODY..reg::BODY + 8].split_at(4);
+	let block = [
+		Some(before.0),
+		Some(before.1),
+		Some(&commitment[..4]),
+		Some(&commitment[4..]),
+	];
+	hash(c, bus, &k.on, (Domain::Committed, 64), block, body);
+	let block = [
+		Some(&commitment[..4]),
+		Some(&commitment[4..]),
+		Some(&regs[reg::HEIGHT..reg::HEIGHT + 1]),
+		None,
+	];
+	hash(c, bus, &k.on, (Domain::Slot, 36), block, leaf);
+	let zero = c.constant(0);
+	let slot = [&regs[reg::SLOT], &zero, &zero, &zero];
+	ask_change(c, bus, &k.on, SLOT_CHANGE, slot, [None, Some(leaf)]);
+	let named = [
+		c.and(&k.on, &regs[reg::HEIGHT]),
+		c.and(&k.on, &regs[reg::SLOT]),
+		gated(c, &k.on, 1),
+		c.and(&k.on, &regs[reg::REVEALS]),
+	];
+	let mut left = Left::kept(regs);
+	(left.body, left.named) = (body, &named);
+	ended(bus, &kind, &free, left);
+}
+
+/// A reveal ([`Registers::reveal`]): of a commitment of a block from six to
+/// 288 before, of which there have been fewer than five in the block. The
+/// commitment, of the record and the salt, is taken into the body with its
+/// height, and asked to be taken out of its slot; the record is asked to be
+/// put at the name's place, which is empty.
+///
+/// The slot is the commitment's height's, less the slots as often as it
+/// goes: the block's own, less how many blocks before the commitment is,
+/// with the slots added if that would be less than none. It's less than
+/// the slots, so it's the one.
+fn reveal<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
+	use at::reveal::*;
+	let free: [C::V; FREE] = std::array::from_fn(|_| c.free());
+	let (k, kind) = begun(c, bus, &free, Last::Output);
+	let regs = &free[at::IN..at::IN + reg::WORDS];
+	let words = |from: usize, count: usize| &free[from..from + count];
+	let w = |at: usize| &free[at];
+	// Its window, and the count.
+	added(c, w(AT), w(AGO), &regs[reg::HEIGHT]);
+	let from = gated(c, &k.on, name::REVEAL_FROM);
+	added(c, &from, w(FROM), w(AGO));
+	let until = gated(c, &k.on, name::REVEAL_UNTIL);
+	added(c, w(AGO), w(UNTIL), &until);
+	let most = gated(c, &k.on, name::REVEALS as u32 - 1);
+	added(c, &regs[reg::REVEALS], w(LEFT), &most);
+	// Its slot.
+	mask(c, w(WRAP));
+	let slots = gated(c, &k.on, name::SLOTS);
+	let wrapped = c.and(w(WRAP), &slots);
+	let own = c.add(&regs[reg::SLOT], &wrapped);
+	added(c, w(SLOT), w(AGO), &own);
+	added(c, w(SLOT), w(BELOW), &until);
+	// The record, the commitment and its slot's leaf.
+	let (name, named) = (words(NAME, 8), words(NAMED, 8));
+	let block = [Some(&name[..4]), Some(&name[4..]), None, None];
+	hash(c, bus, &k.on, (Domain::Name, 32), block, named);
+	let fields = [words(OWNER, 8), words(VALUE, 8), words(DATA, 8)];
+	let record_hash = words(RECORD, 8);
+	record(c, bus, &k.on, named, fields, [words(HALF, 8), record_hash]);
+	let (salt, commitment) = (words(SALT, 8), words(COMMITMENT, 8));
+	let block = [
+		Some(&salt[..4]),
+		Some(&salt[4..]),
+		Some(&record_hash[..4]),
+		Some(&record_hash[4..]),
+	];
+	hash(c, bus, &k.on, (Domain::NameCommit, 64), block, commitment);
+	let leaf = words(LEAF, 8);
+	let at_word = words(AT, 1);
+	let block = [
+		Some(&commitment[..4]),
+		Some(&commitment[4..]),
+		Some(at_word),
+		None,
+	];
+	hash(c, bus, &k.on, (Domain::Slot, 36), block, leaf);
+	// The body.
+	let before = regs[reg::BODY..reg::BODY + 8].split_at(4);
+	let body = words(BODY, 8);
+	hash_two(
+		c,
+		bus,
+		&k.on,
+		(Domain::Revealed, 4),
+		[
+			[
+				Some(before.0),
+				Some(before.1),
+				Some(&commitment[..4]),
+				Some(&commitment[4..]),
+			],
+			[Some(at_word), None, None, None],
+		],
+		[words(BODY_HALF, 8), body],
+	);
+	// What it changes.
+	let zero = c.constant(0);
+	let slot = [w(SLOT), &zero, &zero, &zero];
+	ask_change(c, bus, &k.on, SLOT_CHANGE, slot, [Some(leaf), None]);
+	let top = c.constant(!0 >> 1);
+	let highest = c.and(&named[3], &top);
+	let place = [&named[0], &named[1], &named[2], &highest];
+	ask_change(c, bus, &k.on, NAME_CHANGE, place, [None, Some(record_hash)]);
+	let one = gated(c, &k.on, 1);
+	let more = c.add(&regs[reg::REVEALS], &one);
+	let named = [
+		c.and(&k.on, &regs[reg::HEIGHT]),
+		c.and(&k.on, &regs[reg::SLOT]),
+		c.and(&k.on, &regs[reg::COMMITS]),
+		c.and(&k.on, &more),
+	];
+	let mut left = Left::kept(regs);
+	(left.body, left.named) = (body, &named);
+	ended(bus, &kind, &free, left);
+}
+
+/// An update ([`Registers::update`]): after a signer, or an input or update
+/// of theirs. The record that was, of the same name, is the signer's: its
+/// owner is their key. The new record is taken into the body, and asked to
+/// be put at the name's place, where the one that was is.
+fn update<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
+	use at::update::*;
+	let free: [C::V; FREE] = std::array::from_fn(|_| c.free());
+	let (k, kind) = begun(c, bus, &free, Last::Signer);
+	let regs = &free[at::IN..at::IN + reg::WORDS];
+	let words = |from: usize, count: usize| &free[from..from + count];
+	let signer = c.constant(code(Last::Signer));
+	held(c, &regs[reg::LAST], &signer, &k.on);
+	let (name, named) = (words(NAME, 8), words(NAMED, 8));
+	let block = [Some(&name[..4]), Some(&name[4..]), None, None];
+	hash(c, bus, &k.on, (Domain::Name, 32), block, named);
+	let fields = [words(OWNER, 8), words(VALUE, 8), words(DATA, 8)];
+	let record_hash = words(RECORD, 8);
+	record(c, bus, &k.on, named, fields, [words(HALF, 8), record_hash]);
+	let key = &regs[reg::KEY..reg::KEY + 8];
+	let was_fields = [key, words(WAS_VALUE, 8), words(WAS_DATA, 8)];
+	let was = words(WAS, 8);
+	record(c, bus, &k.on, named, was_fields, [words(WAS_HALF, 8), was]);
+	let before = regs[reg::BODY..reg::BODY + 8].split_at(4);
+	let body = words(BODY, 8);
+	let block = [
+		Some(before.0),
+		Some(before.1),
+		Some(&record_hash[..4]),
+		Some(&record_hash[4..]),
+	];
+	hash(c, bus, &k.on, (Domain::Updated, 64), block, body);
+	let top = c.constant(!0 >> 1);
+	let highest = c.and(&named[3], &top);
+	let place = [&named[0], &named[1], &named[2], &highest];
+	ask_change(
+		c,
+		bus,
+		&k.on,
+		NAME_CHANGE,
+		place,
+		[Some(was), Some(record_hash)],
+	);
+	let mut left = Left::kept(regs);
+	left.body = body;
 	ended(bus, &kind, &free, left);
 }
 
@@ -535,6 +942,9 @@ fn row<C: Ctx, B: Bus<C::V>>(kind: Kind, c: &mut C, bus: &mut B, start: &[u32; 8
 		Kind::Signer => signer(c, bus),
 		Kind::Input => input(c, bus),
 		Kind::Output => output(c, bus),
+		Kind::Commit => commit(c, bus),
+		Kind::Reveal => reveal(c, bus),
+		Kind::Update => update(c, bus),
 	}
 }
 
@@ -583,6 +993,10 @@ pub(crate) fn register_words(number: u32, registers: &Registers) -> [u32; reg::W
 	regs[reg::NEXT..][..2].copy_from_slice(&wide::<2>(registers.next.into()));
 	regs[reg::SPENT..][..4].copy_from_slice(&wide::<4>(registers.spent));
 	regs[reg::MADE..][..4].copy_from_slice(&wide::<4>(registers.made));
+	regs[reg::HEIGHT] = registers.height;
+	regs[reg::SLOT] = registers.slot;
+	regs[reg::COMMITS] = registers.commits;
+	regs[reg::REVEALS] = registers.reveals;
 	regs
 }
 
@@ -593,9 +1007,9 @@ fn element(words: &[u32]) -> F {
 
 /// The list that says `registers` are as the item numbered `number` finds
 /// them, as it is on the bus: for whatever begins and ends a block's items.
-pub fn said(number: u32, registers: &Registers) -> [F; 12] {
+pub fn said(number: u32, registers: &Registers) -> [F; 13] {
 	let regs = register_words(number, registers);
-	let mut list = [element(&[LOGIC]); 12];
+	let mut list = [element(&[LOGIC]); 13];
 	for (own, part) in list[1..].iter_mut().zip(parts(&regs)) {
 		*own = element(part);
 	}
@@ -623,8 +1037,8 @@ fn begin(kind: Kind, number: u32, before: &Registers) -> [u32; at::MOST] {
 	free[at::IN..][..reg::WORDS].copy_from_slice(&register_words(number, before));
 	let this = match kind {
 		Kind::Head => Last::Head,
-		Kind::Signer | Kind::Input => Last::Signer,
-		Kind::Output => Last::Output,
+		Kind::Signer | Kind::Input | Kind::Update => Last::Signer,
+		Kind::Output | Kind::Commit | Kind::Reveal => Last::Output,
 	};
 	free[at::AFTER] = number.wrapping_add(1);
 	free[at::AFTER + 1] = code(this);
@@ -639,22 +1053,22 @@ pub struct Items {
 	/// The items so far, of all kinds: the next one's number.
 	number: u32,
 	/// For each kind, the words the prover gives of each row.
-	rows: [Vec<[u32; at::MOST]>; 4],
+	rows: [Vec<[u32; at::MOST]>; ALL],
 	/// For each kind, the fewest rows the table is to have, as a power of
 	/// two.
-	least: [usize; 4],
+	least: [usize; ALL],
 }
 
 impl Items {
-	/// Room for `room` items of each kind, by [`KINDS`], on `network`.
-	/// Allocates: made once.
-	pub fn with_room(network: &Network, room: [usize; 4]) -> Self {
+	/// Room for `room` items of each kind, by [`Kind`]'s order, on
+	/// `network`. Allocates: made once.
+	pub fn with_room(network: &Network, room: [usize; ALL]) -> Self {
 		Self {
 			network: *network,
 			start: start(network),
 			number: 0,
 			rows: room.map(Vec::with_capacity),
-			least: [0; 4],
+			least: [0; ALL],
 		}
 	}
 
@@ -670,7 +1084,7 @@ impl Items {
 		for rows in &mut self.rows {
 			rows.clear();
 		}
-		self.least = [0; 4];
+		self.least = [0; ALL];
 	}
 
 	/// How many items there have been: the next one's number.
@@ -757,6 +1171,52 @@ impl Items {
 		let row = output_row(self.number, &before, output, asked);
 		self.put(Kind::Output, row);
 		Ok(change)
+	}
+
+	/// A commit, as [`Registers::commit`].
+	pub fn commit(
+		&mut self,
+		registers: &mut Registers,
+		commitment: &Hash,
+		asked: &mut Compressions,
+	) -> Result<Named, Broken> {
+		self.room(Kind::Commit);
+		let before = *registers;
+		let named = registers.commit(commitment)?;
+		let row = commit_row(self.number, &before, commitment, asked);
+		self.put(Kind::Commit, row);
+		Ok(named)
+	}
+
+	/// A reveal, as [`Registers::reveal`].
+	pub fn reveal(
+		&mut self,
+		registers: &mut Registers,
+		(record, salt, at): (&Record, &Hash, u32),
+		asked: &mut Compressions,
+	) -> Result<[Named; 2], Broken> {
+		self.room(Kind::Reveal);
+		let before = *registers;
+		let named = registers.reveal(record, salt, at)?;
+		let row = reveal_row(self.number, &before, (record, salt, at), asked);
+		self.put(Kind::Reveal, row);
+		Ok(named)
+	}
+
+	/// An update, as [`Registers::update`].
+	pub fn update(
+		&mut self,
+		registers: &mut Registers,
+		record: &Record,
+		was: &Record,
+		asked: &mut Compressions,
+	) -> Result<Named, Broken> {
+		self.room(Kind::Update);
+		let before = *registers;
+		let named = registers.update(record, was)?;
+		let row = update_row(self.number, &before, record, was, asked);
+		self.put(Kind::Update, row);
+		Ok(named)
 	}
 
 	/// Has the table of `kind` be of `2^log_rows` rows at the least.
@@ -871,6 +1331,165 @@ fn output_row(
 	free
 }
 
+/// A hash as bytes.
+fn bytes_of(words: &[u32; 8]) -> Hash {
+	std::array::from_fn(|at| words[at / 4].to_le_bytes()[at % 4])
+}
+
+/// The two compressions of a hash keyed by `domain` of `bytes`, of more
+/// than 64 and at most 128: the first's given, and the hash.
+fn two(asked: &mut Compressions, domain: Domain, bytes: &[u8]) -> [[u32; 8]; 2] {
+	let mut cv = [0; 8];
+	cv[0] = domain as u32;
+	let (first, second) = bytes.split_at(64);
+	let half = asked.push(Call {
+		cv,
+		block: block_of(first),
+		len: 64,
+		flags: FIRST,
+		counter: 0,
+	});
+	let whole = asked.push(Call {
+		cv: half,
+		block: block_of(second),
+		len: second.len() as u32,
+		flags: LAST,
+		counter: 0,
+	});
+	[half, whole]
+}
+
+/// The words of `record` a row has, and the hashes of it it asks for:
+/// the name's, the record's first block's and the record's.
+fn record_words(record: &Record, asked: &mut Compressions) -> ([u32; 32], [[u32; 8]; 3]) {
+	let named = asked.push(call(Domain::Name, block_of(record.name.bytes()), 32));
+	of_named(record, &named, asked)
+}
+
+/// The same, of the name's hash `named`, had already.
+fn of_named(
+	record: &Record,
+	named: &[u32; 8],
+	asked: &mut Compressions,
+) -> ([u32; 32], [[u32; 8]; 3]) {
+	let bytes = record.to_bytes();
+	let mut fields = [0; 32];
+	for (word, four) in fields.iter_mut().zip(bytes.as_chunks::<4>().0) {
+		*word = u32::from_le_bytes(*four);
+	}
+	let named = *named;
+	let mut hashed = [0; 128];
+	hashed[..32].copy_from_slice(&bytes_of(&named));
+	hashed[32..].copy_from_slice(&bytes[32..]);
+	let [half, whole] = two(asked, Domain::Record, &hashed);
+	(fields, [named, half, whole])
+}
+
+/// A commit's.
+fn commit_row(
+	number: u32,
+	before: &Registers,
+	commitment: &Hash,
+	asked: &mut Compressions,
+) -> [u32; at::MOST] {
+	use at::commit::*;
+	let mut free = begin(Kind::Commit, number, before);
+	let mut bytes = [0; 64];
+	bytes[..32].copy_from_slice(&before.body);
+	bytes[32..].copy_from_slice(commitment);
+	let body = asked.push(call(Domain::Committed, block_of(&bytes), 64));
+	let kept = crate::names::kept(commitment, before.height);
+	let leaf = asked.push(call(Domain::Slot, block_of(&kept), kept.len()));
+	free[COMMITMENT..][..8].copy_from_slice(&words(commitment));
+	free[LEAF..][..8].copy_from_slice(&leaf);
+	free[BODY..][..8].copy_from_slice(&body);
+	free
+}
+
+/// A reveal's.
+fn reveal_row(
+	number: u32,
+	before: &Registers,
+	(record, salt, at): (&Record, &Hash, u32),
+	asked: &mut Compressions,
+) -> [u32; at::MOST] {
+	use at::reveal::*;
+	let mut free = begin(Kind::Reveal, number, before);
+	let (fields, [named, half, whole]) = record_words(record, asked);
+	let mut bytes = [0; 64];
+	bytes[..32].copy_from_slice(salt);
+	bytes[32..].copy_from_slice(&bytes_of(&whole));
+	let commitment = asked.push(call(Domain::NameCommit, block_of(&bytes), 64));
+	let kept = crate::names::kept(&bytes_of(&commitment), at);
+	let leaf = asked.push(call(Domain::Slot, block_of(&kept), kept.len()));
+	let mut hashed = [0; 68];
+	hashed[..32].copy_from_slice(&before.body);
+	hashed[32..64].copy_from_slice(&bytes_of(&commitment));
+	hashed[64..].copy_from_slice(&at.to_le_bytes());
+	let [body_half, body] = two(asked, Domain::Revealed, &hashed);
+	let ago = before.height.wrapping_sub(at);
+	let slot = name::slot(at);
+	free[NAME..][..32].copy_from_slice(&fields);
+	free[SALT..][..8].copy_from_slice(&words(salt));
+	free[AT] = at;
+	for (place, hash) in [
+		(NAMED, named),
+		(HALF, half),
+		(RECORD, whole),
+		(COMMITMENT, commitment),
+		(LEAF, leaf),
+		(BODY_HALF, body_half),
+		(BODY, body),
+	] {
+		free[place..][..8].copy_from_slice(&hash);
+	}
+	free[AGO] = ago;
+	free[FROM] = ago.wrapping_sub(name::REVEAL_FROM);
+	free[UNTIL] = name::REVEAL_UNTIL.wrapping_sub(ago);
+	free[SLOT] = slot;
+	free[WRAP] = if before.slot < ago { !0 } else { 0 };
+	free[BELOW] = name::REVEAL_UNTIL.wrapping_sub(slot);
+	free[LEFT] = (name::REVEALS as u32 - 1).wrapping_sub(before.reveals);
+	free
+}
+
+/// An update's.
+fn update_row(
+	number: u32,
+	before: &Registers,
+	record: &Record,
+	was: &Record,
+	asked: &mut Compressions,
+) -> [u32; at::MOST] {
+	use at::update::*;
+	let mut free = begin(Kind::Update, number, before);
+	let (fields, [named, half, whole]) = record_words(record, asked);
+	let was = Record {
+		name: record.name,
+		owner: before.key,
+		..*was
+	};
+	// Of the same name: its hash is had.
+	let (was_fields, [_, was_half, was_whole]) = of_named(&was, &named, asked);
+	let mut bytes = [0; 64];
+	bytes[..32].copy_from_slice(&before.body);
+	bytes[32..].copy_from_slice(&bytes_of(&whole));
+	let body = asked.push(call(Domain::Updated, block_of(&bytes), 64));
+	free[NAME..][..32].copy_from_slice(&fields);
+	free[WAS_VALUE..][..16].copy_from_slice(&was_fields[16..]);
+	for (place, hash) in [
+		(NAMED, named),
+		(HALF, half),
+		(RECORD, whole),
+		(WAS_HALF, was_half),
+		(WAS, was_whole),
+		(BODY, body),
+	] {
+		free[place..][..8].copy_from_slice(&hash);
+	}
+	free
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -887,12 +1506,19 @@ mod tests {
 	use std::sync::OnceLock;
 
 	/// The tables' circuits, by kind, and the compression table's.
-	fn circuits() -> &'static [Circuit; 5] {
-		static CIRCUITS: OnceLock<[Circuit; 5]> = OnceLock::new();
+	fn circuits() -> &'static [Circuit; ALL + 1] {
+		static CIRCUITS: OnceLock<[Circuit; ALL + 1]> = OnceLock::new();
 		CIRCUITS.get_or_init(|| {
-			let [a, b, c, d] = KINDS.map(|kind| circuit(kind, &DEV));
-			[a, b, c, d, compression::circuit()]
+			let kinds = KINDS.iter().chain(&NAMED_KINDS);
+			let mut all: Vec<Circuit> = kinds.map(|kind| circuit(*kind, &DEV)).collect();
+			all.push(compression::circuit());
+			all.try_into().unwrap()
 		})
+	}
+
+	/// The compression table's.
+	fn hashing() -> &'static Circuit {
+		&circuits()[ALL]
 	}
 
 	fn of(kind: Kind) -> &'static Circuit {
@@ -964,7 +1590,7 @@ mod tests {
 	fn run(drafts: &[Draft]) -> Run {
 		let begin = Registers::begin(1, 20).unwrap();
 		let mut run = Run {
-			items: Items::with_room(&DEV, [8, 8, 16, 64]),
+			items: Items::with_room(&DEV, [8, 8, 16, 64, 0, 0, 0]),
 			asked: Compressions::with_room(256),
 			signed: Vec::new(),
 			changes: Vec::new(),
@@ -1010,7 +1636,7 @@ mod tests {
 	}
 
 	fn hashed(asked: &Compressions) -> Vec<u32> {
-		let hashing = &circuits()[4];
+		let hashing = hashing();
 		let mut words = vec![0; (1 << hashing.log_cols) << asked.log_rows()];
 		asked.rows(hashing, &mut words);
 		words
@@ -1035,9 +1661,9 @@ mod tests {
 			.collect()
 	}
 
-	const LOGIC_PARTS: [usize; 12] = [1, 2, 4, 4, 4, 4, 4, 4, 2, 2, 4, 4];
+	const LOGIC_PARTS: [usize; 13] = [1, 2, 4, 4, 4, 4, 4, 4, 2, 2, 4, 4, 4];
 	const SIGNED_PARTS: [usize; 5] = [1, 4, 4, 4, 4];
-	const CHANGE_PARTS: [usize; 5] = [3, 4, 4, 4, 4];
+	const CHANGE_PARTS: [usize; 6] = [3, 0, 4, 4, 4, 4];
 
 	/// A table that begins and ends the items, and stands for the tables of
 	/// signatures and changes: its first row sends the first registers and
@@ -1046,12 +1672,15 @@ mod tests {
 	fn ends() -> Circuit {
 		let mut symbolic = Symbolic::new();
 		let first = symbolic.free();
-		for _ in 1..114 {
+		for _ in 1..122 {
 			symbolic.free();
 		}
 		let mut at = symbolic.place(&first);
 		let mut layout = |sizes: &[usize]| -> Vec<Sum> {
 			let list = sizes.iter().map(|count| {
+				if *count == 0 {
+					return Sum::constant(F::ZERO);
+				}
 				let sum = Sum::of(Source::Row, at, *count);
 				at += count;
 				sum
@@ -1079,19 +1708,19 @@ mod tests {
 		let count = signed.len().max(changes.len()).next_power_of_two();
 		let mut words = vec![0u32; cols * count];
 		words[0] = LOGIC;
-		words[1..39].copy_from_slice(&register_words(0, begin));
-		words[39] = LOGIC;
-		words[40..78].copy_from_slice(&register_words(number, end));
+		words[1..43].copy_from_slice(&register_words(0, begin));
+		words[43] = LOGIC;
+		words[44..86].copy_from_slice(&register_words(number, end));
 		for (row, (key, id)) in words.chunks_exact_mut(cols).zip(signed) {
-			row[78] = SIGNED;
-			row[79..87].copy_from_slice(&words_of(key));
-			row[87..95].copy_from_slice(&words_of(id));
+			row[86] = SIGNED;
+			row[87..95].copy_from_slice(&words_of(key));
+			row[95..103].copy_from_slice(&words_of(id));
 		}
 		for (row, change) in words.chunks_exact_mut(cols).zip(changes) {
 			let position = wide::<2>(change.position.into());
-			row[95..98].copy_from_slice(&[CHANGE, position[0], position[1]]);
-			row[98..106].copy_from_slice(&words_of(&change.before));
-			row[106..114].copy_from_slice(&words_of(&change.after));
+			row[103..106].copy_from_slice(&[CHANGE, position[0], position[1]]);
+			row[106..114].copy_from_slice(&words_of(&change.before));
+			row[114..122].copy_from_slice(&words_of(&change.after));
 		}
 		words
 	}
@@ -1115,7 +1744,7 @@ mod tests {
 		});
 		assert_eq!(
 			shapes,
-			[(6, 69, 1, 1), (6, 67, 3, 1), (7, 120, 4, 1), (7, 119, 4, 1)]
+			[(6, 73, 1, 1), (7, 71, 3, 1), (7, 124, 4, 1), (7, 123, 4, 1)]
 		);
 	}
 
@@ -1128,7 +1757,7 @@ mod tests {
 		let run = run(&drafts);
 		let mut logic = Registers::begin(1, 20).unwrap();
 		for draft in &drafts {
-			logic.transaction(&DEV, &signed(draft), |_| ()).unwrap();
+			logic.paying(&DEV, &signed(draft), |_| ()).unwrap();
 		}
 		assert_eq!(run.end, logic);
 		assert_eq!(run.end.end(), Ok(24));
@@ -1177,7 +1806,7 @@ mod tests {
 			.map(|kind| rows_of(&run.items, *kind))
 			.collect();
 		let tables = |ending: &[u32], done: &[u32]| {
-			let mut all = vec![table(&ends, ending), table(&circuits()[4], done)];
+			let mut all = vec![table(&ends, ending), table(hashing(), done)];
 			all.extend(
 				KINDS
 					.iter()
@@ -1222,7 +1851,7 @@ mod tests {
 		// What's carried from one word to the next: values whose lower words
 		// carry out of their highest bit, positions past a word.
 		let first = (1 << 32) + 5;
-		let mut items = Items::with_room(&DEV, [1, 1, 1, 3]);
+		let mut items = Items::with_room(&DEV, [1, 1, 1, 3, 0, 0, 0]);
 		let mut asked = Compressions::with_room(9);
 		let mut registers = Registers::begin(1, first).unwrap();
 		items.head(&mut registers, &[7; 32]).unwrap();
@@ -1245,9 +1874,39 @@ mod tests {
 		}
 	}
 
+	/// The next position crosses a word as outputs are made: 2^32 - 2, then
+	/// three outputs. Its low word carries into its high one, and so do the
+	/// positions of the leaves the outputs are put at. (At full blocks
+	/// that's about 120 years in; the chain's last block is near 2^41.)
+	#[test]
+	fn a_next_position_crossing_a_word() {
+		let first = (1 << 32) - 2;
+		let mut items = Items::with_room(&DEV, [1, 1, 1, 3, 0, 0, 0]);
+		let mut asked = Compressions::with_room(9);
+		let mut registers = Registers::begin(1, first).unwrap();
+		items.head(&mut registers, &[7; 32]).unwrap();
+		items.signer(&mut registers, &A, &mut asked).unwrap();
+		let input = Input {
+			position: first - 1,
+			value: 3,
+			memo: [4; 4],
+		};
+		items.input(&mut registers, &input, &mut asked).unwrap();
+		for _ in 0..3 {
+			items
+				.output(&mut registers, &paid(&B, 1), &mut asked)
+				.unwrap();
+		}
+		assert_eq!(registers.next, (1 << 32) + 1);
+		for kind in KINDS {
+			let words = rows_of(&items, kind);
+			assert_eq!(table(of(kind), &words).broken(), None, "{kind:?}");
+		}
+	}
+
 	#[test]
 	fn what_is_refused_changes_nothing() {
-		let mut items = Items::with_room(&DEV, [2, 2, 2, 2]);
+		let mut items = Items::with_room(&DEV, [2, 2, 2, 2, 0, 0, 0]);
 		let mut asked = Compressions::with_room(8);
 		let mut registers = Registers::begin(1, 20).unwrap();
 		let input = Input {
@@ -1355,6 +2014,115 @@ mod tests {
 		));
 	}
 
+	fn record(name: &str, owner: Address) -> Record {
+		Record {
+			name: name::Name::new(name).unwrap(),
+			owner,
+			value: [5; 32],
+			data: [6; 32],
+		}
+	}
+
+	/// The registers of a block at the height 300 after a signer, `B`; and
+	/// after their output.
+	fn naming() -> [Registers; 2] {
+		let mut registers = Registers::begin(300, 20).unwrap();
+		registers.head(&DEV, &[7; 32]).unwrap();
+		registers.signer(&B).unwrap();
+		let signed = registers;
+		registers.output(&paid(&A, 5)).unwrap();
+		[signed, registers]
+	}
+
+	/// A row of each operation on names, as the logic allows: a commit, a
+	/// reveal of a commitment of `at`, and an update by `B` of `bob`.
+	fn named_rows(asked: &mut Compressions, at: u32) -> [(Kind, [u32; at::MOST]); 3] {
+		let [signed, paid] = naming();
+		let alice = record("alice", A);
+		[
+			(Kind::Commit, commit_row(4, &paid, &[7; 32], asked)),
+			(
+				Kind::Reveal,
+				reveal_row(4, &paid, (&alice, &[8; 32], at), asked),
+			),
+			(
+				Kind::Update,
+				update_row(3, &signed, &record("bob", A), &record("bob", B), asked),
+			),
+		]
+	}
+
+	#[test]
+	fn an_operation_on_names_that_breaks_a_rule_doesnt_hold() {
+		// Rows made as the circuit has them, of operations the logic
+		// refuses.
+		let mut asked = Compressions::with_room(256);
+		let holds =
+			|kind, free: &[u32; at::MOST]| table(of(kind), &made(kind, free)).broken().is_none();
+		let [signed, paid] = naming();
+		let alice = record("alice", A);
+		let salt = [8; 32];
+		// As they're allowed: a reveal of a commitment six blocks before at
+		// the least, and 288 at the most.
+		for at in [294, 200, 12] {
+			for (kind, free) in named_rows(&mut asked, at) {
+				assert!(holds(kind, &free), "{kind:?} {at}");
+			}
+		}
+		// And not: a second commit; a reveal too soon, too late, of a
+		// commitment of a block to come, or a sixth; an update other than
+		// after a signer or their inputs.
+		let mut committed = paid;
+		committed.commit(&[7; 32]).unwrap();
+		assert!(!holds(
+			Kind::Commit,
+			&commit_row(5, &committed, &[9; 32], &mut asked)
+		));
+		for at in [295, 299, 300, 301, 11, 0] {
+			let row = reveal_row(4, &paid, (&alice, &salt, at), &mut asked);
+			assert!(!holds(Kind::Reveal, &row), "{at}");
+		}
+		let mut revealed = paid;
+		revealed.reveals = name::REVEALS as u32;
+		let row = reveal_row(4, &revealed, (&alice, &salt, 200), &mut asked);
+		assert!(!holds(Kind::Reveal, &row));
+		let (was, now) = (record("bob", B), record("bob", A));
+		assert!(!holds(
+			Kind::Update,
+			&update_row(4, &paid, &now, &was, &mut asked)
+		));
+		assert!(holds(
+			Kind::Update,
+			&update_row(3, &signed, &now, &was, &mut asked)
+		));
+	}
+
+	#[test]
+	fn nothing_of_an_operation_on_names_can_be_changed() {
+		// As for the other items: a bit of any word the prover gives,
+		// changed, and the row doesn't hold, or what it asks or says isn't
+		// what it was.
+		let mut asked = Compressions::with_room(64);
+		let mut rng = FuzzRng::new(6);
+		for (kind, free) in named_rows(&mut asked, 200) {
+			let words = made(kind, &free);
+			let before = lists(&table(of(kind), &words), 0);
+			for word in 0..free_of(kind) {
+				for _ in 0..4 {
+					let mut changed = free;
+					changed[word] ^= 1 << rng.below(32);
+					let words = made(kind, &changed);
+					let changed = table(of(kind), &words);
+					let held = changed.broken().is_none();
+					assert!(
+						!(held && lists(&changed, 0) == before),
+						"{kind:?} word {word}"
+					);
+				}
+			}
+		}
+	}
+
 	#[test]
 	fn nothing_of_a_row_can_be_changed() {
 		// A bit of any word the prover gives, changed: the row doesn't hold,
@@ -1410,7 +2178,7 @@ mod tests {
 
 	#[test]
 	fn nothing_allocates() {
-		let mut items = Items::with_room(&DEV, [1, 1, 1, 1]);
+		let mut items = Items::with_room(&DEV, [1, 1, 1, 1, 0, 0, 0]);
 		let mut asked = Compressions::with_room(5);
 		let mut words: Vec<Vec<u32>> = KINDS.map(|kind| vec![0; 1 << of(kind).log_cols]).to_vec();
 		let input = Input {
@@ -1466,7 +2234,7 @@ mod tests {
 			round_bits: 0,
 		};
 		let proven = |done: &[u32]| {
-			let mut tables = vec![table(&ends, &ending), table(&circuits()[4], done)];
+			let mut tables = vec![table(&ends, &ending), table(hashing(), done)];
 			tables.extend(
 				KINDS
 					.iter()
@@ -1483,8 +2251,8 @@ mod tests {
 		let done = hashed(&run.asked);
 		assert!(proven(&done));
 		let mut wrong = done.clone();
-		let cols = 1 << circuits()[4].log_cols;
-		let given = circuits()[4].receives[0][7].elements[0].word;
+		let cols = 1 << hashing().log_cols;
+		let given = hashing().receives[0][7].elements[0].word;
 		wrong[cols * (run.asked.len() - 1) + given] ^= 1;
 		assert!(!proven(&wrong));
 	}
@@ -1492,7 +2260,7 @@ mod tests {
 	#[test]
 	#[should_panic(expected = "more items of a kind than there's room for")]
 	fn more_than_there_is_room_for() {
-		let mut items = Items::with_room(&DEV, [1, 0, 0, 0]);
+		let mut items = Items::with_room(&DEV, [1, 0, 0, 0, 0, 0, 0]);
 		let mut registers = Registers::begin(1, 20).unwrap();
 		items.head(&mut registers, &[1; 32]).unwrap();
 		items.head(&mut registers, &[0; 32]).unwrap();

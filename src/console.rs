@@ -22,6 +22,7 @@ use crate::domain::Hash;
 use crate::error::Code;
 use crate::keeper::Keeper;
 use crate::mining::Hex;
+use crate::name::{self, Name, Record};
 use crate::network::Network;
 use crate::page_file::Disk;
 use crate::peers::{self, Peers, Report, Shown, State};
@@ -29,7 +30,9 @@ use crate::platform;
 use crate::rand::Rng;
 use crate::sphincs::{self, SIGNATURE_SIZE};
 use crate::transaction::{self, Memo};
-use crate::wallet::{self, Amount, Entropy, Incoming, Keys, Kind, Plan, Stage, Unpaid, Wallet};
+use crate::wallet::{
+	self, Amount, Entropy, GIVE, Incoming, Keys, Kind, Naming, Plan, Stage, Unpaid, Wallet,
+};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
@@ -74,10 +77,18 @@ outputs [all]                   The wallet's outputs; with all, those spent too
 txs [ROW|pending|all]           The wallet's history: the last 20 rows, one, those in the pool, or all
 send AMOUNT|all ADDRESS [MEMO] [FEE]
                                 Pay AMOUNT coins (or all that can be spent) to ADDRESS, with the
-                                number MEMO, paying FEE units a byte [default: the pool's least]
+                                number MEMO, paying FEE units a byte [default: the pool's least].
+                                ADDRESS may be @NAME: the address the name stands for
 bump ROW [FEE]                  Pay more for row ROW's payment, still in the pool
 cancel ROW [FEE]                Replace row ROW's payment with one paying it all back
 resend ROW                      Give row ROW's payment to the pool again
+name NAME                       NAME's record, if it's registered
+names                           The wallet's names, and those it's committed to
+commit NAME [ADDRESS] [FEE]     Commit to registering NAME, to stand for ADDRESS [default: address 0]
+reveal NAME [ADDRESS] [FEE]     Register NAME, committed to 6 to 288 blocks before (ADDRESS, if
+                                not the one committed to: as for a wallet made again from its phrase)
+update NAME ADDRESS [FEE]       Make the wallet's name NAME stand for ADDRESS
+give NAME ADDRESS [FEE]         Hand the wallet's name NAME on to ADDRESS, to own and stand for
 seed                            Print the wallet recovery phrase
 password                        Set the wallet's password, or take it away
 quit, exit                      Stop the node, at once
@@ -309,13 +320,25 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				"The pool holds {count} transactions, {bytes} bytes"
 			));
 		}
+		"name" => {
+			let Some(name) = args.first() else {
+				return text(String::from("name NAME"));
+			};
+			return text(
+				match name_of(name).and_then(|name| record_of(keeper, &name)) {
+					Ok((name, None)) => format!("{name} isn't registered"),
+					Ok((_, Some(record))) => record_text(&record),
+					Err(said) => said,
+				},
+			);
+		}
 		_ => {}
 	}
 	let rules = keeper.rules();
 	let Some(wallet) = keeper.wallet() else {
 		let known = [
 			"address", "balance", "outputs", "txs", "send", "bump", "cancel", "resend", "seed",
-			"password",
+			"password", "names", "commit", "reveal", "update", "give",
 		];
 		return text(match known.contains(&command.as_str()) {
 			true => String::from(NO_WALLET),
@@ -359,8 +382,9 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			let Some(amount) = amount else {
 				return text(format!("'{}' isn't an amount of coins", args[0]));
 			};
-			let Some(to) = address::of(to) else {
-				return text(format!("'{to}' isn't an address"));
+			let to = match address_of(keeper, to) {
+				Ok(to) => to,
+				Err(said) => return text(said),
 			};
 			let memo = match args.get(2) {
 				None => Some([0; 4]),
@@ -418,6 +442,52 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				Err(e) => format!("The pool couldn't take it: {e}"),
 			})
 		}
+		"names" => text(names(keeper, wallet)),
+		"commit" | "reveal" => {
+			let Some(name) = args.first() else {
+				return text(format!("{command} NAME [ADDRESS] [FEE]"));
+			};
+			let value = match args.get(1) {
+				None => None,
+				Some(to) => match address_of(keeper, to) {
+					Ok(to) => Some(to),
+					Err(said) => return text(said),
+				},
+			};
+			let Some(fee) = fee_of(2) else {
+				return text(format!(
+					"'{}' isn't a fee: a number of units a byte",
+					args[2]
+				));
+			};
+			let naming = match command.as_str() {
+				"commit" => to_commit(keeper, wallet, name, value),
+				_ => to_reveal(keeper, wallet, name, value),
+			};
+			match naming {
+				Ok(naming) => to_sign(wallet, wallet.plan_names(naming, fee, &rules)),
+				Err(said) => text(said),
+			}
+		}
+		"update" | "give" => {
+			let (Some(name), Some(to)) = (args.first(), args.get(1)) else {
+				return text(format!("{command} NAME ADDRESS [FEE]"));
+			};
+			let to = match address_of(keeper, to) {
+				Ok(to) => to,
+				Err(said) => return text(said),
+			};
+			let Some(fee) = fee_of(2) else {
+				return text(format!(
+					"'{}' isn't a fee: a number of units a byte",
+					args[2]
+				));
+			};
+			match to_update(keeper, wallet, name, to, command == "give") {
+				Ok(naming) => to_sign(wallet, wallet.plan_names(naming, fee, &rules)),
+				Err(said) => text(said),
+			}
+		}
 		"seed" | "password" => Reply::Secret {
 			record: wallet.record().to_vec(),
 			set: command == "password",
@@ -426,6 +496,238 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			"There's no command '{command}': 'help' says what there are"
 		)),
 	}
+}
+
+/// The name `text` is; or why it isn't one.
+fn name_of(text: &str) -> Result<Name, String> {
+	Name::new(text).ok_or_else(|| format!("'{text}' isn't a name: 1 to 32 of a to z, 0 to 9 and _"))
+}
+
+/// The record of `name` in the state, if it's registered.
+fn record_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	name: &Name,
+) -> Result<(Name, Option<Record>), String> {
+	match keeper.store().state().name(name.place()) {
+		Ok(held) => Ok((*name, held.and_then(|held| Record::from_bytes(&held)))),
+		Err(e) => Err(format!("The state couldn't be read: {e}")),
+	}
+}
+
+/// The height of the block of the commitment `commitment`, if a slot of the
+/// state keeps it.
+fn committed_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	commitment: &Hash,
+) -> Result<Option<u32>, String> {
+	let state = keeper.store().state();
+	for slot in 0..name::SLOTS {
+		let kept = state
+			.slot(slot)
+			.map_err(|e| format!("The state couldn't be read: {e}"))?;
+		match kept.map(|kept| crate::names::of_kept(&kept)) {
+			Some((hash, height)) if hash == *commitment => return Ok(Some(height)),
+			_ => {}
+		}
+	}
+	Ok(None)
+}
+
+/// The address `text` says: an address, or `@NAME`, the one the name stands
+/// for.
+fn address_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	text: &str,
+) -> Result<transaction::Address, String> {
+	let Some(name) = text.strip_prefix('@') else {
+		return address::of(text).ok_or_else(|| format!("'{text}' isn't an address"));
+	};
+	match record_of(keeper, &name_of(name)?)? {
+		(_, Some(record)) => Ok(record.value),
+		(name, None) => Err(format!("{name} isn't registered")),
+	}
+}
+
+fn record_text(record: &Record) -> String {
+	format!(
+		"{}\nowner  {}\nvalue  {}\ndata   {}",
+		record.name,
+		address::encode(&record.owner),
+		address::encode(&record.value),
+		Hex(&record.data)
+	)
+}
+
+/// What a record of `name` the wallet registers is: owned by its address 0,
+/// standing for `value` or address 0.
+fn new_record(wallet: &Wallet, name: Name, value: Option<transaction::Address>) -> Record {
+	let owner = wallet.addresses()[0];
+	Record {
+		name,
+		owner,
+		value: value.unwrap_or(owner),
+		data: [0; 32],
+	}
+}
+
+/// A commitment to `name`, to stand for `value`: if it isn't registered, nor
+/// committed to by the wallet still.
+fn to_commit<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	wallet: &Wallet,
+	name: &str,
+	value: Option<transaction::Address>,
+) -> Result<Naming, String> {
+	let (name, held) = record_of(keeper, &name_of(name)?)?;
+	if held.is_some() {
+		return Err(format!("{name} is registered already"));
+	}
+	let record = new_record(wallet, name, value);
+	let salt = wallet
+		.salt(&name)
+		.ok_or_else(|| unpaid_text(Unpaid::NoNamesKey))?;
+	if let Some(height) = committed_at(keeper, &record.commit(&salt))? {
+		return Err(format!(
+			"The wallet committed to {name} in block {height}: reveal it, from block {}",
+			height + name::REVEAL_FROM
+		));
+	}
+	Ok(Naming::Commit(record))
+}
+
+/// The reveal of the wallet's commitment to `name`: the record it committed
+/// to, or one standing for `value` if that's given; found in the state's
+/// slots, and in time.
+fn to_reveal<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	wallet: &Wallet,
+	name: &str,
+	value: Option<transaction::Address>,
+) -> Result<Naming, String> {
+	let (name, held) = record_of(keeper, &name_of(name)?)?;
+	if held.is_some() {
+		return Err(format!("{name} is registered already"));
+	}
+	let committed = wallet.committed().iter().find(|c| c.record.name == name);
+	let record = match (value, committed) {
+		(None, Some(committed)) => committed.record,
+		_ => new_record(wallet, name, value),
+	};
+	let salt = wallet
+		.salt(&name)
+		.ok_or_else(|| unpaid_text(Unpaid::NoNamesKey))?;
+	let Some(height) = committed_at(keeper, &record.commit(&salt))? else {
+		return Err(format!(
+			"The state has no commitment of the wallet's to {name}{}: it isn't in a block yet, or it's too old, or it was to another address (reveal {name} ADDRESS)",
+			match value {
+				Some(value) => format!(" standing for {}", address::encode(&value)),
+				None => String::new(),
+			}
+		));
+	};
+	let next = keeper.tip().height + 1;
+	if next < height + name::REVEAL_FROM {
+		return Err(format!(
+			"{name} was committed to in block {height}: it can be revealed from block {}",
+			height + name::REVEAL_FROM
+		));
+	}
+	Ok(Naming::Reveal { record, height })
+}
+
+/// A new record of the wallet's name `name`, standing for `to`; and, if
+/// `give`, owned by it.
+fn to_update<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	wallet: &Wallet,
+	name: &str,
+	to: transaction::Address,
+	give: bool,
+) -> Result<Naming, String> {
+	let (name, held) = record_of(keeper, &name_of(name)?)?;
+	let Some(was) = held else {
+		return Err(format!("{name} isn't registered"));
+	};
+	let Some(owner) = wallet.number(&was.owner) else {
+		return Err(format!(
+			"{name} isn't the wallet's: its owner is {}",
+			address::encode(&was.owner)
+		));
+	};
+	let record = Record {
+		owner: if give { to } else { was.owner },
+		value: to,
+		..was
+	};
+	if record == was {
+		return Err(format!("{name} is that already"));
+	}
+	Ok(Naming::Update { record, owner })
+}
+
+/// The wallet's names, and what it's committed to.
+fn names<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	wallet: &Wallet,
+) -> String {
+	let mut said = String::new();
+	for name in wallet.names() {
+		let record = match record_of(keeper, name) {
+			Ok((_, record)) => record,
+			Err(e) => return e,
+		};
+		// (One handed on since isn't shown.)
+		if let Some(record) = record
+			&& let Some(number) = wallet.number(&record.owner)
+		{
+			let _ = write!(
+				said,
+				"\n{name}  stands for {}, owned by address {number}",
+				address::encode(&record.value)
+			);
+		}
+	}
+	let next = keeper.tip().height + 1;
+	for committed in wallet.committed() {
+		let name = committed.record.name;
+		let Some(salt) = wallet.salt(&name) else {
+			continue;
+		};
+		let at = match committed_at(keeper, &committed.record.commit(&salt)) {
+			Ok(at) => at,
+			Err(e) => return e,
+		};
+		let _ = match at {
+			Some(height) if next < height + name::REVEAL_FROM => write!(
+				said,
+				"\n{name}  committed to in block {height}: it can be revealed from block {}",
+				height + name::REVEAL_FROM
+			),
+			Some(height) => write!(
+				said,
+				"\n{name}  committed to in block {height}: it can be revealed now, until block {}",
+				height + name::REVEAL_UNTIL
+			),
+			None => write!(said, "\n{name}  committed to: not in a block"),
+		};
+	}
+	match said.strip_prefix('\n') {
+		Some(said) => String::from(said),
+		None => String::from("The wallet has no names, nor commitments to any"),
+	}
+}
+
+/// What a row of [`Kind::Named`] did, and to which name.
+fn named_text(row: &wallet::Row) -> (&'static str, String) {
+	let what = match row.memo[0] {
+		name::COMMIT => "commit",
+		name::REVEAL => "reveal",
+		name::UPDATE => "update",
+		GIVE => "give",
+		_ => "name",
+	};
+	let name = Name::from_bytes(&row.to).map_or_else(String::new, |name| name.to_string());
+	(what, name)
 }
 
 fn status<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
@@ -558,19 +860,19 @@ fn rows(wallet: &Wallet, coming: &[Incoming], which: Option<&str>) -> String {
 	}
 	let mut said = String::from("row   kind      amount          fee             stage");
 	for row in shown {
-		let kind = match row.kind {
-			Kind::Sent => "sent",
-			Kind::Received => "received",
+		let (kind, amount) = match row.kind {
+			Kind::Sent => ("sent", coins(row.amount)),
+			Kind::Received => ("received", coins(row.amount)),
+			Kind::Named => named_text(row),
 		};
 		let fee = match row.kind {
-			Kind::Sent => coins(row.fee),
+			Kind::Sent | Kind::Named => coins(row.fee),
 			Kind::Received => String::new(),
 		};
 		let _ = write!(
 			said,
-			"\n{:<5} {kind:<9} {:<15} {fee:<15} {}",
+			"\n{:<5} {kind:<9} {amount:<15} {fee:<15} {}",
 			row.number,
-			coins(row.amount),
 			stage(&row.stage)
 		);
 	}
@@ -612,15 +914,26 @@ fn row_whole(wallet: &Wallet, row: &wallet::Row) -> String {
 			let number = wallet.number(&row.to).unwrap_or(0);
 			let _ = write!(said, "received {} at address {number}", coins(row.amount));
 		}
+		Kind::Named => {
+			let (what, name) = named_text(row);
+			let _ = write!(
+				said,
+				"{what} {name}, fee {}, {}",
+				coins(row.fee),
+				stage(&row.stage)
+			);
+		}
 	}
-	let _ = write!(
-		said,
-		", memo {}, {}",
-		memo_text(&row.memo),
-		stage(&row.stage)
-	);
+	if row.kind != Kind::Named {
+		let _ = write!(
+			said,
+			", memo {}, {}",
+			memo_text(&row.memo),
+			stage(&row.stage)
+		);
+	}
 	let what = match row.kind {
-		Kind::Sent => "transaction",
+		Kind::Sent | Kind::Named => "transaction",
 		Kind::Received => "output",
 	};
 	let _ = write!(said, "\nThe {what}'s ID: {}", Hex(&row.id));
@@ -633,19 +946,33 @@ fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>) -> Reply {
 		Ok(plan) => plan,
 		Err(unpaid) => return Reply::Text(unpaid_text(unpaid)),
 	};
-	let mut ask = match plan.replaces {
-		Some(row) if plan.cancels => {
+	let named = plan.naming.filter(|_| !plan.cancels).map(|naming| {
+		let record = naming.record();
+		let (name, to) = (record.name, address::encode(&record.value));
+		match naming {
+			Naming::Commit(_) => format!("Commit to registering {name}, to stand for {to}"),
+			Naming::Reveal { .. } => format!("Register {name}, to stand for {to}"),
+			Naming::Update { owner, .. } if wallet.number(&record.owner) == Some(owner) => {
+				format!("Make {name} stand for {to}")
+			}
+			Naming::Update { .. } => format!("Give {name} to {to}"),
+		}
+	});
+	let mut ask = match (plan.replaces, named) {
+		(Some(row), Some(named)) => format!("Replace row {row}: {named}"),
+		(None, Some(named)) => named,
+		(Some(row), None) if plan.cancels => {
 			format!(
 				"Cancel row {row}: pay {} back to the wallet",
 				coins(plan.amount)
 			)
 		}
-		Some(row) => format!(
+		(Some(row), None) => format!(
 			"Replace row {row}: pay {} to {}",
 			coins(plan.amount),
 			address::encode(&plan.to)
 		),
-		None => format!(
+		(None, None) => format!(
 			"Pay {} to {}",
 			coins(plan.amount),
 			address::encode(&plan.to)
@@ -675,6 +1002,9 @@ fn unpaid_text(unpaid: Unpaid) -> String {
 		),
 		Unpaid::NoRow => String::from("That's no row of a payment of the wallet's in the pool"),
 		Unpaid::FeeTooLow => String::from("That fee is no more than it pays now"),
+		Unpaid::NoNamesKey => {
+			String::from("The wallet has no names key: it's made as the wallet is opened")
+		}
 	}
 }
 

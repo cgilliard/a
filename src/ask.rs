@@ -53,14 +53,26 @@ pub fn climb(head: Sum, seed: Sum, leaf: Sum, place: Sum, root: Sum) -> Vec<Sum>
 /// reference numbers its changes so.
 pub const CHANGE: u32 = 1 << 2;
 
-/// The list that says what an input or output changes in the state. `head`
-/// is three words as one element: the kind, and the position as two words,
-/// the lower first. Then the leaf that was there and the leaf that's put,
-/// eight words each as two elements. Allocates: circuits are made once.
-pub fn change(head: Sum, before: [Sum; 2], after: [Sum; 2]) -> Vec<Sum> {
+/// The list that says what an item changes in a tree. `head` is four words
+/// as one element: the kind, and the place's lowest three words, the lowest
+/// first; `rest` is its highest word. Then the leaf that was there and the
+/// leaf that's put, eight words each as two elements. Allocates: circuits are made once.
+pub fn change(head: Sum, rest: Sum, before: [Sum; 2], after: [Sum; 2]) -> Vec<Sum> {
 	let parts = before.into_iter().chain(after);
-	std::iter::once(head).chain(parts).collect()
+	[head, rest].into_iter().chain(parts).collect()
 }
+
+/// A leaf of the tree of names changed for another, and of the tree of the
+/// commitments' slots, as [`CHANGE`] is of the state's: their lists are the
+/// same. The reference has one kind, which says the tree.
+pub const NAME_CHANGE: u32 = 1 << 16;
+pub const SLOT_CHANGE: u32 = 1 << 17;
+
+/// The roots of the tree of names and of the slots, as one change leaves
+/// each for the next: threads, as [`STATE`] is. The reference numbers what's
+/// kept of its tree of names so.
+pub const NAMES: u32 = 1 << 15;
+pub const SLOTS: u32 = 1 << 18;
 
 /// The registers of a block's logic as one item leaves them for the next
 /// ([`crate::items`]): a thread, so that every item is in it, each once, in

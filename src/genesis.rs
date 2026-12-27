@@ -22,6 +22,7 @@ use crate::block_bytes::body_of;
 use crate::block_check::Rules;
 use crate::domain::Hash;
 use crate::header::Header;
+use crate::name::Ops;
 use crate::reach::Reach;
 use crate::state_tree::empty_hash;
 use crate::target::{Schedule, Target};
@@ -106,7 +107,7 @@ pub fn genesis() -> Genesis {
 		schedule: Schedule::main(first, floor),
 		work: WORK,
 		next: 0,
-		state: empty_hash(),
+		state: crate::state::of_outputs(&empty_hash()),
 	}
 }
 
@@ -129,7 +130,7 @@ impl Genesis {
 			before: [0; 32],
 			height: 0,
 			time: self.began,
-			body: body_of(&[], &[]),
+			body: body_of(&[], &[], Ops::default()),
 			state: self.state,
 			statement: self.reach().hash(),
 			aux: self.named,
@@ -264,7 +265,8 @@ mod tests {
 			(header.time, header.aux, header.nonce, header.height),
 			(TIMESTAMP, NAMED, NONCE, 0)
 		);
-		assert_eq!((header.before, header.state), ([0; 32], empty_hash()));
+		let empty = crate::state::of_outputs(&empty_hash());
+		assert_eq!((header.before, header.state), ([0; 32], empty));
 		assert_eq!(header.statement, genesis.reach().hash());
 		assert_eq!(genesis.reach().next, 0);
 		let first = Target::of_zeros(INITIAL_DIFFICULTY_ZEROS);

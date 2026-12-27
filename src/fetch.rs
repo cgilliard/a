@@ -114,10 +114,9 @@ const _: () = assert!(packet::MAX_SECTIONS <= u64::BITS as usize);
 /// some are seen: about a piece as the scale test's are (410 outputs).
 const FIRST_UNIT_PARTS: usize = 14;
 
-/// How a unit of the state is asked for: its kind, with its height, and its
-/// index (below 2^30, as the lowest's are at the most).
+/// How a unit of the state is asked for: its kind, with the unit.
 fn state_ask(unit: Unit) -> (Asked, u32) {
-	(Asked::State(unit.height() as u8), unit.index() as u32)
+	(Asked::State(unit), 0)
 }
 
 /// The fewest parts an ask is, unless fewer are left.
@@ -2720,7 +2719,7 @@ mod tests {
 	/// Units of the state at the point `[8; 32]`: `sizes` bytes each, the
 	/// `n`th a piece at `n`.
 	fn units(sizes: &[usize]) -> Vec<(Hash, Unit, Vec<u8>)> {
-		let unit = |n: usize| Unit::new(11, n as u64).unwrap();
+		let unit = |n: usize| Unit::new(crate::state_unit::Tree::Outputs, 11, n as u128).unwrap();
 		let bytes = |n: usize, len: usize| (0..len).map(|at| (at * 7 + n) as u8).collect();
 		(sizes.iter().enumerate())
 			.map(|(n, &len)| ([8; 32], unit(n), bytes(n, len)))

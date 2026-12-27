@@ -39,7 +39,8 @@
 //!  421..437 reference to the names page, or zeros if there's no name or
 //!           commitment; a file from before names ends at 421, and has none
 //! names page: the root of the names (see `names`) | the root of the
-//!           commitments' slots
+//!           commitments' slots | for each past, in the root record's
+//!           order, what it has of the names (see `past::Named`), or zeros
 //! ```
 //!
 //! # Pasts
@@ -47,9 +48,10 @@
 //! For serving the state as it was at a sync point (see `past`). When the
 //! state reaches a multiple of `SYNC_EVERY` blocks, a past begins there, and
 //! the oldest of `PASTS` goes. A block adds to each the hashes of the parts
-//! it's the first to change, and to the latest what it spends; undoing it
-//! takes out what it spent, and undoing the block at a past's point drops the
-//! past.
+//! it's the first to change, of the outputs and of the names, and to the
+//! latest what it spends and the records of the names it's the first to
+//! change; undoing it takes out what it spent, and undoing the block at a
+//! past's point drops the past.
 //!
 //! A record is written while the block is applied, a page at a time, so a
 //! block that spends hundreds of thousands of outputs takes no more memory
@@ -68,16 +70,18 @@
 
 use crate::domain::Hash;
 use crate::error::{Code, Error, StoreFileProblem};
-use crate::name::{self, Op};
-use crate::names::{self, Held, Kept, NamesRoot, NamesTree, SlotsRoot, SlotsTree};
+use crate::name::{self, Op, Ops};
+use crate::names::{self, Held, Kept, Names, NamesRoot, NamesTree, Slots, SlotsRoot, SlotsTree};
 use crate::page_file::{self, Disk, PageFile, PageRef, Transaction};
-use crate::past::{self, LEVELS, PASTS, Past, SYNC_EVERY};
+use crate::past::{
+	self, LEVELS, NAME_LEVELS, NO_RECORD, NameHashesTree, Named, PASTS, Past, SYNC_EVERY,
+};
 use crate::read_ahead::ReadAhead;
 use crate::state_tree::{
-	Ahead, Beside, Change, Edit, EditOf, HEIGHT, OUTPUT, Output, Pages, Record, Removed, Root,
-	StateTree,
+	self, Ahead, Beside, BesideOf, Change, Edit, EditOf, HEIGHT, OUTPUT, Output, Outputs, Pages,
+	Record, RecordOf, Removed, Root, StateTree,
 };
-use crate::state_unit::{self, PIECE_OUTPUTS, Unit, UnitRoom};
+use crate::state_unit::{self, PIECE_NAMES, PIECE_OUTPUTS, TopHead, Tree, Unit, UnitRoom};
 use crate::touch;
 use std::fs::File;
 use std::ops::Range;
@@ -127,6 +131,8 @@ const SLOT_REPLACED: u8 = 4;
 const SLOT_EMPTIED: u8 = 5;
 /// The most bytes of a names undo page.
 const NAMES_UNDO_PAGE: usize = (MAX_NAMED + MAX_SLOTS) * NAMED;
+// A block's is one page. (The unit tests' pages are small.)
+const _: () = assert!(cfg!(test) || NAMES_UNDO_PAGE <= page_file::MAX_PAGE);
 const POSITION: usize = 6;
 const SPENT: usize = POSITION + OUTPUT;
 /// The most outputs in an undo page. (Few in the unit tests, so that small
@@ -146,7 +152,7 @@ pub struct StateChange<'a> {
 	/// Its header's id: the chain's tip after it.
 	pub tip: Hash,
 	/// Its operations on names, in its order.
-	pub ops: &'a [Op],
+	pub ops: Ops<'a>,
 }
 
 /// What a valid block does: its proof was checked, and so was that this is
@@ -219,7 +225,21 @@ impl Now {
 	const BEFORE_NAMES: usize = Self::BEFORE_ASIDE + PageRef::SIZE;
 	const SIZE: usize = Self::BEFORE_NAMES + PageRef::SIZE;
 	/// The names page.
-	const NAMES_PAGE: usize = 2 * Root::SIZE;
+	const NAMES_PAGE: usize = 2 * Root::SIZE + PASTS * Named::SIZE;
+
+	/// What its names page has: all zeros if it needs none.
+	fn named_bytes(&self) -> [u8; Self::NAMES_PAGE] {
+		let mut page = [0; Self::NAMES_PAGE];
+		page[..Root::SIZE].copy_from_slice(&self.names.to_bytes());
+		page[Root::SIZE..2 * Root::SIZE].copy_from_slice(&self.slots.to_bytes());
+		let (pasts, _) = page[2 * Root::SIZE..].as_chunks_mut::<{ Named::SIZE }>();
+		for (bytes, past) in pasts.iter_mut().zip(&self.pasts) {
+			if let Some(past) = past {
+				*bytes = past.named.to_bytes();
+			}
+		}
+		page
+	}
 
 	fn to_bytes(self) -> [u8; Self::SIZE] {
 		let mut bytes = [0; Self::SIZE];
@@ -317,6 +337,13 @@ impl<'a> UndoPage<'a> {
 	}
 }
 
+/// The hash of a state of the outputs whose root is `outputs`, and no names
+/// or commitments: as the chain's first header has it.
+pub fn of_outputs(outputs: &Hash) -> Hash {
+	let [names, slots] = names::empty_roots();
+	crate::reach::state_of(outputs, &names, &slots)
+}
+
 /// Creates a state with no outputs at `path`, where there's no file yet.
 pub fn create(path: &Path) -> Result<(), Error> {
 	page_file::create(path, MAGIC)
@@ -372,15 +399,29 @@ pub struct State<D: Disk> {
 
 /// What works with the names and the slots: their trees, and room for what a
 /// block does to them, the edits of the names and the records they put;
-/// those of the slots and what they keep; and the names undo page.
+/// those of the slots and what they keep; and the names undo page. Then
+/// room for what a block adds to a past: places in its trees, those absent,
+/// parts' first places and their hashes, and edits with what they put; and
+/// the slots at a point, as records and as a piece.
 struct Naming {
 	names_tree: NamesTree,
 	slots_tree: SlotsTree,
+	/// Of the pasts' name hashes.
+	hashes_tree: NameHashesTree,
 	named: Vec<EditOf<u128>>,
 	held: Vec<Held>,
 	slotted: Vec<EditOf<u64>>,
 	kept: Vec<Kept>,
 	names_undo: Vec<u8>,
+	keys: Vec<u128>,
+	absent: Vec<u128>,
+	bases: Vec<u128>,
+	hashes: Vec<Hash>,
+	had: Vec<RecordOf<Names>>,
+	edits: Vec<EditOf<u128>>,
+	records: Vec<Held>,
+	slot_records: Vec<RecordOf<Slots>>,
+	slot_piece: Vec<u8>,
 }
 
 /// An empty list with room for `len`, in memory that's really there.
@@ -419,11 +460,22 @@ impl<D: Disk> State<D> {
 			naming: Naming {
 				names_tree: NamesTree::new(),
 				slots_tree: SlotsTree::new(),
+				hashes_tree: NameHashesTree::new(),
 				named: room(MAX_NAMED, named),
 				held: room(MAX_NAMED, [1; name::RECORD]),
-				slotted: room(MAX_SLOTS, slotted),
-				kept: room(MAX_SLOTS, [1; 36]),
+				// Every slot, as a state taken puts them.
+				slotted: room(name::SLOTS as usize, slotted),
+				kept: room(name::SLOTS as usize, [1; 36]),
 				names_undo: room(NAMES_UNDO_PAGE, 1),
+				keys: room(MAX_NAMED, 1),
+				absent: room(MAX_NAMED, 1),
+				bases: room(MAX_NAMED, 1),
+				hashes: room(MAX_NAMED, [1; 32]),
+				had: room(MAX_NAMED, (1, [1; name::RECORD])),
+				edits: room(MAX_NAMED, named),
+				records: room(MAX_NAMED, [1; name::RECORD]),
+				slot_records: room(name::SLOTS as usize, (1, [1; 36])),
+				slot_piece: state_unit::unit_room(),
 			},
 			window,
 			every: SYNC_EVERY,
@@ -457,10 +509,17 @@ impl<D: Disk> State<D> {
 				return Err(state.file.bad_page(page));
 			}
 			let mut bytes = [0; Now::NAMES_PAGE];
-			let roots = state.file.read(page, &mut bytes)?;
+			let named = state.file.read(page, &mut bytes)?;
+			let (roots, pasts) = named.split_at(2 * Root::SIZE);
 			let (names, slots) = roots.split_at(Root::SIZE);
 			state.now.names = NamesRoot::from_bytes(names.try_into().unwrap());
 			state.now.slots = SlotsRoot::from_bytes(slots.try_into().unwrap());
+			let (pasts, _) = pasts.as_chunks::<{ Named::SIZE }>();
+			for (past, bytes) in state.now.pasts.iter_mut().zip(pasts) {
+				if let Some(past) = past {
+					past.named = Named::from_bytes(bytes);
+				}
+			}
 		}
 		Ok(state)
 	}
@@ -517,9 +576,38 @@ impl<D: Disk> State<D> {
 		self.file.space()
 	}
 
-	/// The hash of the state.
+	/// The hash of the state: of its trees' roots ([`crate::reach::state_of`]),
+	/// as a header names it.
 	pub fn hash(&self) -> Hash {
-		self.tree.hash(&self.now.tree)
+		let [outputs, names, slots] = self.roots();
+		crate::reach::state_of(&outputs, &names, &slots)
+	}
+
+	/// The roots of its trees: of the outputs, the names and the slots.
+	pub fn roots(&self) -> [Hash; 3] {
+		let naming = &self.naming;
+		[
+			self.tree.hash(&self.now.tree),
+			naming.names_tree.hash(&self.now.names),
+			naming.slots_tree.hash(&self.now.slots),
+		]
+	}
+
+	/// The hashes beside the way up from the name at `place`. Allocates
+	/// nothing.
+	pub fn name_path(&self, place: u128) -> Result<[Hash; name::HEIGHT as usize], Error> {
+		let mut path = [[0; 32]; name::HEIGHT as usize];
+		let names = &self.naming.names_tree;
+		names.path_into(&self.file, &self.now.names, place, &mut path)?;
+		Ok(path)
+	}
+
+	/// Those from slot `slot`. Allocates nothing.
+	pub fn slot_path(&self, slot: u32) -> Result<[Hash; names::SLOTS_HEIGHT as usize], Error> {
+		let mut path = [[0; 32]; names::SLOTS_HEIGHT as usize];
+		let slots = &self.naming.slots_tree;
+		slots.path_into(&self.file, &self.now.slots, u64::from(slot), &mut path)?;
+		Ok(path)
 	}
 
 	/// The names' part of the state: of the roots of the names and of the
@@ -581,11 +669,20 @@ impl<D: Disk> State<D> {
 	/// point does: for a state that's just been taken at one. There mustn't
 	/// be one there already, nor no blocks.
 	pub fn begin_past(&mut self) -> Result<(), Error> {
-		let mut now = self.now;
+		let before = self.now;
+		let mut now = before;
 		assert!(now.blocks > 0 && !self.pasts().any(|past| past.height == now.blocks));
 		let mut txn = self.file.begin()?;
 		let past = Past::at(now.blocks, now.tip, now.next);
-		begin(&self.tree, &mut txn, &mut now.pasts, past)?;
+		let at = (&now.names, &now.slots);
+		begin(
+			(&self.tree, &mut self.naming),
+			&mut txn,
+			&mut now.pasts,
+			at,
+			past,
+		)?;
+		write_named(&mut txn, &before, &mut now)?;
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
 		Ok(())
@@ -600,10 +697,11 @@ impl<D: Disk> State<D> {
 
 	/// The unit `unit` of the state at the sync point whose block's header
 	/// is `tip` (see `state_unit`), to `out`: a piece if the part has at most
-	/// `PIECE_OUTPUTS` outputs at the point, else a list. `false` if there's
-	/// no past of it here, so it isn't served. Allocates nothing if `out`
-	/// has room for `state_unit::MOST`. Reads no more than a piece's outputs,
-	/// however many the part has.
+	/// as many records as a piece of its tree can at the point, else a list.
+	/// `false` if there's no past of it here, so it isn't served. Allocates
+	/// nothing if `out` has room for `state_unit::MOST`. Reads no more than a
+	/// piece's records, however many the part has (and of the names, those
+	/// revealed since the point).
 	pub fn unit(
 		&self,
 		tip: &Hash,
@@ -614,16 +712,48 @@ impl<D: Disk> State<D> {
 		let Some(past) = self.pasts().find(|past| past.tip == *tip) else {
 			return Ok(false);
 		};
+		match unit.tree() {
+			Tree::Outputs => self.outputs_unit(past, unit, room, out)?,
+			Tree::Names => self.names_unit(past, unit, room, out)?,
+			Tree::Slots => match past.named.slots {
+				Some(page) => {
+					if page.len() > state_unit::MOST {
+						return Err(self.file.bad_page(page));
+					}
+					out.clear();
+					out.resize(page.len(), 0);
+					self.file.read(page, out)?;
+				}
+				None => state_unit::put_piece::<Slots>(unit, &[], out),
+			},
+		}
+		Ok(true)
+	}
+
+	/// `unit`, of the outputs, at `past`'s point.
+	fn outputs_unit(
+		&self,
+		past: &Past,
+		unit: Unit,
+		room: &mut UnitRoom,
+		out: &mut Vec<u8>,
+	) -> Result<(), Error> {
 		let (file, tree) = (&self.file, &self.tree);
 		let UnitRoom {
 			bases,
 			hashes,
 			records,
+			..
 		} = room;
 		records.clear();
+		let head = TopHead {
+			next: past.next,
+			names: past.named.names_at,
+			slots: past.named.slots_at,
+		};
 		// The outputs there at the point: those there now, and those spent
 		// since. One more than a piece has, at most: then it's a list.
-		let span = unit.span();
+		let span = unit.span_of::<Outputs>();
 		let there = span.start..past.next.clamp(span.start, span.end);
 		let later = self.pasts().filter(|later| later.height >= past.height);
 		for root in std::iter::once(&self.now.tree).chain(later.map(|later| &later.spent)) {
@@ -641,15 +771,16 @@ impl<D: Disk> State<D> {
 				assert!(records.len() <= PIECE_OUTPUTS, "a part with no more places");
 				records.sort_unstable_by_key(|record| record.0);
 				match unit == Unit::TOP {
-					true => state_unit::put_top_piece(past.next, records, out),
-					false => state_unit::put_piece(unit, records, out),
+					true => state_unit::put_top_piece(head, records, out),
+					false => state_unit::put_piece::<Outputs>(unit, records, out),
 				}
-				return Ok(true);
+				return Ok(());
 			}
 		};
 		records.clear();
 		// The parts' hashes now, but for those it has, which have changed.
 		let parts = unit.parts(past.next);
+		let parts = parts.start as u64..parts.end as u64;
 		bases.clear();
 		bases.extend(parts.clone().map(|index| index << below));
 		hashes.clear();
@@ -662,10 +793,103 @@ impl<D: Disk> State<D> {
 			hashes[(key - first) as usize] = past::kept_hash(output);
 		}
 		match unit == Unit::TOP {
-			true => state_unit::put_top_list(past.next, hashes, out),
+			true => state_unit::put_top_list(head, hashes, out),
 			false => state_unit::put_list(hashes, out),
 		}
-		Ok(true)
+		Ok(())
+	}
+
+	/// `unit`, of the names, at `past`'s point.
+	fn names_unit(
+		&self,
+		past: &Past,
+		unit: Unit,
+		room: &mut UnitRoom,
+		out: &mut Vec<u8>,
+	) -> Result<(), Error> {
+		let (file, tree) = (&self.file, &self.naming.names_tree);
+		let UnitRoom {
+			name_bases: bases,
+			hashes,
+			names: records,
+			name_hashes: kept_hashes,
+			..
+		} = room;
+		// The pasts from its on, by height: the record of a name at the point
+		// is the first's that has it.
+		let mut later: [Option<&Past>; PASTS] = [None; PASTS];
+		for (slot, kept) in later.iter_mut().zip(self.pasts()) {
+			*slot = (kept.height >= past.height).then_some(kept);
+		}
+		later.sort_unstable_by_key(|kept| kept.map_or(u64::MAX, |kept| kept.height));
+		let was = |place: u128| -> Result<Option<Held>, Error> {
+			for kept in later.iter().flatten() {
+				if let Some(had) = tree.get(file, &kept.named.names, place)? {
+					return Ok(Some(had));
+				}
+			}
+			Ok(None)
+		};
+		// The names there at the point: those there now but those revealed
+		// since, as they were. One more than a piece has, at most: then it's
+		// a list.
+		records.clear();
+		let span = unit.span_of::<Names>();
+		let mut from = span.start;
+		loop {
+			let start = records.len();
+			let mut full = false;
+			tree.range_with(file, &self.now.names, from..span.end, &mut |record| {
+				records.push(*record);
+				full = records.len() > PIECE_NAMES;
+				!full
+			})?;
+			let last = records.last().map(|record| record.0);
+			let mut kept = start;
+			for at in start..records.len() {
+				let (place, now) = records[at];
+				let record = match was(place)? {
+					Some(NO_RECORD) => continue,
+					Some(had) => had,
+					None => now,
+				};
+				records[kept] = (place, record);
+				kept += 1;
+			}
+			records.truncate(kept);
+			match (full, last) {
+				(true, Some(last)) if records.len() <= PIECE_NAMES => from = last + 1,
+				_ => break,
+			}
+		}
+		let below = match unit.below() {
+			Some(below) if records.len() > PIECE_NAMES => below,
+			_ => {
+				assert!(records.len() <= PIECE_NAMES, "a part with no more places");
+				state_unit::put_piece::<Names>(unit, records, out);
+				return Ok(());
+			}
+		};
+		// The parts' hashes now, but for those it has, which have changed.
+		let parts = unit.parts(0);
+		bases.clear();
+		bases.extend(parts.clone().map(|index| index << below));
+		hashes.clear();
+		tree.part_hashes(file, &self.now.names, below, bases, hashes)?;
+		let level = NAME_LEVELS
+			.iter()
+			.position(|height| *height == below)
+			.unwrap();
+		let first = past::name_key(level, parts.start);
+		let kept = first..first + (parts.end - parts.start);
+		kept_hashes.clear();
+		let pasts_hashes = &self.naming.hashes_tree;
+		pasts_hashes.range(file, &past.named.hashes, kept, kept_hashes)?;
+		for (key, hash) in kept_hashes.iter() {
+			hashes[(key - first) as usize] = *hash;
+		}
+		state_unit::put_list(hashes, out);
+		Ok(())
 	}
 
 	/// Each output that isn't spent, with its position, in order, until
@@ -673,6 +897,16 @@ impl<D: Disk> State<D> {
 	pub fn each(&self, each: &mut impl FnMut(&Record) -> bool) -> Result<(), Error> {
 		let all = 0..self.next_position();
 		self.tree.range_with(&self.file, &self.now.tree, all, each)
+	}
+
+	/// Each registered name's record, in order of place, until `each` says to
+	/// stop: as a wallet reads which are its.
+	pub fn each_name(&self, each: &mut impl FnMut(&name::Record) -> bool) -> Result<(), Error> {
+		let all = 0..1 << name::HEIGHT;
+		let names = &self.naming.names_tree;
+		names.range_with(&self.file, &self.now.names, all, &mut |(_, held)| {
+			name::Record::from_bytes(held).is_none_or(|record| each(&record))
+		})
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
@@ -746,12 +980,22 @@ impl<D: Disk> State<D> {
 		let beside = take::beside(&self.aside);
 		let live = (&before.tree, beside);
 		let tree = update_live(&self.tree, &mut txn, live, &self.edits, outputs, &mut keep)?;
-		if block.hash_matters && self.tree.hash(&tree) != hash {
-			return Err(Error::new(Code::StateHashWrong));
-		}
 		let height = u32::try_from(before.blocks + 1).unwrap_or(u32::MAX);
-		let (names, slots) = self.naming.ops(&mut txn, &before, ops, height)?;
-		let named = write_named(&mut txn, &before, (names, slots))?;
+		let names_beside = take::names_beside(&self.aside);
+		let (names, slots) = self
+			.naming
+			.ops(&mut txn, (&before, names_beside), ops, height)?;
+		if block.hash_matters {
+			let naming = &self.naming;
+			let after = crate::reach::state_of(
+				&self.tree.hash(&tree),
+				&naming.names_tree.hash(&names),
+				&naming.slots_tree.hash(&slots),
+			);
+			if after != hash {
+				return Err(Error::new(Code::StateHashWrong));
+			}
+		}
 		if !self.naming.names_undo.is_empty() {
 			let page = txn.write(&self.naming.names_undo)?;
 			self.undo[NAMES_UNDO].copy_from_slice(&page.to_bytes());
@@ -776,6 +1020,9 @@ impl<D: Disk> State<D> {
 			if is_latest {
 				keep.spent(&self.undo, &mut self.page)?;
 			}
+			let named = &mut past.named;
+			self.naming
+				.keep(&mut txn, &before.names, named, is_latest)?;
 		}
 
 		// The oldest record goes if there's no room.
@@ -800,13 +1047,20 @@ impl<D: Disk> State<D> {
 		let blocks = before.blocks + 1;
 		if blocks.is_multiple_of(self.every) {
 			let past = Past::at(blocks, tip, added.end);
-			begin(&self.tree, &mut txn, &mut pasts, past)?;
+			let at = (&names, &slots);
+			begin(
+				(&self.tree, &mut self.naming),
+				&mut txn,
+				&mut pasts,
+				at,
+				past,
+			)?;
 		}
-		let now = Now {
+		let mut now = Now {
 			tree,
 			names,
 			slots,
-			named,
+			named: before.named,
 			next: added.end,
 			blocks,
 			list: Some(txn.write(&self.page)?),
@@ -814,6 +1068,7 @@ impl<D: Disk> State<D> {
 			pasts,
 			aside: before.aside,
 		};
+		write_named(&mut txn, &before, &mut now)?;
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
 		self.records.drain(..oldest);
@@ -839,13 +1094,13 @@ impl<D: Disk> State<D> {
 		} = read_undo(&txn, record, &mut self.page)?;
 		let (names, slots) = match named {
 			Some(page) => {
-				let roots = self.naming.undo(&mut txn, &now, page)?;
+				let beside = take::names_beside(&self.aside);
+				let roots = self.naming.undo(&mut txn, (&now, beside), page)?;
 				txn.free(page)?;
 				roots
 			}
 			None => (now.names, now.slots),
 		};
-		let named = write_named(&mut txn, &now, (names, slots))?;
 		let added = now.next.checked_sub(next);
 		if added.is_none_or(|added| added > MAX_CHANGES as u64) {
 			return Err(txn.bad_page(record));
@@ -870,7 +1125,7 @@ impl<D: Disk> State<D> {
 			// (Its spent outputs are none: the blocks after it are undone.
 			// If a bug left some, the file's check finds their pages.)
 			if let Some(past) = slot.take_if(|past| past.height == now.blocks) {
-				self.tree.free(&mut txn, &past.hashes)?;
+				free_past((&self.tree, &self.naming), &mut txn, &past)?;
 			}
 		}
 		let latest = latest(&pasts);
@@ -933,18 +1188,20 @@ impl<D: Disk> State<D> {
 			[] => None,
 			_ => Some(txn.write(&self.page)?),
 		};
-		let now = Now {
+		let before = now;
+		let mut now = Now {
 			tree,
 			names,
 			slots,
-			named,
+			named: before.named,
 			next,
-			blocks: now.blocks - 1,
+			blocks: before.blocks - 1,
 			list,
 			tip,
 			pasts,
-			aside: now.aside,
+			aside: before.aside,
 		};
+		write_named(&mut txn, &before, &mut now)?;
 		txn.commit(&now.to_bytes())?;
 		self.now = now;
 		self.records.pop();
@@ -973,6 +1230,12 @@ impl<D: Disk> State<D> {
 				self.tree
 					.check_unhashed(&self.file, root, &mut check, all)?;
 			}
+			let named = &past.named;
+			(naming.names_tree).check_unhashed(&self.file, &named.names, &mut check, all)?;
+			(naming.hashes_tree).check_unhashed(&self.file, &named.hashes, &mut check, all)?;
+			if let Some(page) = named.slots {
+				check.mark(page)?;
+			}
 		}
 		for record in &self.records {
 			let mut next = Some(*record);
@@ -986,7 +1249,13 @@ impl<D: Disk> State<D> {
 		}
 		let (tree, file) = (&self.tree, &self.file);
 		let aside = (&self.now, &self.aside);
-		take::check((tree, file), aside, &mut check, &mut self.page, all)?;
+		take::check(
+			(tree, &self.naming, file),
+			aside,
+			&mut check,
+			&mut self.page,
+			all,
+		)?;
 		check.finish()?;
 		Ok(count)
 	}
@@ -1005,8 +1274,8 @@ impl Naming {
 	fn ops<D: Disk>(
 		&mut self,
 		txn: &mut Transaction<'_, D>,
-		before: &Now,
-		ops: &[Op],
+		(before, beside): (&Now, Option<BesideOf<'_, Names>>),
+		ops: Ops<'_>,
 		height: u32,
 	) -> Result<(NamesRoot, SlotsRoot), Error> {
 		self.names_undo.clear();
@@ -1017,11 +1286,12 @@ impl Naming {
 		if ops.is_empty() && before.slots == SlotsRoot::default() {
 			return Ok((before.names, before.slots));
 		}
-		let mut commits = ops.iter().filter(|op| matches!(op, Op::Commit { .. }));
+		let commits = ops.iter().filter(|op| matches!(op, Op::Commit { .. }));
 		let reveals = ops.iter().filter(|op| matches!(op, Op::Reveal { .. }));
 		if commits.clone().count() > name::COMMITS || reveals.count() > name::REVEALS {
 			return Err(Error::new(Code::NameOpsTooMany));
 		}
+		let mut commits = commits;
 		let undo = &mut self.names_undo;
 		let mut done = |what: u8, key: u128, was: &[u8]| {
 			undo.push(what);
@@ -1034,8 +1304,8 @@ impl Naming {
 			|txn: &Transaction<'_, D>, slot: u32| slots.0.find(txn, slots.1, u64::from(slot));
 		// The block's own slot: what was there is past its time.
 		let own = name::slot(height);
-		let commitment = commits.next_back().map(|op| match op {
-			Op::Commit { commitment } => *commitment,
+		let commitment = commits.next().map(|op| match op {
+			Op::Commit { commitment } => commitment,
 			_ => unreachable!("a commit"),
 		});
 		let change = match (slot_of(txn, own)?, commitment) {
@@ -1062,7 +1332,7 @@ impl Naming {
 				self.kept.push(names::kept(&commitment, height));
 			}
 		}
-		for op in ops {
+		for op in ops.iter() {
 			let (record, change) = match op {
 				Op::Commit { .. } => continue,
 				Op::Reveal {
@@ -1071,10 +1341,10 @@ impl Naming {
 					height: at,
 				} => {
 					// Its commitment is in its slot, of its height, in time.
-					let slot = name::slot(*at);
+					let slot = name::slot(at);
 					let kept = slot_of(txn, slot)?;
-					let is = kept.is_some_and(|k| names::of_kept(&k) == (record.commit(salt), *at));
-					if !is || !name::in_time(*at, height) {
+					let is = kept.is_some_and(|k| names::of_kept(&k) == (record.commit(&salt), at));
+					if !is || !name::in_time(at, height) {
 						return Err(Error::new(Code::CommitmentMissing));
 					}
 					if let Some(was) = kept {
@@ -1119,8 +1389,13 @@ impl Naming {
 			done(REPLACED, place, was);
 			Ok(())
 		};
-		let names =
-			(self.names_tree).update(txn, &before.names, &self.named, &self.held, &mut replaced)?;
+		let names = update_names(
+			&self.names_tree,
+			txn,
+			(&before.names, beside),
+			(&self.named, &self.held),
+			&mut replaced,
+		)?;
 		let mut ignore = |_: &mut Transaction<'_, D>, _, _: &Kept| Ok(());
 		let slots =
 			(self.slots_tree).update(txn, &before.slots, &self.slotted, &self.kept, &mut ignore)?;
@@ -1132,7 +1407,7 @@ impl Naming {
 	fn undo<D: Disk>(
 		&mut self,
 		txn: &mut Transaction<'_, D>,
-		now: &Now,
+		(now, beside): (&Now, Option<BesideOf<'_, Names>>),
 		page: PageRef,
 	) -> Result<(NamesRoot, SlotsRoot), Error> {
 		if page.len() > NAMES_UNDO_PAGE || !page.len().is_multiple_of(NAMED) {
@@ -1182,36 +1457,161 @@ impl Naming {
 		self.named.sort_unstable_by_key(|edit| edit.position);
 		self.slotted.sort_unstable_by_key(|edit| edit.position);
 		let mut ignore = |_: &mut Transaction<'_, D>, _, _: &Held| Ok(());
-		let names =
-			(self.names_tree).update(txn, &now.names, &self.named, &self.held, &mut ignore)?;
+		let names = update_names(
+			&self.names_tree,
+			txn,
+			(&now.names, beside),
+			(&self.named, &self.held),
+			&mut ignore,
+		)?;
 		let mut ignore = |_: &mut Transaction<'_, D>, _, _: &Kept| Ok(());
 		let slots =
 			(self.slots_tree).update(txn, &now.slots, &self.slotted, &self.kept, &mut ignore)?;
 		Ok((names, slots))
 	}
+
+	/// What a past begun at a point where the names' root is `names` and the
+	/// slots' `slots` has of them: their roots, and the slots' piece.
+	fn named_at<D: Disk>(
+		&mut self,
+		txn: &mut Transaction<'_, D>,
+		names: &NamesRoot,
+		slots: &SlotsRoot,
+	) -> Result<Named, Error> {
+		let unit = Unit::top(Tree::Slots);
+		self.slot_records.clear();
+		(self.slots_tree).range(txn, slots, 0..name::SLOTS.into(), &mut self.slot_records)?;
+		let page = match self.slot_records.is_empty() {
+			true => None,
+			false => {
+				state_unit::put_piece::<Slots>(unit, &self.slot_records, &mut self.slot_piece);
+				Some(txn.write(&self.slot_piece)?)
+			}
+		};
+		Ok(Named {
+			names_at: self.names_tree.hash(names),
+			slots_at: self.slots_tree.hash(slots),
+			slots: page,
+			..Named::default()
+		})
+	}
+
+	/// What a block that changed the names from `before` (its edits in
+	/// `named`, what was there in `names_undo`) adds to `past`: the hashes of
+	/// the parts it's the first to change since; and if it's the latest past,
+	/// the records of the names it's the first to change, as they were.
+	/// Allocates nothing.
+	fn keep<D: Disk>(
+		&mut self,
+		txn: &mut Transaction<'_, D>,
+		before: &NamesRoot,
+		past: &mut Named,
+		latest: bool,
+	) -> Result<(), Error> {
+		if self.named.is_empty() {
+			return Ok(());
+		}
+		let (tree, kept) = (&self.names_tree, &self.hashes_tree);
+		for (level, height) in NAME_LEVELS.into_iter().enumerate() {
+			self.keys.clear();
+			let mut last = None;
+			for edit in &self.named {
+				let index = edit.position >> height;
+				if last != Some(index) {
+					last = Some(index);
+					self.keys.push(past::name_key(level, index));
+				}
+			}
+			self.absent.clear();
+			kept.absent(txn, &past.hashes, &self.keys, &mut self.absent)?;
+			if self.absent.is_empty() {
+				continue;
+			}
+			let first = past::name_key(level, 0);
+			self.bases.clear();
+			(self.bases).extend(self.absent.iter().map(|key| (key - first) << height));
+			self.hashes.clear();
+			tree.part_hashes(txn, before, height, &self.bases, &mut self.hashes)?;
+			self.edits.clear();
+			for (key, i) in self.absent.iter().zip(0..) {
+				self.edits.push(EditOf {
+					position: *key,
+					change: Change::Add(i),
+				});
+			}
+			past.hashes = kept.update_unhashed(txn, &past.hashes, &self.edits, &self.hashes)?;
+		}
+		if !latest {
+			return Ok(());
+		}
+		// What each name had before, from the undo page: zeros if none.
+		self.had.clear();
+		for entry in self.names_undo.chunks(NAMED) {
+			let key = u128::from_le_bytes(entry[1..17].try_into().unwrap());
+			let was: &Held = entry[17..].try_into().unwrap();
+			match entry[0] {
+				REGISTERED => self.had.push((key, NO_RECORD)),
+				REPLACED => self.had.push((key, *was)),
+				_ => {}
+			}
+		}
+		self.had.sort_unstable_by_key(|had| had.0);
+		self.keys.clear();
+		self.keys.extend(self.had.iter().map(|had| had.0));
+		self.absent.clear();
+		tree.absent(txn, &past.names, &self.keys, &mut self.absent)?;
+		self.edits.clear();
+		self.records.clear();
+		let mut had = self.had.iter();
+		for key in &self.absent {
+			let (_, was) = had.find(|had| had.0 == *key).expect("one it had");
+			self.edits.push(EditOf {
+				position: *key,
+				change: Change::Add(self.records.len() as u32),
+			});
+			self.records.push(*was);
+		}
+		past.names = tree.update_unhashed(txn, &past.names, &self.edits, &self.records)?;
+		Ok(())
+	}
 }
 
-/// The names page for the roots `(names, slots)`, after `before`: its own if
-/// they're the same, else a new one, and its own goes. None if there's
-/// nothing in either.
+/// Changes the names, with the tree beside them, if there's one (see
+/// `take`).
+fn update_names<D: Disk>(
+	tree: &NamesTree,
+	txn: &mut Transaction<'_, D>,
+	(root, beside): (&NamesRoot, Option<BesideOf<'_, Names>>),
+	(edits, held): (&[EditOf<u128>], &[Held]),
+	removed: &mut state_tree::RemovedOf<'_, D, Names>,
+) -> Result<NamesRoot, Error> {
+	match beside {
+		Some(beside) => tree.update_beside(txn, (root, beside), edits, held, removed),
+		None => tree.update(txn, root, edits, held, removed),
+	}
+}
+
+/// Puts the names page of `now` (whose `named` is still `before`'s) in
+/// place: `before`'s if it's the same, else a new one, and `before`'s goes.
+/// None if there's nothing in it.
 fn write_named<D: Disk>(
 	txn: &mut Transaction<'_, D>,
 	before: &Now,
-	(names, slots): (NamesRoot, SlotsRoot),
-) -> Result<Option<PageRef>, Error> {
-	if (names, slots) == (before.names, before.slots) {
-		return Ok(before.named);
+	now: &mut Now,
+) -> Result<(), Error> {
+	let page = now.named_bytes();
+	if page == before.named_bytes() {
+		now.named = before.named;
+		return Ok(());
 	}
 	if let Some(page) = before.named {
 		txn.free(page)?;
 	}
-	if (names, slots) == Default::default() {
-		return Ok(None);
-	}
-	let mut page = [0; Now::NAMES_PAGE];
-	page[..Root::SIZE].copy_from_slice(&names.to_bytes());
-	page[Root::SIZE..].copy_from_slice(&slots.to_bytes());
-	Ok(Some(txn.write(&page)?))
+	now.named = match page == [0; Now::NAMES_PAGE] {
+		true => None,
+		false => Some(txn.write(&page)?),
+	};
+	Ok(())
 }
 
 /// Changes the live tree, with what's beside it, if anything (see `take`).
@@ -1234,20 +1634,39 @@ fn latest(pasts: &[Option<Past>; PASTS]) -> Option<u64> {
 	pasts.iter().flatten().map(|past| past.height).max()
 }
 
-/// Puts `past` in place of the oldest of `pasts`, if there's no room.
+/// Puts `past` in place of the oldest of `pasts`, if there's no room: at a
+/// point where the names' root is `names` and the slots' `slots`.
 fn begin<D: Disk>(
-	tree: &StateTree,
+	(tree, naming): (&StateTree, &mut Naming),
 	txn: &mut Transaction<D>,
 	pasts: &mut [Option<Past>; PASTS],
-	past: Past,
+	(names, slots): (&NamesRoot, &SlotsRoot),
+	mut past: Past,
 ) -> Result<(), Error> {
 	let height = |past: &Option<Past>| past.map_or(0, |past| past.height);
 	let slot = pasts.iter_mut().min_by_key(|past| height(past)).unwrap();
 	if let Some(old) = slot.take() {
-		tree.free(txn, &old.spent)?;
-		tree.free(txn, &old.hashes)?;
+		free_past((tree, naming), txn, &old)?;
 	}
+	past.named = naming.named_at(txn, names, slots)?;
 	*slot = Some(past);
+	Ok(())
+}
+
+/// Frees what `past` keeps.
+fn free_past<D: Disk>(
+	(tree, naming): (&StateTree, &Naming),
+	txn: &mut Transaction<D>,
+	past: &Past,
+) -> Result<(), Error> {
+	tree.free(txn, &past.spent)?;
+	tree.free(txn, &past.hashes)?;
+	let named = &past.named;
+	naming.names_tree.free(txn, &named.names)?;
+	naming.hashes_tree.free(txn, &named.hashes)?;
+	if let Some(page) = named.slots {
+		txn.free(page)?;
+	}
 	Ok(())
 }
 
@@ -1411,22 +1830,34 @@ fn read_undo<'b>(
 pub(crate) mod tests {
 	use super::*;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
-	use crate::state_tree::tests::{Model, empty_hashes, hash_of, output, records, simple_hash};
+	use crate::state_tree::tests::{
+		Model, empty_hashes, hash_of, output, records, simple_hash, state_of,
+	};
 	use crate::state_unit::Form;
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::fs;
 
+	/// The bytes of `ops`, one after another, in the order given.
+	pub fn op_bytes(ops: &[Op]) -> Vec<u8> {
+		let mut bytes = Vec::new();
+		for op in ops {
+			op.write(&mut bytes);
+		}
+		bytes
+	}
+
 	/// Applies a block of no outputs and `ops`, as the next.
-	fn named(state: &mut State<SimDisk>, ops: &[Op]) -> Result<(), Error> {
+	pub(super) fn named<D: Disk>(state: &mut State<D>, ops: &[Op]) -> Result<(), Error> {
 		let tip = [(state.blocks() as u8).wrapping_add(1); 32];
+		let bytes = op_bytes(ops);
 		let change = StateChange {
 			spent: &[],
 			outputs: &[],
-			hash: state.hash(),
+			hash: [0; 32],
 			tip,
-			ops,
+			ops: Ops::read(&bytes, ops.len() as u64).unwrap().0,
 		};
-		state.apply(Verified::without_checking(change))
+		state.apply(Verified::without_a_hash(change))
 	}
 
 	fn failed(state: &mut State<SimDisk>, ops: &[Op], code: Code) {
@@ -1573,6 +2004,284 @@ pub(crate) mod tests {
 		state.check(true).unwrap();
 	}
 
+	/// Names, as a test's state has them: by place.
+	pub(super) type NamesModel = std::collections::BTreeMap<u128, Held>;
+	/// Slots, by slot.
+	pub(super) type SlotsModel = std::collections::BTreeMap<u64, Kept>;
+
+	/// A name's record: of `name`, its data `data`.
+	pub(super) fn name_record(name: &str, data: u8) -> name::Record {
+		name::Record {
+			name: name::Name::new(name).unwrap(),
+			owner: [1; 32],
+			value: [2; 32],
+			data: [data; 32],
+		}
+	}
+
+	/// Puts `records` in the names of `state`, which has none, at once: as
+	/// if blocks had.
+	pub(super) fn fill_names<D: Disk>(state: &mut State<D>, records: &[name::Record]) {
+		let before = state.now;
+		assert_eq!(before.names, NamesRoot::default());
+		let mut now = before;
+		let mut named: Vec<(u128, Held)> = records
+			.iter()
+			.map(|r| (r.name.place(), r.to_bytes()))
+			.collect();
+		named.sort_unstable_by_key(|named| named.0);
+		let edits: Vec<EditOf<u128>> = (0..named.len())
+			.map(|i| EditOf {
+				position: named[i].0,
+				change: Change::Add(i as u32),
+			})
+			.collect();
+		let held: Vec<Held> = named.iter().map(|named| named.1).collect();
+		let mut txn = state.file.begin().unwrap();
+		let mut ignore = |_: &mut Transaction<'_, D>, _, _: &Held| Ok(());
+		let tree = &state.naming.names_tree;
+		now.names = tree
+			.update(&mut txn, &before.names, &edits, &held, &mut ignore)
+			.unwrap();
+		write_named(&mut txn, &before, &mut now).unwrap();
+		txn.commit(&now.to_bytes()).unwrap();
+		state.now = now;
+	}
+
+	/// Names to begin with: `count` by name, and `ground` more ground to be
+	/// in the first part of the names' top: so it's a list, and its first
+	/// part is too.
+	pub(super) fn some_names(count: usize, ground: usize) -> Vec<name::Record> {
+		let mut records: Vec<_> = (0..count)
+			.map(|i| name_record(&format!("n{i}"), 0))
+			.collect();
+		let mut tries = 0;
+		while records.len() < count + ground {
+			let record = name_record(&format!("g{tries}"), 0);
+			tries += 1;
+			if record.name.place() >> 121 == 0 {
+				records.push(record);
+			}
+		}
+		records
+	}
+
+	/// What a test's chain of names does: each block commits a name, reveals
+	/// some committed in time, and updates some of those there.
+	#[derive(Clone)]
+	pub(super) struct NameChain {
+		pub(super) names: NamesModel,
+		pub(super) slots: SlotsModel,
+		/// Names committed, and their blocks' heights.
+		committed: Vec<(name::Record, u32)>,
+		/// The most names a block updates. (150 at most: few enough for a
+		/// page of the tests'.)
+		pub(super) updates: usize,
+	}
+
+	impl NameChain {
+		pub(super) fn of(records: &[name::Record]) -> Self {
+			Self {
+				names: records
+					.iter()
+					.map(|r| (r.name.place(), r.to_bytes()))
+					.collect(),
+				slots: SlotsModel::new(),
+				committed: Vec::new(),
+				updates: 150,
+			}
+		}
+
+		/// The operations of the block at `height`, by `rng`; and what it
+		/// does to the names and the slots.
+		pub(super) fn block(&mut self, height: u32, rng: &mut FuzzRng) -> Vec<Op> {
+			let salt = [7; 32];
+			let mut ops = Vec::new();
+			let own = u64::from(name::slot(height));
+			match rng.one_in(4) {
+				true => {
+					self.slots.remove(&own);
+				}
+				false => {
+					let record = name_record(&format!("c{height}x{}", rng.next() % 1000), 1);
+					let commitment = record.commit(&salt);
+					ops.push(Op::Commit { commitment });
+					self.slots.insert(own, names::kept(&commitment, height));
+					self.committed.push((record, height));
+				}
+			}
+			let mut revealed = Vec::new();
+			let reveals = rng.below(name::REVEALS + 1);
+			let mut at = 0;
+			while at < self.committed.len() && revealed.len() < reveals {
+				let (record, committed) = self.committed[at];
+				let place = record.name.place();
+				let ready = committed + name::REVEAL_FROM <= height;
+				if ready && name::in_time(committed, height) && !self.names.contains_key(&place) {
+					self.committed.remove(at);
+					ops.push(Op::Reveal {
+						record,
+						salt,
+						height: committed,
+					});
+					self.slots.remove(&u64::from(name::slot(committed)));
+					revealed.push(place);
+				} else {
+					at += 1;
+				}
+			}
+			let keys: Vec<u128> = self.names.keys().copied().collect();
+			let mut updated = std::collections::BTreeSet::new();
+			for _ in 0..rng.below(self.updates) {
+				updated.insert(keys[rng.below(keys.len())]);
+			}
+			for place in updated {
+				let mut record = name::Record::from_bytes(&self.names[&place]).unwrap();
+				record.data = [rng.next() as u8; 32];
+				ops.push(Op::Update { record });
+				self.names.insert(place, record.to_bytes());
+			}
+			for op in &ops {
+				if let Op::Reveal { record, .. } = op {
+					self.names.insert(record.name.place(), record.to_bytes());
+				}
+			}
+			ops
+		}
+
+		/// The roots of the names and of the slots.
+		pub(super) fn roots(&self) -> (Hash, Hash) {
+			let names: Vec<_> = self.names.iter().map(|(p, r)| (*p, *r)).collect();
+			let slots: Vec<_> = self.slots.iter().map(|(s, k)| (*s, *k)).collect();
+			(
+				NamesTree::new().records_hash(0, name::HEIGHT, &names),
+				SlotsTree::new().records_hash(0, names::SLOTS_HEIGHT, &slots),
+			)
+		}
+	}
+
+	/// The names and the slots `state` serves at each of its pasts' points
+	/// are the ones it had there (in `history`, by height): the names, unit
+	/// by unit from their top down, each a piece if it has no more than a
+	/// piece can and else a list; the slots, a piece; and the outputs' top
+	/// has their roots there.
+	fn assert_names_served(state: &State<SimDisk>, history: &[(NamesModel, SlotsModel)]) {
+		let (names_tree, slots_tree) = (NamesTree::new(), SlotsTree::new());
+		let mut room = UnitRoom::new();
+		let mut out = state_unit::unit_room();
+		let (mut hashes, mut records) = (Vec::new(), Vec::new());
+		for past in state.pasts() {
+			let (names, slots) = &history[past.height as usize];
+			let naming = NameChain {
+				names: names.clone(),
+				slots: slots.clone(),
+				committed: Vec::new(),
+				updates: 0,
+			};
+			let (names_root, slots_root) = naming.roots();
+			// The outputs' top, held to the point's state.
+			assert!(
+				state
+					.unit(&past.tip, Unit::TOP, &mut room, &mut out)
+					.unwrap()
+			);
+			let outputs = StateTree::new().empty(HEIGHT);
+			let point = crate::reach::state_of(&outputs, &names_root, &slots_root);
+			let header = state_unit::tests::point_header(past.height as u32, past.next, point);
+			let tree = StateTree::new();
+			let (mut list, mut kept) = (Vec::new(), Vec::new());
+			let top = state_unit::take_top(&tree, &header, &out, &mut list, &mut kept).unwrap();
+			assert_eq!((top.head.names, top.head.slots), (names_root, slots_root));
+			// The names.
+			let mut taken = NamesModel::new();
+			let mut asked = vec![(Unit::top(Tree::Names), names_root)];
+			while let Some((unit, hash)) = asked.pop() {
+				let allocated = allocations_during(|| {
+					assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
+				});
+				assert_eq!(allocated, 0);
+				let read = state_unit::read_unit(
+					&names_tree,
+					unit,
+					0,
+					&hash,
+					&out,
+					&mut hashes,
+					&mut records,
+				);
+				let count = names.range(unit.span()).count();
+				assert_eq!(read == Some(Form::Piece), count <= PIECE_NAMES, "{unit:?}");
+				if read == Some(Form::Piece) {
+					assert!(state_unit::piece_holds(&names_tree, unit, &hash, &records));
+					taken.extend(records.iter().copied());
+					continue;
+				}
+				assert_eq!(read, Some(Form::List), "{unit:?}");
+				let below = unit.below().unwrap();
+				for (index, hash) in unit.parts(0).zip(&hashes) {
+					if *hash != names_tree.empty(below) {
+						asked.push((unit.part(index), *hash));
+					}
+				}
+			}
+			assert!(taken == *names, "at {}", past.height);
+			// The slots.
+			let unit = Unit::top(Tree::Slots);
+			assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
+			let mut kept = Vec::new();
+			assert!(state_unit::take_piece(
+				&slots_tree,
+				unit,
+				0,
+				&slots_root,
+				&out,
+				&mut kept
+			));
+			assert!(kept.into_iter().eq(slots.iter().map(|(s, k)| (*s, *k))));
+		}
+	}
+
+	/// At each sync point it keeps a past of, the state serves the names
+	/// and the slots as they were there: as names are revealed and updated
+	/// since, blocks undone and others applied, and the file opened again.
+	#[test]
+	fn the_names_at_a_point_are_served_as_they_were() {
+		let mut rng = FuzzRng::new(11);
+		let mut state = load(SimDisk::new(), 64).with_sync_points(4);
+		let records = some_names(1500, 600);
+		fill_names(&mut state, &records);
+		let mut naming = NameChain::of(&records);
+		let mut history = vec![(naming.names.clone(), naming.slots.clone())];
+		let apply = |state: &mut State<SimDisk>, naming: &mut NameChain, rng: &mut FuzzRng| {
+			let ops = naming.block(state.blocks() as u32 + 1, rng);
+			named(state, &ops).unwrap();
+			(naming.names.clone(), naming.slots.clone())
+		};
+		for _ in 0..14 {
+			history.push(apply(&mut state, &mut naming, &mut rng));
+			assert_names_served(&state, &history);
+		}
+		assert_eq!(state.pasts().count(), PASTS);
+		state.check(true).unwrap();
+		// Undone to just after a point, and other blocks applied.
+		for _ in 0..5 {
+			state.undo().unwrap();
+			history.pop();
+			assert_names_served(&state, &history);
+		}
+		let (names, slots) = history.last().unwrap().clone();
+		naming.names = names;
+		naming.slots = slots;
+		naming.committed.clear();
+		for _ in 0..6 {
+			history.push(apply(&mut state, &mut naming, &mut rng));
+			assert_names_served(&state, &history);
+		}
+		state.check(true).unwrap();
+		let state = load(state.file.into_disk(), 64).with_sync_points(4);
+		assert_names_served(&state, &history);
+	}
+
 	#[test]
 	fn what_undoes_names_goes_with_the_block_s_record() {
 		let mut state = load(SimDisk::new(), 3);
@@ -1616,7 +2325,7 @@ pub(crate) mod tests {
 				hash: self.hash,
 				// Each block's own: its state's.
 				tip: self.hash,
-				ops: &[],
+				ops: Ops::default(),
 			})
 		}
 	}
@@ -1643,7 +2352,7 @@ pub(crate) mod tests {
 				.model
 				.extend((self.next..).zip(outputs.iter().copied()));
 			after.next += n as u64;
-			let hash = hash_of(&after.model);
+			let hash = state_of(&after.model);
 			let block = Block {
 				spent,
 				outputs,
@@ -1673,7 +2382,7 @@ pub(crate) mod tests {
 		let empty = empty_hashes();
 		for past in state.pasts() {
 			let at = &history[past.height as usize];
-			assert_eq!((past.next, past.tip), (at.next, hash_of(&at.model)));
+			assert_eq!((past.next, past.tip), (at.next, state_of(&at.model)));
 			// Each has what's spent until the next.
 			let spent = records(&state.file, &past.spent);
 			let live = |position: &u64| now.model.contains_key(position);
@@ -1731,18 +2440,20 @@ pub(crate) mod tests {
 			let served = state.pasts().find(|served| served.tip == past.tip);
 			let at = &history[served.unwrap().height as usize];
 			let mut taken = Model::new();
+			// The top unit is of the outputs' root.
 			let mut asked = vec![(Unit::TOP, hash_of(&at.model))];
 			while let Some((unit, hash)) = asked.pop() {
 				assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
 				let form = match unit == Unit::TOP {
 					true => {
 						let height = past.height as u32;
-						let header = state_unit::tests::point_header(height, at.next, hash);
+						let state = of_outputs(&hash);
+						let header = state_unit::tests::point_header(height, at.next, state);
 						let top =
 							state_unit::take_top(&tree, &header, &out, &mut hashes, &mut records);
-						let (next, form) = top.unwrap();
-						assert_eq!(next, at.next);
-						form
+						let top = top.unwrap();
+						assert_eq!((top.head.next, top.outputs), (at.next, hash));
+						top.form
 					}
 					false => {
 						let next = at.next;
@@ -1752,7 +2463,7 @@ pub(crate) mod tests {
 					}
 				};
 				// A piece if it has no more outputs than one can.
-				let count = at.model.range(unit.span()).count();
+				let count = at.model.range(unit.span_of::<Outputs>()).count();
 				assert_eq!(form == Form::Piece, count <= PIECE_OUTPUTS, "{unit:?}");
 				let Form::List = form else {
 					assert!(state_unit::piece_holds(&tree, unit, &hash, &records));
@@ -1785,12 +2496,12 @@ pub(crate) mod tests {
 	}
 
 	pub(super) fn assert_is(state: &mut State<SimDisk>, expected: &Expected, blocks: u64) {
-		assert_eq!(state.hash(), hash_of(&expected.model));
+		assert_eq!(state.hash(), state_of(&expected.model));
 		// Each test block's tip is its state's hash; none before the first.
 		let tip = if blocks == 0 {
 			[0; 32]
 		} else {
-			hash_of(&expected.model)
+			state_of(&expected.model)
 		};
 		assert_eq!(state.tip(), tip);
 		assert_eq!(state.next_position(), expected.next);
@@ -1995,7 +2706,7 @@ pub(crate) mod tests {
 		let first = Block {
 			spent: vec![],
 			outputs,
-			hash: hash_of(&model),
+			hash: state_of(&model),
 		};
 		state.apply(first.verified()).unwrap();
 		let now = Expected { model, next: 20 };
@@ -2025,7 +2736,7 @@ pub(crate) mod tests {
 		let spend = Block {
 			spent: vec![3],
 			outputs: vec![],
-			hash: hash_of(&after.model),
+			hash: state_of(&after.model),
 		};
 		state.apply(spend.verified()).unwrap();
 		let e = state.apply(spend.verified()).unwrap_err();
@@ -2057,9 +2768,9 @@ pub(crate) mod tests {
 			}
 		));
 		state.records[0] = right;
-		assert_eq!(state.hash(), hash_of(&after.model));
+		assert_eq!(state.hash(), state_of(&after.model));
 		state.undo().unwrap();
-		assert_eq!(state.hash(), hash_of(&Model::new()));
+		assert_eq!(state.hash(), state_of(&Model::new()));
 	}
 
 	fn problem<T>(result: Result<T, Error>) -> StoreFileProblem {
@@ -2141,7 +2852,7 @@ pub(crate) mod tests {
 			.fill(500, |i| i * 7, |i| outputs[i as usize % outputs.len()])
 			.unwrap();
 		assert_eq!((state.next_position(), state.blocks()), (499 * 7 + 1, 0));
-		assert_eq!(state.hash(), hash_of(&model));
+		assert_eq!(state.hash(), state_of(&model));
 		assert_eq!(state.check(true).unwrap(), 500);
 		drop(state);
 
@@ -2154,16 +2865,16 @@ pub(crate) mod tests {
 				outputs: &outputs[..1],
 				hash: [0; 32],
 				tip: [0; 32],
-				ops: &[],
+				ops: Ops::default(),
 			});
 			state.apply(block).unwrap();
 			assert_eq!(state.get(14).unwrap(), None);
 			let mut after = model.clone();
 			after.remove(&14);
 			after.insert(499 * 7 + 1, outputs[0]);
-			assert_eq!(state.hash(), hash_of(&after));
+			assert_eq!(state.hash(), state_of(&after));
 			state.undo().unwrap();
-			assert_eq!(state.hash(), hash_of(&model));
+			assert_eq!(state.hash(), state_of(&model));
 			let (used, length) = state.space();
 			assert!(0 < used && used <= length);
 		}
@@ -2194,7 +2905,7 @@ pub(crate) mod tests {
 			}
 		});
 		assert_eq!(allocations, 0);
-		assert_eq!(state.hash(), hash_of(&Model::new()));
+		assert_eq!(state.hash(), state_of(&Model::new()));
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -2264,6 +2975,34 @@ pub(crate) mod tests {
 	/// Units of every kind, of a state with outputs in many of them: full
 	/// lists, a full piece, and lists of the top's first and later parts.
 	/// Also as blocks change them, and are undone.
+	/// A unit of as many outputs as a piece may have is a piece; of one
+	/// more, a list.
+	#[test]
+	fn a_unit_of_a_piece_s_worth_is_a_piece() {
+		for (count, form) in [
+			(PIECE_OUTPUTS, Form::Piece),
+			(PIECE_OUTPUTS + 1, Form::List),
+		] {
+			let mut state = load(SimDisk::new(), 8);
+			let count = count as u64;
+			state.fill(count, |i| i, output).unwrap();
+			let change = StateChange {
+				spent: &[],
+				outputs: &[],
+				hash: state.hash(),
+				tip: [1; 32],
+				ops: Ops::default(),
+			};
+			state.apply(Verified::without_checking(change)).unwrap();
+			state.begin_past().unwrap();
+			let tip = state.pasts().max_by_key(|past| past.height).unwrap().tip;
+			let (mut room, mut out) = (UnitRoom::default(), state_unit::unit_room());
+			let unit = Unit::new(Tree::Outputs, 17, 0).unwrap();
+			assert!(state.unit(&tip, unit, &mut room, &mut out).unwrap());
+			assert_eq!(state_unit::form_of(unit, &out), Some(form), "{count}");
+		}
+	}
+
 	#[test]
 	fn a_point_is_served_in_units() {
 		let mut rng = FuzzRng::new(7);
@@ -2320,25 +3059,34 @@ pub(crate) mod tests {
 			out.len()
 		};
 		let model = &history[past.height as usize].model;
-		let count = |unit: Option<Unit>| model.range(unit.unwrap().span()).count();
+		let count = |unit: Option<Unit>| model.range(unit.unwrap().span_of::<Outputs>()).count();
 		// Lists of all their parts below the next position.
-		assert_eq!(read(Some(Unit::TOP), &mut out), 8 + 1 + 2 * 32);
+		assert_eq!(read(Some(Unit::TOP), &mut out), 72 + 1 + 2 * 32);
 		for height in [35, 29, 23, 17] {
-			assert!(count(Unit::new(height, 0)) > PIECE_OUTPUTS);
-			assert_eq!(read(Unit::new(height, 0), &mut out), 1 + 64 * 32);
+			assert!(count(Unit::new(Tree::Outputs, height, 0)) > PIECE_OUTPUTS);
+			assert_eq!(
+				read(Unit::new(Tree::Outputs, height, 0), &mut out),
+				1 + 64 * 32
+			);
 		}
-		let spread = Unit::new(35, 1);
+		let spread = Unit::new(Tree::Outputs, 35, 1);
 		assert!(count(spread) > PIECE_OUTPUTS);
 		let parts = (past.next - (1 << 35)).div_ceil(1 << 29) as usize;
 		assert_eq!(read(spread, &mut out), 1 + 32 * parts);
 		// Pieces, packed or far apart.
-		let full = count(Unit::new(11, 0));
-		assert_eq!(read(Unit::new(11, 0), &mut out), 3 + 46 * full);
+		let full = count(Unit::new(Tree::Outputs, 11, 0));
+		assert_eq!(
+			read(Unit::new(Tree::Outputs, 11, 0), &mut out),
+			3 + 46 * full
+		);
 		assert!(full > 1500, "{full}");
-		let apart = count(Unit::new(29, 64));
-		assert_eq!(read(Unit::new(29, 64), &mut out), 3 + 48 * apart);
+		let apart = count(Unit::new(Tree::Outputs, 29, 64));
+		assert_eq!(
+			read(Unit::new(Tree::Outputs, 29, 64), &mut out),
+			3 + 48 * apart
+		);
 		assert!(apart > 100, "{apart}");
-		assert_eq!(read(Unit::new(11, 2), &mut out), 3);
+		assert_eq!(read(Unit::new(Tree::Outputs, 11, 2), &mut out), 3);
 		assert_eq!(out, [0, 0, 0]);
 	}
 
