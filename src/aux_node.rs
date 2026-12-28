@@ -13,6 +13,7 @@ use crate::aux_tree::Position;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
+use crate::stamp::Stamps;
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -48,6 +49,50 @@ pub struct FileWanted {
 	pub max: u64,
 }
 
+/// How many peers following a rule's subtree are enough: more aren't looked
+/// for.
+pub const ENOUGH: usize = 2;
+/// How many of the followers a peer tells of are tried.
+pub const TRIED: usize = 2;
+/// How long between asking one peer and the next for followers; and once
+/// all were, at first, and at most, before they're asked again.
+pub const FIND_NEXT: Micros = 5_000_000;
+pub const FIND_AGAIN: Micros = 60_000_000;
+pub const FIND_MOST: Micros = 3_600_000_000;
+
+/// Looking for peers that follow what we do (`GET_FOLLOWERS`): one peer
+/// asked at a time, and seldom if it comes to nothing.
+pub struct Finding {
+	/// When the next is asked; `None` to begin soon.
+	pub at: Option<Micros>,
+	/// The peer slot to go on from.
+	pub next: usize,
+	/// How long to wait once all were asked.
+	pub again: Micros,
+	/// Who was asked last, for what, until it answers.
+	pub asked: Option<(usize, Position)>,
+	/// The followers tried so far, to go on to others.
+	pub tried: usize,
+}
+
+impl Finding {
+	pub fn new() -> Self {
+		Self {
+			at: None,
+			next: 0,
+			again: FIND_AGAIN,
+			asked: None,
+			tried: 0,
+		}
+	}
+}
+
+impl Default for Finding {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 pub struct Aux {
 	pub kept: Kept,
 	pub files: Files,
@@ -60,6 +105,12 @@ pub struct Aux {
 	/// Room for an answer read from a file.
 	pub file_answer: Box<[u8; ANSWER_MOST]>,
 	pub mine: Mine,
+	/// Whether the node mines: if not, no block will have our leaves.
+	pub mines: bool,
+	pub stamps: Stamps,
+	/// The tip stamps were last looked over at.
+	pub stamped: Option<Hash>,
+	pub finding: Finding,
 	pub get: Option<Get>,
 	/// Whether the file the leaf fetched names is to be fetched then, and
 	/// its most bytes (`aux get ... files`).
@@ -106,6 +157,10 @@ impl Aux {
 			file_queue: VecDeque::with_capacity(QUEUE),
 			file_answer: Box::new([0; ANSWER_MOST]),
 			mine: Mine::open(dir)?,
+			mines: true,
+			stamps: Stamps::open(dir)?,
+			stamped: None,
+			finding: Finding::new(),
 			get: None,
 			get_file: None,
 			rules: Rules::open(dir, given)?,

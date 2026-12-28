@@ -468,7 +468,7 @@ impl Kept {
 	}
 
 	/// The hash of `pos` of the block `id`, if an answer held has it.
-	fn hash_of(&mut self, id: &Hash, pos: Position) -> Result<Option<Hash>, Error> {
+	pub fn hash_of(&mut self, id: &Hash, pos: Position) -> Result<Option<Hash>, Error> {
 		for depth in (0..=pos.depth)
 			.rev()
 			.filter(|depth| depth.is_multiple_of(STEP))

@@ -1,14 +1,14 @@
 //! The prompt's `aux` commands (see `docs/aux-leaves.md`): our miner's leaves,
 //! fetching a block's, following subtrees, and what's held.
 //!
-//! A value is 64 digits of base sixteen, or a file's path: the file's plain
-//! BLAKE3 hash is used, as `b3sum` gives it. The prompt's thread reads the
-//! file ([`resolve`]), so the chain thread never waits on a disk for it.
+//! These show and move the parts, for developers: what they're for is
+//! `publish`, `follow`, `show`, `stamp` and `verify` ([`crate::share`]). A
+//! value is 64 digits of base sixteen.
 
 use crate::aux_file::{self, Why as FileWhy};
 use crate::aux_follow::{self, Rule};
 use crate::aux_kept::{FOREVER, Why};
-use crate::aux_own::{self, Kind, Own, Place, Refusal, Which};
+use crate::aux_own::{Kind, Own, Place, Refusal, Which};
 use crate::aux_tree::{self, Position};
 use crate::console::Reply;
 use crate::domain::Hash;
@@ -16,18 +16,15 @@ use crate::keeper::{Fetching, FileFetching, Keeper};
 use crate::mining::Hex;
 use crate::page_file::Disk;
 use std::fmt::Write as _;
-use std::path::Path;
 
 pub const USAGE: &str = "\
 aux                             Our miner's aux leaves, what its blocks commit to, and our
                                 follow rules
-aux keep DEPTH INDEX VALUE      A leaf at (DEPTH, INDEX) in every block our miner makes. VALUE is
-                                64 hex digits, or a file: its BLAKE3 hash (./NAME for a file
-                                named as 64 hex digits), which is held and served too, until
-                                1008 blocks after the leaf's last block
+aux keep DEPTH INDEX VALUE      A leaf at (DEPTH, INDEX) in every block our miner makes: VALUE is 64
+                                hex digits ('publish' takes a file)
 aux once VALUE [under] DEPTH INDEX
                                 A leaf in our blocks until one is the chain's: at (DEPTH, INDEX),
-                                or anywhere under it. A file is held and served, as for keep
+                                or anywhere under it ('stamp' takes a document)
 aux off|on|remove DEPTH INDEX|VALUE
                                 Switch one of our leaves off or on, or take it out
 aux get HEIGHT|tip [DEPTH INDEX [files [max=SIZE]]]
@@ -49,7 +46,6 @@ pub const FILE_USAGE: &str = "\
 file                            The files held: each one's hash, bytes, and why it's held
 file at HEIGHT|tip DEPTH INDEX  Where the file is that the block's leaf at (DEPTH, INDEX), or each
                                 under it, names
-file at DEPTH INDEX             The same of every block whose leaves are held, the latest first
 file add PATH                   Hold and serve the file at PATH: a copy, in the data dir
 file get HASH [max=SIZE]        Fetch the file whose BLAKE3 hash is HASH from peers (max default 1G)
 file remove HASH                Let go of a file held by file add or file get";
@@ -60,8 +56,9 @@ pub const FILE_MAX: u64 = 1 << 30;
 /// The answer to `file` and its `args`. Allocates.
 pub fn file_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
-	args: &[&str],
+	line: &str,
 ) -> Reply {
+	let args: Vec<&str> = line.split_whitespace().skip(1).collect();
 	let Some(aux) = keeper.aux() else {
 		return Reply::Text(String::from("This node keeps no aux leaves, nor files"));
 	};
@@ -71,21 +68,18 @@ pub fn file_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		(Some("at"), [h, depth, index]) => height_or_tip(keeper, h)
 			.and_then(|h| Ok((h, position(depth, index)?)))
 			.and_then(|(h, at)| file_at(keeper, h, at)),
-		(Some("at"), [depth, index]) => position(depth, index).and_then(|at| files_at(keeper, at)),
 		(Some("add"), path) if !path.is_empty() => {
 			return Reply::Import {
 				dir: aux.files.dir().to_path_buf(),
-				path: path.join(" "),
+				// As it was typed, spaces and all.
+				path: crate::share::after(line, 2).to_string(),
+				then: String::from("file added"),
 			};
 		}
-		(Some(told @ ("added" | "ours")), [hash]) => value(hash).and_then(|hash| {
-			let why = match told {
-				"ours" => FileWhy::Ours,
-				_ => FileWhy::Added,
-			};
+		(Some("added"), [hash]) => value(hash).and_then(|hash| {
 			let files = &mut keeper.aux_mut().expect("kept").files;
 			files
-				.adopt(&hash, why, 0)
+				.adopt(&hash, FileWhy::Added, 0)
 				.map_err(|e| format!("The file couldn't be held: {e}"))?;
 			let len = files.get(&hash).map_or(0, |held| held.len);
 			Ok(format!(
@@ -110,7 +104,7 @@ pub fn file_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			}
 			match (was, files.get(&hash)) {
 				(_, Some(held)) if named && held.is(FileWhy::Ours) => Ok(format!(
-					"File {} is held still, as a leaf of ours names it: aux remove takes that out",
+					"File {} is held still, as a leaf of ours names it: 'unpublish' takes that out",
 					Hex(&hash)
 				)),
 				(false, _) => Err(format!(
@@ -131,7 +125,7 @@ pub fn file_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The file `hash`: its bytes and where it is, in full; or that it isn't
 /// held.
-fn file_place(files: &aux_file::Files, hash: &Hash) -> String {
+pub(crate) fn file_place(files: &aux_file::Files, hash: &Hash) -> String {
 	let Some(held) = files.get(hash) else {
 		return String::from("not held");
 	};
@@ -180,76 +174,6 @@ fn file_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			1 => format!("{get} fetches it"),
 			_ => String::from("'file get HASH' fetches one"),
 		});
-	}
-	Ok(said.join("\n"))
-}
-
-/// The most rows [`files_at`] says.
-const ROWS: usize = 20;
-
-/// Which files the leaves at or under `at` have named in our chain's blocks
-/// whose leaves are held, and where they are: a row for each run of blocks
-/// naming the same, the latest first. Allocates.
-fn files_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
-	at: Position,
-) -> Result<String, String> {
-	struct Run {
-		at: Position,
-		value: Hash,
-		first: u32,
-		last: u32,
-		blocks: u32,
-	}
-	let mut held = keeper.aux().expect("kept").kept.held();
-	held.sort_by_key(|one| one.height);
-	let mut runs: Vec<Run> = Vec::new();
-	for one in held {
-		if !block(keeper, one.height).is_ok_and(|(id, _)| id == one.id) {
-			continue;
-		}
-		let kept = &mut keeper.aux_mut().expect("kept").kept;
-		let leaves =
-			(kept.leaves(&one.id)).map_err(|e| format!("The held leaves couldn't be read: {e}"))?;
-		for leaf in leaves.iter().filter(|leaf| at.contains(leaf.at)) {
-			match runs.iter_mut().rev().find(|run| run.at == leaf.at) {
-				Some(run) if run.value == leaf.value => {
-					run.last = one.height;
-					run.blocks += 1;
-				}
-				_ => runs.push(Run {
-					at: leaf.at,
-					value: leaf.value,
-					first: one.height,
-					last: one.height,
-					blocks: 1,
-				}),
-			}
-		}
-	}
-	if runs.is_empty() {
-		return Ok(format!(
-			"No block's leaf is held at ({}, {}): 'aux follow' or 'aux get' fetches them",
-			at.depth, at.index
-		));
-	}
-	runs.sort_by_key(|run| std::cmp::Reverse((run.last, run.first)));
-	let files = &keeper.aux().expect("kept").files;
-	let mut said = Vec::new();
-	for run in runs.iter().take(ROWS) {
-		said.push(format!(
-			"blocks {} to {} ({} held) ({}, {}) {}: {}",
-			run.first,
-			run.last,
-			run.blocks,
-			run.at.depth,
-			run.at.index,
-			Hex(&run.value),
-			file_place(files, &run.value)
-		));
-	}
-	if runs.len() > ROWS {
-		said.push(format!("and {} before", runs.len() - ROWS));
 	}
 	Ok(said.join("\n"))
 }
@@ -344,68 +268,7 @@ pub(crate) fn hex(text: &str) -> Option<Hash> {
 	Some(out)
 }
 
-/// Which word of an `aux` line, if any, is a value.
-fn value_word(words: &[&str]) -> Option<usize> {
-	match (
-		words.get(1).map(|w| w.to_ascii_lowercase()).as_deref(),
-		words.len(),
-	) {
-		(Some("keep"), 5) => Some(4),
-		(Some("once"), 5 | 6) => Some(2),
-		(Some("off" | "on" | "remove"), 3) => Some(2),
-		_ => None,
-	}
-}
-
-/// The file an `aux keep` or `aux once` names in its value's place, if one
-/// does and the rest of `line` reads: to be held, and its hash put in its
-/// place ([`with_value`]). Allocates.
-pub fn file_named(line: &str) -> Option<String> {
-	let words: Vec<&str> = line.split_whitespace().collect();
-	let is = |at: usize, word: &str| words[at].eq_ignore_ascii_case(word);
-	let place = match words.len() {
-		5 if is(1, "keep") => 2,
-		5 if is(1, "once") => 3,
-		6 if is(1, "once") && is(3, "under") => 4,
-		_ => return None,
-	};
-	let word = words[value_word(&words)?];
-	let reads = is(0, "aux") && position(words[place], words[place + 1]).is_ok();
-	(reads && hex(word).is_none()).then(|| word.to_string())
-}
-
-/// `line`, its value put as `hash`. Allocates.
-pub fn with_value(line: &str, hash: &Hash) -> String {
-	let mut words: Vec<&str> = line.split_whitespace().collect();
-	let value = Hex(hash).to_string();
-	if let Some(at) = value_word(&words) {
-		words[at] = &value;
-	}
-	words.join(" ")
-}
-
-/// `line`, with a file in a value's place put as its hash: on the prompt's
-/// thread, before the line's asked of the chain thread. Or what to say, if
-/// the file can't be read. Allocates.
-pub fn resolve(line: &str) -> Result<String, String> {
-	let words: Vec<&str> = line.split_whitespace().collect();
-	let is_aux = words.first().is_some_and(|w| w.eq_ignore_ascii_case("aux"));
-	let Some(at) = value_word(&words).filter(|_| is_aux) else {
-		return Ok(line.to_string());
-	};
-	let word = words[at];
-	if hex(word).is_some() {
-		return Ok(line.to_string());
-	}
-	match aux_own::file_hash(Path::new(word)) {
-		Ok(hash) => Ok(with_value(line, &hash)),
-		Err(e) => Err(format!(
-			"'{word}' isn't 64 hex digits, nor a file that can be read: {e}"
-		)),
-	}
-}
-
-fn position(depth: &str, index: &str) -> Result<Position, String> {
+pub(crate) fn position(depth: &str, index: &str) -> Result<Position, String> {
 	let at = depth.parse::<u8>().ok().zip(index.parse::<u32>().ok());
 	at.and_then(|(depth, index)| Position::new(depth, index))
 		.ok_or(format!(
@@ -433,6 +296,11 @@ fn height_or_tip<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
+/// `at` as it's told.
+pub(crate) fn place(at: Position) -> String {
+	format!("({}, {})", at.depth, at.index)
+}
+
 fn place_text(place: Place) -> String {
 	match place {
 		Place::At(at) => format!("({}, {})", at.depth, at.index),
@@ -440,7 +308,7 @@ fn place_text(place: Place) -> String {
 	}
 }
 
-fn refusal_text(refusal: Refusal) -> String {
+pub(crate) fn refusal_text(refusal: Refusal) -> String {
 	match refusal {
 		Refusal::Overlaps(at) => format!(
 			"That's on the path of our leaf at ({}, {}), or it's on its",
@@ -527,7 +395,7 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	said.unwrap_or_else(|said| said)
 }
 
-fn rule_text(rule: &Rule) -> String {
+pub(crate) fn rule_text(rule: &Rule) -> String {
 	let keep = match rule.keep {
 		0 => String::from("kept for good"),
 		keep => format!("kept {keep} blocks"),
@@ -539,7 +407,7 @@ fn rule_text(rule: &Rule) -> String {
 	)
 }
 
-fn follow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+pub(crate) fn follow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
 	rule: Rule,
 ) -> Result<String, String> {
@@ -567,7 +435,7 @@ fn follow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn unfollow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+pub(crate) fn unfollow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
 	at: Position,
 ) -> Result<String, String> {
@@ -713,7 +581,7 @@ fn fetch<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// The block at `height` of our chain: its id and `aux`.
-fn block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+pub(crate) fn block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<D, P>,
 	height: u32,
 ) -> Result<(Hash, Hash), String> {

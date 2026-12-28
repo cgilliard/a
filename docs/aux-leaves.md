@@ -8,6 +8,9 @@ rules), `src/aux_file.rs` (files: their trees, holding, fetching),
 `src/aux_node.rs` (the node's aux state), `src/aux_console.rs` (the
 commands), wired in `src/keeper.rs`.
 
+The commands people use are in `src/share.rs`, and stamps in `src/stamp.rs`
+([What it's for](#what-its-for)).
+
 This covers the leaves a miner can commit to in a header's `aux` field, how
 nodes fetch, keep and serve them, and how they fetch the files a leaf may name.
 
@@ -36,6 +39,61 @@ which takes them in only as part of the header's hash.
   asks for and what its miner commits to, like the outputs set grows with use,
   and what it fetched under a rule expires on that rule's keep (see
   [Keeping](#keeping)). That's within the lifetime rule.
+
+## What it's for
+
+This node is the reference: it shows how the chain and its network work, for
+developers to test with and build on. Aux leaves serve two uses, which want
+opposite things **[agreed]**:
+
+| | A shared file (onion routing's consensus file) | A timestamp |
+|---|---|---|
+| In blocks | every block, while it's current | one block, once |
+| What's in it | public, spread to followers | private: only its hash leaves the machine |
+| Who needs it | whoever uses that protocol | its owner |
+| What lasts | nothing: old ones go | the proof, for good |
+| Costs the network | an ask a block for each follower, and the file when it changes | nothing |
+
+**Shared files:**
+
+- `publish 4 0 consensus.txt`: our blocks name the file at (4, 0), and we serve
+  it. Done again with a new file, that takes the old one's place.
+- `follow 4 0`: fetch the file blocks name there whenever it changes, and serve
+  it. Each is kept 100 blocks after the last block that names it, unless
+  `keep=` says.
+- `show 4 0`: what the last 100 blocks name there, how many name each, and
+  where each file is. It counts and no more: which file to go by (what most
+  blocks name, or who signed it) is for the software that reads it. One block
+  shows only what its miner chose.
+
+**Timestamps:**
+
+- `stamp contract.pdf`: the document's hash goes in the next block of ours, and
+  then `contract.pdf.stamp` is written beside it (and kept in the data dir's
+  `stamps/`). The document is neither copied nor served.
+- `verify contract.pdf`: checks the document against its stamp, and the stamp
+  against our chain's headers.
+
+A stamp's file is text: the document's hash, the block, the leaf's position,
+and the hashes beside its path. Every node keeps every header, so that's all
+that's ever needed to check it, and nobody has to keep a stamp but its owner.
+It's written as the block is taken; if a reorg undoes the block, the leaf goes in
+another, and the stamp is written again. Only a miner can stamp. A service for
+those who don't mine can gather many hashes into a tree of its own and have a
+miner stamp its root: that's outside this node.
+
+**Where they go, by convention [agreed]:**
+
+| Position | For |
+|---|---|
+| (4, 0) | onion routing's consensus file |
+| (4, 1) to (4, 14) | any other protocol's; each can be split at depth 5 and below |
+| under (4, 15) | timestamps |
+
+Only the commands know of it: `publish` and `follow` refuse what overlaps
+(4, 15), so a file is never on a stamp's path. It's no rule of the chain, and
+`verify` takes a stamp from anywhere in the tree, as the stamp says where its
+leaf is. `aux` works with any position.
 
 ## The tree
 
@@ -246,8 +304,8 @@ Examples:
 - **Onion routing:** `aux follow 4 0 files`. The node fetches each block's
   leaf, the consensus file it names, and advertises both. What the file says is
   for the onion layer to read.
-- **A timestamping service:** `aux follow 4 15`, to collect and serve every
-  block's stamps.
+- **Every block's stamps:** `aux follow 4 15`, for whoever wants to collect
+  them. Nobody has to: a stamp's owner has its proof.
 
 With no rule, a node fetches nothing and advertises nothing **[agreed]**.
 
@@ -265,8 +323,14 @@ dozen.
   Answered with up to about 200 addresses, from the `FOLLOWS` the answerer's own
   peers sent it.
 
-This node answers `GET_FOLLOWERS` but never acts on it: it's for other nodes and
-wallets to find a protocol's nodes and connect to them. It answers each peer at
+A node that follows uses this to find others that do **[agreed]**, as a node only
+fetches from its peers: while fewer than 2 of them follow a subtree it does, it
+asks one of them for followers, another each 5 seconds, then all again a minute
+later, then two, and so on up to an hour. It tries 2 of the addresses in each
+answer it asked for, others each time. They're dialed as any address is
+(`Peers::suggest`): only within the room for outbound connections, and never two
+in one /16 network, so a peer that lies about who follows gains no more than by
+lying in `PEERS`. A node that follows nothing never asks. It answers each peer at
 most once a second, with its other connected peers' addresses, as it reaches
 them; addresses on its own network only to an asker on it, as for `PEERS`. The
 request is padded to the largest packet, so the answer is never larger. Each peer's follows sit
@@ -286,11 +350,12 @@ allocated.
   removed (`aux drop`, `file remove`).
 - **The miner's own leaves:** as long as the block: back to the horizon, 1,008
   blocks.
-- **The files our leaves name**, given to `aux keep` or `aux once` by path:
-  while the leaf is ours, on or off, then for 1,008 blocks after it's taken out
-  or, for a once leaf, after the block it went in **[agreed]**. So a file
-  committed anew each day doesn't pile up, and followers have time to fetch
+- **Files we publish:** while they're published, then for 1,008 blocks after
+  another takes their place or they're unpublished **[agreed]**. So a file
+  published anew each day doesn't pile up, and followers have time to fetch
   each. `file add` as well keeps one for good.
+- **Stamps:** each stamp's file for good, a few hundred bytes. Its leaf is let go
+  of 1,008 blocks after its block.
 - **Unfollowing** stops fetching; what was fetched expires on the rule's keep.
 
 The default keep is forever for leaves alone, 37 bytes a leaf; with `files`, a
@@ -308,6 +373,20 @@ At the prompt **[agreed]**:
 
 | Command | Does |
 |---|---|
+| `publish DEPTH INDEX PATH` | share a file: our blocks name it there |
+| `publish` | what's published, and how many of our last 100 blocks named each |
+| `unpublish DEPTH INDEX` | stop |
+| `follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]` | fetch the file named there whenever it changes (keep 100, max 1 MiB a block) |
+| `follow` / `unfollow DEPTH INDEX` | what's followed / stop |
+| `show DEPTH INDEX` | what the last 100 blocks name there, and where each file is |
+| `stamp PATH` / `stamp HASH` | put a document's hash in a block, and write its stamp |
+| `stamp` | what's being stamped |
+| `verify PATH` | check a document against its stamp |
+
+And for developers, the parts these are made of:
+
+| Command | Does |
+|---|---|
 | `aux` | our miner's leaves and our follow rules: each leaf's kind and state, and for once leaves the block it went into |
 | `aux list` | everything held for others: blocks' leaves and files, why each is held (a rule, a one-off fetch, added), the bytes it takes and when it expires; and the total |
 | `aux keep DEPTH INDEX VALUE` | a standing leaf |
@@ -320,16 +399,11 @@ At the prompt **[agreed]**:
 | `aux follow DEPTH INDEX [files] [max=SIZE] [keep=BLOCKS]` / `aux unfollow DEPTH INDEX` | follow a subtree, or stop |
 | `aux drop HEIGHT` | let go of a block's leaves fetched by `aux get` |
 | `file at HEIGHT\|tip DEPTH INDEX` | where the file is, in full, that the block's leaf there names |
-| `file at DEPTH INDEX` | the same of every block whose leaves are held, the latest first |
 | `file add PATH` | hold and serve a file |
 | `file get HASH` | fetch a file by its hash, once |
 | `file remove HASH` | let go of a file held by `file add` or `file get` |
 
-`VALUE` is 64 hex digits, or else a path: the file's BLAKE3 hash is used
-**[agreed]**. `aux keep` and `aux once` given a path hold and serve the file too,
-as `file add` does **[agreed]**: held first, so it's there to fetch by the time
-a block names it. It's a copy, by its hash: a file changed since is given again. Given its hash, a file isn't
-held. A file whose name is 64 hex digits is written `./NAME`. Positions
+`VALUE` is 64 hex digits: `publish` and `stamp` are what take files. Positions
 that aren't prefix-free are refused.
 
 Follow rules can also be given at startup, repeatably:

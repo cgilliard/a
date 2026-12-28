@@ -72,6 +72,16 @@ pub struct Own {
 }
 
 impl Own {
+	fn standing(at: Position, value: Hash) -> Self {
+		Self {
+			value,
+			place: Place::At(at),
+			kind: Kind::Standing,
+			on: true,
+			went: None,
+		}
+	}
+
 	/// Whether the blocks made now have it.
 	pub fn is_in(&self) -> bool {
 		self.on && self.went.is_none()
@@ -208,6 +218,56 @@ impl Mine {
 		Ok(())
 	}
 
+	/// The standing leaf at `at`, if there's one: its index.
+	fn standing(&self, at: Position) -> Option<usize> {
+		(self.leaves.iter())
+			.position(|own| own.kind == Kind::Standing && own.place == Place::At(at))
+	}
+
+	/// Whether [`Mine::publish`] can have a leaf at `at`.
+	pub fn may_publish(&self, at: Position) -> Result<(), Refusal> {
+		match self.standing(at) {
+			Some(_) => Ok(()),
+			None => self.fits(&Own::standing(at, [0; 32])),
+		}
+	}
+
+	/// The standing leaf at `at` is `value`, on, kept: in place of the one
+	/// there, which is given back, if there's one. Allocates.
+	pub fn publish(
+		&mut self,
+		at: Position,
+		value: Hash,
+	) -> Result<Result<Option<Hash>, Refusal>, Error> {
+		let Some(k) = self.standing(at) else {
+			return Ok(self.add(Own::standing(at, value))?.map(|()| None));
+		};
+		let was = std::mem::replace(&mut self.leaves[k].value, value);
+		self.leaves[k].on = true;
+		self.changed()?;
+		Ok(Ok(Some(was)))
+	}
+
+	/// Lets go of the once leaves in blocks below `horizon`, which no reorg
+	/// undoes, that `done` says there's no more to do for. Allocates only
+	/// if there are any.
+	pub fn settle(
+		&mut self,
+		horizon: u32,
+		done: impl Fn(&Hash) -> bool,
+	) -> Result<Vec<Hash>, Error> {
+		let over = |own: &Own| own.went.is_some_and(|w| w.height < horizon) && done(&own.value);
+		let gone: Vec<Hash> = (self.leaves.iter())
+			.filter(|own| over(own))
+			.map(|own| own.value)
+			.collect();
+		if !gone.is_empty() {
+			self.leaves.retain(|own| !over(own));
+			self.changed()?;
+		}
+		Ok(gone)
+	}
+
 	/// The index of the leaf `which` is.
 	fn find(&self, which: Which) -> Option<usize> {
 		self.leaves.iter().position(|own| match which {
@@ -251,8 +311,20 @@ impl Mine {
 		};
 		let mut went = false;
 		for (leaf, k) in &layout {
-			let own = &mut self.leaves[*k];
-			if own.kind == Kind::Once && own.value == leaf.value && own.is_in() {
+			// Ours may have changed as the block was made: the leaf may be
+			// another's place now, or gone.
+			let is = |own: &Own| {
+				own.kind == Kind::Once
+					&& own.value == leaf.value
+					&& own.is_in()
+					&& own.place.position().contains(leaf.at)
+			};
+			let k = match self.leaves.get(*k).is_some_and(is) {
+				true => Some(*k),
+				false => self.leaves.iter().position(is),
+			};
+			if let Some(k) = k {
+				let own = &mut self.leaves[k];
 				own.went = Some(Went {
 					height,
 					id: *id,
@@ -535,6 +607,44 @@ mod tests {
 		assert_eq!(mine.root(), with);
 		assert!(mine.leaves()[1].went.is_none());
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_block_made_as_ours_changed_is_taken_for_what_it_has() {
+		let dir = dir("aux-own-changed");
+		let mut mine = Mine::open(&dir).unwrap();
+		let at = |depth, index| Position::new(depth, index).unwrap();
+		let once = |value: u8| Own {
+			value: [value; 32],
+			place: Place::Under(at(4, 15)),
+			kind: Kind::Once,
+			on: true,
+			went: None,
+		};
+		assert_eq!(mine.publish(at(4, 0), [1; 32]).unwrap(), Ok(None));
+		mine.add(once(2)).unwrap().unwrap();
+		mine.add(once(3)).unwrap().unwrap();
+		// A block is being made of these, as the first goes: the last's
+		// index is past the end now, and it's still seen to have gone in.
+		let aux = mine.root();
+		mine.remove(Which::At(at(4, 0))).unwrap().unwrap();
+		let leaves = mine.mined((5, &[9; 32]), &aux).unwrap().unwrap();
+		assert_eq!(leaves.len(), 3);
+		assert!(mine.leaves().iter().all(|own| own.went.is_some()));
+		// Settled below the horizon, once there's no more to do.
+		assert_eq!(mine.settle(5, |_| true).unwrap(), Vec::<Hash>::new());
+		assert_eq!(mine.settle(6, |v| v[0] == 2).unwrap(), [[2; 32]]);
+		assert_eq!(mine.leaves().len(), 1);
+		// Published in place of another; not on another's path.
+		assert_eq!(mine.publish(at(4, 0), [1; 32]).unwrap(), Ok(None));
+		mine.switch(Which::At(at(4, 0)), false).unwrap().unwrap();
+		assert_eq!(mine.publish(at(4, 0), [4; 32]).unwrap(), Ok(Some([1; 32])));
+		assert_eq!(mine.layout().count(), 1);
+		let over = Refusal::Overlaps(at(4, 0));
+		assert_eq!(mine.may_publish(at(3, 0)), Err(over));
+		assert_eq!(mine.publish(at(5, 1), [5; 32]).unwrap(), Err(over));
+		assert_eq!(mine.may_publish(at(4, 0)), Ok(()));
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

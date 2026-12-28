@@ -87,6 +87,7 @@ pub(crate) type Signing = crate::sphincs::Blake3;
 #[cfg(test)]
 pub(crate) type Signing = crate::sphincs::tests::Quick;
 use std::fmt;
+use std::net::SocketAddrV4;
 
 mod take;
 
@@ -112,6 +113,8 @@ const AHEAD: u32 = 4;
 pub trait Out: serve::Out {
 	/// The peer `peer` sent what isn't: it's let go for a while.
 	fn ban(&mut self, peer: usize);
+	/// The peer `from` told of `addr`, whom we'd be connected to.
+	fn dial(&mut self, from: usize, addr: SocketAddrV4);
 	fn log(&mut self, line: fmt::Arguments);
 }
 
@@ -442,6 +445,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		let aux = self.world.aux.as_mut()?;
 		let r = f(&mut aux.rules);
 		(aux.tell, aux.followed) = (true, None);
+		aux.finding = aux_node::Finding::new();
 		Some(r)
 	}
 
@@ -702,6 +706,14 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 					&& let Some(at) = packet::read_get_followers(bytes)
 				{
 					world.answer_followers(peer, at, out);
+				}
+				false
+			}
+			Type::Followers => {
+				if header.id == from.ours
+					&& let Some((at, addrs)) = packet::read_followers(bytes)
+				{
+					world.followers_came(peer, at, addrs, out);
 				}
 				false
 			}
@@ -1137,6 +1149,41 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		out.send(peer, &self.packet[..len]);
 	}
 
+	/// The `FOLLOWERS` from `peer` for `at`, if we asked it: a few of them
+	/// that aren't peers yet are tried, others each time. Allocates nothing.
+	fn followers_came(
+		&mut self,
+		peer: usize,
+		at: Position,
+		addrs: impl Iterator<Item = SocketAddrV4>,
+		out: &mut impl Out,
+	) {
+		let Some(aux) = &mut self.aux else {
+			return;
+		};
+		if aux
+			.finding
+			.asked
+			.take_if(|asked| *asked == (peer, at))
+			.is_none()
+		{
+			return;
+		}
+		let mut told =
+			[SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0); packet::MAX_FOLLOWERS];
+		let mut count = 0;
+		for addr in addrs.take(packet::MAX_FOLLOWERS) {
+			if !self.peers.iter().any(|peer| peer.on && peer.addr == addr) {
+				told[count] = addr;
+				count += 1;
+			}
+		}
+		for _ in 0..count.min(aux_node::TRIED) {
+			out.dial(peer, told[aux.finding.tried % count]);
+			aux.finding.tried = aux.finding.tried.wrapping_add(1);
+		}
+	}
+
 	/// The `GET_FOLLOWERS` from `peer` for `at`: answered, once a second at
 	/// most, with the addresses of our other peers that follow a subtree
 	/// overlapping it; of our network only to one on it. Allocates
@@ -1223,6 +1270,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			..
 		} = self;
 		let aux = aux.as_mut()?;
+		if aux.stamped != Some(tip_id) {
+			aux.stamped = Some(tip_id);
+			write_stamps(aux, tip, out);
+		}
 		if aux.expired != tip {
 			aux.expired = tip;
 			let horizon = tip.saturating_sub(crate::state::MAX_REORG as u32);
@@ -1248,7 +1299,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				}
 			}
 		}
-		let mut wake: Option<Micros> = None;
+		let mut wake: Option<Micros> = match syncing {
+			true => None,
+			false => find_followers(aux, peers, buffer, now, out),
+		};
 		if let Some(get) = &mut aux.get {
 			let next = drive(
 				get,
@@ -1260,7 +1314,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			);
 			let (height, target, id) = (get.height, get.target, get.id);
 			match next {
-				Next::Wait(at) => wake = Some(at),
+				Next::Wait(at) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
 				Next::Done | Next::Over => {
 					out.log(format_args!(
 						"Fetched the aux leaves of block {height} under ({}, {}): {} leaves",
@@ -2079,6 +2133,96 @@ fn queue_files(
 	}
 }
 
+/// Writes the stamp of each once leaf that's in a block and has none, and
+/// lets go of those no reorg undoes: at each tip, so one a crash kept from
+/// being written is made then. Allocates only if there are any.
+fn write_stamps(aux: &mut Aux, tip: u32, out: &mut impl Out) {
+	let went: Vec<(Hash, crate::aux_own::Went)> = (aux.mine.leaves().iter())
+		.filter_map(|own| Some((own.value, own.went?)))
+		.collect();
+	if went.is_empty() {
+		return;
+	}
+	for (hash, went) in &went {
+		if aux.stamps.has(hash, &went.id) {
+			continue;
+		}
+		let made = match aux.kept.proof(&went.id, went.at) {
+			Ok(Some((value, beside))) if value == *hash => aux.stamps.write(&crate::stamp::Stamp {
+				hash: *hash,
+				block: (went.id, went.height),
+				at: went.at,
+				beside,
+			}),
+			Ok(_) => continue,
+			Err(e) => Err(e),
+		};
+		match made {
+			Ok(path) => out.log(format_args!(
+				"Stamped {} in block {}: {}",
+				Hex(hash),
+				went.height,
+				path.display()
+			)),
+			Err(e) => out.log(format_args!("The stamp of {}: {e}", Hex(hash))),
+		}
+	}
+	let horizon = tip.saturating_sub(crate::state::MAX_REORG as u32);
+	let stamps = &aux.stamps;
+	match aux.mine.settle(horizon, |hash| stamps.get(hash).is_some()) {
+		Ok(gone) => gone.iter().for_each(|hash| aux.stamps.settled(hash)),
+		Err(e) => out.log(format_args!("Aux leaves: {e}")),
+	}
+}
+
+/// Asks a peer who follows what we do, if fewer than enough of our peers
+/// follow one of our rules' subtrees: one at a time, then all again later,
+/// and later still while it comes to nothing. When to look again, if there
+/// are rules. Allocates nothing.
+fn find_followers(
+	aux: &mut Aux,
+	peers: &[Peer],
+	buffer: &mut [u8; MAX_PACKET_SIZE],
+	now: Micros,
+	out: &mut impl Out,
+) -> Option<Micros> {
+	aux.rules.all().next()?;
+	// Not at once: peers just connected are saying what they follow.
+	let at = *aux.finding.at.get_or_insert(now + aux_node::FIND_NEXT);
+	if now < at {
+		return Some(at);
+	}
+	let on = |peer: usize| peers[peer].on && !peers[peer].banned;
+	let few = |at: &Position| {
+		let following = (0..peers.len()).filter(|&peer| on(peer) && aux.follows_over(peer, *at));
+		following.count() < aux_node::ENOUGH
+	};
+	let next = match aux.rules.all().map(|rule| rule.at).find(few) {
+		None => {
+			aux.finding.again = aux_node::FIND_AGAIN;
+			now + aux_node::FIND_AGAIN
+		}
+		Some(target) => match (aux.finding.next..peers.len()).find(|&peer| on(peer)) {
+			Some(peer) => {
+				let len = packet::get_followers(peers[peer].theirs, target, buffer);
+				out.send(peer, &buffer[..len]);
+				aux.finding.asked = Some((peer, target));
+				aux.finding.next = peer + 1;
+				now + aux_node::FIND_NEXT
+			}
+			None if aux.finding.next == 0 => now + aux_node::FIND_NEXT,
+			None => {
+				aux.finding.next = 0;
+				let wait = aux.finding.again;
+				aux.finding.again = (2 * wait).min(aux_node::FIND_MOST);
+				now + wait
+			}
+		},
+	};
+	aux.finding.at = Some(next);
+	Some(next)
+}
+
 /// Begins fetching the file `hash`, of at most `max` bytes, of `peers`
 /// peers, as the operator asked: what came of it. Allocates.
 fn begin_file(aux: &mut Aux, hash: &Hash, max: u64, peers: usize) -> Result<FileFetching, Error> {
@@ -2344,6 +2488,7 @@ mod tests {
 	struct Sent {
 		packets: Vec<(usize, usize, [u8; MAX_PACKET_SIZE])>,
 		bans: Vec<usize>,
+		dials: Vec<SocketAddrV4>,
 		lines: Vec<String>,
 		quiet: bool,
 		logged: usize,
@@ -2356,6 +2501,7 @@ mod tests {
 			Self {
 				packets,
 				bans: Vec::with_capacity(16),
+				dials: Vec::with_capacity(64),
 				lines: Vec::new(),
 				quiet: false,
 				logged: 0,
@@ -2385,6 +2531,10 @@ mod tests {
 	impl Out for Sent {
 		fn ban(&mut self, peer: usize) {
 			self.bans.push(peer);
+		}
+
+		fn dial(&mut self, _: usize, addr: SocketAddrV4) {
+			self.dials.push(addr);
 		}
 
 		fn log(&mut self, line: fmt::Arguments) {
@@ -3803,8 +3953,9 @@ mod tests {
 	/// `node` holds the file at `path`, as `file add` does: copied and
 	/// hashed as the prompt's thread does, then told of. Its hash.
 	fn file_add(node: &mut Node, path: &std::path::Path) -> Hash {
-		let crate::console::Reply::Import { dir, path: told } =
-			said(node, &format!("file add {}", path.display()))
+		let crate::console::Reply::Import {
+			dir, path: told, ..
+		} = said(node, &format!("file add {}", path.display()))
 		else {
 			panic!("not an import");
 		};
@@ -3986,101 +4137,360 @@ mod tests {
 		lines.1
 	}
 
+	/// `node` polled, as its loop would.
+	fn polled(node: &mut Node) {
+		node.keeper.poll((SECOND, now()), &mut node.sent).unwrap();
+	}
+
 	#[test]
-	fn aux_files_our_blocks_commit_to_are_held() {
-		let mut a = Node::new("keeper-keep-file");
+	fn a_file_published_is_held_named_replaced_and_let_go_of() {
+		let mut a = Node::new("keeper-publish");
 		with_aux(&mut a);
+		let hex = |bytes: &[u8]| Hex(&crate::blake3::hash(bytes)).to_string();
 		let holds = |a: &Node, bytes: &[u8]| {
 			let files = &a.keeper.aux().unwrap().files;
-			let hash = crate::blake3::hash(bytes);
-			let held = files
-				.get(&hash)
-				.is_some_and(|f| f.is(crate::aux_file::Why::Ours));
-			assert_eq!(held, files.dir().join(Hex(&hash).to_string()).exists());
-			held
+			let held = files.get(&crate::blake3::hash(bytes)).copied();
+			let there = files.dir().join(hex(bytes)).exists();
+			assert_eq!(held.is_some(), there);
+			held.map(|held| held.ours_until)
 		};
-		let path = a.dir.join("named");
-		let name = path.display().to_string();
-		let once = |k: usize| match k {
-			0 => format!("aux keep 4 0 {name}"),
-			1 => format!("aux once {name} 4 1"),
-			_ => format!("AUX Once {name} UNDER 4 2"),
+		let path = a.dir.join("a  file.txt");
+		let publish = |a: &mut Node, at: &str| {
+			let said = prompted(a, format!("publish {at} {}", path.display()));
+			assert_eq!(said.len(), 1, "{said:?}");
+			said[0].clone()
 		};
-		for k in 0..3 {
-			let bytes = [k as u8; 50];
-			fs::write(&path, bytes).unwrap();
-			let said = prompted(&mut a, once(k));
-			let hex = Hex(&crate::blake3::hash(&bytes)).to_string();
-			assert_eq!(said.len(), 2, "{said:?}");
-			assert!(
-				said[0].starts_with(&format!("Holding file {hex}: 50 bytes")),
-				"{said:?}"
-			);
-			assert!(said[1].contains(&hex), "{said:?}");
-			assert!(holds(&a, &bytes));
-			assert!(said_text(&mut a, "aux").contains(&hex));
-		}
-		// Held while a leaf names it: the standing one on; the once ones
-		// 1,008 blocks from the one they went in.
-		a.mine(1);
-		let poll = |a: &mut Node| a.keeper.poll((SECOND, now()), &mut a.sent).unwrap();
-		poll(&mut a);
-		let until = |a: &Node, k: u8| {
-			let hash = crate::blake3::hash(&[k; 50]);
-			a.keeper.aux().unwrap().files.get(&hash).unwrap().ours_until
-		};
-		assert_eq!([0, 1, 2].map(|k| until(&a, k)), [0, 1009, 1009]);
-		assert!(said_text(&mut a, "file").contains("ours to 1009"));
-		// The standing one's can't be let go of; once it's out, it's held on
-		// so long too, but can be.
-		let hex = Hex(&crate::blake3::hash(&[0; 50])).to_string();
-		let said = said_text(&mut a, &format!("file remove {hex}"));
-		assert!(said.contains("a leaf of ours names it"), "{said}");
-		assert!(holds(&a, &[0; 50]));
-		said_text(&mut a, "aux remove 4 0");
-		a.mine(1);
-		poll(&mut a);
-		assert_eq!([0, 1, 2].map(|k| until(&a, k)), [1010, 1009, 1009]);
-		// Named again: held as before.
-		said_text(&mut a, &format!("aux keep 4 0 {hex}"));
-		a.mine(1);
-		poll(&mut a);
-		assert_eq!(until(&a, 0), 0);
-		said_text(&mut a, "aux remove 4 0");
-		let said = said_text(&mut a, &format!("file remove {hex}"));
-		assert!(said.starts_with("Let go of file"), "{said}");
-		assert!(!holds(&a, &[0; 50]));
-		// To its height, and no further; unless it's added as well.
-		let files = &mut a.keeper.aux_mut().unwrap().files;
-		let hash = crate::blake3::hash(&[2; 50]);
-		files.hold(&hash, crate::aux_file::Why::Added, 0).unwrap();
-		files.keep_ours(1009, 1008, |_| false).unwrap();
-		assert!(holds(&a, &[1; 50]) && holds(&a, &[2; 50]));
-		let files = &mut a.keeper.aux_mut().unwrap().files;
-		files.keep_ours(1010, 1008, |_| false).unwrap();
-		assert!(files.get(&hash).unwrap().is(crate::aux_file::Why::Added));
-		assert_eq!(files.held().len(), 1);
-		// A line that doesn't read, or a hash: nothing's held.
-		fs::write(&path, [9; 50]).unwrap();
-		assert_eq!(prompted(&mut a, format!("aux keep 4 99 {name}")).len(), 1);
-		assert_eq!(
-			prompted(&mut a, format!("aux once {name} over 4 3")).len(),
-			1
-		);
-		let hex = Hex(&crate::blake3::hash(&[9; 50])).to_string();
-		assert_eq!(prompted(&mut a, format!("aux keep 4 5 {hex}")).len(), 1);
-		assert!(!holds(&a, &[9; 50]));
-		// Nor does taking a leaf out by its file hold it.
-		let said = prompted(&mut a, format!("aux remove {name}"));
-		assert_eq!(said.len(), 1, "{said:?}");
-		assert!(!said_text(&mut a, "aux").contains(&hex) && !holds(&a, &[9; 50]));
-		// No such file: said so, and no leaf.
-		let said = prompted(&mut a, format!("aux keep 4 6 {name}-not"));
+		fs::write(&path, b"one").unwrap();
+		let said = publish(&mut a, "4 0");
 		assert!(
-			said.len() == 1 && said[0].contains("nor a file that can be held"),
+			said.starts_with(&format!("Publishing {} (3 bytes) at (4, 0)", hex(b"one"))),
+			"{said}"
+		);
+		assert!(!said.contains("in place"), "{said}");
+		let list = prompted(&mut a, "publish".into())[0].clone();
+		assert!(
+			list.contains("in no block of ours yet; 3 bytes, "),
+			"{list}"
+		);
+		a.mine(2);
+		polled(&mut a);
+		let list = prompted(&mut a, "publish".into())[0].clone();
+		assert!(
+			list.contains("in 2 of the last 100 blocks, the latest 2; 3 bytes, "),
+			"{list}"
+		);
+		assert_eq!(holds(&a, b"one"), Some(0));
+		// Changed, and published in its place: the old one's held a while.
+		fs::write(&path, b"two!").unwrap();
+		assert!(publish(&mut a, "4 0").ends_with(", in place of the one before"));
+		a.mine(1);
+		polled(&mut a);
+		assert_eq!(
+			(holds(&a, b"one"), holds(&a, b"two!")),
+			(Some(3 + 1008), Some(0))
+		);
+		// The first again: held as it was.
+		fs::write(&path, b"one").unwrap();
+		publish(&mut a, "4 0");
+		a.mine(1);
+		polled(&mut a);
+		assert_eq!(
+			(holds(&a, b"one"), holds(&a, b"two!")),
+			(Some(0), Some(4 + 1008))
+		);
+		// While it's published it can't be let go of; then it can.
+		let remove = format!("file remove {}", hex(b"one"));
+		assert!(said_text(&mut a, &remove).contains("'unpublish' takes that out"));
+		assert!(prompted(&mut a, "unpublish 4 0".into())[0].starts_with("No longer publishing"));
+		assert_eq!(
+			prompted(&mut a, "unpublish 4 0".into()),
+			["Nothing's published at (4, 0)"]
+		);
+		assert!(said_text(&mut a, &remove).starts_with("Let go of file"));
+		assert_eq!(holds(&a, b"one"), None);
+		// To its height, and no further; unless it's added as well.
+		assert_eq!(file_add(&mut a, &path), crate::blake3::hash(b"one"));
+		let files = &mut a.keeper.aux_mut().unwrap().files;
+		files.keep_ours(4 + 1008, 1008, |_| false).unwrap();
+		assert!(holds(&a, b"two!").is_some());
+		let files = &mut a.keeper.aux_mut().unwrap().files;
+		files.keep_ours(5 + 1008, 1008, |_| false).unwrap();
+		assert!(holds(&a, b"two!").is_none() && holds(&a, b"one").is_some());
+		// Not where stamps go, on another's path, nor what isn't a place or
+		// a file: and nothing's held for it.
+		fs::write(&path, b"three").unwrap();
+		publish(&mut a, "5 2");
+		for (at, why) in [
+			("4 15", "is where stamps go"),
+			("5 31", "is where stamps go"),
+			("3 7", "is where stamps go"),
+			("4 1", "on the path of our leaf"),
+			("4 16", "isn't a position"),
+		] {
+			fs::write(&path, at).unwrap();
+			let said = publish(&mut a, at);
+			assert!(said.contains(why), "{at}: {said}");
+			assert_eq!(holds(&a, at.as_bytes()), None);
+		}
+		let said = prompted(&mut a, "publish 4 3 not-there".into());
+		assert!(
+			said.len() == 1 && said[0].contains("couldn't be held"),
 			"{said:?}"
 		);
-		assert!(!said_text(&mut a, "aux").contains("(4, 6)"));
+		// A node that doesn't mine says so.
+		a.keeper.aux_mut().unwrap().mines = false;
+		assert!(publish(&mut a, "4 3").contains("This node doesn't mine"));
+	}
+
+	#[test]
+	fn a_document_stamped_is_proven_by_its_stamp_and_stays_private() {
+		let mut a = Node::new("keeper-stamp-a");
+		with_aux(&mut a);
+		let mut b = Node::new("keeper-stamp-b");
+		with_aux(&mut b);
+		let path = a.dir.join("the contract.pdf");
+		let name = path.display().to_string();
+		let stamp_path = a.dir.join("the contract.pdf.stamp");
+		fs::write(&path, b"signed").unwrap();
+		let verify = |node: &mut Node| {
+			let said = prompted(node, format!("verify {name}"));
+			assert_eq!(said.len(), 1, "{said:?}");
+			said[0].clone()
+		};
+		assert!(verify(&mut a).contains("has no stamp"));
+		let said = prompted(&mut a, format!("stamp {name}"));
+		assert!(
+			said.len() == 1 && said[0].ends_with("the contract.pdf.stamp"),
+			"{said:?}"
+		);
+		assert!(prompted(&mut a, "stamp".into())[0].contains("waiting for a block of ours"));
+		// Others in the same block; one by its hash alone.
+		let other = Hex(&[6; 32]).to_string();
+		assert!(prompted(&mut a, format!("stamp {other}"))[0].starts_with("Stamping "));
+		assert!(!stamp_path.exists());
+		a.mine(1);
+		polled(&mut a);
+		assert!(a.logged("Stamped "), "{:?}", a.sent.lines);
+		let stamp = crate::stamp::read_file(&stamp_path).unwrap();
+		assert_eq!(
+			(stamp.hash, stamp.block.1),
+			(crate::blake3::hash(b"signed"), 1)
+		);
+		assert!(crate::stamp::BRANCH.contains(stamp.at));
+		assert!(a.dir.join("stamps").join(format!("{other}.stamp")).exists());
+		// The document isn't held, nor served; its leaf's in one block.
+		assert!(a.keeper.aux().unwrap().files.held().is_empty());
+		assert!(verify(&mut a).starts_with("Good: "));
+		a.mine(1);
+		polled(&mut a);
+		assert_eq!(a.keeper.tip().aux, [0; 32]);
+		assert!(
+			prompted(&mut a, format!("stamp {name}"))[0].contains("stamped already, in block 1")
+		);
+		// Anyone with the chain can check it, having no leaves at all; and
+		// not before they have it.
+		assert!(verify(&mut b).contains("our chain is only at 0"));
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let said = verify(&mut net.nodes[1]);
+		assert!(
+			said.starts_with("Good: ") && said.contains("1 blocks since"),
+			"{said}"
+		);
+		assert!(net.nodes[1].keeper.aux().unwrap().kept.held().is_empty());
+		// Not a document that's changed, nor by a stamp of another block.
+		fs::write(&path, b"Signed").unwrap();
+		assert!(verify(&mut net.nodes[1]).starts_with("Not good: "));
+		fs::write(&path, b"signed").unwrap();
+		let lie = |stamp: crate::stamp::Stamp| fs::write(&stamp_path, stamp.text()).unwrap();
+		let mut false_one = stamp.clone();
+		false_one.block = (net.nodes[1].keeper.tip().id(), 2);
+		lie(false_one);
+		assert!(verify(&mut net.nodes[1]).contains("doesn't have what it says"));
+		let mut false_one = stamp.clone();
+		false_one.block.0 = [1; 32];
+		lie(false_one);
+		assert!(verify(&mut net.nodes[1]).contains("isn't in our chain"));
+		// The one beside it gone: the maker's own is still kept.
+		fs::remove_file(&stamp_path).unwrap();
+		assert!(verify(&mut net.nodes[0]).starts_with("Good: "));
+		assert!(verify(&mut net.nodes[1]).contains("has no stamp"));
+		// One a crash kept from being written is, at the next tip.
+		let kept = net.nodes[0]
+			.dir
+			.join("stamps")
+			.join(format!("{other}.stamp"));
+		fs::remove_file(&kept).unwrap();
+		let again = crate::stamp::Stamps::open(&net.nodes[0].dir).unwrap();
+		let aux = net.nodes[0].keeper.aux_mut().unwrap();
+		(aux.stamps, aux.stamped) = (again, None);
+		polled(&mut net.nodes[0]);
+		assert!(kept.exists());
+		// A node that doesn't mine can't.
+		let a = &mut net.nodes[0];
+		a.keeper.aux_mut().unwrap().mines = false;
+		assert!(prompted(a, format!("stamp {name}"))[0].contains("This node doesn't mine"));
+	}
+
+	#[test]
+	fn a_stamp_whose_block_is_undone_is_made_again_in_another() {
+		let a = Node::new("keeper-restamp-a");
+		let mut b = Node::new("keeper-restamp-b");
+		with_aux(&mut b);
+		b.mine(1);
+		let path = b.dir.join("deed");
+		fs::write(&path, b"mine").unwrap();
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(0, 1));
+		let verify = |net: &mut Net| {
+			prompted(&mut net.nodes[1], format!("verify {}", path.display())).remove(0)
+		};
+		let b = &mut net.nodes[1];
+		prompted(b, format!("stamp {}", path.display()));
+		b.mine(1);
+		polled(b);
+		assert!(verify(&mut net).contains("block 2 was made"));
+		// Meanwhile a mines two, of more work than b's one.
+		net.nodes[0].mine(2);
+		net.run(|net| net.synced(1, 0));
+		assert!(verify(&mut net).contains("isn't in our chain"));
+		let b = &mut net.nodes[1];
+		b.mine(1);
+		polled(b);
+		assert!(verify(&mut net).contains("block 4 was made"));
+		assert!(verify(&mut net).starts_with("Good: "));
+	}
+
+	#[test]
+	fn a_file_followed_is_shown_with_how_many_blocks_name_it() {
+		let mut a = Node::new("keeper-show-a");
+		with_aux(&mut a);
+		let path = a.dir.join("consensus.txt");
+		let hex = |bytes: &[u8]| Hex(&crate::blake3::hash(bytes)).to_string();
+		assert_eq!(said_text(&mut a, "show 4 0"), "There are no blocks yet");
+		a.mine(1);
+		for (bytes, blocks) in [(b"old", 2), (b"new", 3)] {
+			fs::write(&path, bytes).unwrap();
+			prompted(&mut a, format!("publish 4 0 {}", path.display()));
+			a.mine(blocks);
+		}
+		let mut b = Node::new("keeper-show-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let b = &mut net.nodes[1];
+		let said = said_text(b, "show 4 0");
+		assert!(
+			said.starts_with("1 of the last 6 blocks have nothing at (4, 0)\n"),
+			"{said}"
+		);
+		assert!(
+			said.contains("What 5 have there isn't known here: 'follow 4 0' fetches them"),
+			"{said}"
+		);
+		assert!(said_text(b, "follow").starts_with("Following nothing"));
+		assert!(said_text(b, "follow 4 15").contains("is where stamps go"));
+		assert!(said_text(b, "follow 4 0 what").contains("follow DEPTH INDEX"));
+		let said = said_text(b, "follow 4 0");
+		assert!(
+			said.contains("files") && said.contains("kept 100 blocks"),
+			"{said}"
+		);
+		assert!(said_text(b, "follow").contains("(4, 0), files"));
+		net.run(|net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			aux.files.held().len() == 2 && aux.queue.is_empty()
+		});
+		let b = &mut net.nodes[1];
+		let at = |b: &Node, bytes: &[u8]| {
+			std::path::absolute(b.dir.join("files").join(hex(bytes))).unwrap()
+		};
+		let (old, new) = (at(b, b"old"), at(b, b"new"));
+		assert_eq!(fs::read(&new).unwrap(), b"new");
+		assert_eq!(
+			said_text(b, "show 4 0"),
+			format!(
+				"(4, 0) {}: in 3 of the last 6 blocks, the latest 6; 3 bytes, {}\n\
+				 (4, 0) {}: in 2 of the last 6 blocks, the latest 3; 3 bytes, {}\n\
+				 1 of the last 6 blocks have nothing at (4, 0)",
+				hex(b"new"),
+				new.display(),
+				hex(b"old"),
+				old.display()
+			)
+		);
+		// What's known to be nothing isn't called unknown.
+		assert_eq!(
+			said_text(b, "show 4 3"),
+			"6 of the last 6 blocks have nothing at (4, 3)"
+		);
+		assert!(said_text(b, "unfollow 4 0").starts_with("No longer following (4, 0)"));
+	}
+
+	#[test]
+	fn a_node_that_follows_finds_others_that_do_by_its_peers() {
+		// c follows as d does, and is b's peer alone; d is b's too.
+		let nodes = ["a", "b", "c", "d"].map(|name| {
+			let mut node = Node::new(&format!("keeper-find-{name}"));
+			with_aux(&mut node);
+			node
+		});
+		let mut net = Net::new(nodes.into());
+		said_text(&mut net.nodes[2], "follow 4 0");
+		net.connect(1, 2);
+		net.connect(0, 1);
+		net.connect(1, 3);
+		let asks = |net: &Net| {
+			net.nodes[0]
+				.sent
+				.to(1)
+				.filter(|p| packet::Header::parse(p).unwrap().kind == Type::GetFollowers)
+				.count()
+		};
+		// a follows nothing: it asks nobody.
+		let mut asked = 0;
+		net.run(|net| {
+			asked += asks(net);
+			net.now >= 10 * SECOND
+		});
+		assert_eq!(asked, 0);
+		said_text(&mut net.nodes[0], "follow 4 0");
+		let begun = net.now;
+		net.run(|net| !net.nodes[0].sent.dials.is_empty());
+		assert!(net.now - begun <= aux_node::FIND_NEXT + 2 * SECOND);
+		let c = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1002);
+		assert_eq!(net.nodes[0].sent.dials, [c]);
+		// Not enough of its peers follow it yet, so it goes on, and seldom:
+		// a minute after, then two, then four.
+		net.run(|net| {
+			asked += asks(net);
+			net.now >= begun + 5 * 60 * SECOND
+		});
+		assert!((2..=3).contains(&asked), "{asked}");
+		// An answer it didn't ask for is nothing to it.
+		let dials = net.nodes[0].sent.dials.len();
+		let mut told = [0; MAX_PACKET_SIZE];
+		let at = Position::new(4, 0).unwrap();
+		let far = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 999);
+		let len = packet::followers(challenge(0, 1), at, &[far], &mut told);
+		net.nodes[1].sent.packets.push((0, len, told));
+		let then = net.now + SECOND;
+		net.run(|net| net.now >= then);
+		assert_eq!(net.nodes[0].sent.dials.len(), dials);
+		// Enough follow it: it asks no more.
+		for node in [1, 3] {
+			said_text(&mut net.nodes[node], "follow 4 0");
+		}
+		net.connect(0, 3);
+		let (mut asked, then) = (0, net.now + 10 * 60 * SECOND);
+		net.run(|net| {
+			asked += asks(net);
+			net.now >= then
+		});
+		assert_eq!(asked, 0);
 	}
 
 	#[test]
@@ -4091,7 +4501,7 @@ mod tests {
 		let commit = |a: &mut Node, bytes: &[u8]| {
 			said_text(a, "aux remove 4 0");
 			fs::write(&path, bytes).unwrap();
-			prompted(a, format!("aux keep 4 0 {}", path.display()));
+			prompted(a, format!("publish 4 0 {}", path.display()));
 			Hex(&crate::blake3::hash(bytes)).to_string()
 		};
 		// Blocks 1 and 2 name one file, 3 another, 4 none there, and 5 two
@@ -4160,20 +4570,12 @@ mod tests {
 			let path = std::path::absolute(b.dir.join("files").join(hex)).unwrap();
 			path.display().to_string()
 		};
-		let (one, two) = (place(&first), place(&second));
+		let one = place(&first);
 		assert_eq!(fs::read(&one).unwrap(), b"first");
 		let said = said_text(b, "file at 2 4 0");
 		assert_eq!(said, format!("(4, 0) {first}: 5 bytes, {one}"));
-		assert_eq!(
-			said_text(b, "file at 4 0"),
-			format!(
-				"blocks 3 to 3 (1 held) (4, 0) {second}: 6 bytes, {two}\n\
-				 blocks 1 to 2 (2 held) (4, 0) {first}: 5 bytes, {one}"
-			)
-		);
 		// None there; one not held; no such block, nor position.
 		assert!(said_text(b, "file at tip 4 0").starts_with("No leaf of block 4 is held at"));
-		assert!(said_text(b, "file at 4 9").starts_with("No block's leaf is held at"));
 		let said = said_text(b, "file at 3 4 1");
 		assert!(
 			said.ends_with(": not held\n'aux get 3 4 1 files' fetches it"),

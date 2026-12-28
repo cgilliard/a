@@ -46,6 +46,9 @@ pub enum Request {
 	Signed(Box<Plan>, Vec<u8>),
 	/// The wallet's secret, locked anew.
 	Record(Vec<u8>),
+	/// Whether this stamp of the document called so stands (`verify`): the
+	/// document has its hash.
+	Verify(String, crate::stamp::Stamp),
 }
 
 /// What the chain thread answers.
@@ -66,10 +69,23 @@ pub enum Reply {
 	},
 	/// The file at `path` to be held: copied into `dir`, with its tree, on
 	/// the prompt's thread (`aux_file::import`), then told of
-	/// (`file added HASH`).
+	/// (`then HASH`).
 	Import {
 		dir: std::path::PathBuf,
 		path: String,
+		then: String,
+	},
+	/// The file at `path` to be hashed, on the prompt's thread, then told
+	/// of (`then HASH PATH`, the path in full).
+	Hash {
+		path: String,
+		then: String,
+	},
+	/// The file at `path` to be hashed, and its stamp read, from beside it
+	/// or from `stamps`; then asked about ([`Request::Verify`]).
+	Verify {
+		path: String,
+		stamps: std::path::PathBuf,
 	},
 }
 
@@ -96,8 +112,24 @@ reveal NAME [ADDRESS] [FEE]     Register NAME, committed to 6 to 288 blocks befo
                                 not the one committed to: as for a wallet made again from its phrase)
 update NAME ADDRESS [FEE]       Make the wallet's name NAME stand for ADDRESS
 give NAME ADDRESS [FEE]         Hand the wallet's name NAME on to ADDRESS, to own and stand for
-aux ...                         Aux leaves: our miner's, and blocks' ('aux help' lists them)
-file ...                        Files named by aux leaves: held, served, fetched ('file help')
+publish DEPTH INDEX PATH        Share a file: our blocks name it at (DEPTH, INDEX), and followers
+                                fetch it. Again, with a new file, to put it in place of the old
+publish                         What we publish, and how many of our last blocks named it
+unpublish DEPTH INDEX           Stop
+follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]
+                                Fetch the file blocks name at (DEPTH, INDEX) whenever it changes,
+                                and serve it. Each is kept BLOCKS after the last block naming it
+                                (default 100); max is the bytes fetched a block (default 1M)
+follow                          What we follow
+unfollow DEPTH INDEX            Stop
+show DEPTH INDEX                What the last 100 blocks name there, and where each file is
+stamp PATH|HASH                 Prove a document was there by now: its hash goes in a block of ours,
+                                and its stamp is written beside it, PATH.stamp. Nobody sees the
+                                document. (Stamps go under (4, 15))
+stamp                           What's being stamped
+verify PATH                     Check a document against its stamp
+aux ...                         For developers: aux leaves, block by block ('aux help')
+file ...                        For developers: the files held, by hash ('file help')
 seed                            Print the wallet recovery phrase
 password                        Set the wallet's password, or take it away
 quit, exit                      Stop the node, at once
@@ -175,6 +207,7 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			}
 			None => Reply::Text(String::from(NO_WALLET)),
 		},
+		Request::Verify(name, stamp) => Reply::Text(crate::share::verified(keeper, &name, &stamp)),
 	}
 }
 
@@ -330,7 +363,10 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			));
 		}
 		"aux" => return text(crate::aux_console::answer(keeper, args)),
-		"file" => return crate::aux_console::file_answer(keeper, args),
+		"file" => return crate::aux_console::file_answer(keeper, line),
+		_ if crate::share::is_command(&command) => {
+			return crate::share::answer(keeper, &command, line);
+		}
 		"name" => {
 			let Some(name) = args.first() else {
 				return text(String::from("name NAME"));
@@ -1136,19 +1172,43 @@ pub fn prompt<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	false
 }
 
-/// Tells the chain thread the file `hash` is imported, to be held as `why`
-/// says (`added`, or `ours`), and says its answer: whether it's still there.
-fn imported(
+/// Asks the chain thread `request`, whose answer is text, and says it:
+/// whether it's still there.
+fn asked(
 	terminal: &mut dyn Terminal,
 	chain: &mut dyn FnMut(Request) -> Option<Reply>,
-	(why, hash): (&str, &Hash),
+	request: Request,
 ) -> bool {
-	match chain(Request::Line(format!("file {why} {}", Hex(hash)))) {
+	match chain(request) {
 		Some(Reply::Text(text)) => terminal.say(&text),
 		Some(_) => {}
 		None => return false,
 	}
 	true
+}
+
+/// The document at `path` to be verified, and its stamp: what to ask of the
+/// chain thread, or what to say. The stamp beside it is gone by, unless it's
+/// another document's: then the one kept in `stamps`, if there is.
+fn to_verify(path: &str, stamps: &std::path::Path) -> Result<Request, String> {
+	let document = std::path::Path::new(path);
+	let hash = crate::aux_own::file_hash(document)
+		.map_err(|e| format!("'{path}' couldn't be read: {e}"))?;
+	let beside = crate::stamp::beside(document);
+	let by_it = crate::stamp::read_file(&beside);
+	let kept = || crate::stamp::read_file(&stamps.join(format!("{}.stamp", Hex(&hash))));
+	let known = by_it.is_some();
+	match by_it.filter(|stamp| stamp.hash == hash).or_else(kept) {
+		Some(stamp) if stamp.hash == hash => Ok(Request::Verify(path.to_string(), stamp)),
+		_ if known => Err(format!(
+			"Not good: '{path}' isn't what was stamped: it has changed since, or '{}' is another's",
+			beside.display()
+		)),
+		_ => Err(format!(
+			"'{path}' has no stamp: there's none at '{}', nor one made here",
+			beside.display()
+		)),
+	}
 }
 
 /// `line`, typed: whether the chain thread is still there.
@@ -1158,44 +1218,6 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	chain: &mut dyn FnMut(Request) -> Option<Reply>,
 	line: String,
 ) -> bool {
-	// A file our blocks are to commit to: held first, so it's served by the
-	// time a block names it, and the hash is of the copy that's served.
-	let mut line = line;
-	if let Some(path) = crate::aux_console::file_named(&line) {
-		match chain(Request::Line(format!("file add {path}"))) {
-			Some(Reply::Import { dir, path }) => {
-				match crate::aux_file::import(&dir, std::path::Path::new(&path)) {
-					Ok((hash, _)) => {
-						if !imported(terminal, chain, ("ours", &hash)) {
-							return false;
-						}
-						line = crate::aux_console::with_value(&line, &hash);
-					}
-					Err(e) => {
-						terminal.say(&format!(
-							"'{path}' isn't 64 hex digits, nor a file that can be held: {e}"
-						));
-						return true;
-					}
-				}
-			}
-			Some(Reply::Text(text)) => {
-				terminal.say(&text);
-				return true;
-			}
-			Some(_) => return true,
-			None => return false,
-		}
-	}
-	// A file in another aux value's place: hashed here, not on the chain
-	// thread.
-	let line = match crate::aux_console::resolve(&line) {
-		Ok(line) => line,
-		Err(said) => {
-			terminal.say(&said);
-			return true;
-		}
-	};
 	let Some(reply) = chain(Request::Line(line)) else {
 		return false;
 	};
@@ -1220,12 +1242,30 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 				None => return false,
 			}
 		}
-		Reply::Import { dir, path } => {
+		Reply::Import { dir, path, then } => {
 			match crate::aux_file::import(&dir, std::path::Path::new(&path)) {
-				Ok((hash, _)) => return imported(terminal, chain, ("added", &hash)),
+				Ok((hash, _)) => {
+					let line = format!("{then} {}", Hex(&hash));
+					return asked(terminal, chain, Request::Line(line));
+				}
 				Err(e) => terminal.say(&format!("'{path}' couldn't be held: {e}")),
 			}
 		}
+		Reply::Hash { path, then } => {
+			let document = std::path::Path::new(&path);
+			let full = std::path::absolute(document);
+			match crate::aux_own::file_hash(document).and_then(|hash| Ok((hash, full?))) {
+				Ok((hash, full)) => {
+					let line = format!("{then} {} {}", Hex(&hash), full.display());
+					return asked(terminal, chain, Request::Line(line));
+				}
+				Err(e) => terminal.say(&format!("'{path}' couldn't be read: {e}")),
+			}
+		}
+		Reply::Verify { path, stamps } => match to_verify(&path, &stamps) {
+			Ok(request) => return asked(terminal, chain, request),
+			Err(said) => terminal.say(&said),
+		},
 		Reply::Secret { record, set: false } => {
 			if let Some(entropy) = unlock(terminal, &record) {
 				let words = crate::phrase::phrase(&entropy);
@@ -1516,6 +1556,7 @@ mod tests {
 					self.records.push(record);
 					Reply::Text(String::from("Set"))
 				}
+				Request::Verify(..) => unreachable!("no stamps here"),
 			})
 		}
 	}

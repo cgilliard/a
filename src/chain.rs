@@ -249,7 +249,8 @@ impl ChainThread {
 			logger: self.logger,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
-		if let Some(aux) = self.aux {
+		if let Some(mut aux) = self.aux {
+			aux.mines = self.exchange.is_some();
 			keeper.with_aux(aux);
 		}
 		if let Some(wallet) = self.wallet {
@@ -491,6 +492,12 @@ impl keeper::Out for Wire {
 		(self.logger).log(format_args!(
 			"Banned {addr} for {n} {unit}: it sent what isn't"
 		));
+	}
+
+	fn dial(&mut self, from: usize, addr: SocketAddrV4) {
+		if let (Some(from), Some(peers)) = (self.addrs[from], self.peers.upgrade()) {
+			peers.lock().unwrap().suggest(&from, addr, Instant::now());
+		}
 	}
 
 	fn log(&mut self, line: std::fmt::Arguments) {

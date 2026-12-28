@@ -85,11 +85,13 @@ pub mod seeds;
 pub mod serve;
 pub mod server;
 pub mod shake;
+pub mod share;
 pub mod signed;
 pub mod space_map;
 pub mod sphincs;
 #[cfg(test)]
 mod sphincs_check;
+pub mod stamp;
 pub mod state;
 pub mod state_tree;
 pub mod state_unit;

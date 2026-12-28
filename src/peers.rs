@@ -1585,6 +1585,31 @@ impl Peers {
 		self.anchors.extend(self.book.anchors().take(room));
 	}
 
+	/// The connected peer `from` told of `addr`, to be connected to for what
+	/// it does (it follows aux leaves we follow): put in the book, if it can
+	/// be a peer's, and dialed next, as an anchor is: if there's room, and
+	/// it's in no network another outbound connection is in. Whether it is.
+	/// Allocates nothing.
+	pub fn suggest(&mut self, from: &SocketAddrV4, addr: SocketAddrV4, now: Instant) -> bool {
+		if !usable(addr, is_local(*from.ip()))
+			|| self.is_ours(&addr)
+			|| self.seeds.contains(&addr)
+			|| self.map.contains_key(&addr)
+			|| self.anchors.contains(&addr)
+			|| self.anchors.len() == self.anchors.capacity()
+		{
+			return false;
+		}
+		if self.book.learned(addr, now) {
+			self.stats.learned(1);
+		}
+		let known = self.book.get(&addr).is_some();
+		if known {
+			self.anchors.push(addr);
+		}
+		known
+	}
+
 	/// Whether there's room to dial another address: every fixed peer has its slot,
 	/// connected or not, and the rest of the outbound slots aren't all taken
 	/// by connections and dials.
@@ -4053,6 +4078,27 @@ mod tests {
 			a.address_book_mut().connected(fixed_peer, now);
 			a.queue_anchors();
 			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(2)));
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(1)));
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), None);
+		}
+
+		#[test]
+		fn an_address_suggested_is_dialed_next_if_it_can_be_a_peers() {
+			let now = Instant::now();
+			let mut a = table(&[], now);
+			a.address_book_mut().learned(addr(1), now);
+			let from = addr(9);
+			assert!(a.suggest(&from, addr(2), now));
+			// Once; nor our own, nor a local one from the internet.
+			assert!(!a.suggest(&from, addr(2), now));
+			a.add_own_address(addr(4));
+			assert!(!a.suggest(&from, addr(4), now));
+			let far: SocketAddrV4 = "8.8.8.8:3737".parse().unwrap();
+			assert!(!a.suggest(&far, "127.0.0.1:3737".parse().unwrap(), now));
+			assert!(!a.suggest(&from, "8.8.4.4:0".parse().unwrap(), now));
+			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(2)));
+			// Dialed already.
+			assert!(!a.suggest(&from, addr(2), now));
 			assert_eq!(a.dial(&EVERY, DIAL_ID, now), Some(addr(1)));
 			assert_eq!(a.dial(&EVERY, DIAL_ID, now), None);
 		}
