@@ -27,9 +27,9 @@
 //!
 //! # Paying
 //!
-//! [`Wallet::plan`] chooses what to spend: the addresses holding the most
-//! first, each spending its outputs together, since a key signs once for
-//! all of its inputs in a transaction. The fee is so much a byte of the
+//! [`Wallet::plan`] chooses what to spend: as few outputs as pay it, the
+//! largest first, so the rest stay spendable while it waits for a block
+//! (`send all` to oneself gathers them). The fee is so much a byte of the
 //! whole transaction. Change less than dust is left to the fee. Whoever
 //! holds the keys signs the plan ([`Keys::sign`]), which takes about a
 //! quarter of a second a key: not on the chain thread. What's spent is held
@@ -999,21 +999,10 @@ impl Wallet {
 				)
 			})
 			.collect();
-		// By address, those holding the most first; in each, the most first.
-		let total = |number: u32| -> u128 {
-			let of = free.iter().filter(|(n, _)| *n == number);
-			of.map(|(_, owned)| u128::from(owned.value())).sum()
-		};
-		let totals: Vec<(u32, u128)> = (0..self.addresses.len() as u32)
-			.map(|n| (n, total(n)))
-			.collect();
-		let total_of = |n: u32| totals[n as usize].1;
-		free.sort_by(|(a, x), (b, y)| {
-			total_of(*b)
-				.cmp(&total_of(*a))
-				.then(a.cmp(b))
-				.then(y.value().cmp(&x.value()))
-				.then(x.position.cmp(&y.position))
+		// The largest first: as few inputs as pay it (no k outputs hold more
+		// than the k largest).
+		free.sort_by(|(_, a), (_, b)| {
+			(b.value().cmp(&a.value())).then(a.position.cmp(&b.position))
 		});
 		let mut chosen: Vec<(u32, Owned)> = Vec::new();
 		let mut signers = 0;
@@ -1026,17 +1015,15 @@ impl Wallet {
 			if bytes(more, chosen.len() + 1, 2) > rules.max_tx {
 				continue;
 			}
-			// Whether it's enough without this one.
-			if let Amount::Units(amount) = amount
-				&& !chosen.is_empty()
-				&& have >= u128::from(amount) + u128::from(fee(signers, chosen.len(), 1))
-				&& new_signer
-			{
-				break;
-			}
 			signers = more;
 			have += u128::from(owned.value());
 			chosen.push((number, owned));
+			// Enough: the rest stay spendable while this waits for a block.
+			if let Amount::Units(amount) = amount
+				&& have >= u128::from(amount) + u128::from(fee(signers, chosen.len(), 1))
+			{
+				break;
+			}
 		}
 		let have = u64::try_from(have).unwrap_or(u64::MAX);
 		let (inputs, payee_and_change) = (chosen.len(), fee(signers, chosen.len(), 2));
@@ -2101,12 +2088,12 @@ mod tests {
 				transaction::output(&b, COIN, &[0; 4]),
 			],
 		);
-		// From the address with the most, all of its outputs: one signer.
+		// As few outputs as pay it, the largest first: one.
 		let plan = world.pay(2 * COIN).unwrap();
 		assert_eq!(plan.signers, [1]);
 		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
-		assert_eq!(transaction.positions().collect::<Vec<_>>(), [1, 2]);
-		let length = bytes(1, 2, 2) as u64;
+		assert_eq!(transaction.positions().collect::<Vec<_>>(), [1]);
+		let length = bytes(1, 1, 2) as u64;
 		assert_eq!((plan.fee, plan.amount), (30 * length, 2 * COIN));
 		let outputs = transaction.outputs();
 		assert_eq!(
@@ -2115,17 +2102,17 @@ mod tests {
 		);
 		assert_eq!(
 			outputs[1],
-			transaction::output(&a, 2 * COIN - plan.fee, &[0; 4])
+			transaction::output(&a, COIN - plan.fee, &[0; 4])
 		);
 		let row = world.send(&plan).unwrap();
 		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
-		// What it spends is held back.
-		assert_eq!(world.wallet.balance(), (5 * COIN, COIN));
+		// What it spends is held back; the rest stays spendable.
+		assert_eq!(world.wallet.balance(), (5 * COIN, 2 * COIN));
 		assert_eq!(
 			world.pay(2 * COIN).unwrap_err(),
 			Unpaid::Short {
-				have: COIN,
-				need: 2 * COIN + 30 * bytes(1, 1, 1) as u64
+				have: 2 * COIN,
+				need: 2 * COIN + 30 * bytes(2, 2, 1) as u64
 			}
 		);
 		world.mine();
@@ -2141,7 +2128,7 @@ mod tests {
 		let again = world.undo();
 		assert_eq!(again.len(), 1);
 		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
-		assert_eq!(world.wallet.balance(), (5 * COIN, COIN));
+		assert_eq!(world.wallet.balance(), (5 * COIN, 2 * COIN));
 		// (The pool had it on its shelf: the wallet's is for when it's let
 		// go of it.)
 		assert_eq!(world.pool.len(), 1);

@@ -64,6 +64,13 @@ pub enum Reply {
 		record: Vec<u8>,
 		set: bool,
 	},
+	/// The file at `path` to be held: copied into `dir`, with its tree, on
+	/// the prompt's thread (`aux_file::import`), then told of
+	/// (`file added HASH`).
+	Import {
+		dir: std::path::PathBuf,
+		path: String,
+	},
 }
 
 pub const HELP: &str = "\
@@ -89,6 +96,8 @@ reveal NAME [ADDRESS] [FEE]     Register NAME, committed to 6 to 288 blocks befo
                                 not the one committed to: as for a wallet made again from its phrase)
 update NAME ADDRESS [FEE]       Make the wallet's name NAME stand for ADDRESS
 give NAME ADDRESS [FEE]         Hand the wallet's name NAME on to ADDRESS, to own and stand for
+aux ...                         Aux leaves: our miner's, and blocks' ('aux help' lists them)
+file ...                        Files named by aux leaves: held, served, fetched ('file help')
 seed                            Print the wallet recovery phrase
 password                        Set the wallet's password, or take it away
 quit, exit                      Stop the node, at once
@@ -320,6 +329,8 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				"The pool holds {count} transactions, {bytes} bytes"
 			));
 		}
+		"aux" => return text(crate::aux_console::answer(keeper, args)),
+		"file" => return crate::aux_console::file_answer(keeper, args),
 		"name" => {
 			let Some(name) = args.first() else {
 				return text(String::from("name NAME"));
@@ -886,6 +897,15 @@ fn rows(wallet: &Wallet, coming: &[Incoming], which: Option<&str>) -> String {
 			""
 		);
 	}
+	// The last rows alone: what's left out, said.
+	if which.is_none() && all.len() > ROWS {
+		let more = all.len() - ROWS;
+		let rows = if more == 1 { "row" } else { "rows" };
+		let _ = write!(
+			said,
+			"\n{more} additional {rows}. Use txs all to see all transactions."
+		);
+	}
 	said
 }
 
@@ -1123,6 +1143,14 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	chain: &mut dyn FnMut(Request) -> Option<Reply>,
 	line: String,
 ) -> bool {
+	// A file in an aux value's place: hashed here, not on the chain thread.
+	let line = match crate::aux_console::resolve(&line) {
+		Ok(line) => line,
+		Err(said) => {
+			terminal.say(&said);
+			return true;
+		}
+	};
 	let Some(reply) = chain(Request::Line(line)) else {
 		return false;
 	};
@@ -1145,6 +1173,16 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 				Some(Reply::Text(text)) => terminal.say(&text),
 				Some(_) => {}
 				None => return false,
+			}
+		}
+		Reply::Import { dir, path } => {
+			match crate::aux_file::import(&dir, std::path::Path::new(&path)) {
+				Ok((hash, _)) => match chain(Request::Line(format!("file added {}", Hex(&hash)))) {
+					Some(Reply::Text(text)) => terminal.say(&text),
+					Some(_) => {}
+					None => return false,
+				},
+				Err(e) => terminal.say(&format!("'{path}' couldn't be held: {e}")),
 			}
 		}
 		Reply::Secret { record, set: false } => {

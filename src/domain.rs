@@ -129,6 +129,11 @@ pub enum Domain {
 	/// The salt of a wallet's commitment to a name: its names key, and the
 	/// name.
 	NameSalt = 46,
+	/// A leaf of a header's aux tree: its value ([`crate::aux_tree`]). Not
+	/// of the chain's rules: a convention of the nodes.
+	AuxLeaf = 47,
+	/// A node of a header's aux tree: the two under it.
+	AuxNode = 48,
 }
 
 impl Domain {

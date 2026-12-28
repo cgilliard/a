@@ -247,6 +247,14 @@ impl HeaderSync {
 		self.syncing
 	}
 
+	/// The height of the tip being synced to, if any: its header came with
+	/// its `TIP`.
+	pub fn syncing_height(&self) -> Option<u32> {
+		let id = self.syncing?;
+		let candidate = self.candidates.iter().find(|c| c.id == id)?;
+		Some(candidate.header.height)
+	}
+
 	/// The peer `peer` is gone: it backs no chain.
 	pub fn disconnect(&mut self, peer: usize) {
 		for c in 0..CANDIDATES {

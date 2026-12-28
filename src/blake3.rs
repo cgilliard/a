@@ -318,6 +318,36 @@ impl Output {
 	}
 }
 
+/// The chaining value of `bytes`, at most a chunk, as the chunk at
+/// `counter` of a plain hash's input; or, if it's all the input (`root`),
+/// the input's hash. With [`parent_value`], a file's parts are checked as
+/// they come (see `aux_file`).
+pub fn chunk_value(bytes: &[u8], counter: u64, root: bool) -> [u8; OUT_LEN] {
+	assert!(bytes.len() <= CHUNK_LEN, "a chunk");
+	let mut state = ChunkState::new(IV, counter, 0);
+	state.update(bytes);
+	value_of(&state.output(), root)
+}
+
+/// The chaining value of the parent of the nodes `left` and `right`, of a
+/// plain hash; or, if it's the root, the hash.
+pub fn parent_value(left: &[u8; OUT_LEN], right: &[u8; OUT_LEN], root: bool) -> [u8; OUT_LEN] {
+	value_of(&parent_output(words(left), words(right), IV, 0), root)
+}
+
+fn value_of(output: &Output, root: bool) -> [u8; OUT_LEN] {
+	let mut out = [0; OUT_LEN];
+	match root {
+		true => output.root_output_bytes(&mut out),
+		false => {
+			for (word, bytes) in output.chaining_value().iter().zip(out.chunks_mut(4)) {
+				bytes.copy_from_slice(&word.to_le_bytes());
+			}
+		}
+	}
+	out
+}
+
 fn parent_output(left: [u32; 8], right: [u32; 8], key_words: [u32; 8], flags: u32) -> Output {
 	let mut block_words = [0; 16];
 	block_words[..8].copy_from_slice(&left);
@@ -730,6 +760,21 @@ mod tests {
 			let expected = keyed_hash(key, block);
 			assert_eq!(got, words::<8, 32>(&expected));
 		}
+	}
+
+	#[test]
+	fn a_hash_is_made_again_of_its_chunks_and_parents() {
+		// Three chunks: the left subtree is the first two.
+		let bytes = input(2 * CHUNK_LEN + 100);
+		let chunks: Vec<[u8; 32]> = (bytes.chunks(CHUNK_LEN).enumerate())
+			.map(|(k, chunk)| chunk_value(chunk, k as u64, false))
+			.collect();
+		let left = parent_value(&chunks[0], &chunks[1], false);
+		assert_eq!(parent_value(&left, &chunks[2], true), hash(&bytes));
+		assert_ne!(parent_value(&left, &chunks[2], false), hash(&bytes));
+		// One chunk, or none: the chunk is the root.
+		assert_eq!(chunk_value(&bytes[..100], 0, true), hash(&bytes[..100]));
+		assert_eq!(chunk_value(&[], 0, true), hash(&[]));
 	}
 
 	#[test]

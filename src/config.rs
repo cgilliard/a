@@ -150,6 +150,9 @@ pub struct NodeConfig {
 	/// `--mine-leaves`: the most leaves of a block's proof our miner takes
 	/// on, as it chooses what a block has.
 	pub mine_leaves: usize,
+	/// `--follow` (repeatable): aux follow rules for the run, over any kept
+	/// one they overlap.
+	pub follow: Vec<crate::aux_follow::Rule>,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -195,6 +198,7 @@ impl Default for NodeConfig {
 			pool_size: crate::pool::DEFAULT_SIZE,
 			relay: crate::pool::Rules::DEFAULT,
 			mine_leaves: Self::DEFAULT_MINE_LEAVES,
+			follow: Vec::new(),
 			help: false,
 			version: false,
 			config_files: Vec::new(),
@@ -236,6 +240,7 @@ enum Opt {
 	MinFee,
 	Dust,
 	MineLeaves,
+	Follow,
 	NoWallet,
 	Restore,
 	PasswordFile,
@@ -271,7 +276,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 41] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 42] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -337,6 +342,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 41] = [
 	("--min-fee", None, Opt::MinFee),
 	("--dust", None, Opt::Dust),
 	("--mine-leaves", None, Opt::MineLeaves),
+	("--follow", None, Opt::Follow),
 	("--no-wallet", None, Opt::NoWallet),
 	("--restore", None, Opt::Restore),
 	("--password-file", None, Opt::PasswordFile),
@@ -489,6 +495,11 @@ options:
       --dust <units>              least value of an output relayed (default 160000)
       --mine-leaves <n>           most leaves of a block's proof mined, each some
                                   seconds to prove (1 to 16, default 4)
+      --follow <rule>             fetch, keep and serve each block's aux leaves
+                                  under a subtree: DEPTH:INDEX[:files][:max=SIZE]
+                                  [:keep=BLOCKS], e.g. 4:15:keep=1008 (repeatable,
+                                  up to 4; max default 1M a block, keep 0 = for
+                                  good, needed with files)
       --no-wallet                 run with no wallet: no keys, no prompt commands
                                   of the wallet's
       --restore                   make the wallet again from its 12 words, asked
@@ -676,7 +687,7 @@ options:
 			if !opt.takes_value() && !rest.is_empty() {
 				return Err(fail(Code::UnexpectedValue(flag)));
 			}
-			if !matches!(opt, Opt::Peer | Opt::Seed) {
+			if !matches!(opt, Opt::Peer | Opt::Seed | Opt::Follow) {
 				if let Some((_, first, line)) = set_by_files.iter().find(|s| s.0 == opt) {
 					return Err(fail(Code::DuplicateOption {
 						option: flag,
@@ -795,6 +806,16 @@ options:
 			Opt::PoolSize => {
 				let size = parse_size(value).filter(|size| (1 << 20..=64 << 30).contains(size));
 				self.pool_size = size.ok_or_else(|| Error::new(Code::InvalidPoolSize))? as usize;
+			}
+			Opt::Follow => {
+				let invalid = || Error::new(Code::InvalidFollow);
+				let rule =
+					crate::aux_follow::Rule::parse(value.split(':')).map_err(|_| invalid())?;
+				let overlaps = self.follow.iter().any(|other| other.at.overlaps(rule.at));
+				if overlaps || self.follow.len() == crate::aux_follow::MOST {
+					return Err(invalid());
+				}
+				self.follow.push(rule);
 			}
 			Opt::MaxTx => {
 				let smallest = crate::pool::SMALLEST as u64;
@@ -1644,9 +1665,43 @@ mod tests {
 	}
 
 	#[test]
+	fn follow_rules_repeat_and_must_not_overlap() {
+		let c = parse(&[
+			"--follow",
+			"4:15",
+			"--follow",
+			"4:0:files:max=2MiB:keep=1008",
+		])
+		.unwrap();
+		assert_eq!(c.follow.len(), 2);
+		assert_eq!(
+			c.follow[0].at,
+			crate::aux_tree::Position::new(4, 15).unwrap()
+		);
+		assert_eq!(
+			(c.follow[1].files, c.follow[1].max, c.follow[1].keep),
+			(true, 2 << 20, 1008)
+		);
+		assert!(parse(&[]).unwrap().follow.is_empty());
+		for bad in [
+			&["--follow", "4:0:files"][..],
+			&["--follow", "4:16"],
+			&["--follow", "4:0", "--follow", "8:1"],
+		] {
+			assert_eq!(parse_err(bad), Code::InvalidFollow, "{bad:?}");
+		}
+		let five: Vec<String> = (0..5)
+			.flat_map(|k| ["--follow".to_string(), format!("4:{k}")])
+			.collect();
+		let five: Vec<&str> = five.iter().map(String::as_str).collect();
+		assert_eq!(parse_err(&five), Code::InvalidFollow);
+	}
+
+	#[test]
 	fn every_option_needs_a_value() {
 		let options = [
 			"--listener",
+			"--follow",
 			"--peer",
 			"--max-peers",
 			"--max-outbound-peers",

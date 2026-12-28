@@ -70,6 +70,9 @@ pub struct Job {
 	pub known: usize,
 	pub at: AtTip,
 	pub proof: Vec<u8>,
+	/// What the block's header commits to as its miner's own: the root of
+	/// our aux leaves (`aux_own`), zero for none.
+	pub aux: Hash,
 	/// The transactions for the block, one after another, and each one's
 	/// length.
 	transactions: Vec<u8>,
@@ -140,6 +143,7 @@ impl Job {
 			known: 0,
 			at: AtTip::NONE,
 			proof,
+			aux: [0; 32],
 			transactions,
 			lens,
 			spent,
@@ -667,7 +671,7 @@ pub(crate) fn mine_on(
 		to,
 		memo: rng.bytes(),
 		time: now().max(middle(tip.times) + 1),
-		aux: [0; 32],
+		aux: job.aux,
 	};
 	let mut transactions = miner.list();
 	transactions.extend(job.transactions());

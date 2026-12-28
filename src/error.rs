@@ -194,6 +194,9 @@ pub enum Code {
 	InvalidPoolSize,
 	/// `--max-tx` isn't from the smallest transaction relayed to 64K.
 	InvalidMaxTx,
+	/// A `--follow` that isn't a rule, or rules given that overlap, or more
+	/// than four.
+	InvalidFollow,
 	/// This option expects a whole number of units (`--min-fee`, `--dust`).
 	InvalidUnits(&'static str),
 	InvalidMineLeaves,
@@ -319,6 +322,13 @@ pub enum Code {
 	WalletCorrupt,
 	/// The password doesn't open the wallet.
 	WalletPassword,
+	/// The file of our miner's aux leaves (`own_leaves.dat`) isn't one.
+	OwnLeavesCorrupt,
+	/// The file of the node's follow rules is damaged.
+	FollowRulesCorrupt,
+	/// The index of the node's held files is damaged, or a held file's tree
+	/// isn't as long as its file needs.
+	FilesIndexCorrupt,
 	/// The wallet is of another network than the node's.
 	WalletOtherNetwork,
 	/// `--password-file` names no file.
@@ -427,6 +437,9 @@ impl fmt::Display for Code {
 			}
 			Code::InvalidPoolSize => f.write_str("--pool-size expects a size from 1M to 64G"),
 			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6320 to 64K"),
+			Code::InvalidFollow => f.write_str(
+				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4, none overlapping another",
+			),
 			Code::InvalidUnits(option) => write!(f, "{option} expects a whole number of units"),
 			Code::InvalidMineLeaves => f.write_str("--mine-leaves expects a number from 1 to 16"),
 			Code::InvalidMaxAddresses => {
@@ -537,6 +550,9 @@ impl fmt::Display for Code {
 				*status as u32
 			),
 			Code::WalletCorrupt => f.write_str("the wallet's file is damaged"),
+			Code::OwnLeavesCorrupt => f.write_str("the file of the miner's aux leaves is damaged"),
+			Code::FollowRulesCorrupt => f.write_str("the file of the node's aux follow rules is damaged"),
+			Code::FilesIndexCorrupt => f.write_str("the index of the node's held files is damaged"),
 			Code::WalletPassword => f.write_str("that is not the wallet's password"),
 			Code::WalletOtherNetwork => f.write_str("the wallet is of another network"),
 			Code::PasswordFileNotFound => f.write_str("--password-file names no file"),
@@ -784,6 +800,10 @@ mod tests {
 			(
 				Code::InvalidMaxTx,
 				"--max-tx expects a size from 6320 to 64K",
+			),
+			(
+				Code::InvalidFollow,
+				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4, none overlapping another",
 			),
 			(
 				Code::InvalidUnits("--dust"),
@@ -1057,6 +1077,18 @@ mod tests {
 				"OS random number source failed with status 0xC000000D",
 			),
 			(Code::WalletCorrupt, "the wallet's file is damaged"),
+			(
+				Code::OwnLeavesCorrupt,
+				"the file of the miner's aux leaves is damaged",
+			),
+			(
+				Code::FollowRulesCorrupt,
+				"the file of the node's aux follow rules is damaged",
+			),
+			(
+				Code::FilesIndexCorrupt,
+				"the index of the node's held files is damaged",
+			),
 			(Code::WalletPassword, "that is not the wallet's password"),
 			(Code::WalletOtherNetwork, "the wallet is of another network"),
 			(Code::PasswordFileNotFound, "--password-file names no file"),
@@ -1113,6 +1145,7 @@ mod tests {
 				| Code::InvalidSize(_)
 				| Code::InvalidPoolSize
 				| Code::InvalidMaxTx
+				| Code::InvalidFollow
 				| Code::InvalidUnits(_)
 				| Code::InvalidMineLeaves
 				| Code::InvalidMaxAddresses
@@ -1166,6 +1199,9 @@ mod tests {
 				| Code::EntropySourcePermissionDenied
 				| Code::EntropySourceFailed(_)
 				| Code::WalletCorrupt
+				| Code::OwnLeavesCorrupt
+				| Code::FollowRulesCorrupt
+				| Code::FilesIndexCorrupt
 				| Code::WalletPassword
 				| Code::WalletOtherNetwork
 				| Code::PasswordFileNotFound

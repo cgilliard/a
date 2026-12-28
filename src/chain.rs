@@ -19,6 +19,7 @@
 //! A read or write of the chain's files that fails stops it, as it can't
 //! go on: it's logged, and the node goes on without a chain.
 
+use crate::aux_node::Aux;
 use crate::block_bytes;
 use crate::block_check::Rules;
 use crate::chained::{self, Chained, Checking, main_nodes};
@@ -164,6 +165,7 @@ pub struct ChainThread {
 	logger: Logger,
 	exchange: Option<Arc<Exchange>>,
 	wallet: Option<Wallet>,
+	aux: Option<Aux>,
 	give_out: u32,
 }
 
@@ -183,6 +185,8 @@ pub struct Parts {
 	/// The node's wallet, if it has one; and how many of its addresses are
 	/// given out (`--max-addresses`).
 	pub wallet: Option<Wallet>,
+	/// The node's aux leaves, kept in its data dir.
+	pub aux: Option<Aux>,
 	pub give_out: u32,
 }
 
@@ -205,6 +209,7 @@ impl ChainThread {
 			logger: parts.logger,
 			exchange: parts.exchange,
 			wallet: parts.wallet,
+			aux: parts.aux,
 			give_out: parts.give_out,
 		};
 		(thread, send)
@@ -244,6 +249,9 @@ impl ChainThread {
 			logger: self.logger,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
+		if let Some(aux) = self.aux {
+			keeper.with_aux(aux);
+		}
 		if let Some(wallet) = self.wallet {
 			keeper.with_wallet(wallet, mining::now(), &mut wire)?;
 		}
@@ -630,6 +638,7 @@ mod tests {
 			logger: Logger::without_stderr(config).unwrap(),
 			exchange: Some(Arc::clone(&exchange)),
 			wallet: None,
+			aux: None,
 			give_out: 20,
 		});
 		let running = thread.spawn();

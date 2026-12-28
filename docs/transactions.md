@@ -138,8 +138,9 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   signer) and asks for the password itself, so the chain thread never waits
   for either.
 - **What's spent:** an output can be spent once it's in a block. The
-  addresses holding most are drawn on first, all of an address's outputs
-  together, as its one signature covers them all, up to `--max-tx`. Change
+  fewest outputs that pay it are spent, the largest first, so the rest stay
+  spendable while it waits for a block; `send all` to an own address
+  gathers them. Each key signs once, whatever it spends. Change
   goes to address 0; change below the dust goes to the fee. The fee is the
   pool's floor (`--min-fee`) unless one is given.
 - **Replaced by fee:** `bump ROW [FEE]` pays the same with more fee,

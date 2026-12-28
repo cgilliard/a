@@ -1,5 +1,6 @@
 use crate::address;
 use crate::address_book::{self, BookFile};
+use crate::aux_node::Aux;
 use crate::chain::{ChainThread, Parts, Queue};
 use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::console::{self, Terminal};
@@ -343,6 +344,7 @@ impl Server {
 			logger: logger.try_clone()?,
 			exchange: exchange.clone(),
 			wallet,
+			aux: Some(Aux::open(&paths.data_dir, sizes.peers, &config.follow)?),
 			give_out: config.max_addresses,
 		});
 		let mining = match (mine_to, exchange) {
@@ -643,6 +645,16 @@ impl Server {
 			| Type::NoBlock
 			| Type::Have
 			| Type::GetTx
+			| Type::GetLeaves
+			| Type::Leaves
+			| Type::NoLeaves
+			| Type::Follows
+			| Type::GetFollowers
+			| Type::Followers
+			| Type::HaveLeaves
+			| Type::GetFile
+			| Type::File
+			| Type::NoFile
 			| Type::TxFragment => self.on_chain_packet(&mut request),
 			// Ends the reader loop before it gets here.
 			#[cfg(test)]

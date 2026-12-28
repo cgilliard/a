@@ -1,5 +1,6 @@
 //! The packet header. See `docs/protocol.md`, "Packet format".
 
+use crate::aux_tree;
 use crate::blake3;
 use crate::block_bytes;
 use crate::domain::{Domain, Hash};
@@ -207,6 +208,37 @@ pub enum Type {
 	/// Asks for runs of parts of a transaction: laid out as `GET_BLOCK` is,
 	/// with the transaction's id, and a height of 0.
 	GetTx = 19,
+	/// Asks for the answer for a position of a block's aux tree (see
+	/// `aux_tree`): the block's id, the position's depth and index. The
+	/// header's id is the receiver's challenge. See `docs/aux.md`.
+	GetLeaves = 20,
+	/// The answer for a position of a block's aux tree: the block's id, the
+	/// position, then the answer. The header's id is the receiver's
+	/// challenge.
+	Leaves = 21,
+	/// "I don't hold that": a `GET_LEAVES`'s block and position, back.
+	NoLeaves = 22,
+	/// The subtrees of blocks' aux trees the sender follows (see
+	/// `aux_follow`): sent once connected, and as they change. The
+	/// header's id is the receiver's challenge.
+	Follows = 23,
+	/// "Which nodes do you know that follow this?": a position, padded to
+	/// the largest packet, so the answer is never larger.
+	GetFollowers = 24,
+	/// The answer to a `GET_FOLLOWERS`: its position, then addresses.
+	Followers = 25,
+	/// "I hold the leaves of this block under this subtree": its block and
+	/// position, as `GET_LEAVES`. Never what they are.
+	HaveLeaves = 26,
+	/// Asks for a part of a held file's tree (see `aux_file`): the file's
+	/// hash, the part's first chunk and count (8 each, little-endian; a
+	/// count of 0 for the root, whatever it is).
+	GetFile = 27,
+	/// The answer: the file's hash, the part as asked, the file's length
+	/// (8), then the values of the parts below, or the chunk's bytes.
+	File = 28,
+	/// "I don't hold that file": a `GET_FILE`'s hash and part, back.
+	NoFile = 29,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -235,6 +267,16 @@ impl Type {
 			17 => Type::Goodbye,
 			18 => Type::Have,
 			19 => Type::GetTx,
+			20 => Type::GetLeaves,
+			21 => Type::Leaves,
+			22 => Type::NoLeaves,
+			23 => Type::Follows,
+			24 => Type::GetFollowers,
+			25 => Type::Followers,
+			26 => Type::HaveLeaves,
+			27 => Type::GetFile,
+			28 => Type::File,
+			29 => Type::NoFile,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -278,6 +320,16 @@ impl fmt::Display for Type {
 			Type::Goodbye => "GOODBYE",
 			Type::Have => "HAVE",
 			Type::GetTx => "GET_TX",
+			Type::GetLeaves => "GET_LEAVES",
+			Type::Leaves => "LEAVES",
+			Type::NoLeaves => "NO_LEAVES",
+			Type::Follows => "FOLLOWS",
+			Type::GetFollowers => "GET_FOLLOWERS",
+			Type::Followers => "FOLLOWERS",
+			Type::HaveLeaves => "HAVE_LEAVES",
+			Type::GetFile => "GET_FILE",
+			Type::File => "FILE",
+			Type::NoFile => "NO_FILE",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -916,6 +968,183 @@ pub fn have(
 	at
 }
 
+/// A block's id and a position of its aux tree: what a `GET_LEAVES`,
+/// `LEAVES` and `NO_LEAVES` begin with, after the header.
+const LEAVES_OF: usize = 32 + 1 + 4;
+
+/// A `kind` (`GET_LEAVES` or `NO_LEAVES`) to the peer whose challenge is
+/// `challenge`, of the position `at` of the block `id`, into `out`. Returns
+/// its length.
+pub fn leaves_of(
+	kind: Type,
+	challenge: [u8; 16],
+	(id, at): (&Hash, aux_tree::Position),
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(kind, challenge).to_bytes());
+	out[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(id);
+	out[HEADER_SIZE + 32] = at.depth;
+	out[HEADER_SIZE + 33..HEADER_SIZE + LEAVES_OF].copy_from_slice(&at.index.to_le_bytes());
+	HEADER_SIZE + LEAVES_OF
+}
+
+/// A `LEAVES` to the peer whose challenge is `challenge`: `answer`, for the
+/// position `at` of the block `id`, into `out`. Returns its length.
+pub fn leaves(
+	challenge: [u8; 16],
+	(id, at): (&Hash, aux_tree::Position),
+	answer: &aux_tree::Answer,
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	let len = leaves_of(Type::Leaves, challenge, (id, at), out);
+	len + answer.write(&mut out[len..])
+}
+
+/// The block and position a `GET_LEAVES`, `LEAVES` or `NO_LEAVES` is of,
+/// and what follows: `None` if they aren't. Check the header first.
+pub fn read_leaves_of(packet: &[u8]) -> Option<(Hash, aux_tree::Position, &[u8])> {
+	let body = packet.get(HEADER_SIZE..)?;
+	let (of, rest) = body.split_first_chunk::<LEAVES_OF>()?;
+	let index = u32::from_le_bytes(array(&of[33..]));
+	let at = aux_tree::Position::new(of[32], index)?;
+	Some((array(&of[..32]), at, rest))
+}
+
+/// A `FOLLOWS` to the peer whose challenge is `challenge`: `follows`, into
+/// `out`. Returns its length.
+pub fn follows(
+	challenge: [u8; 16],
+	follows: &crate::aux_follow::Follows,
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Follows, challenge).to_bytes());
+	HEADER_SIZE + crate::aux_follow::write_follows(follows, &mut out[HEADER_SIZE..])
+}
+
+/// What a `FOLLOWS` says: `None` if it isn't one. Check the header first.
+pub fn read_follows(packet: &[u8]) -> Option<crate::aux_follow::Follows> {
+	crate::aux_follow::read_follows(packet.get(HEADER_SIZE..)?)
+}
+
+/// The most addresses a `FOLLOWERS` has.
+pub const MAX_FOLLOWERS: usize = 200;
+const FOLLOWERS_HEAD: usize = HEADER_SIZE + 1 + 4;
+const _: () =
+	assert!(FOLLOWERS_HEAD + PEER_COUNT_SIZE + MAX_FOLLOWERS * PEER_ENTRY_SIZE <= MAX_PACKET_SIZE);
+
+fn position_into(out: &mut [u8], at: aux_tree::Position) {
+	out[0] = at.depth;
+	out[1..5].copy_from_slice(&at.index.to_le_bytes());
+}
+
+fn read_position(body: &[u8]) -> Option<(aux_tree::Position, &[u8])> {
+	let (at, rest) = body.split_first_chunk::<5>()?;
+	let at = aux_tree::Position::new(at[0], u32::from_le_bytes(array(&at[1..])))?;
+	Some((at, rest))
+}
+
+/// A `GET_FOLLOWERS` to the peer whose challenge is `challenge`, for `at`,
+/// padded to the largest packet, into `out`. Returns its length.
+pub fn get_followers(
+	challenge: [u8; 16],
+	at: aux_tree::Position,
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out.fill(0);
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::GetFollowers, challenge).to_bytes());
+	position_into(&mut out[HEADER_SIZE..], at);
+	MAX_PACKET_SIZE
+}
+
+/// The position a `GET_FOLLOWERS` asks of: `None` if it isn't one, or isn't
+/// padded. Check the header first.
+pub fn read_get_followers(packet: &[u8]) -> Option<aux_tree::Position> {
+	if packet.len() != MAX_PACKET_SIZE {
+		return None;
+	}
+	Some(read_position(&packet[HEADER_SIZE..])?.0)
+}
+
+/// A `FOLLOWERS` to the peer whose challenge is `challenge`, answering a
+/// `GET_FOLLOWERS` for `at`: the first [`MAX_FOLLOWERS`] of `addrs`, into
+/// `out`. Returns its length.
+pub fn followers(
+	challenge: [u8; 16],
+	at: aux_tree::Position,
+	addrs: &[SocketAddrV4],
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::Followers, challenge).to_bytes());
+	position_into(&mut out[HEADER_SIZE..], at);
+	let addrs = &addrs[..addrs.len().min(MAX_FOLLOWERS)];
+	FOLLOWERS_HEAD + write_addresses(&mut out[FOLLOWERS_HEAD..], addrs)
+}
+
+/// What a `FOLLOWERS` holds: its position and addresses. `None` if it
+/// isn't one. Check the header first.
+pub fn read_followers(
+	packet: &[u8],
+) -> Option<(aux_tree::Position, impl Iterator<Item = SocketAddrV4> + '_)> {
+	let (at, rest) = read_position(packet.get(HEADER_SIZE..)?)?;
+	Some((at, addresses(rest, MAX_FOLLOWERS)?))
+}
+
+/// A `GET_FILE`'s or `NO_FILE`'s body: the hash and the part.
+const FILE_OF: usize = 32 + 8 + 8;
+/// A `FILE`'s head, before what it answers.
+const FILE_HEAD: usize = HEADER_SIZE + FILE_OF + 8;
+const _: () = assert!(FILE_HEAD + crate::aux_file::ANSWER_MOST <= MAX_PACKET_SIZE);
+
+/// A `GET_FILE` or `NO_FILE` (`kind`) to the peer whose challenge is
+/// `challenge`, of `part` of the file `hash`, into `out`. Returns its
+/// length.
+pub fn file_of(
+	kind: Type,
+	challenge: [u8; 16],
+	(hash, part): (&Hash, crate::aux_file::Part),
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(kind, challenge).to_bytes());
+	out[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(hash);
+	out[HEADER_SIZE + 32..HEADER_SIZE + 40].copy_from_slice(&part.start.to_le_bytes());
+	out[HEADER_SIZE + 40..HEADER_SIZE + FILE_OF].copy_from_slice(&part.count.to_le_bytes());
+	HEADER_SIZE + FILE_OF
+}
+
+/// A `FILE` to the peer whose challenge is `challenge`: for `part` of the
+/// file `hash`, of `len` bytes, the answer `answer`, into `out`. Returns
+/// its length.
+pub fn file(
+	challenge: [u8; 16],
+	(hash, part): (&Hash, crate::aux_file::Part),
+	len: u64,
+	answer: &[u8],
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	file_of(Type::File, challenge, (hash, part), out);
+	out[HEADER_SIZE + FILE_OF..FILE_HEAD].copy_from_slice(&len.to_le_bytes());
+	out[FILE_HEAD..FILE_HEAD + answer.len()].copy_from_slice(answer);
+	FILE_HEAD + answer.len()
+}
+
+/// The file and part a `GET_FILE`, `FILE` or `NO_FILE` is of, and what
+/// follows: `None` if they aren't. Check the header first.
+pub fn read_file_of(packet: &[u8]) -> Option<(Hash, crate::aux_file::Part, &[u8])> {
+	let (of, rest) = packet.get(HEADER_SIZE..)?.split_first_chunk::<FILE_OF>()?;
+	let part = crate::aux_file::Part {
+		start: u64::from_le_bytes(array(&of[32..40])),
+		count: u64::from_le_bytes(array(&of[40..])),
+	};
+	Some((array(&of[..32]), part, rest))
+}
+
+/// What a `FILE` answers after its file and part: the file's length and
+/// the answer. `None` if it isn't one.
+pub fn read_file_answer(rest: &[u8]) -> Option<(u64, &[u8])> {
+	let (len, answer) = rest.split_first_chunk::<8>()?;
+	(answer.len() <= crate::aux_file::ANSWER_MOST).then(|| (u64::from_le_bytes(*len), answer))
+}
+
 /// What a `HAVE` says the sender has, or `None` if it isn't one: 1 to
 /// [`HAVE_MOST`] whole entries. Check the header first.
 pub fn read_have(packet: &[u8]) -> Option<impl Iterator<Item = (Hash, u32)> + '_> {
@@ -1074,6 +1303,16 @@ mod tests {
 			(Type::Goodbye, 17),
 			(Type::Have, 18),
 			(Type::GetTx, 19),
+			(Type::GetLeaves, 20),
+			(Type::Leaves, 21),
+			(Type::NoLeaves, 22),
+			(Type::Follows, 23),
+			(Type::GetFollowers, 24),
+			(Type::Followers, 25),
+			(Type::HaveLeaves, 26),
+			(Type::GetFile, 27),
+			(Type::File, 28),
+			(Type::NoFile, 29),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -1102,7 +1341,7 @@ mod tests {
 		bad[0] = 2;
 		assert_eq!(Header::parse(&bad), Err(HeaderError::UnsupportedVersion(2)));
 
-		for unknown in [0, 20, 200] {
+		for unknown in [0, 30, 200] {
 			let mut bad = good;
 			bad[1] = unknown;
 			assert_eq!(Header::parse(&bad), Err(HeaderError::UnknownType(unknown)));
@@ -1138,6 +1377,16 @@ mod tests {
 			Type::Goodbye,
 			Type::Have,
 			Type::GetTx,
+			Type::GetLeaves,
+			Type::Leaves,
+			Type::NoLeaves,
+			Type::Follows,
+			Type::GetFollowers,
+			Type::Followers,
+			Type::HaveLeaves,
+			Type::GetFile,
+			Type::File,
+			Type::NoFile,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -1152,6 +1401,93 @@ mod tests {
 		assert_eq!(Header::parse(&h.to_bytes()), Ok(h));
 		let more = header(Type::TxFragment, 0, TX_PARTS + 1).to_bytes();
 		assert_eq!(Header::parse(&more), Err(HeaderError::CountTooLarge));
+	}
+
+	#[test]
+	fn leaves_are_asked_for_and_answered_in_one_packet() {
+		use aux_tree::{Answer, Leaf, Position};
+		let at = Position::new(4, 9).unwrap();
+		let mut out = [0; MAX_PACKET_SIZE];
+		let len = leaves_of(Type::GetLeaves, ID, (&[3; 32], at), &mut out);
+		assert_eq!(len, HEADER_SIZE + 37);
+		let header = Header::parse(&out[..len]).unwrap();
+		assert_eq!((header.kind, header.id), (Type::GetLeaves, ID));
+		assert_eq!(read_leaves_of(&out[..len]), Some(([3; 32], at, &[][..])));
+		// The most an answer is: in a packet.
+		let list: Vec<Leaf> = (0..32)
+			.map(|k| Leaf {
+				at: Position::new(12, (9 << 8) | k).unwrap(),
+				value: [k as u8; 32],
+			})
+			.collect();
+		let answer = Answer::of(&list, at);
+		assert_eq!(answer.leaves().len(), 32);
+		let len = leaves(ID, (&[3; 32], at), &answer, &mut out);
+		assert_eq!(len, HEADER_SIZE + 37 + aux_tree::ANSWER_BYTES);
+		let (id, back, rest) = read_leaves_of(&out[..len]).unwrap();
+		assert_eq!((id, back, Answer::read(rest)), ([3; 32], at, Some(answer)));
+		// Cut short, or of no position.
+		assert_eq!(read_leaves_of(&out[..HEADER_SIZE + 36]), None);
+		out[HEADER_SIZE + 32] = 33;
+		assert_eq!(read_leaves_of(&out[..len]), None);
+	}
+
+	#[test]
+	fn follows_and_followers_are_told_in_one_packet() {
+		use crate::aux_follow::{Follow, MOST};
+		use aux_tree::Position;
+		let at = Position::new(4, 15).unwrap();
+		let mut out = [0; MAX_PACKET_SIZE];
+		let told = [Some(Follow { at, files: true }), None, None, None];
+		let len = follows(ID, &told, &mut out);
+		assert_eq!(len, HEADER_SIZE + 7);
+		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::Follows);
+		assert_eq!(read_follows(&out[..len]), Some(told));
+		assert_eq!(read_follows(&out[..len - 1]), None);
+		out[HEADER_SIZE] = 0;
+		assert_eq!(read_follows(&out[..HEADER_SIZE + 1]), Some([None; MOST]));
+		// Asked padded; not padded isn't asking.
+		let len = get_followers(ID, at, &mut out);
+		assert_eq!(len, MAX_PACKET_SIZE);
+		assert_eq!(read_get_followers(&out), Some(at));
+		assert_eq!(read_get_followers(&out[..HEADER_SIZE + 5]), None);
+		// The most addresses: in a packet no larger than the asking.
+		let addrs: Vec<SocketAddrV4> = (0..300)
+			.map(|k| SocketAddrV4::new(Ipv4Addr::new(10, 0, (k >> 8) as u8, k as u8), 3737))
+			.collect();
+		let len = followers(ID, at, &addrs, &mut out);
+		assert!(len <= MAX_PACKET_SIZE);
+		let (back, got) = read_followers(&out[..len]).unwrap();
+		assert_eq!(back, at);
+		assert!(got.eq(addrs[..MAX_FOLLOWERS].iter().copied()));
+		assert!(read_followers(&out[..len - 1]).is_none());
+		// Of a block's leaves held: as asking for them.
+		let len = leaves_of(Type::HaveLeaves, ID, (&[3; 32], at), &mut out);
+		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::HaveLeaves);
+		assert_eq!(read_leaves_of(&out[..len]), Some(([3; 32], at, &[][..])));
+	}
+
+	#[test]
+	fn a_file_is_asked_for_and_answered_a_part_a_packet() {
+		use crate::aux_file::{ANSWER_MOST, Part};
+		let part = Part { start: 7, count: 1 };
+		let mut out = [0; MAX_PACKET_SIZE];
+		let len = file_of(Type::GetFile, ID, (&[4; 32], part), &mut out);
+		assert_eq!(len, HEADER_SIZE + 48);
+		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::GetFile);
+		assert_eq!(read_file_of(&out[..len]), Some(([4; 32], part, &[][..])));
+		assert_eq!(read_file_of(&out[..len - 1]), None);
+		// The most an answer is: in a packet.
+		let chunk = [9; ANSWER_MOST];
+		let len = file(ID, (&[4; 32], part), 5000, &chunk, &mut out);
+		assert!(len <= MAX_PACKET_SIZE);
+		let (hash, back, rest) = read_file_of(&out[..len]).unwrap();
+		assert_eq!((hash, back), ([4; 32], part));
+		assert_eq!(read_file_answer(rest), Some((5000, &chunk[..])));
+		assert_eq!(read_file_answer(&rest[..7]), None);
+		let mut long = rest.to_vec();
+		long.push(0);
+		assert_eq!(read_file_answer(&long), None);
 	}
 
 	#[test]
@@ -1188,6 +1524,16 @@ mod tests {
 			Type::Goodbye,
 			Type::Have,
 			Type::GetTx,
+			Type::GetLeaves,
+			Type::Leaves,
+			Type::NoLeaves,
+			Type::Follows,
+			Type::GetFollowers,
+			Type::Followers,
+			Type::HaveLeaves,
+			Type::GetFile,
+			Type::File,
+			Type::NoFile,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -1211,6 +1557,16 @@ mod tests {
 				"GOODBYE",
 				"HAVE",
 				"GET_TX",
+				"GET_LEAVES",
+				"LEAVES",
+				"NO_LEAVES",
+				"FOLLOWS",
+				"GET_FOLLOWERS",
+				"FOLLOWERS",
+				"HAVE_LEAVES",
+				"GET_FILE",
+				"FILE",
+				"NO_FILE",
 				"TEST_STOP"
 			]
 		);

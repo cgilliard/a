@@ -14,7 +14,9 @@
 //!   have come, and who sent each.
 //! - A room's block is asked of its crew: the peers that back its list,
 //!   outbound first, at most [`Sizes::crew`]; one peer at a time for a
-//!   block with no list.
+//!   block with no list. A list nobody backs any more (each told of a later
+//!   tip since) is asked of every connected peer that hasn't said it hasn't
+//!   the block, as a batch is.
 //! - The parts not asked for are shared out evenly among the crew, an ask
 //!   no longer than what the peer sends in a couple of round trips. A peer
 //!   that's done, with nothing left that nobody has been asked for, takes
@@ -1815,6 +1817,19 @@ impl Fetch {
 				let p = &self.peers[peer];
 				if p.on && p.backs == Some((w as u16, list)) && !self.refused(w, peer) {
 					self.crew.push(peer as u16);
+				}
+			}
+			// Nobody backs the list now: each who did told of a later tip
+			// since, whose chain may well have the block. So it's asked of
+			// every connected peer that hasn't said it hasn't, its parts
+			// checked against the list as ever; else a room part-fetched
+			// would wait for good, and the blocks after it too.
+			if self.crew.is_empty() {
+				for &peer in &self.online {
+					let peer = usize::from(peer);
+					if self.peers[peer].on && !self.refused(w, peer) {
+						self.crew.push(peer as u16);
+					}
 				}
 			}
 		}
