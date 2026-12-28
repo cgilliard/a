@@ -4312,6 +4312,12 @@ mod tests {
 		false_one.block.0 = [1; 32];
 		lie(false_one);
 		assert!(verify(&mut net.nodes[1]).contains("isn't in our chain"));
+		// Another document's beside it: the maker's own is gone by.
+		let mut anothers = stamp.clone();
+		anothers.hash = [6; 32];
+		lie(anothers);
+		assert!(verify(&mut net.nodes[0]).starts_with("Good: "));
+		assert!(verify(&mut net.nodes[1]).contains("isn't what was stamped"));
 		// The one beside it gone: the maker's own is still kept.
 		fs::remove_file(&stamp_path).unwrap();
 		assert!(verify(&mut net.nodes[0]).starts_with("Good: "));
@@ -4327,6 +4333,15 @@ mod tests {
 		(aux.stamps, aux.stamped) = (again, None);
 		polled(&mut net.nodes[0]);
 		assert!(kept.exists());
+		// Its leaf is let go of once no reorg undoes the block, and not
+		// before; nor without its stamp.
+		let node = &mut net.nodes[0];
+		let aux = node.keeper.aux_mut().unwrap();
+		assert_eq!(aux.mine.leaves().len(), 2);
+		write_stamps(aux, 1 + 1008, &mut node.sent);
+		assert_eq!(aux.mine.leaves().len(), 2);
+		write_stamps(aux, 2 + 1008, &mut node.sent);
+		assert!(aux.mine.leaves().is_empty());
 		// A node that doesn't mine can't.
 		let a = &mut net.nodes[0];
 		a.keeper.aux_mut().unwrap().mines = false;
@@ -4471,15 +4486,28 @@ mod tests {
 		});
 		assert!((2..=3).contains(&asked), "{asked}");
 		// An answer it didn't ask for is nothing to it.
-		let dials = net.nodes[0].sent.dials.len();
-		let mut told = [0; MAX_PACKET_SIZE];
-		let at = Position::new(4, 0).unwrap();
-		let far = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 999);
-		let len = packet::followers(challenge(0, 1), at, &[far], &mut told);
-		net.nodes[1].sent.packets.push((0, len, told));
-		let then = net.now + SECOND;
-		net.run(|net| net.now >= then);
-		assert_eq!(net.nodes[0].sent.dials.len(), dials);
+		let at = |index| Position::new(4, index).unwrap();
+		let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+		let tell = |net: &mut Net, asked, told: &[SocketAddrV4]| {
+			let node = &mut net.nodes[0];
+			node.keeper.aux_mut().unwrap().finding.asked = asked;
+			node.sent.dials.clear();
+			let mut packet = [0; MAX_PACKET_SIZE];
+			let len = packet::followers(challenge(0, 1), at(0), told, &mut packet);
+			net.nodes[1].sent.packets.push((0, len, packet));
+			let then = net.now + SECOND;
+			net.run(|net| net.now >= then);
+			net.nodes[0].sent.dials.clone()
+		};
+		assert_eq!(tell(&mut net, None, &[local(999)]), []);
+		assert_eq!(tell(&mut net, Some((1, at(1))), &[local(999)]), []);
+		assert_eq!(tell(&mut net, Some((2, at(0))), &[local(999)]), []);
+		// One it asked for is, but for the peers it has (b is 1001), and
+		// two at most.
+		let told = [local(1001), local(997), local(998), local(999)];
+		let dialed = tell(&mut net, Some((1, at(0))), &told);
+		assert!(dialed.len() == 2 && dialed[0] != dialed[1], "{dialed:?}");
+		assert_eq!(tell(&mut net, Some((1, at(0))), &[local(1001)]), []);
 		// Enough follow it: it asks no more.
 		for node in [1, 3] {
 			said_text(&mut net.nodes[node], "follow 4 0");

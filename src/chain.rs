@@ -688,6 +688,52 @@ mod tests {
 	}
 
 	#[test]
+	fn whether_the_node_mines_is_said_as_a_file_s_published() {
+		for mines in [true, false] {
+			let dir = crate::test_support::temp_dir("chain-mines");
+			let begins = crate::mining::tests::begins();
+			let rules = begins.rules();
+			let config = crate::logger::LogConfig {
+				path: Some(dir.join("main.log")),
+				..crate::logger::LogConfig::default()
+			};
+			let (thread, queue) = ChainThread::new(Parts {
+				store: crate::store::open(&dir, &begins.first(), &rules).unwrap(),
+				sync: crate::sync_file::open(&dir).unwrap(),
+				rules,
+				sizes: Sizes {
+					peers: 2,
+					rooms: 1,
+					crew: 1,
+					serving: 1,
+					serve_rate: None,
+					pool: 1 << 20,
+					relay: crate::pool::Rules::DEFAULT,
+					mine_leaves: 4,
+				},
+				key: [1; 32],
+				socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+				peers: std::sync::Weak::new(),
+				logger: Logger::without_stderr(config).unwrap(),
+				exchange: mines.then(|| Arc::new(Exchange::new())),
+				wallet: None,
+				aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
+				give_out: 20,
+			});
+			let running = thread.spawn();
+			let Some(console::Reply::Text(said)) =
+				queue.ask(console::Request::Line("publish".into()))
+			else {
+				panic!("no answer");
+			};
+			assert_eq!(said.contains("This node doesn't mine"), !mines, "{said}");
+			drop(queue);
+			running.join().unwrap();
+			std::fs::remove_dir_all(&dir).unwrap();
+		}
+	}
+
+	#[test]
 	fn changes_are_the_keeper_s_and_the_wire_s() {
 		let dir = crate::test_support::temp_dir("chain-apply");
 		let begins = crate::mining::tests::begins();
