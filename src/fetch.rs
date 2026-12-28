@@ -116,6 +116,25 @@ const _: () = assert!(packet::MAX_SECTIONS <= u64::BITS as usize);
 /// some are seen: about a piece as the scale test's are (410 outputs).
 const FIRST_UNIT_PARTS: usize = 14;
 
+/// What's kept of who has pieces of how many things at once: a block's
+/// leaves or a file for the operator, and one of each under the rules.
+const SOURCES: usize = 4;
+/// What a peer said of a thing whose pieces are fetched: that it has it, or
+/// a piece; or that it hasn't one.
+const HAS: u8 = 1;
+const LACKS: u8 = 2;
+
+/// The kinds asks are counted by: the blocks' and the headers', the units'
+/// of the state, and the pieces' of leaves and files.
+const KINDS: usize = 3;
+fn kind_of(asked: Asked) -> usize {
+	match asked {
+		Asked::Block | Asked::Headers | Asked::Tx => 0,
+		Asked::State(_) => 1,
+		Asked::Leaves(_) | Asked::File(_) => 2,
+	}
+}
+
 /// How a unit of the state is asked for: its kind, with the unit.
 fn state_ask(unit: Unit) -> (Asked, u32) {
 	(Asked::State(unit), 0)
@@ -184,6 +203,10 @@ pub trait Net {
 	/// `from` with [`Fetch::ban_sender`]), `Wait` to be told again later,
 	/// `False` if it isn't the one.
 	fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8], from: Option<Who>) -> Batch;
+	/// The piece `asked` ([`Asked::Leaves`] or [`Asked::File`]) of `id` is
+	/// whole: `bytes`. Whether it holds; if not, its sender is banned, and
+	/// it's asked for again.
+	fn piece(&mut self, id: &Hash, asked: Asked, bytes: &[u8]) -> bool;
 }
 
 /// What a batch of headers, or a unit of the state, that came whole is.
@@ -275,8 +298,11 @@ struct Link {
 	startup: bool,
 	flat: u8,
 	grown_to: u32,
-	/// Where in [`CYCLE`] it is.
+	/// Where in [`CYCLE`] it is; and whether an ask was sent at the rate that
+	/// makes: at the faster one it stays till one is, or it might never be
+	/// tried.
 	cycle: u8,
+	tried: bool,
 	/// Asks seen to come, up to a few.
 	seen: u8,
 	/// The round trip: the last seen, and the least seen lately.
@@ -294,6 +320,7 @@ impl Link {
 		flat: 0,
 		grown_to: 0,
 		cycle: 0,
+		tried: false,
 		seen: 0,
 		rtt: FIRST_RTT,
 		least_rtt: FIRST_RTT,
@@ -323,8 +350,8 @@ impl Link {
 		u64::from(self.came.iter().copied().max().unwrap_or(0))
 	}
 
-	/// An ask came at `came` bytes a second.
-	fn delivered(&mut self, came: u64) {
+	/// An ask that was to come at `asked` bytes a second came at `came`.
+	fn delivered(&mut self, came: u64, asked: u32) {
 		self.came[usize::from(self.next)] = came.min(u64::from(MOST_RATE)) as u32;
 		self.next = (self.next + 1) % SAMPLES as u8;
 		self.seen = (self.seen + 1).min(8);
@@ -333,7 +360,9 @@ impl Link {
 			if best * 4 >= u64::from(self.grown_to) * 5 {
 				self.grown_to = best as u32;
 				self.flat = 0;
-			} else {
+			} else if came * 4 < u64::from(asked) * 3 {
+				// (One that came as fast as it was asked to, sent before the
+				// last doubling, says nothing of what the way bears.)
 				self.flat += 1;
 			}
 			if self.flat >= 3 {
@@ -345,7 +374,9 @@ impl Link {
 				best * 2
 			}
 		} else {
-			self.cycle = (self.cycle + 1) % CYCLE.len() as u8;
+			if std::mem::take(&mut self.tried) || self.cycle != 0 {
+				self.cycle = (self.cycle + 1) % CYCLE.len() as u8;
+			}
 			let (times, over) = CYCLE[usize::from(self.cycle)];
 			best * times / over
 		};
@@ -453,6 +484,9 @@ struct Ask {
 	bytes: u64,
 	/// No other ask was out to the peer: its round trip is one.
 	alone: bool,
+	/// Of leaves or a file: a peer sends those after all else it's asked
+	/// for ([`crate::serve`]).
+	last: bool,
 }
 
 impl Ask {
@@ -474,6 +508,7 @@ impl Ask {
 		last_at: 0,
 		bytes: 0,
 		alone: false,
+		last: false,
 	};
 
 	fn runs(&self) -> &[Run] {
@@ -756,6 +791,13 @@ enum End {
 	Dropped,
 }
 
+/// What each peer said of having `id`'s pieces: [`HAS`], [`LACKS`] or
+/// neither.
+struct Source {
+	id: Hash,
+	said: Vec<u8>,
+}
+
 /// Fetching blocks; see the module's doc.
 pub struct Fetch {
 	sizes: Sizes,
@@ -785,9 +827,11 @@ pub struct Fetch {
 	has_unit: Vec<bool>,
 	/// The peers connected, in order.
 	online: Vec<u16>,
-	/// For each peer, for blocks and for units, whether it was found not
-	/// ready this poll.
+	/// For each peer, for each of [`KINDS`], whether it was found not ready
+	/// this poll.
 	unready: Vec<u64>,
+	/// Who has the things pieces are fetched of.
+	sources: Vec<Source>,
 	/// Room to work in.
 	crew: Vec<u16>,
 	queue: Vec<u16>,
@@ -835,7 +879,13 @@ impl Fetch {
 			whole,
 			has_unit: vec![false; sizes.wants],
 			online: Vec::with_capacity(sizes.peers),
-			unready: vec![0; (2 * sizes.peers).div_ceil(64)],
+			unready: vec![0; (KINDS * sizes.peers).div_ceil(64)],
+			sources: (0..SOURCES)
+				.map(|_| Source {
+					id: [0; 32],
+					said: vec![0; sizes.peers],
+				})
+				.collect(),
 			crew: Vec::with_capacity(sizes.peers),
 			queue: Vec::with_capacity(sizes.wants),
 			packet: [0; MAX_PACKET_SIZE],
@@ -855,6 +905,14 @@ impl Fetch {
 			link: Link::new(rtt),
 			..Peer::OFF
 		};
+		// What the slot's last peer said it hasn't, this one may have.
+		let words = self.sizes.peers.div_ceil(64);
+		for word in self.refused.iter_mut().skip(peer / 64).step_by(words) {
+			*word &= !(1 << (peer % 64));
+		}
+		for source in &mut self.sources {
+			source.said[peer] = 0;
+		}
 		let at = self.online.partition_point(|&p| usize::from(p) < peer);
 		self.online.insert(at, peer as u16);
 	}
@@ -951,6 +1009,75 @@ impl Fetch {
 		}
 	}
 
+	/// The piece `asked` ([`Asked::Leaves`] or [`Asked::File`]) of `id`, of
+	/// `len` bytes (0 if that's not known), is wanted. False if there's no
+	/// room for it.
+	pub fn want_piece(&mut self, asked: Asked, id: &Hash, len: usize) -> bool {
+		assert!(kind_of(asked) == 2 && len <= state_unit::MOST, "a piece");
+		if self.want_of(asked, id, 0, len).is_none() {
+			return false;
+		}
+		if self.source(id).is_none() {
+			// In place of one nothing's wanted of.
+			let idle = |source: &Source| {
+				let mut wants = self.wants.iter().filter(|want| want.live);
+				!wants.any(|want| want.id == source.id)
+			};
+			if let Some(s) = self.sources.iter().position(idle) {
+				let source = &mut self.sources[s];
+				source.id = *id;
+				source.said.fill(0);
+			}
+		}
+		true
+	}
+
+	fn source(&self, id: &Hash) -> Option<usize> {
+		self.sources.iter().position(|source| source.id == *id)
+	}
+
+	/// The piece `asked` of `id` isn't wanted any more.
+	pub fn forget_piece(&mut self, asked: Asked, id: &Hash) {
+		if let Some(w) = self.find_want(asked, id, 0) {
+			self.drop_want(w);
+		}
+	}
+
+	/// Whether every peer there is said it hasn't the piece `asked` of `id`.
+	pub fn is_lacking(&self, asked: Asked, id: &Hash) -> bool {
+		self.find_want(asked, id, 0).is_some_and(|w| {
+			let mut online = self.online.iter();
+			online.all(|&peer| self.refused(w, usize::from(peer)))
+		})
+	}
+
+	/// The pieces wanted of `id` are asked again of those that said they
+	/// haven't them.
+	pub fn ask_again(&mut self, id: &Hash) {
+		let words = self.sizes.peers.div_ceil(64);
+		for (w, want) in self.wants.iter().enumerate() {
+			if want.live && want.id == *id && kind_of(want.asked) == 2 {
+				self.refused[w * words..(w + 1) * words].fill(0);
+			}
+		}
+		if let Some(s) = self.source(id) {
+			self.sources[s].said.fill(0);
+		}
+	}
+
+	/// `peer` says it has pieces of `id`: it's asked for them.
+	pub fn has_pieces(&mut self, id: &Hash, peer: usize) {
+		let words = self.sizes.peers.div_ceil(64);
+		for (w, want) in self.wants.iter().enumerate() {
+			if want.live && want.id == *id && kind_of(want.asked) == 2 {
+				self.refused[w * words + peer / 64] &= !(1 << (peer % 64));
+			}
+		}
+		if let Some(s) = self.source(id) {
+			self.sources[s].said[peer] = HAS;
+		}
+	}
+
 	/// The block `id` isn't wanted any more.
 	pub fn forget(&mut self, id: &Hash) {
 		if let Some(w) = self.find_want(Asked::Block, id, 0) {
@@ -1015,7 +1142,9 @@ impl Fetch {
 				// What a unit is about, a quarter this one; and chunks it
 				// hasn't parts for given back.
 				let count = usize::from(header.count);
-				self.unit_parts = (3 * self.unit_parts + count).div_ceil(4);
+				if kind_of(asked) == 1 {
+					self.unit_parts = (3 * self.unit_parts + count).div_ceil(4);
+				}
 				self.release(r, count);
 			}
 		} else if header.count != room.count {
@@ -1093,12 +1222,25 @@ impl Fetch {
 			Some(_) => ask.bytes += len as u64,
 		}
 		if ask.got == 1 {
-			let order = ask.order;
+			let (order, last) = (ask.order, ask.last);
+			let link = &self.peers[peer].link;
+			let two_trips = 2 * link.rtt.max(link.least_rtt);
 			for slot in 0..ASKS_EACH {
 				let before = self.peers[peer].asks[slot];
 				if before != NOBODY && usize::from(before) != a {
 					let before = usize::from(before);
-					if self.asks[before].order < order {
+					// (Leaves and files come after all else the peer has been
+					// asked for: but those on their way as a block's asked for
+					// come before it.)
+					let before_ask = &self.asks[before];
+					let is_before = match (before_ask.last, last) {
+						(true, false) => false,
+						(false, true) if before_ask.order > order => {
+							now >= before_ask.sent + two_trips
+						}
+						_ => before_ask.order < order,
+					};
+					if is_before {
 						self.end_ask(before, now, End::Done);
 						changed = true;
 					}
@@ -1121,6 +1263,12 @@ impl Fetch {
 		let r = usize::from(self.asks[a].room);
 		let w = usize::from(self.rooms[r].want);
 		self.refuse(w, peer);
+		let want = &self.wants[w];
+		if kind_of(want.asked) == 2
+			&& let Some(s) = self.source(&want.id)
+		{
+			self.sources[s].said[peer] = LACKS;
+		}
 		self.end_ask(a, now, End::Dropped);
 		let room = &mut self.rooms[r];
 		if room.solo == peer as u16 {
@@ -1163,15 +1311,21 @@ impl Fetch {
 	/// and one lost is over when a part of the next comes.
 	fn due(&self, ask: &Ask) -> Micros {
 		let p = &self.peers[usize::from(ask.peer)];
-		let behind = p
-			.asks
-			.iter()
-			.any(|&a| a != NOBODY && self.asks[usize::from(a)].order < ask.order);
-		if ask.first_at.is_none() && behind {
+		let behind = p.asks.iter().filter(|&&a| a != NOBODY).any(|&a| {
+			let other = &self.asks[usize::from(a)];
+			match (other.last, ask.last) {
+				// Leaves and files come after all else, asked before or since.
+				(false, true) => true,
+				(true, false) => false,
+				_ => ask.first_at.is_none() && other.order < ask.order,
+			}
+		});
+		if behind {
 			return Micros::MAX;
 		}
 		let link = &p.link;
 		match ask.first_at {
+			Some(_) if ask.last => ask.last_at.max(ask.since) + link.silence(),
 			Some(_) => ask.last_at + link.silence(),
 			// Its first part is due a round trip after it was sent, or soon
 			// after the ask before it is over, which ever is later: if it
@@ -1320,7 +1474,7 @@ impl Fetch {
 				0 => u64::from(ask.rate),
 				took => ask.bytes * SECOND / took,
 			};
-			p.link.delivered(came);
+			p.link.delivered(came, ask.rate);
 		}
 	}
 
@@ -1352,7 +1506,7 @@ impl Fetch {
 		let mut full = [false; 2];
 		for q in 0..self.queue.len() {
 			let w = usize::from(self.queue[q]);
-			let units = matches!(self.wants[w].asked, Asked::State(_));
+			let units = kind_of(self.wants[w].asked) != 0;
 			if full[usize::from(units)] || (units && self.has_unit[w]) {
 				continue;
 			}
@@ -1613,23 +1767,30 @@ impl Fetch {
 				let parts = 0..usize::from(room.count);
 				let one = parts.into_iter().all(|part| room.from[part] == first);
 				let from = one.then_some(first);
-				// Its chunks put together.
 				let len = room.len;
-				for (c, &chunk) in room.chunks.iter().take(len.div_ceil(CHUNK)).enumerate() {
-					let to = c * CHUNK..((c + 1) * CHUNK).min(len);
-					let at = usize::from(chunk) * CHUNK;
-					self.whole[to.clone()].copy_from_slice(&self.pool[at..at + to.len()]);
-				}
+				self.put_together(r, len);
 				match net.unit(&id, serve::unit_of(&what), &self.whole[..len], from) {
 					Batch::Held => true,
 					Batch::Wait => return false,
 					Batch::False(_) => false,
 				}
 			}
+			Asked::Leaves(_) | Asked::File(_) => {
+				let len = room.len;
+				self.put_together(r, len);
+				let held = net.piece(&id, asked, &self.whole[..len]);
+				if held
+					&& let Some(s) = self.source(&id)
+					&& let Some(said) = self.sources[s].said.get_mut(self.rooms[r].from[0].peer())
+				{
+					*said = HAS;
+				}
+				held
+			}
 			_ => net.whole(&id, &room.bytes[..room.len]),
 		};
 		if held {
-			let list = room.list;
+			let list = self.rooms[r].list;
 			self.held(w, list, net);
 			return true;
 		}
@@ -1639,6 +1800,17 @@ impl Fetch {
 			self.check_whole(other, net);
 		}
 		true
+	}
+
+	/// The `len` bytes of room `r`'s unit, its chunks put together, into
+	/// `whole`.
+	fn put_together(&mut self, r: usize, len: usize) {
+		let chunks = self.rooms[r].chunks.iter().take(len.div_ceil(CHUNK));
+		for (c, &chunk) in chunks.enumerate() {
+			let to = c * CHUNK..((c + 1) * CHUNK).min(len);
+			let at = usize::from(chunk) * CHUNK;
+			self.whole[to.clone()].copy_from_slice(&self.pool[at..at + to.len()]);
+		}
 	}
 
 	/// The block `w` held, fetched against the list `list`: whoever sent
@@ -1726,6 +1898,12 @@ impl Fetch {
 		}
 	}
 
+	/// Whether any piece of `id` is wanted.
+	#[cfg(test)]
+	pub fn wants_any(&self, id: &Hash) -> bool {
+		self.wants.iter().any(|want| want.live && want.id == *id)
+	}
+
 	/// Who `peer` is now, for tests that tell what came from it.
 	#[cfg(test)]
 	pub fn who_of(&self, peer: usize) -> Who {
@@ -1734,9 +1912,10 @@ impl Fetch {
 
 	/// Whether the peer `peer` may be sent another ask at `now`; if not,
 	/// when it may at the soonest, into `wake`.
-	/// For a unit if `units`: a unit's asks are counted apart from a
-	/// block's, each of its kind, so neither waits for the other's.
-	fn ready(&self, peer: usize, units: bool, now: Micros, wake: &mut Micros) -> bool {
+	/// For a unit or piece if `kind` ([`kind_of`]) isn't 0: their asks are
+	/// counted apart from a block's, so neither waits for the other's.
+	fn ready(&self, peer: usize, kind: usize, now: Micros, wake: &mut Micros) -> bool {
+		let units = kind != 0;
 		let p = &self.peers[peer];
 		if now < p.quiet_until {
 			*wake = (*wake).min(p.quiet_until);
@@ -1753,6 +1932,10 @@ impl Fetch {
 		let mut ends = now;
 		for &a in p.asks.iter().filter(|&&a| a != NOBODY) {
 			let ask = &self.asks[usize::from(a)];
+			if ask.last && kind != 2 {
+				// It's sent after what's asked now.
+				continue;
+			}
 			let left = (p.link).time_for(usize::from(ask.asked.saturating_sub(ask.got)));
 			let start = match ask.first_at {
 				Some(_) => ask.last_at,
@@ -1796,13 +1979,23 @@ impl Fetch {
 					self.crew.push(peer as u16);
 				}
 			}
+			// A piece, of one that said it hasn't another of the same thing
+			// only if there's nobody else; and first of one that has.
 			let peers = &self.peers;
+			let source = match kind_of(self.wants[w].asked) {
+				2 => self.source(&self.wants[w].id),
+				_ => None,
+			};
+			let said = source.map(|s| &self.sources[s].said);
 			let pick = self.crew.iter().copied().min_by_key(|&p| {
+				let said = said.map_or(0, |said| said[usize::from(p)]);
 				let p = &peers[usize::from(p)];
 				(
 					now < p.quiet_until,
+					said == LACKS,
 					p.asks_out() == ASKS_EACH,
 					p.asks_out(),
+					said != HAS,
 					!p.outbound,
 				)
 			});
@@ -1864,17 +2057,19 @@ impl Fetch {
 		}
 		self.gather_crew(r, now);
 		let units = self.pooled(r);
+		let asked = self.wants[usize::from(self.rooms[r].want)].asked;
+		let kind = kind_of(asked);
 		let mut ready = 0;
 		for at in 0..self.crew.len() {
 			let peer = usize::from(self.crew[at]);
 			// Not ready this poll, for any room of the kind: none of its
 			// asks is over meanwhile.
-			let slot = usize::from(units) * self.peers.len() + peer;
+			let slot = kind * self.peers.len() + peer;
 			let (word, bit) = (slot / 64, slot % 64);
 			if self.unready[word] >> bit & 1 == 1 {
 				continue;
 			}
-			if self.ready(peer, units, now, wake) {
+			if self.ready(peer, kind, now, wake) {
 				ready += 1;
 			} else {
 				self.unready[word] |= 1 << bit;
@@ -1890,10 +2085,12 @@ impl Fetch {
 			if room.out == 0 {
 				let peer = usize::from(self.crew[0]);
 				// A unit: as many parts as one's about, and a half more, as
-				// the pool has room.
-				let most = match units {
-					true => self.reserve(r, self.unit_parts * 3 / 2),
-					false => PARTS,
+				// the pool has room. A piece: all it may have, as one's a few
+				// leaves and the next two thousand.
+				let most = match kind {
+					0 => PARTS,
+					1 => self.reserve(r, self.unit_parts * 3 / 2),
+					_ => self.reserve(r, UNIT_PARTS),
 				};
 				let mut pick = Pick::new();
 				for part in 0..self.peers[peer].link.most_parts().min(most) {
@@ -1916,7 +2113,7 @@ impl Fetch {
 		for at in 0..self.crew.len() {
 			let peer = usize::from(self.crew[at]);
 			let mut later = Micros::MAX;
-			if !self.ready(peer, units, now, &mut later) {
+			if !self.ready(peer, kind, now, &mut later) {
 				continue;
 			}
 			// An even share of what's left among those left to ask, in whole
@@ -2079,6 +2276,7 @@ impl Fetch {
 			last_at: now,
 			bytes: 0,
 			alone: p.asks_out() == 0,
+			last: kind_of(self.wants[usize::from(self.rooms[r].want)].asked) == 2,
 		};
 		let want = &self.wants[usize::from(self.rooms[r].want)];
 		let get = GetBlock {
@@ -2093,6 +2291,7 @@ impl Fetch {
 		};
 		self.asks[a] = ask;
 		self.peers[peer].asks[slot] = a as u16;
+		self.peers[peer].link.tried = true;
 		let room = &mut self.rooms[r];
 		room.out += 1;
 		if room.list == NO_LIST {
@@ -2187,12 +2386,15 @@ mod tests {
 		batches: Vec<(Hash, u32, Vec<u8>)>,
 		/// Units of the state it serves: the point, the unit, its bytes.
 		units: Vec<(Hash, Unit, Vec<u8>)>,
+		/// Pieces of leaves and files it serves: of what, which, its bytes.
+		pieces: std::rc::Rc<Vec<(Hash, Asked, Vec<u8>)>>,
 		lie: Lie,
 		/// What it serves, as a node does, and when it's to be woken for it.
 		serve: Serve,
 		waking: Option<Micros>,
-		/// Parts it sent.
+		/// Parts it sent, and asks it got.
 		parts_sent: usize,
+		asks_got: usize,
 	}
 
 	/// A peer's blocks and batches, as what it serves.
@@ -2201,6 +2403,7 @@ mod tests {
 		more: &'a [Vec<u8>],
 		batches: &'a [(Hash, u32, Vec<u8>)],
 		units: &'a [(Hash, Unit, Vec<u8>)],
+		pieces: &'a [(Hash, Asked, Vec<u8>)],
 	}
 
 	impl Shelf<'_> {
@@ -2216,6 +2419,9 @@ mod tests {
 					.find(|(point, unit, _)| *point == what.id && *unit == serve::unit_of(what))
 					.map(|(_, _, bytes)| bytes.as_slice()),
 				packet::Asked::Tx => None,
+				packet::Asked::Leaves(_) | packet::Asked::File(_) => (self.pieces.iter())
+					.find(|(id, asked, _)| *id == what.id && *asked == what.asked)
+					.map(|(_, _, bytes)| bytes.as_slice()),
 			}
 		}
 	}
@@ -2253,7 +2459,7 @@ mod tests {
 			let header = Header::parse(&packet).unwrap();
 			if matches!(
 				header.kind,
-				Type::BlockFragment | Type::Headers | Type::State
+				Type::BlockFragment | Type::Headers | Type::State | Type::Leaves | Type::File
 			) {
 				*self.parts_sent += 1;
 				if self.lie == Lie::Part(header.seq) || self.lie == Lie::Every {
@@ -2329,6 +2535,12 @@ mod tests {
 		units_held: Vec<(Hash, Unit)>,
 		/// Whom each unit told of came from, if one connection.
 		froms: Vec<Option<Who>>,
+		/// The true pieces, and those that held; or what they're fetched for.
+		true_pieces: std::rc::Rc<Vec<(Hash, Asked, Vec<u8>)>>,
+		pieces_held: Vec<Asked>,
+		get: Option<crate::aux_get::Get>,
+		file: Option<crate::aux_file::FileGet>,
+		over: Option<Micros>,
 		now: Micros,
 	}
 
@@ -2348,6 +2560,11 @@ mod tests {
 				true_units: Vec::new(),
 				units_held: Vec::with_capacity(64),
 				froms: Vec::with_capacity(64),
+				true_pieces: Default::default(),
+				pieces_held: Vec::new(),
+				get: None,
+				file: None,
+				over: None,
 				now: 0,
 			}
 		}
@@ -2436,6 +2653,47 @@ mod tests {
 				}
 			}
 		}
+
+		fn piece(&mut self, id: &Hash, asked: Asked, bytes: &[u8]) -> bool {
+			if let (Some(get), Asked::Leaves(at)) = (&mut self.get, asked) {
+				let answer = crate::aux_tree::Answer::read(bytes).unwrap();
+				return get.came(at, &answer).unwrap();
+			}
+			if let (Some(file), Asked::File(part)) = (&mut self.file, asked) {
+				return file.came(part, bytes).unwrap().unwrap();
+			}
+			let holds = (self.true_pieces.iter())
+				.any(|(at, piece, truth)| at == id && *piece == asked && truth == bytes);
+			match holds {
+				true => self.pieces_held.push(asked),
+				false => self.failed += 1,
+			}
+			holds
+		}
+	}
+
+	impl World {
+		/// What the leaves or the file being fetched need next.
+		fn aux(&mut self, fetch: &mut Fetch) {
+			use crate::{aux_file, aux_get};
+			let now = self.now;
+			let done = match (&mut self.get, &mut self.file) {
+				(Some(get), _) => match get.next(now, fetch) {
+					aux_get::Next::Wait(_) => false,
+					aux_get::Next::Done => true,
+					next => panic!("{next:?}"),
+				},
+				(_, Some(file)) => match file.next(now, fetch) {
+					aux_file::Next::Wait(_) => false,
+					aux_file::Next::Done => true,
+					next => panic!("{next:?}"),
+				},
+				_ => false,
+			};
+			if done {
+				self.over.get_or_insert(now);
+			}
+		}
 	}
 
 	struct Sim {
@@ -2507,10 +2765,12 @@ mod tests {
 				more: Vec::new(),
 				batches: Vec::new(),
 				units: Vec::new(),
+				pieces: Default::default(),
 				lie: Lie::None,
 				serve: Serve::new(SERVE, None),
 				waking: None,
 				parts_sent: 0,
+				asks_got: 0,
 			});
 			let rtt = self.nodes[peer].to.delay + self.nodes[peer].from.delay;
 			let outbound = self.nodes[peer].outbound;
@@ -2562,6 +2822,7 @@ mod tests {
 					fetch.disconnect(peer);
 				}
 			}
+			world.aux(fetch);
 			let mut wake = 0;
 			self.allocations += allocations_during(|| wake = fetch.poll(now, world));
 			if wake < self.wake_at || self.wake_at <= now {
@@ -2642,9 +2903,11 @@ mod tests {
 			let mut poll = false;
 			self.allocations += allocations_during(|| {
 				poll = match header.kind {
-					Type::BlockFragment | Type::Headers | Type::State => {
-						fetch.fragment(peer, &header, packet, now, world)
-					}
+					Type::BlockFragment
+					| Type::Headers
+					| Type::State
+					| Type::Leaves
+					| Type::File => fetch.fragment(peer, &header, packet, now, world),
 					Type::NoBlock => fetch.no_block(peer, &header.id, now),
 					_ => false,
 				};
@@ -2657,10 +2920,15 @@ mod tests {
 			let header = Header::parse(packet).unwrap();
 			assert!(matches!(
 				header.kind,
-				Type::GetBlock | Type::GetHeaders | Type::GetState
+				Type::GetBlock
+					| Type::GetHeaders
+					| Type::GetState
+					| Type::GetLeaves
+					| Type::GetFile
 			));
 			let ask = packet::read_get_block(packet).unwrap();
 			assert_eq!(ask.challenge, self.nodes[peer].challenge);
+			self.nodes[peer].asks_got += 1;
 			let us = (std::net::IpAddr::from([10, 0, 0, 1]), 0);
 			self.served(peer, |serve, shelf, carry, now| {
 				serve.ask((0, us), header.id, &ask, now, shelf, carry)
@@ -2694,6 +2962,7 @@ mod tests {
 				more: &node.more,
 				batches: &node.batches,
 				units: &node.units,
+				pieces: &node.pieces,
 			};
 			let mut carry = Carry {
 				from: &mut node.from,
@@ -2764,6 +3033,362 @@ mod tests {
 		sim.run_until(limit, |world| {
 			(world.units_held.len() == units).then(|| now(world))
 		})
+	}
+
+	/// Pieces of the file `[7; 32]`, `sizes` bytes each.
+	fn pieces(sizes: &[usize]) -> Vec<(Hash, Asked, Vec<u8>)> {
+		let part = |n: usize| crate::aux_file::Part {
+			start: 64 * n as u64,
+			count: 64,
+		};
+		let bytes = |n: usize, len: usize| (0..len).map(|at| (at * 7 + n) as u8).collect();
+		(sizes.iter().enumerate())
+			.map(|(n, &len)| ([7; 32], Asked::File(part(n)), bytes(n, len)))
+			.collect()
+	}
+
+	/// A sim of `peers` peers over `way`, those of `having` with `pieces`,
+	/// all of them wanted.
+	fn pieces_from(
+		peers: usize,
+		having: &[usize],
+		way: &Way,
+		pieces: &[(Hash, Asked, Vec<u8>)],
+	) -> Sim {
+		let wants = SIZES.wants.max(pieces.len() + 2);
+		let mut sim = Sim::new(Sizes { wants, ..SIZES });
+		let pieces = std::rc::Rc::new(pieces.to_vec());
+		sim.world.true_pieces = pieces.clone();
+		for peer in 0..peers {
+			sim.peer(way.clone(), way.clone(), None);
+			if having.contains(&peer) {
+				sim.nodes[peer].pieces = pieces.clone();
+			}
+		}
+		for (id, asked, _) in pieces.iter() {
+			assert!(sim.fetch.want_piece(*asked, id, 0));
+		}
+		sim
+	}
+
+	fn pieces_held(sim: &mut Sim, pieces: usize, limit: Micros) -> Option<Micros> {
+		sim.run_until(limit, |world| {
+			(world.pieces_held.len() == pieces).then_some(world.now)
+		})
+	}
+
+	/// Of eight peers one has the file: it's found, each of the others asked
+	/// for a piece or so, not for each; and it's fetched of that one.
+	#[test]
+	fn pieces_are_fetched_of_whoever_has_them() {
+		let way = Way::new(mbit(100), 50 * MILLI, 0);
+		let truth = pieces(&[65_536; 16]);
+		let mut sim = pieces_from(8, &[5], &way, &truth);
+		let at = pieces_held(&mut sim, 16, 10 * SECOND).expect("they came");
+		assert!(at < 1_500 * MILLI, "{at}");
+		assert!(sim.world.banned.is_empty());
+		let lacking = |sim: &Sim, peer: usize| {
+			let s = sim.fetch.source(&[7; 32]).unwrap();
+			sim.fetch.sources[s].said[peer]
+		};
+		assert_eq!(lacking(&sim, 5), HAS);
+		// One that hasn't it was asked for two, before it could say so, and
+		// for no more after.
+		for (peer, node) in sim.nodes.iter().enumerate().filter(|&(peer, _)| peer != 5) {
+			assert!(node.asks_got <= 2, "{peer}: {}", node.asks_got);
+			assert!(node.asks_got == 0 || lacking(&sim, peer) == LACKS);
+		}
+		sim.fetch.connect(0, [1; 16], true, 50 * MILLI);
+		sim.fetch.connect(5, [6; 16], true, 50 * MILLI);
+		assert_eq!((lacking(&sim, 0), lacking(&sim, 5)), (0, 0));
+		// How large pieces are says nothing of units of the state.
+		let unit_parts = Fetch::new(SIZES, [5; 32]).unit_parts;
+		assert_eq!(sim.fetch.unit_parts, unit_parts);
+		// One known to have it is asked first, all else alike.
+		let mut sim = pieces_from(2, &[0, 1], &way, &truth[..1]);
+		sim.fetch.has_pieces(&[7; 32], 1);
+		assert!(pieces_held(&mut sim, 1, 10 * SECOND).is_some());
+		assert_eq!((sim.nodes[0].asks_got, sim.nodes[0].parts_sent), (0, 0));
+		// All have it: shared among them.
+		let all: Vec<usize> = (0..8).collect();
+		let mut sim = pieces_from(8, &all, &way, &truth);
+		assert!(pieces_held(&mut sim, 16, 10 * SECOND).is_some());
+		assert!(sim.nodes.iter().all(|node| node.parts_sent > 0));
+	}
+
+	/// Nobody has it: said to be so once each has said so, till they're asked
+	/// again; one that says it has it is asked at once, and so is a peer in
+	/// another's place.
+	#[test]
+	fn a_piece_nobody_has_is_lacking_till_asked_again() {
+		let way = Way::new(mbit(100), 50 * MILLI, 0);
+		let truth = pieces(&[1_000]);
+		let (id, asked, _) = truth[0];
+		let mut sim = pieces_from(3, &[], &way, &truth);
+		assert!(!sim.fetch.is_lacking(asked, &id));
+		assert!(pieces_held(&mut sim, 1, SECOND).is_none());
+		assert!(sim.fetch.is_lacking(asked, &id));
+		// Peer 2 has it by now, but isn't asked, till it says so.
+		sim.nodes[2].pieces = sim.world.true_pieces.clone();
+		assert!(pieces_held(&mut sim, 1, 5 * SECOND).is_none());
+		sim.fetch.has_pieces(&id, 2);
+		assert!(!sim.fetch.is_lacking(asked, &id));
+		assert!(pieces_held(&mut sim, 1, 7 * SECOND).is_some());
+		// Asked again, all are.
+		let mut sim = pieces_from(3, &[], &way, &truth);
+		assert!(pieces_held(&mut sim, 1, SECOND).is_none());
+		sim.nodes[1].pieces = sim.world.true_pieces.clone();
+		sim.fetch.ask_again(&id);
+		assert!(!sim.fetch.is_lacking(asked, &id));
+		let s = sim.fetch.source(&id).unwrap();
+		assert_eq!(sim.fetch.sources[s].said[..3], [0; 3]);
+		assert!(pieces_held(&mut sim, 1, 3 * SECOND).is_some());
+		// A new peer in a slot whose last said it hasn't it.
+		let mut sim = pieces_from(1, &[], &way, &truth);
+		assert!(pieces_held(&mut sim, 1, SECOND).is_none());
+		sim.nodes[0].pieces = sim.world.true_pieces.clone();
+		sim.fetch.connect(0, [1; 16], true, 50 * MILLI);
+		assert!(!sim.fetch.is_lacking(asked, &id));
+		assert!(pieces_held(&mut sim, 1, 3 * SECOND).is_some());
+		// Nobody there at all is as if all had said so.
+		let mut sim = pieces_from(1, &[], &way, &truth);
+		sim.fetch.disconnect(0);
+		assert!(sim.fetch.is_lacking(asked, &id));
+		// No longer wanted: it's neither.
+		sim.fetch.forget_piece(asked, &id);
+		assert!(!sim.fetch.is_lacking(asked, &id));
+	}
+
+	#[test]
+	fn a_false_piece_bans_its_sender_and_is_asked_of_another() {
+		let way = Way::new(mbit(100), 20 * MILLI, 0);
+		let truth = pieces(&[65_536; 4]);
+		let mut sim = pieces_from(2, &[0, 1], &way, &truth);
+		sim.nodes[0].lie = Lie::Part(3);
+		assert!(pieces_held(&mut sim, 4, 10 * SECOND).is_some());
+		assert_eq!(sim.world.banned, [0]);
+	}
+
+	/// Who has what is kept of a few things at once: one nothing's wanted of
+	/// gives its place up, and with none to spare pieces come all the same.
+	#[test]
+	fn what_peers_have_is_kept_of_a_few_things_at_once() {
+		let mut fetch = Fetch::new(Sizes { wants: 32, ..SIZES }, [5; 32]);
+		let asked = Asked::File(crate::aux_file::Part::ROOT);
+		for n in 1..=SOURCES as u8 + 1 {
+			assert!(fetch.want_piece(asked, &[n; 32], 0));
+		}
+		assert!(fetch.source(&[4; 32]).is_some() && fetch.source(&[5; 32]).is_none());
+		fetch.forget_piece(asked, &[2; 32]);
+		assert!(fetch.want_piece(asked, &[5; 32], 0));
+		assert!(fetch.source(&[5; 32]).is_some() && fetch.source(&[2; 32]).is_none());
+	}
+
+	/// A block told of while the only peer is busy sending a large file comes
+	/// about as soon as if it weren't.
+	#[test]
+	fn a_block_comes_before_a_file_being_fetched() {
+		let way = Way::new(mbit(50), 100 * MILLI, 0);
+		let truth = block(1_000_000, 1);
+		let id = id_of(&truth);
+		let took = |busy: bool| {
+			let pieces = pieces(&[65_536; 200]);
+			let mut sim = pieces_from(1, &[0], &way, &pieces);
+			// The way's been found, either way.
+			let begun = |world: &World| (world.pieces_held.len() >= 100).then_some(world.now);
+			let begun = sim.run_until(60 * SECOND, begun).unwrap();
+			if !busy {
+				for (id, asked, _) in &pieces {
+					sim.fetch.forget_piece(*asked, id);
+				}
+			}
+			sim.nodes[0].block = Some(truth.clone());
+			sim.world.truth.push((id, truth.clone()));
+			sim.tips();
+			let before = sim.nodes[0].parts_sent;
+			if busy {
+				// As its first part comes, the pieces asked for before it are
+				// still to come.
+				let first = |sim: &Sim| {
+					let mut asks = sim.fetch.asks.iter();
+					let of_block = asks.find(|ask| ask.live && !ask.last && ask.got > 0);
+					of_block.map(|ask| ask.order)
+				};
+				let order = (1..2_000).find_map(|n| {
+					sim.run_until(begun + n * MILLI, |_| None);
+					first(&sim)
+				});
+				let order = order.expect("the block began to come");
+				let mut asks = sim.fetch.asks.iter();
+				assert!(asks.any(|ask| ask.live && ask.last && ask.order < order));
+			}
+			let took = sim.run(&[id], begun + 60 * SECOND).unwrap() - begun;
+			if busy {
+				// The pieces asked for before it weren't taken as lost, though
+				// it came first, nor was it as those on their way came: nothing
+				// is sent twice. (Some pieces were on their way already.)
+				assert!(pieces_held(&mut sim, 200, begun + 120 * SECOND).is_some());
+				let most = 100 * packet::parts_of(65_536) + packet::parts_of(truth.len());
+				let sent = sim.nodes[0].parts_sent - before;
+				eprintln!("{sent} parts sent, of {most} at the most");
+				assert!(sent <= usize::from(most), "{sent} {most}");
+				// Nor in all, but for what the way dropped as its rate was
+				// found: it isn't asked for more than it carries for long.
+				let sent = sim.nodes[0].parts_sent;
+				let most = usize::from(most + 100 * packet::parts_of(65_536));
+				assert!(sent <= most * 105 / 100, "{sent} {most}");
+			}
+			took
+		};
+		let (alone, busy) = (took(false), took(true));
+		eprintln!("a block alone: {alone} us; beside a file: {busy} us");
+		assert!(busy <= alone * 3 / 2 + 100 * MILLI, "{alone} {busy}");
+	}
+
+	/// While a large file comes, each rate of the cycle is had in turn, though
+	/// many asks are out at once.
+	#[test]
+	fn the_rate_is_tried_faster_and_slower_as_pieces_come() {
+		let way = Way::new(mbit(50), 100 * MILLI, 0);
+		let mut sim = pieces_from(1, &[0], &way, &pieces(&[65_536; 200]));
+		let begun = |world: &World| (world.pieces_held.len() >= 100).then_some(world.now);
+		let begun = sim.run_until(60 * SECOND, begun).unwrap();
+		let mut had = [false; CYCLE.len()];
+		for n in 1..500 {
+			sim.run_until(begun + n * MILLI, |_| None);
+			let link = &sim.fetch.peers[0].link;
+			assert!(!link.startup);
+			had[usize::from(link.cycle)] = true;
+		}
+		assert_eq!(had, [true; CYCLE.len()]);
+	}
+
+	/// The answers of `leaves`, of the block `[1; 32]`: as pieces.
+	fn answers(leaves: &[crate::aux_tree::Leaf]) -> Vec<(Hash, Asked, Vec<u8>)> {
+		use crate::aux_tree::{ANSWER_BYTES, Answer, Position};
+		let mut next = vec![Position::ROOT];
+		let mut out = Vec::new();
+		while let Some(at) = next.pop() {
+			let answer = Answer::of(leaves, at);
+			next.extend(answer.below(at).map(|(at, _)| at));
+			let mut bytes = vec![0; ANSWER_BYTES];
+			let len = answer.write(&mut bytes);
+			bytes.truncate(len);
+			out.push(([1; 32], Asked::Leaves(at), bytes));
+		}
+		out
+	}
+
+	/// How long the stamps of a block with `count` take over `way`, of `peers`
+	/// peers that sent a block of 1 MB before them.
+	fn stamps_took(count: u32, peers: usize, way: &Way, warm: bool) -> Micros {
+		use crate::aux_get::Get;
+		use crate::aux_tree::{self, Leaf, Position};
+		let leaves: Vec<Leaf> = (0..count)
+			.map(|k| {
+				let mut value = [7; 32];
+				value[..4].copy_from_slice(&k.to_le_bytes());
+				let at = Position::new(19, (15 << 15) | k).unwrap();
+				Leaf { at, value }
+			})
+			.collect();
+		let (mut sim, begun) = after_a_block(peers, way, answers(&leaves), warm);
+		let aux = aux_tree::root(&leaves);
+		sim.world.get = Some(Get::new(([1; 32], 5), aux, crate::stamp::BRANCH));
+		let over = sim
+			.run_until(begun + 120 * SECOND, |world| world.over)
+			.expect("they came");
+		let get = sim.world.get.as_ref().unwrap();
+		assert_eq!(get.leaves, count as usize);
+		assert!(sim.world.banned.is_empty());
+		over - begun
+	}
+
+	/// A sim of `peers` peers over `way`, with `pieces`, that a block of 1 MB
+	/// just came from; and when.
+	fn after_a_block(
+		peers: usize,
+		way: &Way,
+		pieces: Vec<(Hash, Asked, Vec<u8>)>,
+		warm: bool,
+	) -> (Sim, Micros) {
+		let mut sim = Sim::new(Sizes { wants: 80, ..SIZES });
+		let truth = block(1_000_000, 1);
+		sim.world.truth.push((id_of(&truth), truth.clone()));
+		sim.peers(peers, way, &truth);
+		if warm {
+			sim.tips();
+		}
+		let begun = match warm {
+			true => sim.run(&[id_of(&truth)], 120 * SECOND).expect("it came"),
+			false => 0,
+		};
+		let pieces = std::rc::Rc::new(pieces);
+		for node in &mut sim.nodes {
+			node.pieces = pieces.clone();
+		}
+		(sim, begun)
+	}
+
+	/// How long a file of `len` bytes takes, as [`stamps_took`].
+	fn file_took(len: usize, peers: usize, way: &Way, warm: bool) -> Micros {
+		use crate::aux_file::{FileGet, Files, Part, Why, import};
+		let dir =
+			crate::test_support::temp_dir(&format!("fetch-file-{len}-{peers}-{}-{warm}", way.loss));
+		let file: Vec<u8> = (0..len).map(|k| (k * k % 251) as u8).collect();
+		let source = dir.join("source");
+		std::fs::write(&source, &file).unwrap();
+		let mut files = Files::open(&dir).unwrap();
+		let (hash, _) = import(files.dir(), &source).unwrap();
+		files.adopt(&hash, Why::Added, 0).unwrap();
+		let mut pieces = Vec::new();
+		let mut next = vec![Part::ROOT];
+		while let Some(part) = next.pop() {
+			let mut bytes = vec![0; crate::state_unit::MOST];
+			let size = files.answer(&hash, part, &mut bytes).unwrap().unwrap();
+			bytes.truncate(size);
+			pieces.push((hash, Asked::File(part), bytes));
+			let whole = match part == Part::ROOT {
+				true => Part::root(len as u64),
+				false => part,
+			};
+			if !whole.is_section() {
+				next.extend(whole.below());
+			}
+		}
+		let (mut sim, begun) = after_a_block(peers, way, pieces, warm);
+		let other = dir.join("other");
+		std::fs::create_dir_all(&other).unwrap();
+		sim.world.file = Some(FileGet::new(&other, &hash, u64::MAX, 3));
+		let over = sim
+			.run_until(begun + 120 * SECOND, |world| world.over)
+			.expect("it came");
+		assert_eq!(sim.world.file.take().unwrap().finish().unwrap(), hash);
+		let hex = crate::mining::Hex(&hash).to_string();
+		assert_eq!(std::fs::read(other.join(hex)).unwrap(), file);
+		std::fs::remove_dir_all(&dir).unwrap();
+		over - begun
+	}
+
+	/// A block's leaves and a file come about as soon as a block of as many
+	/// bytes does, but for the round trips to know what's in them.
+	#[test]
+	fn leaves_and_files_come_as_fast_as_blocks() {
+		let far = Way::new(mbit(100), 100 * MILLI, 10_000);
+		let near = Way::new(mbit(100), 20 * MILLI, 0);
+		for (way, name) in [(&far, "100 ms, 1% lost"), (&near, "20 ms")] {
+			for (peers, warm) in [(1, true), (4, true), (1, false), (4, false)] {
+				let few = stamps_took(40, peers, way, warm);
+				let full = stamps_took((1 << 20) / 37, peers, way, warm);
+				let file = file_took(1_000_000, peers, way, warm);
+				let large = file_took(20_000_000, peers, way, warm);
+				eprintln!(
+					"{name}, {peers} peers, warm {warm}: 40 stamps {few} us, a full 1 MB {full}, a 1 MB file {file}, a 20 MB file {large}"
+				);
+				assert!(few < 1_500 * MILLI && full < 2 * SECOND);
+				assert!(file < 2 * SECOND && large < 4 * SECOND);
+			}
+		}
 	}
 
 	/// Units come whole, each of one peer (so a bad one says whose it is),
@@ -3955,21 +4580,22 @@ mod tests {
 	fn the_rate_follows_what_comes() {
 		let mut link = Link::new(50 * MILLI);
 		// Doubles what came while it grows by a quarter.
-		link.delivered(200_000);
+		link.delivered(200_000, link.rate);
 		assert_eq!(link.rate, 400_000);
-		link.delivered(390_000);
+		link.delivered(390_000, link.rate);
 		assert_eq!((link.rate, link.startup), (780_000, true));
 		// When it stops growing for three asks, going: a quarter less first,
 		// to empty the queue.
 		for _ in 0..3 {
-			link.delivered(400_000);
+			link.delivered(400_000, link.rate);
 		}
 		assert_eq!((link.rate, link.startup, link.flat), (300_000, false, 3));
 		// Then the best, but a quarter more one ask in eight. What's lost
 		// lowers what came, but not the best of the last ten.
 		let mut rates = Vec::new();
 		for _ in 0..8 {
-			link.delivered(360_000);
+			link.tried = true;
+			link.delivered(360_000, link.rate);
 			rates.push(link.rate);
 		}
 		assert_eq!(
@@ -3978,18 +4604,28 @@ mod tests {
 				400_000, 400_000, 400_000, 400_000, 400_000, 400_000, 500_000, 300_000
 			]
 		);
+		// The faster rate stays till an ask has been sent at it.
+		link.cycle = 7;
+		for _ in 0..3 {
+			link.tried = false;
+			link.delivered(400_000, link.rate);
+			assert_eq!((link.rate, link.cycle), (500_000, 0));
+		}
+		link.tried = true;
+		link.delivered(400_000, link.rate);
+		assert_eq!((link.rate, link.cycle), (300_000, 1));
 		// Ten asks on, the best is what comes now.
 		for _ in 0..10 {
-			link.delivered(100_000);
+			link.delivered(100_000, link.rate);
 		}
 		assert_eq!(link.best(), 100_000);
 		// Never below a part a second, nor above the most.
 		for _ in 0..10 {
-			link.delivered(0);
+			link.delivered(0, link.rate);
 		}
 		assert_eq!(link.rate, LEAST_RATE);
 		assert_eq!(link.burst(), 1);
-		link.delivered(u64::MAX);
+		link.delivered(u64::MAX, link.rate);
 		assert_eq!(link.came[usize::from(link.next) - 1], MOST_RATE);
 		assert_eq!(
 			Link {

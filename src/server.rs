@@ -612,10 +612,10 @@ impl Server {
 				return;
 			}
 		};
-		// Not the parts of blocks, batches and units: a block is up to 1,463.
+		// Not the parts of blocks, batches, units and pieces: a block is up to 1,463.
 		let part = matches!(
 			request.header.kind,
-			Type::BlockFragment | Type::Headers | Type::State
+			Type::BlockFragment | Type::Headers | Type::State | Type::Leaves | Type::File
 		);
 		if self.debug && !part {
 			self.logger.log_all(format_args!(
@@ -647,14 +647,12 @@ impl Server {
 			| Type::GetTx
 			| Type::GetLeaves
 			| Type::Leaves
-			| Type::NoLeaves
 			| Type::Follows
 			| Type::GetFollowers
 			| Type::Followers
 			| Type::HaveLeaves
 			| Type::GetFile
 			| Type::File
-			| Type::NoFile
 			| Type::TxFragment => self.on_chain_packet(&mut request),
 			// Ends the reader loop before it gets here.
 			#[cfg(test)]

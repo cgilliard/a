@@ -1,5 +1,6 @@
 //! The packet header. See `docs/protocol.md`, "Packet format".
 
+use crate::aux_file::Part;
 use crate::aux_tree;
 use crate::blake3;
 use crate::block_bytes;
@@ -208,16 +209,13 @@ pub enum Type {
 	/// Asks for runs of parts of a transaction: laid out as `GET_BLOCK` is,
 	/// with the transaction's id, and a height of 0.
 	GetTx = 19,
-	/// Asks for the answer for a position of a block's aux tree (see
-	/// `aux_tree`): the block's id, the position's depth and index. The
-	/// header's id is the receiver's challenge. See `docs/aux-leaves.md`.
+	/// Asks for runs of parts of the answer for a position of a block's aux
+	/// tree (see `aux_tree`), at a pace: laid out as `GET_BLOCK` is, but for
+	/// the position's depth and index in place of the block's height. See
+	/// `docs/aux-leaves.md`. Answered `NO_BLOCK` if it isn't held.
 	GetLeaves = 20,
-	/// The answer for a position of a block's aux tree: the block's id, the
-	/// position, then the answer. The header's id is the receiver's
-	/// challenge.
+	/// A part of such an answer: as a `BLOCK_FRAGMENT` is of a block.
 	Leaves = 21,
-	/// "I don't hold that": a `GET_LEAVES`'s block and position, back.
-	NoLeaves = 22,
 	/// The subtrees of blocks' aux trees the sender follows (see
 	/// `aux_follow`): sent once connected, and as they change. The
 	/// header's id is the receiver's challenge.
@@ -228,17 +226,16 @@ pub enum Type {
 	/// The answer to a `GET_FOLLOWERS`: its position, then addresses.
 	Followers = 25,
 	/// "I hold the leaves of this block under this subtree": its block and
-	/// position, as `GET_LEAVES`. Never what they are.
+	/// position. Never what they are.
 	HaveLeaves = 26,
-	/// Asks for a part of a held file's tree (see `aux_file`): the file's
-	/// hash, the part's first chunk and count (8 each, little-endian; a
-	/// count of 0 for the root, whatever it is).
+	/// Asks for runs of parts of the answer for a part of a held file (see
+	/// `aux_file`), at a pace: laid out as `GET_BLOCK` is, with the file's
+	/// hash, and the part's first chunk and count (8 each, little-endian; a
+	/// count of 0 for the root, whatever it is) in place of the block's
+	/// height. Answered `NO_BLOCK` if it isn't held.
 	GetFile = 27,
-	/// The answer: the file's hash, the part as asked, the file's length
-	/// (8), then the values of the parts below, or the chunk's bytes.
+	/// A part of such an answer: as a `BLOCK_FRAGMENT` is of a block.
 	File = 28,
-	/// "I don't hold that file": a `GET_FILE`'s hash and part, back.
-	NoFile = 29,
 	/// Unit tests only: ends the reader loop. Normal builds don't have this
 	/// variant, so they treat 255 as an unknown type.
 	#[cfg(test)]
@@ -269,14 +266,12 @@ impl Type {
 			19 => Type::GetTx,
 			20 => Type::GetLeaves,
 			21 => Type::Leaves,
-			22 => Type::NoLeaves,
 			23 => Type::Follows,
 			24 => Type::GetFollowers,
 			25 => Type::Followers,
 			26 => Type::HaveLeaves,
 			27 => Type::GetFile,
 			28 => Type::File,
-			29 => Type::NoFile,
 			#[cfg(test)]
 			255 => Type::TestStop,
 			_ => return None,
@@ -290,7 +285,7 @@ impl Type {
 		match self {
 			Type::BlockFragment => MAX_BLOCK_FRAGMENTS,
 			Type::Headers => BATCH_PARTS,
-			Type::State => STATE_PARTS,
+			Type::State | Type::Leaves | Type::File => STATE_PARTS,
 			Type::TxFragment => TX_PARTS,
 			_ => 1,
 		}
@@ -322,14 +317,12 @@ impl fmt::Display for Type {
 			Type::GetTx => "GET_TX",
 			Type::GetLeaves => "GET_LEAVES",
 			Type::Leaves => "LEAVES",
-			Type::NoLeaves => "NO_LEAVES",
 			Type::Follows => "FOLLOWS",
 			Type::GetFollowers => "GET_FOLLOWERS",
 			Type::Followers => "FOLLOWERS",
 			Type::HaveLeaves => "HAVE_LEAVES",
 			Type::GetFile => "GET_FILE",
 			Type::File => "FILE",
-			Type::NoFile => "NO_FILE",
 			#[cfg(test)]
 			Type::TestStop => "TEST_STOP",
 		})
@@ -698,6 +691,12 @@ pub enum Asked {
 	State(Unit),
 	/// `GET_TX`: of the transaction whose id is asked, from a pool.
 	Tx,
+	/// `GET_LEAVES`: of the answer for this position of the aux leaves
+	/// ([`aux_tree::Answer`]) of the block whose id is asked.
+	Leaves(aux_tree::Position),
+	/// `GET_FILE`: of the answer for this part of the file whose hash is
+	/// asked ([`crate::aux_file`]).
+	File(Part),
 }
 
 impl Asked {
@@ -708,6 +707,8 @@ impl Asked {
 			Asked::Headers => Type::GetHeaders,
 			Asked::State(_) => Type::GetState,
 			Asked::Tx => Type::GetTx,
+			Asked::Leaves(_) => Type::GetLeaves,
+			Asked::File(_) => Type::GetFile,
 		}
 	}
 
@@ -718,14 +719,16 @@ impl Asked {
 			Asked::Headers => Type::Headers,
 			Asked::State(_) => Type::State,
 			Asked::Tx => Type::TxFragment,
+			Asked::Leaves(_) => Type::Leaves,
+			Asked::File(_) => Type::File,
 		}
 	}
 
 	/// How many bytes each part has, but the last.
 	pub fn part_size(self) -> usize {
 		match self {
-			Asked::Block | Asked::State(_) | Asked::Tx => PART_SIZE,
 			Asked::Headers => HEADERS_PART_SIZE,
+			_ => PART_SIZE,
 		}
 	}
 }
@@ -784,6 +787,8 @@ impl GetBlock {
 			Asked::Headers => (BATCH_PARTS, self.height.is_multiple_of(BATCH)),
 			Asked::State(_) => (STATE_PARTS, self.height == 0),
 			Asked::Tx => (TX_PARTS, self.height == 0),
+			Asked::Leaves(at) => (STATE_PARTS, self.height == 0 && at.is_asked()),
+			Asked::File(_) => (STATE_PARTS, self.height == 0),
 		};
 		!runs.is_empty()
 			&& from
@@ -815,6 +820,14 @@ pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) 
 			put(&[unit.tree() as u8, unit.height() as u8]);
 			put(&unit.index().to_le_bytes());
 		}
+		Asked::Leaves(at) => {
+			put(&[at.depth]);
+			put(&at.index.to_le_bytes());
+		}
+		Asked::File(part) => {
+			put(&part.start.to_le_bytes());
+			put(&part.count.to_le_bytes());
+		}
 		_ => put(&ask.height.to_be_bytes()),
 	}
 	put(&ask.rate.to_be_bytes());
@@ -834,6 +847,8 @@ pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 	let kind = Type::from_u8(*packet.get(1)?)?;
 	let size = match kind {
 		Type::GetState => GET_STATE_HEAD,
+		Type::GetLeaves => GET_BLOCK_HEAD - 4 + 5,
+		Type::GetFile => GET_BLOCK_HEAD - 4 + 16,
 		_ => GET_BLOCK_HEAD,
 	};
 	let head = packet.get(..size)?;
@@ -858,10 +873,15 @@ pub fn read_get_block(packet: &[u8]) -> Option<GetBlock> {
 			Asked::State(Unit::new(tree, u32::from(named[1]), index)?)
 		}
 		Type::GetTx => Asked::Tx,
+		Type::GetLeaves => Asked::Leaves(read_position(take(5))?.0),
+		Type::GetFile => Asked::File(Part {
+			start: u64::from_le_bytes(array(take(8))),
+			count: u64::from_le_bytes(array(take(8))),
+		}),
 		_ => return None,
 	};
 	let height = match asked {
-		Asked::State(_) => 0,
+		Asked::State(_) | Asked::Leaves(_) | Asked::File(_) => 0,
 		_ => u32::from_be_bytes(array(take(4))),
 	};
 	let rate = u32::from_be_bytes(array(take(4)));
@@ -940,6 +960,21 @@ pub fn state_fragment(
 	fragment(Type::State, PART_SIZE, (id, seq, count), unit, out)
 }
 
+/// The part `seq` of `piece`, an answer of leaves or of a file, as `kind`
+/// (`LEAVES` or `FILE`) answering the request `id`, into `out`: as a
+/// block's. Returns its length.
+pub fn piece_fragment(
+	(kind, id): (Type, [u8; 16]),
+	piece: &[u8],
+	seq: u16,
+	out: &mut [u8; MAX_PACKET_SIZE],
+) -> usize {
+	assert!(piece.len() <= state_unit::MOST, "a piece's bytes");
+	let count = parts_of(piece.len());
+	assert!(seq < count, "a part the piece hasn't");
+	fragment(kind, PART_SIZE, (id, seq, count), piece, out)
+}
+
 /// The part `seq` of the transaction `tx`, as `TX_FRAGMENT` answering the
 /// request `id`, into `out`: as a block's. Returns its length.
 pub fn tx_fragment(id: [u8; 16], tx: &[u8], seq: u16, out: &mut [u8; MAX_PACKET_SIZE]) -> usize {
@@ -968,46 +1003,30 @@ pub fn have(
 	at
 }
 
-/// A block's id and a position of its aux tree: what a `GET_LEAVES`,
-/// `LEAVES` and `NO_LEAVES` begin with, after the header.
-const LEAVES_OF: usize = 32 + 1 + 4;
+/// A `HAVE_LEAVES`' body: a block's id, and a position of its aux tree.
+const HAVE_LEAVES_SIZE: usize = 32 + 1 + 4;
 
-/// A `kind` (`GET_LEAVES` or `NO_LEAVES`) to the peer whose challenge is
-/// `challenge`, of the position `at` of the block `id`, into `out`. Returns
-/// its length.
-pub fn leaves_of(
-	kind: Type,
-	challenge: [u8; 16],
-	(id, at): (&Hash, aux_tree::Position),
-	out: &mut [u8; MAX_PACKET_SIZE],
-) -> usize {
-	out[..HEADER_SIZE].copy_from_slice(&Header::single(kind, challenge).to_bytes());
-	out[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(id);
-	out[HEADER_SIZE + 32] = at.depth;
-	out[HEADER_SIZE + 33..HEADER_SIZE + LEAVES_OF].copy_from_slice(&at.index.to_le_bytes());
-	HEADER_SIZE + LEAVES_OF
-}
-
-/// A `LEAVES` to the peer whose challenge is `challenge`: `answer`, for the
+/// A `HAVE_LEAVES` to the peer whose challenge is `challenge`, of the
 /// position `at` of the block `id`, into `out`. Returns its length.
-pub fn leaves(
+pub fn have_leaves(
 	challenge: [u8; 16],
 	(id, at): (&Hash, aux_tree::Position),
-	answer: &aux_tree::Answer,
 	out: &mut [u8; MAX_PACKET_SIZE],
 ) -> usize {
-	let len = leaves_of(Type::Leaves, challenge, (id, at), out);
-	len + answer.write(&mut out[len..])
+	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::HaveLeaves, challenge).to_bytes());
+	out[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(id);
+	position_into(&mut out[HEADER_SIZE + 32..], at);
+	HEADER_SIZE + HAVE_LEAVES_SIZE
 }
 
-/// The block and position a `GET_LEAVES`, `LEAVES` or `NO_LEAVES` is of,
-/// and what follows: `None` if they aren't. Check the header first.
-pub fn read_leaves_of(packet: &[u8]) -> Option<(Hash, aux_tree::Position, &[u8])> {
-	let body = packet.get(HEADER_SIZE..)?;
-	let (of, rest) = body.split_first_chunk::<LEAVES_OF>()?;
-	let index = u32::from_le_bytes(array(&of[33..]));
-	let at = aux_tree::Position::new(of[32], index)?;
-	Some((array(&of[..32]), at, rest))
+/// The block and position a `HAVE_LEAVES` is of: `None` if it isn't one.
+/// Check the header first.
+pub fn read_have_leaves(packet: &[u8]) -> Option<(Hash, aux_tree::Position)> {
+	let (id, rest) = packet.get(HEADER_SIZE..)?.split_first_chunk::<32>()?;
+	match read_position(rest)? {
+		(at, []) => Some((*id, at)),
+		_ => None,
+	}
 }
 
 /// A `FOLLOWS` to the peer whose challenge is `challenge`: `follows`, into
@@ -1087,62 +1106,6 @@ pub fn read_followers(
 ) -> Option<(aux_tree::Position, impl Iterator<Item = SocketAddrV4> + '_)> {
 	let (at, rest) = read_position(packet.get(HEADER_SIZE..)?)?;
 	Some((at, addresses(rest, MAX_FOLLOWERS)?))
-}
-
-/// A `GET_FILE`'s or `NO_FILE`'s body: the hash and the part.
-const FILE_OF: usize = 32 + 8 + 8;
-/// A `FILE`'s head, before what it answers.
-const FILE_HEAD: usize = HEADER_SIZE + FILE_OF + 8;
-const _: () = assert!(FILE_HEAD + crate::aux_file::ANSWER_MOST <= MAX_PACKET_SIZE);
-
-/// A `GET_FILE` or `NO_FILE` (`kind`) to the peer whose challenge is
-/// `challenge`, of `part` of the file `hash`, into `out`. Returns its
-/// length.
-pub fn file_of(
-	kind: Type,
-	challenge: [u8; 16],
-	(hash, part): (&Hash, crate::aux_file::Part),
-	out: &mut [u8; MAX_PACKET_SIZE],
-) -> usize {
-	out[..HEADER_SIZE].copy_from_slice(&Header::single(kind, challenge).to_bytes());
-	out[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(hash);
-	out[HEADER_SIZE + 32..HEADER_SIZE + 40].copy_from_slice(&part.start.to_le_bytes());
-	out[HEADER_SIZE + 40..HEADER_SIZE + FILE_OF].copy_from_slice(&part.count.to_le_bytes());
-	HEADER_SIZE + FILE_OF
-}
-
-/// A `FILE` to the peer whose challenge is `challenge`: for `part` of the
-/// file `hash`, of `len` bytes, the answer `answer`, into `out`. Returns
-/// its length.
-pub fn file(
-	challenge: [u8; 16],
-	(hash, part): (&Hash, crate::aux_file::Part),
-	len: u64,
-	answer: &[u8],
-	out: &mut [u8; MAX_PACKET_SIZE],
-) -> usize {
-	file_of(Type::File, challenge, (hash, part), out);
-	out[HEADER_SIZE + FILE_OF..FILE_HEAD].copy_from_slice(&len.to_le_bytes());
-	out[FILE_HEAD..FILE_HEAD + answer.len()].copy_from_slice(answer);
-	FILE_HEAD + answer.len()
-}
-
-/// The file and part a `GET_FILE`, `FILE` or `NO_FILE` is of, and what
-/// follows: `None` if they aren't. Check the header first.
-pub fn read_file_of(packet: &[u8]) -> Option<(Hash, crate::aux_file::Part, &[u8])> {
-	let (of, rest) = packet.get(HEADER_SIZE..)?.split_first_chunk::<FILE_OF>()?;
-	let part = crate::aux_file::Part {
-		start: u64::from_le_bytes(array(&of[32..40])),
-		count: u64::from_le_bytes(array(&of[40..])),
-	};
-	Some((array(&of[..32]), part, rest))
-}
-
-/// What a `FILE` answers after its file and part: the file's length and
-/// the answer. `None` if it isn't one.
-pub fn read_file_answer(rest: &[u8]) -> Option<(u64, &[u8])> {
-	let (len, answer) = rest.split_first_chunk::<8>()?;
-	(answer.len() <= crate::aux_file::ANSWER_MOST).then(|| (u64::from_le_bytes(*len), answer))
 }
 
 /// What a `HAVE` says the sender has, or `None` if it isn't one: 1 to
@@ -1305,14 +1268,12 @@ mod tests {
 			(Type::GetTx, 19),
 			(Type::GetLeaves, 20),
 			(Type::Leaves, 21),
-			(Type::NoLeaves, 22),
 			(Type::Follows, 23),
 			(Type::GetFollowers, 24),
 			(Type::Followers, 25),
 			(Type::HaveLeaves, 26),
 			(Type::GetFile, 27),
 			(Type::File, 28),
-			(Type::NoFile, 29),
 			(Type::TestStop, 255),
 		];
 		for (kind, value) in types {
@@ -1378,15 +1339,11 @@ mod tests {
 			Type::Have,
 			Type::GetTx,
 			Type::GetLeaves,
-			Type::Leaves,
-			Type::NoLeaves,
 			Type::Follows,
 			Type::GetFollowers,
 			Type::Followers,
 			Type::HaveLeaves,
 			Type::GetFile,
-			Type::File,
-			Type::NoFile,
 			Type::TestStop,
 		] {
 			assert_eq!(kind.max_count(), 1);
@@ -1404,32 +1361,69 @@ mod tests {
 	}
 
 	#[test]
-	fn leaves_are_asked_for_and_answered_in_one_packet() {
-		use aux_tree::{Answer, Leaf, Position};
-		let at = Position::new(4, 9).unwrap();
-		let mut out = [0; MAX_PACKET_SIZE];
-		let len = leaves_of(Type::GetLeaves, ID, (&[3; 32], at), &mut out);
-		assert_eq!(len, HEADER_SIZE + 37);
-		let header = Header::parse(&out[..len]).unwrap();
-		assert_eq!((header.kind, header.id), (Type::GetLeaves, ID));
-		assert_eq!(read_leaves_of(&out[..len]), Some(([3; 32], at, &[][..])));
-		// The most an answer is: in a packet.
-		let list: Vec<Leaf> = (0..32)
-			.map(|k| Leaf {
-				at: Position::new(12, (9 << 8) | k).unwrap(),
-				value: [k as u8; 32],
-			})
-			.collect();
-		let answer = Answer::of(&list, at);
-		assert_eq!(answer.leaves().len(), 32);
-		let len = leaves(ID, (&[3; 32], at), &answer, &mut out);
-		assert_eq!(len, HEADER_SIZE + 37 + aux_tree::ANSWER_BYTES);
-		let (id, back, rest) = read_leaves_of(&out[..len]).unwrap();
-		assert_eq!((id, back, Answer::read(rest)), ([3; 32], at, Some(answer)));
-		// Cut short, or of no position.
-		assert_eq!(read_leaves_of(&out[..HEADER_SIZE + 36]), None);
-		out[HEADER_SIZE + 32] = 33;
-		assert_eq!(read_leaves_of(&out[..len]), None);
+	fn a_get_leaves_and_a_get_file_are_get_blocks_of_a_position_and_a_part() {
+		let at = aux_tree::Position::new(4, 9).unwrap();
+		let part = Part {
+			start: 64,
+			count: 1 << 40,
+		};
+		let mut index = vec![4];
+		index.extend(9u32.to_le_bytes());
+		let mut place = 64u64.to_le_bytes().to_vec();
+		place.extend((1u64 << 40).to_le_bytes());
+		let mut blocks = [0; MAX_PACKET_SIZE];
+		let block = GetBlock {
+			height: 0,
+			..asking(&[(0, 3), (5, STATE_PARTS - 5)])
+		};
+		let block_len = get_block(ID, &block, &mut blocks);
+		for (asked, kind, named) in [
+			(Asked::Leaves(at), Type::GetLeaves, index),
+			(Asked::File(part), Type::GetFile, place),
+		] {
+			let ask = GetBlock { asked, ..block };
+			let mut out = [0; MAX_PACKET_SIZE];
+			let len = get_block(ID, &ask, &mut out);
+			let header = Header::parse(&out[..len]).unwrap();
+			assert_eq!(header, Header::single(kind, ID));
+			assert_eq!(read_get_block(&out[..len]), Some(ask));
+			assert_eq!(read_get_block(&out[..len - 1]), None);
+			// As a GET_BLOCK, but for what's named in the height's place.
+			let height = HEADER_SIZE + ECHO_SIZE + 32;
+			assert_eq!(out[2..height], blocks[2..height]);
+			assert_eq!(out[height..height + named.len()], named[..]);
+			assert_eq!(
+				out[height + named.len()..len],
+				blocks[height + 4..block_len]
+			);
+			// No height, and no more parts than a piece has.
+			assert!(!GetBlock { height: 1, ..ask }.holds());
+			let longer = asking(&[(0, STATE_PARTS + 1)]);
+			assert!(
+				!GetBlock {
+					runs: longer.runs,
+					len: 1,
+					..ask
+				}
+				.holds()
+			);
+			// The most a piece is, in its parts.
+			let most: Vec<u8> = (0..state_unit::MOST).map(|k| k as u8).collect();
+			let len = piece_fragment((asked.parts(), ID), &most, STATE_PARTS - 1, &mut out);
+			let header = Header::parse(&out[..len]).unwrap();
+			assert_eq!((header.kind, header.count), (asked.parts(), STATE_PARTS));
+			let last = usize::from(STATE_PARTS - 1) * PART_SIZE;
+			assert_eq!(fragment_bytes(&header, &out[..len]), Some(&most[last..]));
+		}
+		// A position answers aren't given for isn't asked.
+		let at = aux_tree::Position::new(5, 9).unwrap();
+		assert!(
+			!GetBlock {
+				asked: Asked::Leaves(at),
+				..block
+			}
+			.holds()
+		);
 	}
 
 	#[test]
@@ -1462,33 +1456,15 @@ mod tests {
 		assert_eq!(back, at);
 		assert!(got.eq(addrs[..MAX_FOLLOWERS].iter().copied()));
 		assert!(read_followers(&out[..len - 1]).is_none());
-		// Of a block's leaves held: as asking for them.
-		let len = leaves_of(Type::HaveLeaves, ID, (&[3; 32], at), &mut out);
+		// Of a block's leaves held.
+		let len = have_leaves(ID, (&[3; 32], at), &mut out);
+		assert_eq!(len, HEADER_SIZE + 37);
 		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::HaveLeaves);
-		assert_eq!(read_leaves_of(&out[..len]), Some(([3; 32], at, &[][..])));
-	}
-
-	#[test]
-	fn a_file_is_asked_for_and_answered_a_part_a_packet() {
-		use crate::aux_file::{ANSWER_MOST, Part};
-		let part = Part { start: 7, count: 1 };
-		let mut out = [0; MAX_PACKET_SIZE];
-		let len = file_of(Type::GetFile, ID, (&[4; 32], part), &mut out);
-		assert_eq!(len, HEADER_SIZE + 48);
-		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::GetFile);
-		assert_eq!(read_file_of(&out[..len]), Some(([4; 32], part, &[][..])));
-		assert_eq!(read_file_of(&out[..len - 1]), None);
-		// The most an answer is: in a packet.
-		let chunk = [9; ANSWER_MOST];
-		let len = file(ID, (&[4; 32], part), 5000, &chunk, &mut out);
-		assert!(len <= MAX_PACKET_SIZE);
-		let (hash, back, rest) = read_file_of(&out[..len]).unwrap();
-		assert_eq!((hash, back), ([4; 32], part));
-		assert_eq!(read_file_answer(rest), Some((5000, &chunk[..])));
-		assert_eq!(read_file_answer(&rest[..7]), None);
-		let mut long = rest.to_vec();
-		long.push(0);
-		assert_eq!(read_file_answer(&long), None);
+		assert_eq!(read_have_leaves(&out[..len]), Some(([3; 32], at)));
+		assert_eq!(read_have_leaves(&out[..len - 1]), None);
+		assert_eq!(read_have_leaves(&out[..len + 1]), None);
+		out[HEADER_SIZE + 32] = 33;
+		assert_eq!(read_have_leaves(&out[..len]), None);
 	}
 
 	#[test]
@@ -1527,14 +1503,12 @@ mod tests {
 			Type::GetTx,
 			Type::GetLeaves,
 			Type::Leaves,
-			Type::NoLeaves,
 			Type::Follows,
 			Type::GetFollowers,
 			Type::Followers,
 			Type::HaveLeaves,
 			Type::GetFile,
 			Type::File,
-			Type::NoFile,
 			Type::TestStop,
 		]
 		.map(|t| t.to_string());
@@ -1560,14 +1534,12 @@ mod tests {
 				"GET_TX",
 				"GET_LEAVES",
 				"LEAVES",
-				"NO_LEAVES",
 				"FOLLOWS",
 				"GET_FOLLOWERS",
 				"FOLLOWERS",
 				"HAVE_LEAVES",
 				"GET_FILE",
 				"FILE",
-				"NO_FILE",
 				"TEST_STOP"
 			]
 		);

@@ -1,13 +1,14 @@
 //! A node's aux leaves (see `docs/aux-leaves.md`): what its miner commits to
 //! ([`Mine`]), the answers it holds and serves ([`Kept`]), the fetch its
 //! operator asked for, if any ([`Get`]), its follow rules ([`Rules`]) and
-//! their fetches, the files it holds ([`Files`]) and fetches, what each
-//! peer follows, and how fast each peer is answered.
+//! their fetches, the files it holds ([`Files`]) and fetches, and what each
+//! peer follows. Leaves and files are fetched as the blocks are, by
+//! [`crate::fetch`], and served as they are, by [`crate::serve`].
 
-use crate::aux_file::{ANSWER_MOST, FileGet, Files};
+use crate::aux_file::{FileGet, Files};
 use crate::aux_follow::{Follows, MOST, Rule, Rules};
 use crate::aux_get::Get;
-use crate::aux_kept::{self, Kept};
+use crate::aux_kept::Kept;
 use crate::aux_own::Mine;
 use crate::aux_tree::Position;
 use crate::domain::Hash;
@@ -17,10 +18,6 @@ use crate::stamp::Stamps;
 use std::collections::VecDeque;
 use std::path::Path;
 
-/// The most bytes a peer is answered at once (leaves and files), and how
-/// many a second after that.
-pub const BURST: u64 = 64 << 10;
-pub const RATE: u64 = 256 << 10;
 /// The files named by a block's leaves fetched under a rule, at most.
 pub const FILES_A_BLOCK: usize = 32;
 /// How many times every peer is asked for a file a rule names before it's
@@ -106,8 +103,8 @@ pub struct Aux {
 	pub file_follow: Option<(FileGet, FileWanted)>,
 	/// Files to be fetched under rules next, the oldest first.
 	pub file_queue: VecDeque<FileWanted>,
-	/// Room for an answer read from a file.
-	pub file_answer: Box<[u8; ANSWER_MOST]>,
+	/// What went wrong as an answer was read to serve, to be logged.
+	pub trouble: Option<Error>,
 	pub mine: Mine,
 	/// Whether the node mines: if not, no block will have our leaves.
 	pub mines: bool,
@@ -138,8 +135,6 @@ pub struct Aux {
 	pub follows: Vec<Follows>,
 	/// When each peer's `GET_FOLLOWERS` was last answered.
 	followers_at: Vec<Option<Micros>>,
-	/// Each peer's bytes to spare, and when they were last counted.
-	served: Pace,
 	/// The height reached as the last blocks were queued, and the next to
 	/// have its stamps looked for, down from there.
 	pub reached: u32,
@@ -147,9 +142,6 @@ pub struct Aux {
 	/// The blocks that took a payment of ours and hadn't its stamp among
 	/// the leaves nodes keep: each block, and the stamp.
 	pub left_out: Vec<(Hash, Hash)>,
-	/// What each peer may be asked for yet: as it answers no more than that,
-	/// each counted as the largest.
-	pub asked: Pace,
 	/// The tip's height when what our blocks below the horizon held was
 	/// last let go of.
 	pub expired: u32,
@@ -159,57 +151,17 @@ pub struct Aux {
 	pub files_expired: u32,
 }
 
-/// How much more each peer is sent, or may be asked for: [`RATE`] a second,
-/// up to [`BURST`]. Its bytes to spare, and when they were last counted.
-pub struct Pace(Vec<(u64, Micros)>);
-
-impl Pace {
-	pub(crate) fn new(peers: usize) -> Self {
-		Self(vec![(BURST, 0); peers])
-	}
-
-	/// Whether `peer` has `bytes` to spare at `now`: then they're spent.
-	pub fn take(&mut self, peer: usize, now: Micros, bytes: usize) -> bool {
-		let Some((spare, at)) = self.0.get_mut(peer) else {
-			return false;
-		};
-		let earned = now.saturating_sub(*at) * RATE / 1_000_000;
-		if *spare + earned >= BURST {
-			(*spare, *at) = (BURST, now);
-		} else if earned > 0 {
-			// What's over a whole byte is kept for next time.
-			*spare += earned;
-			*at += earned * 1_000_000 / RATE;
-		}
-		let bytes = bytes as u64;
-		if *spare < bytes {
-			return false;
-		}
-		*spare -= bytes;
-		true
-	}
-
-	/// When `peer` has `bytes` (at most [`BURST`]) to spare: `now`, or later.
-	pub fn when(&self, peer: usize, now: Micros, bytes: usize) -> Micros {
-		let Some((spare, at)) = self.0.get(peer) else {
-			return now;
-		};
-		let short = (bytes as u64).saturating_sub(*spare);
-		now.max(at + (short * 1_000_000).div_ceil(RATE))
-	}
-}
-
 impl Aux {
 	/// The node's aux leaves, kept in `dir`, for `peers` peer slots, with
 	/// the follow rules `given` at startup. Allocates: made once.
 	pub fn open(dir: &Path, peers: usize, given: &[Rule]) -> Result<Self, Error> {
 		Ok(Self {
-			kept: Kept::open(&dir.join(aux_kept::FILE))?,
+			kept: Kept::open(dir)?,
 			files: Files::open(dir)?,
 			file_get: None,
 			file_follow: None,
 			file_queue: VecDeque::with_capacity(QUEUE),
-			file_answer: Box::new([0; ANSWER_MOST]),
+			trouble: None,
 			mine: Mine::open(dir)?,
 			mines: true,
 			stamps: Stamps::open(dir)?,
@@ -225,11 +177,9 @@ impl Aux {
 			tell: false,
 			follows: vec![[None; MOST]; peers],
 			followers_at: vec![None; peers],
-			served: Pace::new(peers),
 			reached: 0,
 			back: None,
 			left_out: Vec::new(),
-			asked: Pace::new(peers),
 			expired: 0,
 			files_expired: 0,
 		})
@@ -286,12 +236,6 @@ impl Aux {
 			.any(|follow| follow.at.overlaps(at))
 	}
 
-	/// Whether `peer` is sent an answer of `bytes` at `now`: [`RATE`] a
-	/// second is spared, up to [`BURST`].
-	pub fn may_serve(&mut self, peer: usize, now: Micros, bytes: usize) -> bool {
-		self.served.take(peer, now, bytes)
-	}
-
 	/// Queues the file `wanted` names to be fetched under a rule: if it's
 	/// queued already, or being fetched, it's held to the later height, in
 	/// the larger budget. Allocates nothing.
@@ -326,22 +270,12 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn a_peer_is_answered_so_fast_and_no_faster() {
+	fn followers_are_told_once_a_second_and_files_queued_once() {
 		let dir = std::env::temp_dir().join(format!("tabminer-aux-node-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		let mut aux = Aux::open(&dir, 2, &[]).unwrap();
 		let now = 10_000_000;
-		assert!((0..64).all(|_| aux.may_serve(0, now, 1024)));
-		assert!(!aux.may_serve(0, now, 1));
-		// The other's its own.
-		assert!(aux.may_serve(1, now, 1024));
-		// A KiB earned in 1/256 s.
-		let every = 1_000_000_u64.div_ceil(256);
-		assert!(!aux.may_serve(0, now + every - 1, 1024));
-		assert!(aux.may_serve(0, now + every, 1024));
-		assert!(!aux.may_serve(0, now + every, 1024));
-		assert!(!aux.may_serve(2, now, 1));
 		// Followers: once a second.
 		assert!(aux.may_answer_followers(1, now));
 		assert!(!aux.may_answer_followers(1, now + FOLLOWERS_EVERY - 1));

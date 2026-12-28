@@ -21,9 +21,10 @@
 //! hash its asker already holds ([`Answer::check`]): the header's `aux` at
 //! the root. An answer for a position is its leaves, if it has at most
 //! [`LIST`]; else the hashes of the [`HASHES`] subtrees [`STEP`] levels down,
-//! and the leaves above them, at most 8 ([`SHORT`]). So any answer fits one
-//! packet, and the positions asked for are those of depths a multiple of
-//! [`STEP`].
+//! and the leaves above them, at most 8 ([`SHORT`]). So the positions asked
+//! for are those of depths a multiple of [`STEP`]; an answer is a piece the
+//! block downloader takes whole ([`crate::fetch`]); and the fullest block's
+//! stamps are some 18 of them, three round trips deep.
 //!
 //! # Proofs
 //!
@@ -40,16 +41,19 @@ pub const STEP: u8 = 4;
 /// How many hashes that is.
 pub const HASHES: usize = 1 << STEP;
 /// The most leaves an answer lists.
-pub const LIST: usize = 32;
+pub const LIST: usize = 2048;
 /// The most leaves above an answer's hashes: all at the level above them.
 pub const SHORT: usize = HASHES / 2;
 /// A leaf's bytes: its depth, its index (little-endian) and its value.
 pub const LEAF_BYTES: usize = 1 + 4 + 32;
-/// The most bytes an answer is ([`Answer::write`]): its form, its count and
-/// its leaves; or its form, its count, its hashes and its leaves.
-pub const ANSWER_BYTES: usize = 2 + LIST * LEAF_BYTES;
+/// An answer's bytes before its hashes and leaves: its form, and its count
+/// of leaves.
+const ANSWER_HEAD: usize = 1 + 2;
+/// The most bytes an answer is ([`Answer::write`]).
+pub const ANSWER_BYTES: usize = ANSWER_HEAD + LIST * LEAF_BYTES;
 
-const _: () = assert!(2 + HASHES * 32 + SHORT * LEAF_BYTES <= ANSWER_BYTES);
+const _: () = assert!(ANSWER_HEAD + HASHES * 32 + SHORT * LEAF_BYTES <= ANSWER_BYTES);
+const _: () = assert!(ANSWER_BYTES <= crate::state_unit::MOST);
 
 /// Where a leaf or a subtree is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -209,27 +213,22 @@ pub fn root(leaves: &[Leaf]) -> Hash {
 
 /// An answer for a position (see the module's docs): its leaves, if it has
 /// at most [`LIST`]; else the hashes [`STEP`] levels down, and the leaves
-/// above them. Allocates nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// above them. Allocates its leaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
 	pub hashes: Option<[Hash; HASHES]>,
-	leaves: [Leaf; LIST],
-	count: usize,
+	leaves: Vec<Leaf>,
 }
 
 impl Answer {
 	/// The answer for `at` of `leaves`, a tree.
 	pub fn of(leaves: &[Leaf], at: Position) -> Self {
 		let under = within(leaves, at);
-		let mut answer = Self {
-			hashes: None,
-			leaves: [Leaf::NONE; LIST],
-			count: 0,
-		};
 		if under.len() <= LIST {
-			answer.leaves[..under.len()].copy_from_slice(under);
-			answer.count = under.len();
-			return answer;
+			return Self {
+				hashes: None,
+				leaves: under.to_vec(),
+			};
 		}
 		// More than LIST under it: it's at least STEP levels from the
 		// deepest.
@@ -239,17 +238,16 @@ impl Answer {
 			let leaves = within(under, slot);
 			*hash = hash_under(leaves, slot);
 		}
-		for leaf in under.iter().filter(|leaf| leaf.at.depth < at.depth + STEP) {
-			answer.leaves[answer.count] = *leaf;
-			answer.count += 1;
+		let short = under.iter().filter(|leaf| leaf.at.depth < at.depth + STEP);
+		Self {
+			hashes: Some(hashes),
+			leaves: short.copied().collect(),
 		}
-		answer.hashes = Some(hashes);
-		answer
 	}
 
 	/// Its leaves: all those under it; or those above its hashes.
 	pub fn leaves(&self) -> &[Leaf] {
-		&self.leaves[..self.count]
+		&self.leaves
 	}
 
 	/// Whether it's of `at`, whose hash is `expected`: it rebuilds to it.
@@ -308,12 +306,17 @@ impl Answer {
 			.map(move |(k, hash)| (slot(at, k), hash))
 	}
 
+	/// The bytes of one that's `leaves` leaves alone.
+	pub const fn list_bytes(leaves: usize) -> usize {
+		ANSWER_HEAD + leaves * LEAF_BYTES
+	}
+
 	/// Into `out`, its bytes: how many. `out` has room for
 	/// [`ANSWER_BYTES`].
 	pub fn write(&self, out: &mut [u8]) -> usize {
 		out[0] = u8::from(self.hashes.is_some());
-		out[1] = self.count as u8;
-		let mut at = 2;
+		out[1..ANSWER_HEAD].copy_from_slice(&(self.leaves.len() as u16).to_le_bytes());
+		let mut at = ANSWER_HEAD;
 		if let Some(hashes) = &self.hashes {
 			for hash in hashes {
 				out[at..at + 32].copy_from_slice(hash);
@@ -331,13 +334,9 @@ impl Answer {
 	/// out, not yet checked against anything.
 	pub fn read(bytes: &[u8]) -> Option<Self> {
 		let (&form, rest) = bytes.split_first()?;
-		let (&count, mut rest) = rest.split_first()?;
-		let count = usize::from(count);
-		let mut answer = Self {
-			hashes: None,
-			leaves: [Leaf::NONE; LIST],
-			count,
-		};
+		let (count, mut rest) = rest.split_first_chunk::<2>()?;
+		let count = usize::from(u16::from_le_bytes(*count));
+		let mut found = None;
 		match form {
 			0 if count <= LIST => {}
 			1 if count <= SHORT => {
@@ -347,7 +346,7 @@ impl Answer {
 					*hash = *one;
 					rest = after;
 				}
-				answer.hashes = Some(hashes);
+				found = Some(hashes);
 			}
 			_ => return None,
 		}
@@ -355,10 +354,11 @@ impl Answer {
 			return None;
 		}
 		let (whole, _) = rest.as_chunks::<LEAF_BYTES>();
-		for (leaf, bytes) in answer.leaves.iter_mut().zip(whole) {
-			*leaf = Leaf::from_bytes(bytes)?;
-		}
-		Some(answer)
+		let leaves: Option<Vec<Leaf>> = whole.iter().map(Leaf::from_bytes).collect();
+		Some(Self {
+			hashes: found,
+			leaves: leaves?,
+		})
 	}
 }
 
@@ -503,17 +503,21 @@ mod tests {
 		assert!(!verify(&[1; 32], at(1, 0), &[], &top));
 	}
 
+	fn bytes_of_most() -> Vec<u8> {
+		vec![0; ANSWER_BYTES]
+	}
+
 	/// `count` leaves under (4, 3), some above the next answer's hashes.
 	fn many(count: u32) -> Vec<Leaf> {
 		let mut leaves = vec![leaf(1, 1, 200), leaf(6, 13, 201)];
-		leaves.extend((0..count).map(|k| leaf(12, (3 << 8) | k, k as u8)));
+		leaves.extend((0..count).map(|k| leaf(18, (3 << 14) | k, k as u8)));
 		leaves.sort_by_key(|leaf| leaf.at.start());
 		leaves
 	}
 
 	#[test]
 	fn an_answer_is_the_leaves_or_the_hashes_below_and_rebuilds() {
-		let leaves = many(40);
+		let leaves = many(LIST as u32 + 40);
 		assert!(is_tree(&leaves));
 		let top = root(&leaves);
 		// More than a list: hashes.
@@ -532,7 +536,7 @@ mod tests {
 		let deeper = Answer::of(&leaves, next);
 		assert!(deeper.check(next, &hash));
 		assert_eq!(deeper.leaves(), &[leaf(6, 13, 201)]);
-		// The 40 at depth 12 are 16, 16 and 8 under three at depth 8: lists.
+		// Those at depth 18 are under three at depth 8, 1,024 each: lists.
 		let lists: Vec<(Position, Hash)> = deeper.below(next).collect();
 		let places: Vec<Position> = lists.iter().map(|(p, _)| *p).collect();
 		assert_eq!(places, [at(8, 48), at(8, 49), at(8, 50)]);
@@ -543,36 +547,46 @@ mod tests {
 		// As bytes, and back.
 		let mut bytes = [0; ANSWER_BYTES];
 		let len = answer.write(&mut bytes);
-		assert_eq!(Answer::read(&bytes[..len]), Some(answer));
+		assert_eq!(Answer::read(&bytes[..len]).as_ref(), Some(&answer));
 		assert_eq!(Answer::read(&bytes[..len - 1]), None);
 		// What isn't so is caught: a hash, a leaf, an expected hash.
-		let mut wrong = answer;
+		let mut wrong = answer.clone();
 		wrong.hashes.as_mut().unwrap()[3][0] ^= 1;
 		assert!(!wrong.check(Position::ROOT, &top));
-		let mut wrong = answer;
+		let mut wrong = answer.clone();
 		wrong.leaves[0].value[0] ^= 1;
 		assert!(!wrong.check(Position::ROOT, &top));
 		assert!(!answer.check(Position::ROOT, &[1; 32]));
 		// Something under a leaf above them.
-		let mut wrong = answer;
+		let mut wrong = answer.clone();
 		wrong.hashes.as_mut().unwrap()[9] = [5; 32];
 		assert!(!wrong.check(Position::ROOT, &top));
 		// A list not a tree, as a peer may send: the same leaf twice, or out
 		// of order. Refused, never hashed.
 		let one = leaf(32, 5, 1);
-		let mut bytes = vec![0, 2];
+		let mut bytes = vec![0, 2, 0];
 		bytes.extend(one.to_bytes());
 		bytes.extend(one.to_bytes());
 		let twice = Answer::read(&bytes).unwrap();
 		assert!(!twice.check(Position::ROOT, &root(&[one])));
 		let two = [leaf(2, 1, 1), leaf(2, 0, 2)];
-		let mut bytes = vec![0, 2];
+		let mut bytes = vec![0, 2, 0];
 		bytes.extend(two[0].to_bytes());
 		bytes.extend(two[1].to_bytes());
 		let backwards = Answer::read(&bytes).unwrap();
 		let mut sorted = two;
 		sort(&mut sorted);
 		assert!(!backwards.check(Position::ROOT, &root(&sorted)));
+		// The most a list is, and one more: hashes.
+		let row = |count: u32| (0..count).map(|k| leaf(14, k, k as u8)).collect::<Vec<_>>();
+		let most = Answer::of(&row(LIST as u32), Position::ROOT);
+		assert_eq!(most.write(&mut bytes_of_most()), ANSWER_BYTES);
+		assert!(most.hashes.is_none());
+		let more = Answer::of(&row(LIST as u32 + 1), Position::ROOT);
+		assert!(more.hashes.is_some() && more.leaves().is_empty());
+		let mut long = vec![0; 3 + (LIST + 1) * LEAF_BYTES];
+		long[1..3].copy_from_slice(&(LIST as u16 + 1).to_le_bytes());
+		assert_eq!(Answer::read(&long), None);
 		// A list of nothing for something.
 		let none = Answer::of(&[], Position::ROOT);
 		assert!(none.check(Position::ROOT, &[0; 32]) && !none.check(Position::ROOT, &top));
@@ -580,15 +594,15 @@ mod tests {
 
 	#[test]
 	fn the_hash_of_a_position_comes_from_the_answer_that_has_it() {
-		let leaves = many(40);
+		let leaves = many(LIST as u32 + 40);
 		let answer = Answer::of(&leaves, Position::ROOT);
 		for pos in [at(1, 0), at(2, 0), at(3, 1), at(4, 3), at(4, 9)] {
 			let expected = hash_under(within(&leaves, pos), pos);
 			assert_eq!(answer.hash_at(Position::ROOT, pos), Some(expected));
 		}
 		assert_eq!(answer.hash_at(Position::ROOT, at(5, 6)), None);
-		let list = Answer::of(&leaves, at(12, 3 << 8));
-		let pos = at(12, 3 << 8);
+		let list = Answer::of(&leaves, at(18, 3 << 14));
+		let pos = at(18, 3 << 14);
 		assert_eq!(list.hash_at(pos, pos), Some(leaf_hash(&[0; 32])));
 	}
 }

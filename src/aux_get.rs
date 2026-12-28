@@ -3,57 +3,178 @@
 //!
 //! The positions overlapping the subtree are asked for from the top down
 //! (`GET_LEAVES`), each answer checked against the hash its asker holds:
-//! the header's `aux` at the root, then those of the answers above. Up to
-//! [`FLIGHT`] are asked for at once, of the peers that have answered first. A
-//! peer that doesn't hold one (`NO_LEAVES`), or doesn't answer within
-//! [`WAIT`], is passed over; once every peer has been, they're asked again
-//! after [`LATER`], for so many rounds ([`ROUNDS`]), and then it's given
-//! up. A peer that says it holds them (`HAVE_LEAVES`) is asked next, at
-//! once ([`Get::hint`]). A peer whose answer doesn't rebuild is banned. A
-//! rule's fetch stops at its byte budget ([`Get::budget`]). Nothing here
-//! has a clock or a socket, nor says how fast a peer's to be asked:
-//! whoever drives it does ([`Ready`]).
+//! the header's `aux` at the root, then those of the answers above. Each is
+//! a piece the block downloader takes whole, of any peer, at the pace each
+//! peer's way bears ([`crate::fetch`]): here is only which are wanted
+//! ([`Pieces`], for files' too), and when to give up. A rule's fetch stops
+//! at its byte budget ([`Get::budget`]). Nothing here has a clock or a
+//! socket.
 
-use crate::aux_tree::{Answer, HASHES, LEAF_BYTES, Position, STEP};
+use crate::aux_tree::{Answer, HASHES, LEAF_BYTES, Position};
 use crate::domain::Hash;
-use crate::fetch::Micros;
+use crate::fetch::{Fetch, Micros};
+use crate::packet::Asked;
 
-/// How long an asked peer has to answer.
-pub const WAIT: Micros = 2_000_000;
-/// How long after every peer was asked they're asked again.
+/// How long after every peer said it hasn't a piece they're asked again.
 pub const LATER: Micros = 10_000_000;
+/// How long with nothing coming, from peers that don't say, is as if they
+/// had said they haven't it.
+pub const STALL: Micros = 20_000_000;
 /// How many times every peer is asked before it's given up.
 pub const ROUNDS: u32 = 8;
-
-/// How many positions are asked for at once.
+/// How many of a tree's positions are fetched at once: so what comes past a
+/// budget is bounded too.
 pub const FLIGHT: usize = 16;
 
-/// Whether a peer may be asked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ready {
-	/// It isn't connected.
-	Off,
-	/// Not until then: it's been asked for as much as it answers.
-	At(Micros),
-	Now,
-}
-
+/// A piece to fetch: what's asked, its bytes (0 if not known), and the hash
+/// it's to have.
 #[derive(Clone, Copy, Debug)]
-struct Ask {
-	at: Position,
+struct Piece {
+	asked: Asked,
+	len: usize,
 	hash: Hash,
-	peer: usize,
-	since: Micros,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Peer {
-	/// It said it hasn't one, or didn't answer, this round.
-	lacks: bool,
-	/// It answered with one, or said it could.
-	has: bool,
-	asked: u8,
+/// The pieces of one thing (a block's leaves, a file) being fetched.
+#[derive(Debug)]
+pub struct Pieces {
+	id: Hash,
+	/// Those to be fetched next, the last first; and those being fetched.
+	wants: Vec<Piece>,
+	out: Vec<Piece>,
+	flight: usize,
+	rounds: u32,
+	most_rounds: u32,
+	/// When peers that said they haven't it are asked again.
+	later: Option<Micros>,
+	/// When a piece last came, or they were last asked again.
+	heard: Option<Micros>,
+	came: bool,
 }
+
+/// What pieces wait for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+	/// For them to come: looked at again then, at the latest.
+	Wait(Micros),
+	/// None is wanted.
+	Done,
+	/// No peer has them.
+	GivenUp,
+}
+
+impl Pieces {
+	/// Those of `id`, so many at once, every peer asked `rounds` times.
+	pub fn new(id: &Hash, flight: usize, rounds: u32) -> Self {
+		Self {
+			id: *id,
+			wants: Vec::new(),
+			out: Vec::with_capacity(flight),
+			flight,
+			rounds: 0,
+			most_rounds: rounds,
+			later: None,
+			heard: None,
+			came: false,
+		}
+	}
+
+	/// `asked`, of `len` bytes (0 if that's not known), that's to have
+	/// `hash`, is wanted.
+	pub fn want(&mut self, asked: Asked, len: usize, hash: Hash) {
+		self.wants.push(Piece { asked, len, hash });
+	}
+
+	/// The next to be fetched, and its hash; and it's here already.
+	pub fn next_want(&self) -> Option<(Asked, Hash)> {
+		self.wants.last().map(|piece| (piece.asked, piece.hash))
+	}
+
+	pub fn had(&mut self) {
+		self.wants.pop();
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.wants.is_empty() && self.out.is_empty()
+	}
+
+	/// Those being fetched.
+	#[cfg(test)]
+	pub fn out(&self) -> Vec<Asked> {
+		self.out.iter().map(|piece| piece.asked).collect()
+	}
+
+	/// The hash `asked` is to have, if it's being fetched.
+	pub fn expects(&self, asked: Asked) -> Option<Hash> {
+		let piece = self.out.iter().find(|piece| piece.asked == asked)?;
+		Some(piece.hash)
+	}
+
+	/// `asked` came, and holds.
+	pub fn took(&mut self, asked: Asked) {
+		self.out.retain(|piece| piece.asked != asked);
+		(self.rounds, self.came) = (0, true);
+	}
+
+	/// `peer` says it holds what's wanted: it's asked, at once.
+	pub fn hint(&mut self, peer: usize, fetch: &mut Fetch) {
+		fetch.has_pieces(&self.id, peer);
+		(self.later, self.heard) = (None, None);
+	}
+
+	/// None is wanted any more.
+	pub fn clear(&mut self, fetch: &mut Fetch) {
+		for piece in &self.out {
+			fetch.forget_piece(piece.asked, &self.id);
+		}
+		self.out.clear();
+		self.wants.clear();
+	}
+
+	/// Has `fetch` fetch them, at `now`.
+	pub fn step(&mut self, now: Micros, fetch: &mut Fetch) -> Step {
+		if self.is_empty() {
+			return Step::Done;
+		}
+		if std::mem::take(&mut self.came) {
+			self.heard = Some(now);
+		}
+		if self.later.is_some_and(|later| now >= later) {
+			self.later = None;
+			self.heard = Some(now);
+			fetch.ask_again(&self.id);
+		}
+		let heard = *self.heard.get_or_insert(now);
+		while self.out.len() < self.flight
+			&& let Some(piece) = self.wants.pop()
+		{
+			self.out.push(piece);
+		}
+		let mut lacking = false;
+		for piece in &self.out {
+			// (If there's no room for it now, it's wanted again next time.)
+			if fetch.want_piece(piece.asked, &self.id, piece.len) {
+				lacking |= fetch.is_lacking(piece.asked, &self.id);
+			}
+		}
+		if let Some(later) = self.later {
+			return Step::Wait(later);
+		}
+		if !lacking && now < heard + STALL {
+			return Step::Wait(heard + STALL);
+		}
+		self.rounds += 1;
+		if self.rounds >= self.most_rounds {
+			self.clear(fetch);
+			return Step::GivenUp;
+		}
+		self.later = Some(now + LATER);
+		Step::Wait(now + LATER)
+	}
+}
+
+/// An answer taken: for the position, whose hash is this.
+pub type Taken = (Position, Hash, Answer);
 
 /// A fetch of the subtree `target` of the block `id`.
 #[derive(Debug)]
@@ -61,44 +182,23 @@ pub struct Get {
 	pub id: Hash,
 	pub height: u32,
 	pub target: Position,
-	/// Positions still to be asked for, with the hashes they're to have;
-	/// and those asked for.
-	wants: Vec<(Position, Hash)>,
-	asks: Vec<Ask>,
-	peers: Vec<Peer>,
-	rounds: u32,
-	most_rounds: u32,
-	later: Option<Micros>,
-	/// The leaves found in the subtree, and the answers taken.
+	pieces: Pieces,
+	/// The answers taken, to be held once it's over.
+	pub taken: Vec<Taken>,
+	/// The leaves found in the subtree.
 	pub leaves: usize,
-	pub answers: usize,
-	/// The bytes of the answers taken (37 a leaf, 32 a hash), and the most
-	/// that are.
+	/// The bytes of the answers taken: 37 a leaf in the subtree, 32 a hash;
+	/// and the most that are.
 	pub spent: u64,
 	budget: u64,
 	/// It stopped at the budget, with more to fetch.
 	over: bool,
 }
 
-/// What came of an answer.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Came {
-	/// It wasn't asked for.
-	Unasked,
-	/// The peer hasn't it: the next is asked.
-	No,
-	/// It holds: to be kept.
-	Took,
-	/// It doesn't rebuild: the peer's to be banned.
-	Ban,
-}
-
 /// What a fetch does next.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Next {
-	/// Ask `peer` for `at`.
-	Ask(usize, Position),
-	/// Nothing until then.
+	/// Nothing until then, or a piece comes.
 	Wait(Micros),
 	/// It's all here.
 	Done,
@@ -110,24 +210,19 @@ pub enum Next {
 
 impl Get {
 	/// A fetch of `target` of the block `id` at `height`, whose header's
-	/// `aux` is `aux`, from among `peers` peer slots. Allocates.
-	pub fn new((id, height): (Hash, u32), aux: Hash, target: Position, peers: usize) -> Self {
-		let wants = match aux == [0; 32] {
-			true => Vec::new(),
-			false => vec![(Position::ROOT, aux)],
-		};
+	/// `aux` is `aux`. Allocates.
+	pub fn new((id, height): (Hash, u32), aux: Hash, target: Position) -> Self {
+		let mut pieces = Pieces::new(&id, FLIGHT, ROUNDS);
+		if aux != [0; 32] {
+			pieces.want(Asked::Leaves(Position::ROOT), 0, aux);
+		}
 		Self {
 			id,
 			height,
 			target,
-			wants,
-			asks: Vec::with_capacity(FLIGHT),
-			peers: vec![Peer::default(); peers],
-			rounds: 0,
-			most_rounds: ROUNDS,
-			later: None,
+			pieces,
+			taken: Vec::new(),
 			leaves: 0,
-			answers: 0,
 			spent: 0,
 			budget: u64::MAX,
 			over: false,
@@ -143,461 +238,272 @@ impl Get {
 	/// Every peer is asked so many times before it's given up, not
 	/// [`ROUNDS`].
 	pub fn rounds(mut self, most: u32) -> Self {
-		self.most_rounds = most;
+		self.pieces.most_rounds = most;
 		self
 	}
 
-	/// `peer` says it holds what's wanted: it's asked next, at once.
-	pub fn hint(&mut self, peer: usize) {
-		let Some(peer) = self.peers.get_mut(peer) else {
-			return;
-		};
-		(peer.lacks, peer.has) = (false, true);
-		self.later = None;
+	/// `peer` says it holds what's wanted: it's asked, at once.
+	pub fn hint(&mut self, peer: usize, fetch: &mut Fetch) {
+		self.pieces.hint(peer, fetch);
 	}
 
-	/// The position to be asked for next, and the hash it's to have: to be
-	/// looked for among what's held first ([`Get::took`]).
+	/// The position to be fetched next, and the hash it's to have: to be
+	/// looked for among what's held first ([`Get::had`]).
 	pub fn want(&self) -> Option<(Position, Hash)> {
-		self.wants.last().copied()
+		match self.pieces.next_want()? {
+			(Asked::Leaves(at), hash) if !self.over => Some((at, hash)),
+			_ => None,
+		}
 	}
 
-	/// What to do at `now`, with `ready` telling which peers may be asked.
-	pub fn next(&mut self, now: Micros, ready: impl Fn(usize) -> Ready) -> Next {
-		if self.over {
-			self.over = false;
+	/// What to do at `now`.
+	pub fn next(&mut self, now: Micros, fetch: &mut Fetch) -> Next {
+		if std::mem::take(&mut self.over) {
+			self.pieces.clear(fetch);
 			return Next::Over;
 		}
-		// Not answered in time: asked again, of another.
-		let mut k = 0;
-		while k < self.asks.len() {
-			let ask = self.asks[k];
-			if now < ask.since + WAIT {
-				k += 1;
-				continue;
-			}
-			// (One that's answered others may have lost a packet: it's passed
-			// over only if the next is lost too.)
-			let has = self.peers[ask.peer].has;
-			self.lacks(k);
-			self.peers[ask.peer].lacks = !has;
+		match self.pieces.step(now, fetch) {
+			Step::Wait(at) => Next::Wait(at),
+			Step::Done => Next::Done,
+			Step::GivenUp => Next::GivenUp,
 		}
-		if self.wants.is_empty() && self.asks.is_empty() {
-			return Next::Done;
-		}
-		if let Some(later) = self.later {
-			if now < later {
-				return Next::Wait(later);
-			}
-			self.later = None;
-		}
-		let mut wait: Option<Micros> = self.asks.iter().map(|ask| ask.since + WAIT).min();
-		if self.asks.len() < FLIGHT && !self.wants.is_empty() {
-			let mut pick: Option<(bool, u8, usize)> = None;
-			for (k, peer) in self.peers.iter().enumerate().filter(|(_, p)| !p.lacks) {
-				match ready(k) {
-					Ready::Off => {}
-					Ready::At(at) => wait = Some(wait.map_or(at, |wait| wait.min(at))),
-					Ready::Now => {
-						let this = (!peer.has, peer.asked, k);
-						pick = Some(pick.map_or(this, |pick| pick.min(this)));
-					}
-				}
-			}
-			if let Some((_, _, peer)) = pick {
-				let (at, hash) = self.wants.pop().expect("a want");
-				self.asks.push(Ask {
-					at,
-					hash,
-					peer,
-					since: now,
-				});
-				self.peers[peer].asked += 1;
-				return Next::Ask(peer, at);
-			}
-		}
-		if let Some(wait) = wait {
-			return Next::Wait(wait);
-		}
-		// Every peer asked, this round.
-		self.rounds += 1;
-		for peer in &mut self.peers {
-			peer.lacks = false;
-		}
-		if self.rounds >= self.most_rounds {
-			self.wants.clear();
-			return Next::GivenUp;
-		}
-		self.later = Some(now + LATER);
-		Next::Wait(now + LATER)
 	}
 
-	/// The ask `k` came to nothing: it's wanted still, and not of its peer.
-	fn lacks(&mut self, k: usize) {
-		let ask = self.asks.swap_remove(k);
-		self.wants.push((ask.at, ask.hash));
-		let peer = &mut self.peers[ask.peer];
-		peer.asked -= 1;
-		(peer.lacks, peer.has) = (true, false);
-	}
-
-	fn find(&self, peer: usize, (id, at): (&Hash, Position)) -> Option<usize> {
-		(self.asks.iter()).position(|ask| *id == self.id && ask.peer == peer && ask.at == at)
-	}
-
-	/// Whether `peer` is asked for `at` of the block `id`.
-	pub fn asks(&self, peer: usize, of: (&Hash, Position)) -> bool {
-		self.find(peer, of).is_some()
-	}
-
-	/// The answer from `peer` for `at` of the block `id`: `None` if it hasn't
-	/// one. What came of it: if it holds, it's to be kept.
-	pub fn answered(
-		&mut self,
-		peer: usize,
-		(id, at): (&Hash, Position),
-		answer: Option<&Answer>,
-	) -> Came {
-		let Some(k) = self.find(peer, (id, at)) else {
-			return Came::Unasked;
-		};
-		let Some(answer) = answer else {
-			self.lacks(k);
-			return Came::No;
-		};
-		if !answer.check(at, &self.asks[k].hash) {
-			self.lacks(k);
-			return Came::Ban;
+	/// `answer` came for `at`: whether it holds, and then it's taken; `None`
+	/// if it isn't being fetched.
+	pub fn came(&mut self, at: Position, answer: &Answer) -> Option<bool> {
+		let hash = self.pieces.expects(Asked::Leaves(at))?;
+		if !answer.check(at, &hash) {
+			return Some(false);
 		}
-		self.asks.swap_remove(k);
-		let peer = &mut self.peers[peer];
-		(peer.asked, peer.has) = (peer.asked - 1, true);
-		self.add(at, answer);
-		Came::Took
+		if !self.over {
+			self.pieces.took(Asked::Leaves(at));
+			self.add(at, hash, answer.clone());
+		}
+		Some(true)
 	}
 
 	/// `answer`, checked, for the position wanted next, `at`: held already.
-	pub fn took(&mut self, at: Position, answer: &Answer) {
-		self.wants.pop();
-		self.add(at, answer);
+	pub fn had(&mut self, at: Position, hash: Hash, answer: Answer) {
+		self.pieces.had();
+		self.add(at, hash, answer);
 	}
 
 	/// `answer`, for `at`: its positions that overlap the subtree are wanted,
 	/// and its leaves in the subtree counted.
-	fn add(&mut self, at: Position, answer: &Answer) {
-		self.answers += 1;
+	fn add(&mut self, at: Position, hash: Hash, answer: Answer) {
 		let target = self.target;
-		self.leaves += (answer.leaves().iter())
+		let leaves = (answer.leaves().iter())
 			.filter(|leaf| leaf.at.overlaps(target))
 			.count();
-		let below = answer.below(at).filter(|(pos, _)| pos.overlaps(target));
-		self.wants.extend(below);
-		(self.rounds, self.later) = (0, None);
-		let hashes = answer.hashes.map_or(0, |_| HASHES * 32);
-		self.spent += (hashes + answer.leaves().len() * LEAF_BYTES) as u64;
-		let more = !self.wants.is_empty() || !self.asks.is_empty();
-		if self.spent >= self.budget && more {
-			self.wants.clear();
-			self.asks.clear();
-			self.over = true;
+		self.leaves += leaves;
+		for (pos, hash) in answer.below(at).filter(|(pos, _)| pos.overlaps(target)) {
+			self.pieces.want(Asked::Leaves(pos), 0, hash);
 		}
+		let hashes = answer.hashes.map_or(0, |_| HASHES * 32);
+		self.spent += (hashes + leaves * LEAF_BYTES) as u64;
+		self.taken.push((at, hash, answer));
+		self.over = self.spent >= self.budget && !self.pieces.is_empty();
 	}
-}
-
-/// The positions answers are given for that the fetch of `target` asks for,
-/// at most: those of depths a multiple of [`STEP`] above it.
-pub fn path(target: Position) -> impl Iterator<Item = Position> {
-	(0..=target.depth)
-		.filter(|depth| depth.is_multiple_of(STEP))
-		.map(move |depth| target.above(depth))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::aux_tree::{self, Leaf};
+	use crate::fetch::Sizes;
 
-	fn leaf(depth: u8, index: u32, value: u8) -> Leaf {
-		Leaf {
-			at: Position::new(depth, index).unwrap(),
-			value: [value; 32],
+	const ID: Hash = [1; 32];
+
+	fn fetch(peers: usize) -> Fetch {
+		let sizes = Sizes {
+			rooms: 1,
+			peers: 4,
+			crew: 1,
+			wants: 2 * FLIGHT,
+		};
+		let mut fetch = Fetch::new(sizes, [5; 32]);
+		for peer in 0..peers {
+			fetch.connect(peer, [1; 16], true, 1);
 		}
+		fetch
 	}
 
-	/// 40 leaves under (4, 3), and one at (4, 9).
+	/// 40,000 leaves under (4, 3), and one at (4, 9): so 16 lists of 2,048
+	/// at depth 8 at most, under hashes at (4, 3), under those at the root.
 	fn tree() -> Vec<Leaf> {
-		let mut leaves: Vec<Leaf> = (0..40).map(|k| leaf(12, (3 << 8) | k, k as u8)).collect();
+		let leaf = |depth, index, value: u32| {
+			let mut bytes = [0; 32];
+			bytes[..4].copy_from_slice(&value.to_le_bytes());
+			Leaf {
+				at: Position::new(depth, index).unwrap(),
+				value: bytes,
+			}
+		};
+		let mut leaves: Vec<Leaf> = (0..40_000).map(|k| leaf(20, (3 << 16) | k, k)).collect();
 		leaves.push(leaf(4, 9, 99));
 		aux_tree::sort(&mut leaves);
 		leaves
 	}
 
+	/// The positions being fetched.
+	fn out(get: &Get) -> Vec<Position> {
+		let at = |asked: &Asked| match asked {
+			Asked::Leaves(at) => *at,
+			_ => panic!("{asked:?}"),
+		};
+		get.pieces.out().iter().map(at).collect()
+	}
+
 	#[test]
-	fn a_subtree_is_fetched_from_the_top_down_from_whoever_has_it() {
+	fn a_subtree_is_fetched_from_the_top_down_many_at_once() {
 		let leaves = tree();
 		let aux = aux_tree::root(&leaves);
 		let target = Position::new(4, 3).unwrap();
-		let mut get = Get::new(([1; 32], 5), aux, target, 3);
-		let on = |peer: usize| match peer {
-			1 => Ready::Off,
-			_ => Ready::Now,
-		};
+		let mut fetch = fetch(1);
+		let mut get = Get::new((ID, 5), aux, target);
+		let mut flights = Vec::new();
 		let mut now = 0;
-		let mut asked = Vec::new();
 		loop {
-			match get.next(now, on) {
-				Next::Ask(peer, at) => {
-					asked.push((peer, at));
-					// Peer 0 holds nothing; peer 2, all of it.
-					let answer = Answer::of(&leaves, at);
-					let came = match peer {
-						0 => get.answered(peer, (&[1; 32], at), None),
-						_ => get.answered(peer, (&[1; 32], at), Some(&answer)),
-					};
-					assert!(matches!(came, Came::No | Came::Took), "{came:?}");
-				}
+			match get.next(now, &mut fetch) {
+				Next::Wait(at) => assert_eq!(at, now + STALL),
 				Next::Done => break,
 				next => panic!("{next:?}"),
+			}
+			let asked = out(&get);
+			assert!(asked.iter().all(|at| at.overlaps(target)));
+			flights.push(asked.len());
+			for at in asked {
+				let answer = Answer::of(&leaves, at);
+				assert_eq!(get.came(at, &answer), Some(true));
+				assert_eq!(get.came(at, &answer), None);
 			}
 			now += 1;
 		}
-		// The root, (4, 3), then three lists at depth 8; never of peer 1,
-		// which isn't connected.
-		assert!(asked.iter().all(|(peer, _)| *peer != 1));
-		assert_eq!(get.answers, 5);
-		assert_eq!(get.leaves, 40);
-		assert!(asked.iter().all(|(_, at)| at.overlaps(target)));
-		assert_eq!(path(target).collect::<Vec<_>>(), [Position::ROOT, target]);
-	}
-
-	#[test]
-	fn a_peer_that_doesnt_answer_is_passed_over_and_one_that_lies_is_banned() {
-		let leaves = tree();
-		let aux = aux_tree::root(&leaves);
-		let mut get = Get::new(([1; 32], 5), aux, Position::ROOT, 2);
-		let on = |_| Ready::Now;
-		assert_eq!(get.next(0, on), Next::Ask(0, Position::ROOT));
-		assert_eq!(get.next(WAIT - 1, on), Next::Wait(WAIT));
-		// Not answered in time: the next.
-		assert_eq!(get.next(WAIT, on), Next::Ask(1, Position::ROOT));
-		// An answer from the wrong peer, or of the wrong block, isn't taken.
-		let answer = Answer::of(&leaves, Position::ROOT);
-		let of = (&[1; 32], Position::ROOT);
-		assert_eq!(get.answered(0, of, Some(&answer)), Came::Unasked);
-		assert_eq!(
-			get.answered(1, (&[2; 32], Position::ROOT), Some(&answer)),
-			Came::Unasked
+		// The root, (4, 3), then ten at depth 8, of 4,096 each: hashes; then
+		// 16 lists under each, so many at once.
+		assert_eq!(flights[..3], [1, 1, 10]);
+		assert!(flights[3..flights.len() - 1].iter().all(|&n| n == FLIGHT));
+		assert_eq!(get.leaves, 40_000);
+		let taken: usize = get
+			.taken
+			.iter()
+			.map(|(_, _, answer)| answer.leaves().len())
+			.sum();
+		assert_eq!(taken, 40_000);
+		assert!(
+			get.taken
+				.iter()
+				.all(|(at, hash, answer)| answer.check(*at, hash))
 		);
-		// Of something else: banned.
-		let wrong = Answer::of(&leaves[1..], Position::ROOT);
-		assert_eq!(get.answered(1, of, Some(&wrong)), Came::Ban);
-		// Every peer asked: again later, so many times; then given up.
-		let mut now = WAIT;
-		for _ in 0..ROUNDS - 1 {
-			assert_eq!(get.next(now, on), Next::Wait(now + LATER));
-			now += LATER;
-			for _ in 0..2 {
-				let Next::Ask(peer, at) = get.next(now, on) else {
-					panic!("not asked");
-				};
-				assert_eq!(at, Position::ROOT);
-				assert_eq!(get.answered(peer, of, None), Came::No);
-			}
-		}
-		assert_eq!(get.next(now, on), Next::GivenUp);
-		assert_eq!(get.next(now, on), Next::Done);
 	}
 
 	#[test]
-	fn a_fetch_stops_at_its_budget_and_a_peer_that_has_it_is_asked_at_once() {
+	fn an_answer_that_isnt_so_isnt_taken() {
 		let leaves = tree();
 		let aux = aux_tree::root(&leaves);
-		// The root's answer is 16 hashes (512 bytes; the leaf at (4, 9) is
-		// one): a budget of that stops there.
-		let mut get = Get::new(([1; 32], 5), aux, Position::ROOT, 3).budget(512);
-		let on = |_| Ready::Now;
-		let of = (&[1; 32], Position::ROOT);
-		assert_eq!(get.next(0, on), Next::Ask(0, Position::ROOT));
+		let mut fetch = fetch(1);
+		let mut get = Get::new((ID, 5), aux, Position::ROOT);
 		let answer = Answer::of(&leaves, Position::ROOT);
-		assert_eq!(get.answered(0, of, Some(&answer)), Came::Took);
-		assert_eq!(get.spent, 512);
-		assert_eq!(get.next(1, on), Next::Over);
-		assert_eq!(get.next(1, on), Next::Done);
-		// One spared a byte more goes on.
-		let mut get = Get::new(([1; 32], 5), aux, Position::ROOT, 3).budget(513);
-		assert_eq!(get.next(0, on), Next::Ask(0, Position::ROOT));
-		assert_eq!(get.answered(0, of, Some(&answer)), Came::Took);
-		let Next::Ask(_, at) = get.next(1, on) else {
-			panic!("not asked");
-		};
-		// Nobody has it: every peer asked, so later. Peer 2 says it has it:
-		// asked at once.
-		let at_of = (&[1; 32], at);
-		for peer in 0..3 {
-			if peer > 0 {
-				assert_eq!(get.next(2, on), Next::Ask(peer, at));
-			}
-			assert_eq!(get.answered(peer, at_of, None), Came::No);
-		}
-		assert_eq!(get.next(3, on), Next::Wait(3 + LATER));
-		get.hint(2);
-		assert_eq!(get.next(4, on), Next::Ask(2, at));
-		// A peer slot that isn't one: nothing.
-		get.hint(9);
+		// Not before it's asked for.
+		assert_eq!(get.came(Position::ROOT, &answer), None);
+		get.next(0, &mut fetch);
+		let wrong = Answer::of(&leaves[1..], Position::ROOT);
+		assert_eq!(get.came(Position::ROOT, &wrong), Some(false));
+		assert_eq!(out(&get), [Position::ROOT]);
+		assert_eq!(get.came(Position::ROOT, &answer), Some(true));
 	}
 
 	#[test]
-	fn several_are_asked_for_at_once_and_no_faster_than_a_peer_answers() {
-		// 4096 leaves under (4, 3): 16 subtrees of 16 lists of 16.
-		let leaf = |k: u32| leaf(16, (3 << 12) | k, k as u8);
-		let leaves: Vec<Leaf> = (0..4096).map(leaf).collect();
-		let aux = aux_tree::root(&leaves);
-		let id = [1; 32];
-		let mut get = Get::new((id, 5), aux, Position::new(4, 3).unwrap(), 3);
-		// Peer 1 answers; peer 0 hasn't any; peer 2 isn't connected.
-		let on = |peer| match peer {
-			2 => Ready::Off,
-			_ => Ready::Now,
-		};
-		assert_eq!(get.next(0, on), Next::Ask(0, Position::ROOT));
-		assert_eq!(get.answered(0, (&id, Position::ROOT), None), Came::No);
-		for depth in [0, 4] {
-			let Next::Ask(1, at) = get.next(0, on) else {
-				panic!("not asked of 1");
-			};
-			assert_eq!(at.depth, depth);
-			let answer = Answer::of(&leaves, at);
-			assert_eq!(get.answered(1, (&id, at), Some(&answer)), Came::Took);
-		}
-		let mut asked = Vec::new();
-		while let Next::Ask(peer, at) = get.next(5, on) {
-			assert_eq!((peer, at.depth), (1, 8));
-			asked.push(at);
-		}
-		assert_eq!(asked.len(), FLIGHT);
-		assert_eq!(get.next(5, on), Next::Wait(5 + WAIT));
-		// In any order; and one answered makes room for another, once the
-		// peer may be asked: which isn't every peer asked.
-		let answer = Answer::of(&leaves, asked[3]);
-		assert_eq!(get.answered(1, (&id, asked[3]), Some(&answer)), Came::Took);
-		let busy = |peer| match peer {
-			1 => Ready::At(9),
-			_ => Ready::Off,
-		};
-		assert_eq!(get.next(6, busy), Next::Wait(9));
-		assert!(matches!(get.next(9, on), Next::Ask(1, _)));
-		// All answered but one, that's waited for: then it's asked again.
-		loop {
-			let of = get.asks.iter().map(|ask| ask.at).find(|at| *at != asked[0]);
-			let Some(at) = of else { break };
-			let answer = Answer::of(&leaves, at);
-			assert_eq!(get.answered(1, (&id, at), Some(&answer)), Came::Took);
-			while let Next::Ask(..) = get.next(10, on) {}
-		}
-		assert_eq!((get.leaves, get.answers), (4096 - 256, 2 + 15 * 17));
-		// Of the same peer, that's answered: at once. Lost again, it's passed
-		// over till the next round.
-		assert_eq!(get.next(5 + WAIT, on), Next::Ask(1, asked[0]));
-		let later = 5 + 2 * WAIT;
-		assert_eq!(get.next(later, on), Next::Wait(later + LATER));
-		let again = get.next(later + LATER, on);
-		assert_eq!(again, Next::Ask(0, asked[0]));
-		assert_eq!(get.answered(0, (&id, asked[0]), None), Came::No);
-		assert_eq!(get.next(later + LATER, on), Next::Ask(1, asked[0]));
-		let answer = Answer::of(&leaves, asked[0]);
-		assert_eq!(get.answered(1, (&id, asked[0]), Some(&answer)), Came::Took);
-		while let Next::Ask(1, at) = get.next(later + LATER, on) {
-			let answer = Answer::of(&leaves, at);
-			assert_eq!(get.answered(1, (&id, at), Some(&answer)), Came::Took);
-		}
-		assert_eq!(get.next(later + LATER, on), Next::Done);
-		assert_eq!(get.leaves, 4096);
-		// At its budget, what's asked for still isn't waited for.
-		let mut get = Get::new((id, 5), aux, Position::new(4, 3).unwrap(), 1).budget(1100);
-		for _ in 0..2 {
-			let Next::Ask(0, at) = get.next(0, on) else {
-				panic!("not asked");
-			};
-			let answer = Answer::of(&leaves, at);
-			assert_eq!(get.answered(0, (&id, at), Some(&answer)), Came::Took);
-		}
-		let mut asked = Vec::new();
-		while let Next::Ask(_, at) = get.next(0, on) {
-			asked.push(at);
-		}
-		let answer = Answer::of(&leaves, asked[0]);
-		assert_eq!(get.answered(0, (&id, asked[0]), Some(&answer)), Came::Took);
-		assert_eq!(get.next(0, on), Next::Over);
-		let late = get.answered(0, (&id, asked[1]), Some(&answer));
-		assert_eq!(late, Came::Unasked);
-		assert_eq!(get.next(0, on), Next::Done);
+	fn a_fetch_nobody_can_answer_is_given_up_in_time() {
+		let aux = aux_tree::root(&tree());
+		// Nobody there: each round as soon as it's known, then later.
+		let mut none = fetch(0);
+		let mut get = Get::new((ID, 5), aux, Position::ROOT).rounds(3);
+		assert_eq!(get.next(0, &mut none), Next::Wait(LATER));
+		assert_eq!(get.next(1, &mut none), Next::Wait(LATER));
+		assert_eq!(get.next(LATER, &mut none), Next::Wait(2 * LATER));
+		assert_eq!(get.next(2 * LATER, &mut none), Next::GivenUp);
+		assert!(out(&get).is_empty() && !none.wants_any(&ID));
+		assert_eq!(get.next(2 * LATER, &mut none), Next::Done);
+		// One that never says: once it's stalled. What comes begins it anew.
+		let mut silent = fetch(1);
+		let mut get = Get::new((ID, 5), aux, Position::ROOT).rounds(2);
+		assert_eq!(get.next(5, &mut silent), Next::Wait(5 + STALL));
+		assert_eq!(get.next(4 + STALL, &mut silent), Next::Wait(5 + STALL));
+		let answer = Answer::of(&tree(), Position::ROOT);
+		assert_eq!(get.came(Position::ROOT, &answer), Some(true));
+		let now = 6 + STALL;
+		assert_eq!(get.next(now, &mut silent), Next::Wait(now + STALL));
+		let stalled = now + STALL;
+		assert_eq!(get.next(stalled, &mut silent), Next::Wait(stalled + LATER));
+		// A peer says it has them: at once.
+		get.hint(0, &mut silent);
+		let next = get.next(stalled + 1, &mut silent);
+		assert_eq!(next, Next::Wait(stalled + 1 + STALL));
+		let again = stalled + 1 + STALL;
+		assert_eq!(get.next(again, &mut silent), Next::GivenUp);
+		// What comes between two rounds has them counted from the first.
+		let mut slow = fetch(1);
+		let mut get = Get::new((ID, 5), aux, Position::ROOT).rounds(2);
+		get.next(0, &mut slow);
+		assert_eq!(get.next(STALL, &mut slow), Next::Wait(STALL + LATER));
+		assert_eq!(get.came(Position::ROOT, &answer), Some(true));
+		let again = STALL + LATER;
+		assert_eq!(get.next(again, &mut slow), Next::Wait(again + STALL));
+		let again = again + STALL;
+		assert_eq!(get.next(again, &mut slow), Next::Wait(again + LATER));
 	}
 
-	/// The most stamps nodes pass on of a block, from one peer 100 ms away,
-	/// with one packet in a hundred lost.
 	#[test]
-	#[ignore = "slow: has its own CI job"]
-	#[cfg(not(coverage))]
-	fn slow_the_fullest_blocks_stamps_are_fetched_well_within_a_block() {
-		use crate::aux_node::Pace;
-		use crate::packet::MAX_PACKET_SIZE;
-		const TRIP: Micros = 100_000;
-		let count = (1 << 20) / LEAF_BYTES as u32;
-		let stamp = |k: u32| {
-			let mut value = [7; 32];
-			value[..4].copy_from_slice(&k.to_le_bytes());
-			let at = Position::new(19, (15 << 15) | k).unwrap();
-			Leaf { at, value }
-		};
-		let leaves: Vec<Leaf> = (0..count).map(stamp).collect();
+	fn a_fetch_stops_at_its_budget() {
+		let leaves = tree();
 		let aux = aux_tree::root(&leaves);
-		let id = [1; 32];
-		let mut get = Get::new((id, 5), aux, crate::stamp::BRANCH, 1);
-		let (mut pace, mut served) = (Pace::new(1), Pace::new(1));
-		let mut coming = std::collections::VecDeque::new();
-		let (mut now, mut asked, mut unserved) = (0, 0, 0);
-		loop {
-			while let Some(&(at, pos)) = coming.front()
-				&& at <= now
-			{
-				coming.pop_front();
-				let answer = Answer::of(&leaves, pos);
-				let bytes = HASHES * 32 + answer.leaves().len() * LEAF_BYTES;
-				if served.take(0, now, bytes) {
-					get.answered(0, (&id, pos), Some(&answer));
-				} else {
-					unserved += 1;
-				}
-			}
-			let ready = |peer| match pace.when(peer, now, MAX_PACKET_SIZE) {
-				at if at > now => Ready::At(at),
-				_ => Ready::Now,
-			};
-			let next = get.next(now, ready);
-			match next {
-				Next::Ask(0, pos) => {
-					pace.take(0, now, MAX_PACKET_SIZE);
-					asked += 1;
-					if asked % 100 != 0 {
-						coming.push_back((now + TRIP, pos));
-					}
-				}
-				Next::Wait(at) => {
-					now = coming.front().map_or(at, |(first, _)| at.min(*first));
-				}
-				Next::Done => break,
-				next => panic!("{next:?}"),
+		// The root's answer is 16 hashes, 512 bytes, one of them the leaf at
+		// (4, 9)'s: a budget of that stops there.
+		for (budget, over) in [(512, true), (513, false)] {
+			let mut fetch = fetch(1);
+			let mut get = Get::new((ID, 5), aux, Position::ROOT).budget(budget);
+			get.next(0, &mut fetch);
+			let answer = Answer::of(&leaves, Position::ROOT);
+			assert_eq!(get.came(Position::ROOT, &answer), Some(true));
+			assert_eq!(get.spent, 512);
+			assert_eq!(get.want().is_none(), over);
+			let next = get.next(1, &mut fetch);
+			assert_eq!(next == Next::Over, over, "{next:?}");
+			if over {
+				assert_eq!(get.next(1, &mut fetch), Next::Done);
+				assert_eq!(get.taken.len(), 1);
 			}
 		}
-		eprintln!("{count} stamps, {asked} asks, {} s", now / 1_000_000);
-		assert_eq!((get.leaves, unserved), (count as usize, 0));
-		assert!(now < 60_000_000, "{now}");
+		// Stopped with some still being fetched: they're let go of, and one
+		// that comes before isn't held against its sender.
+		let mut fetch = fetch(1);
+		let mut get = Get::new((ID, 5), aux, Position::ROOT).budget(1000);
+		get.next(0, &mut fetch);
+		get.came(Position::ROOT, &Answer::of(&leaves, Position::ROOT));
+		get.next(1, &mut fetch);
+		// (The hashes under (4, 3) first: they spend it.)
+		let mut asked = out(&get);
+		asked.sort_by_key(|at| at.index);
+		assert_eq!(asked.len(), 2);
+		assert_eq!(
+			get.came(asked[0], &Answer::of(&leaves, asked[0])),
+			Some(true)
+		);
+		assert_eq!(get.next(2, &mut fetch), Next::Over);
+		assert_eq!(get.came(asked[1], &Answer::of(&leaves, asked[1])), None);
+		// (As fetching does of those that hold.)
+		for at in [Position::ROOT, asked[0]] {
+			fetch.forget_piece(Asked::Leaves(at), &ID);
+		}
+		assert!(!fetch.wants_any(&ID));
 	}
 
 	#[test]
 	fn a_block_with_no_leaves_needs_nothing_fetched() {
-		let mut get = Get::new(([1; 32], 5), [0; 32], Position::ROOT, 2);
+		let mut get = Get::new((ID, 5), [0; 32], Position::ROOT);
 		assert_eq!(get.want(), None);
-		assert_eq!(get.next(0, |_| Ready::Now), Next::Done);
+		assert_eq!(get.next(0, &mut fetch(1)), Next::Done);
 	}
 }

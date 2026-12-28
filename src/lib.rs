@@ -14,7 +14,6 @@ pub mod aux_get;
 pub mod aux_kept;
 pub mod aux_node;
 pub mod aux_own;
-pub mod aux_run;
 pub mod aux_tree;
 pub mod bans;
 pub mod blake3;

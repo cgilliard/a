@@ -24,11 +24,11 @@
 //! - **A `TIP`** of our tip goes to each peer as it connects, to all when
 //!   the tip moves, and to all every [`TIPS_EVERY`].
 
-use crate::aux_file::{self, FileGet, Part};
+use crate::aux_file::{self, FileGet};
 use crate::aux_follow::Rules as FollowRules;
-use crate::aux_get::{self, Get, Next, Ready};
+use crate::aux_get::{self, Get, Next};
 use crate::aux_kept::{Kept, Why};
-use crate::aux_node::{self, Aux, Pace};
+use crate::aux_node::{self, Aux};
 use crate::aux_own::Mine;
 use crate::aux_tree::{self, Position};
 use crate::block_body;
@@ -54,10 +54,12 @@ use crate::touch;
 use crate::transaction::Transaction;
 use crate::wallet::{Incoming, Kind, Stage, Wallet};
 
-/// What's served: the store's, and the pool's transactions.
+/// What's served: the store's, the pool's transactions, and the aux leaves
+/// and files held.
 struct Served<'a, D: Disk, H> {
 	store: &'a mut Store<D>,
 	pool: &'a Pool<H>,
+	aux: Option<&'a mut Aux>,
 }
 
 impl<D: Disk, H: crate::sphincs::Params<Signature = [u8; crate::sphincs::SIGNATURE_SIZE]>>
@@ -66,6 +68,12 @@ impl<D: Disk, H: crate::sphincs::Params<Signature = [u8; crate::sphincs::SIGNATU
 	fn has(&mut self, what: &serve::What) -> Result<bool, Error> {
 		match what.asked {
 			packet::Asked::Tx => Ok(self.pool.get(&what.id).is_some()),
+			packet::Asked::Leaves(at) => {
+				Ok((self.aux.as_ref()).is_some_and(|aux| aux.kept.serves(&what.id, at)))
+			}
+			packet::Asked::File(part) => {
+				Ok((self.aux.as_ref()).is_some_and(|aux| aux.files.serves(&what.id, part)))
+			}
 			_ => self.store.has(what),
 		}
 	}
@@ -76,6 +84,21 @@ impl<D: Disk, H: crate::sphincs::Params<Signature = [u8; crate::sphincs::SIGNATU
 				buf[..tx.len()].copy_from_slice(tx);
 				tx.len()
 			})),
+			packet::Asked::Leaves(_) | packet::Asked::File(_) => {
+				let Some(aux) = &mut self.aux else {
+					return Ok(None);
+				};
+				let read = match what.asked {
+					packet::Asked::File(part) => aux.files.answer(&what.id, part, buf),
+					packet::Asked::Leaves(at) => aux.kept.answer_into(&what.id, at, buf),
+					_ => Ok(None),
+				};
+				// They aren't the chain's: the node goes on.
+				Ok(read.unwrap_or_else(|e| {
+					aux.trouble = Some(e);
+					None
+				}))
+			}
 			_ => self.store.read(what, buf),
 		}
 	}
@@ -302,7 +325,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		sizes: Sizes,
 		key: [u8; 32],
 	) -> Result<Self, Error> {
-		let wants = 2 * sizes.rooms + AHEAD as usize + 8 + fetch::UNIT_ROOMS;
+		// (And pieces of a block's leaves and of a file, for the operator and
+		// under the rules.)
+		let pieces = 2 * (aux_get::FLIGHT + aux_file::FLIGHT);
+		let wants = 2 * sizes.rooms + AHEAD as usize + 8 + fetch::UNIT_ROOMS + pieces;
 		let fetch = Fetch::new(
 			fetch::Sizes {
 				rooms: sizes.rooms,
@@ -453,9 +479,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	/// Begins fetching the file `hash`, of at most `max` bytes, as the
 	/// operator asked: what came of it. Allocates.
 	pub fn file_get(&mut self, hash: &Hash, max: u64) -> Result<FileFetching, Error> {
-		let peers = self.world.peers.len();
 		match &mut self.world.aux {
-			Some(aux) => begin_file(aux, hash, max, peers),
+			Some(aux) => begin_file(aux, hash, max),
 			None => Ok(FileFetching::NoAux),
 		}
 	}
@@ -484,7 +509,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			return Ok(Fetching::NoLeaves);
 		}
 		let of = (header.id(), height);
-		aux.get = Some(Get::new(of, header.aux, target, world.peers.len()));
+		aux.get = Some(Get::new(of, header.aux, target));
 		aux.get_file = file;
 		Ok(Fetching::Begun)
 	}
@@ -627,13 +652,19 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				}
 				true
 			}
-			Type::GetBlock | Type::GetHeaders | Type::GetState | Type::GetTx => {
+			Type::GetBlock
+			| Type::GetHeaders
+			| Type::GetState
+			| Type::GetTx
+			| Type::GetLeaves
+			| Type::GetFile => {
 				if let Some(ask) = packet::read_get_block(bytes)
 					&& ask.challenge == from.ours
 				{
 					let mut source = Served {
 						store: &mut world.store,
 						pool: &world.pool,
+						aux: world.aux.as_mut(),
 					};
 					let served = &mut world.serve;
 					served.ask((peer, from.host), header.id, &ask, now, &mut source, out)?;
@@ -680,24 +711,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 					false
 				}
 			},
-			Type::GetLeaves => {
-				if header.id == from.ours
-					&& let Some((id, at, _)) = packet::read_leaves_of(bytes)
-				{
-					world.serve_leaves(peer, (&id, at), out);
-				}
-				false
-			}
-			Type::Leaves | Type::NoLeaves => {
-				if header.id == from.ours
-					&& let Some((id, at, rest)) = packet::read_leaves_of(bytes)
-				{
-					let answer =
-						(header.kind == Type::Leaves).then(|| aux_tree::Answer::read(rest));
-					world.leaves_came(peer, (&id, at), answer, &mut self.fetch, out);
-				}
-				true
-			}
 			Type::Follows => {
 				if header.id == from.ours
 					&& let Some(follows) = packet::read_follows(bytes)
@@ -723,33 +736,16 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				}
 				false
 			}
-			Type::GetFile => {
-				if header.id == from.ours
-					&& let Some((hash, part, [])) = packet::read_file_of(bytes)
-				{
-					world.serve_file(peer, (&hash, part), out);
-				}
-				false
-			}
-			Type::File | Type::NoFile => {
-				if header.id == from.ours
-					&& let Some((hash, part, rest)) = packet::read_file_of(bytes)
-				{
-					let reply = (header.kind == Type::File).then(|| packet::read_file_answer(rest));
-					world.file_came(peer, (&hash, part), reply, &mut self.fetch, out);
-				}
-				true
-			}
 			Type::HaveLeaves => {
 				if header.id == from.ours
-					&& let Some((id, at, [])) = packet::read_leaves_of(bytes)
+					&& let Some((id, at)) = packet::read_have_leaves(bytes)
 				{
-					world.have_leaves_came(peer, (&id, at));
+					world.have_leaves_came(peer, (&id, at), &mut self.fetch);
 				}
 				true
 			}
 			Type::NoBlock if world.relay.no_block(peer, &header.id) => true,
-			Type::BlockFragment | Type::Headers | Type::State => {
+			Type::BlockFragment | Type::Headers | Type::State | Type::Leaves | Type::File => {
 				let mut acting = Acting { world, out };
 				self.fetch.fragment(peer, &header, bytes, now, &mut acting)
 			}
@@ -776,6 +772,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		world.clean(fetch);
 		let busy = world.take_state(fetch, out);
 		world.want_blocks(fetch);
+		let aux_wake = world.aux_poll(now, fetch, out);
 		let mut wake = fetch.poll(now, &mut Acting { world, out });
 		if busy {
 			wake = wake.min(now + BUSY);
@@ -784,6 +781,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		let mut source = Served {
 			store: &mut world.store,
 			pool: &world.pool,
+			aux: world.aux.as_mut(),
 		};
 		world.serve.poll(now, &mut source, out)?;
 		wake = wake.min(world.relay.poll(now, &world.pool, out));
@@ -800,7 +798,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		if let Some(at) = world.serve.wake() {
 			wake = wake.min(at);
 		}
-		if let Some(at) = world.aux_poll(now, out) {
+		if let Some(at) = aux_wake {
 			wake = wake.min(at);
 		}
 		world.expire();
@@ -973,173 +971,52 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		}
 	}
 
-	/// The `GET_LEAVES` from `peer` for `at` of the block `id`: answered, if
-	/// the peer's within its pace, with what's held, or `NO_LEAVES`.
-	/// Allocates nothing.
-	fn serve_leaves(&mut self, peer: usize, (id, at): (&Hash, Position), out: &mut impl Out) {
-		let to = self.peers[peer];
-		let Some(aux) = &mut self.aux else {
-			return;
-		};
-		let answer = match at.is_asked() {
-			true => aux.kept.answer(id, at).unwrap_or_else(|e| {
-				out.log(format_args!("Aux leaves: {e}"));
-				None
-			}),
-			false => None,
-		};
-		let len = match answer {
-			Some(answer) => packet::leaves(to.theirs, (id, at), &answer, &mut self.packet),
-			None => packet::leaves_of(Type::NoLeaves, to.theirs, (id, at), &mut self.packet),
-		};
-		if aux.may_serve(peer, self.now, len) {
-			out.send(peer, &self.packet[..len]);
-		}
-	}
-
-	/// The `GET_FILE` from `peer` for `part` of the file `hash`: answered,
-	/// if the peer's within its pace, from what's held, or `NO_FILE`.
-	fn serve_file(&mut self, peer: usize, (hash, part): (&Hash, Part), out: &mut impl Out) {
-		let to = self.peers[peer];
-		let Some(aux) = &mut self.aux else {
-			return;
-		};
-		let answer = aux
-			.files
-			.answer(hash, part, &mut aux.file_answer)
-			.unwrap_or_else(|e| {
-				out.log(format_args!("Aux files: {e}"));
-				None
-			});
-		let len = match answer {
-			Some((len, aux_file::Answer::Values(n) | aux_file::Answer::Chunk(n))) => packet::file(
-				to.theirs,
-				(hash, part),
-				len,
-				&aux.file_answer[..n],
-				&mut self.packet,
-			),
-			None => packet::file_of(Type::NoFile, to.theirs, (hash, part), &mut self.packet),
-		};
-		if aux.may_serve(peer, self.now, len) {
-			out.send(peer, &self.packet[..len]);
-		}
-	}
-
-	/// An answer from `peer` for `part` of the file `hash`: `None` for
-	/// `NO_FILE`, `Some(None)` for a `FILE` that isn't one. Taken if a
-	/// fetch asked for it and it holds; its sender banned if one did and it
-	/// doesn't.
-	fn file_came(
+	/// The piece `asked` of `id` came: whether it holds. It goes to
+	/// whichever fetch it's for, the operator's or a rule's, or both; one
+	/// for neither, that's over since, is let be. Allocates.
+	fn aux_came(
 		&mut self,
-		peer: usize,
-		(hash, part): (&Hash, Part),
-		reply: Option<Option<(u64, &[u8])>>,
-		fetch: &mut Fetch,
+		id: &Hash,
+		asked: packet::Asked,
+		bytes: &[u8],
 		out: &mut impl Out,
-	) {
+	) -> bool {
 		let Some(aux) = &mut self.aux else {
-			return;
+			return true;
 		};
-		let Aux {
-			file_get,
-			file_follow,
-			..
-		} = aux;
-		let mut ban = false;
-		let mut failed: Option<(bool, Error)> = None;
-		for (k, get) in [file_get.as_mut(), file_follow.as_mut().map(|(get, _)| get)]
-			.into_iter()
-			.enumerate()
-		{
-			let Some(get) = get else {
-				continue;
-			};
-			if get.hash != *hash || !get.asks(peer, part) {
-				continue;
+		match asked {
+			packet::Asked::Leaves(at) => {
+				let Some(answer) = aux_tree::Answer::read(bytes) else {
+					return false;
+				};
+				let gets = [aux.get.as_mut(), aux.follow.as_mut().map(|(get, _)| get)];
+				let gets = gets.into_iter().flatten().filter(|get| get.id == *id);
+				gets.fold(true, |holds, get| {
+					holds & get.came(at, &answer).unwrap_or(true)
+				})
 			}
-			let came = match reply {
-				None => get.answered(peer, part, aux_file::Reply::No),
-				Some(Some((len, bytes))) => {
-					get.answered(peer, part, aux_file::Reply::File(len, bytes))
-				}
-				Some(None) => {
-					let _ = get.answered(peer, part, aux_file::Reply::No);
-					Ok(aux_file::Came::Ban)
-				}
-			};
-			match came {
-				Ok(aux_file::Came::Ban) => ban = true,
-				Ok(_) => {}
-				Err(e) => failed = Some((k == 0, e)),
-			}
-			break;
-		}
-		if let Some((operators, e)) = failed {
-			out.log(format_args!("Aux files: {e}"));
-			match operators {
-				true => aux.file_get = None,
-				false => aux.file_follow = None,
-			}
-		}
-		if ban {
-			fetch.disconnect(peer);
-			self.ban(peer, out);
-		}
-	}
-
-	/// An answer from `peer` for `at` of the block `id`: `None` for
-	/// `NO_LEAVES`, `Some(None)` for a `LEAVES` that isn't one. Taken if it
-	/// was asked for, by the operator's fetch or a rule's, and holds; its
-	/// sender banned if it was and doesn't.
-	fn leaves_came(
-		&mut self,
-		peer: usize,
-		(id, at): (&Hash, Position),
-		answer: Option<Option<aux_tree::Answer>>,
-		fetch: &mut Fetch,
-		out: &mut impl Out,
-	) {
-		let Some(aux) = &mut self.aux else {
-			return;
-		};
-		let Aux {
-			kept, get, follow, ..
-		} = aux;
-		let gets = [
-			get.as_mut().map(|get| (get, (Why::Fetched, 0))),
-			follow
-				.as_mut()
-				.map(|(get, until)| (get, (Why::Followed, *until))),
-		];
-		let mut ban = false;
-		for (get, hold) in gets.into_iter().flatten() {
-			if !get.asks(peer, (id, at)) {
-				continue;
-			}
-			let came = match &answer {
-				None => get.answered(peer, (id, at), None),
-				Some(Some(answer)) => get.answered(peer, (id, at), Some(answer)),
-				Some(None) => {
-					get.answered(peer, (id, at), None);
-					aux_get::Came::Ban
-				}
-			};
-			match came {
-				aux_get::Came::Took => {
-					let answer = answer.as_ref().and_then(Option::as_ref).expect("taken");
-					if let Err(e) = kept.put((id, get.height), at, hold, answer) {
-						out.log(format_args!("Aux leaves: {e}"));
+			packet::Asked::File(part) => {
+				let Aux {
+					file_get,
+					file_follow,
+					..
+				} = aux;
+				let is = |get: &FileGet| get.hash == *id;
+				let get = match file_get.as_mut().filter(|get| is(get)) {
+					Some(get) => Some(get),
+					None => (file_follow.as_mut().map(|(get, _)| get)).filter(|get| is(get)),
+				};
+				match get.map_or(Ok(None), |get| get.came(part, bytes)) {
+					Ok(holds) => holds.unwrap_or(true),
+					Err(e) => {
+						out.log(format_args!("Aux files: {e}"));
+						file_get.take_if(|get| is(get));
+						file_follow.take_if(|(get, _)| is(get));
+						true
 					}
 				}
-				aux_get::Came::Ban => ban = true,
-				aux_get::Came::No | aux_get::Came::Unasked => {}
 			}
-			break;
-		}
-		if ban {
-			fetch.disconnect(peer);
-			self.ban(peer, out);
+			_ => true,
 		}
 	}
 
@@ -1227,7 +1104,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// asked next by a fetch of them; or, if none is, and the block is one
 	/// of our last and under a rule of ours, they're queued to be fetched.
 	/// Otherwise dropped. Allocates nothing.
-	fn have_leaves_came(&mut self, peer: usize, (id, at): (&Hash, Position)) {
+	fn have_leaves_came(&mut self, peer: usize, (id, at): (&Hash, Position), fetch: &mut Fetch) {
 		let Some(aux) = &mut self.aux else {
 			return;
 		};
@@ -1235,7 +1112,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let gets = [aux.get.as_mut(), aux.follow.as_mut().map(|(get, _)| get)];
 		for get in gets.into_iter().flatten() {
 			if get.id == *id && get.target.overlaps(at) {
-				get.hint(peer);
+				get.hint(peer, fetch);
 				hinted = true;
 			}
 		}
@@ -1262,7 +1139,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// since last time queued to be fetched under them; and the fetches,
 	/// the operator's and the rules', taken on: when it's next to be looked
 	/// at.
-	fn aux_poll(&mut self, now: Micros, out: &mut impl Out) -> Option<Micros> {
+	fn aux_poll(&mut self, now: Micros, fetch: &mut Fetch, out: &mut impl Out) -> Option<Micros> {
 		let (tip, tip_id) = (self.store.tip().height, self.store.tip().id());
 		if self.aux.as_ref().is_some_and(|aux| aux.tell) {
 			self.aux.as_mut().expect("aux").tell = false;
@@ -1281,6 +1158,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		} = self;
 		let wallet = wallet.as_ref();
 		let aux = aux.as_mut()?;
+		if let Some(e) = aux.trouble.take() {
+			out.log(format_args!("Aux leaves or files, to serve: {e}"));
+		}
 		if aux.stamped != Some(tip_id) {
 			aux.stamped = Some(tip_id);
 			write_stamps(aux, tip, out);
@@ -1321,14 +1201,14 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			false => find_followers(aux, peers, buffer, now, out),
 		};
 		if let Some(get) = &mut aux.get {
-			let next = drive(
-				get,
-				&mut aux.kept,
-				(Why::Fetched, 0),
-				(peers, &mut aux.asked, buffer),
-				now,
-				out,
-			);
+			let next = drive(get, &aux.kept, (now, fetch), out);
+			if !matches!(next, Next::Wait(_))
+				&& let Err(e) = {
+					let of = (&get.id, get.height);
+					aux.kept.put(of, (Why::Fetched, 0), &get.taken, false)
+				} {
+				out.log(format_args!("Aux leaves: {e}"));
+			}
 			let (height, target, id) = (get.height, get.target, get.id);
 			match next {
 				Next::Wait(at) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
@@ -1340,10 +1220,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					aux.get = None;
 					have_leaves(aux, peers, buffer, (&id, target), out);
 					if let Some(max) = aux.get_file.take() {
-						get_named(aux, (&id, height), target, max, peers.len(), out);
+						get_named(aux, (&id, height), target, max, out);
 					}
 				}
-				Next::GivenUp | Next::Ask(..) => {
+				Next::GivenUp => {
 					out.log(format_args!(
 						"Gave up fetching the aux leaves of block {height} under ({}, {}): no peer has them",
 						target.depth, target.index
@@ -1367,11 +1247,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				match store.header(height) {
 					Ok(Some(header)) if header.id() == id => {
 						// A block's stamps are held together: once.
-						if at == BRANCH && !aux.kept.begin_run((&id, height), rule.until(height)) {
+						if at == BRANCH && aux.kept.has_stamps(&id, rule.until(height)) {
 							continue;
 						}
-						let get =
-							Get::new((id, height), header.aux, at, peers.len()).budget(rule.max);
+						let get = Get::new((id, height), header.aux, at).budget(rule.max);
 						aux.follow = Some((get.rounds(rounds), rule.until(height)));
 					}
 					Ok(_) => continue,
@@ -1382,21 +1261,16 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				}
 			}
 			let (get, until) = aux.follow.as_mut().expect("one");
-			let next = drive(
-				get,
-				&mut aux.kept,
-				(Why::Followed, *until),
-				(peers, &mut aux.asked, buffer),
-				now,
-				out,
-			);
+			let next = drive(get, &aux.kept, (now, fetch), out);
 			let (height, target, id, leaves, spent) =
 				(get.height, get.target, get.id, get.leaves, get.spent);
 			let whole = matches!(next, Next::Done | Next::Over);
 			ran |= whole && target == BRANCH;
-			if !matches!(next, Next::Wait(_))
-				&& let Err(e) = aux.kept.finish_run(whole)
-			{
+			if whole
+				&& let Err(e) = {
+					let hold = (Why::Followed, *until);
+					(aux.kept).put((&id, height), hold, &get.taken, target == BRANCH)
+				} {
 				out.log(format_args!("Aux leaves: {e}"));
 			}
 			match next {
@@ -1424,7 +1298,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					have_leaves(aux, peers, buffer, (&id, target), out);
 					queue_files(aux, (&id, height), target, spent, out);
 				}
-				Next::GivenUp | Next::Ask(..) => {
+				Next::GivenUp => {
 					out.log(format_args!(
 						"Gave up fetching the aux leaves of block {height} under ({}, {}), followed: no peer has them",
 						target.depth, target.index
@@ -1437,7 +1311,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		if ran {
 			sent_stamps(aux, wallet, store, tip, out);
 		}
-		let files = drive_files(aux, peers, buffer, now, out);
+		let files = drive_files(aux, now, fetch, out);
 		// Caught up: the tip's blocks queued, and fetched.
 		let queued = !syncing && aux.followed == Some(tip_id);
 		let caught_up = queued && aux.queue.is_empty() && aux.follow.is_none();
@@ -2077,58 +1951,37 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acti
 	) -> Batch {
 		self.world.unit_came(point, unit, bytes, from)
 	}
+
+	fn piece(&mut self, id: &Hash, asked: packet::Asked, bytes: &[u8]) -> bool {
+		self.world.aux_came(id, asked, bytes, self.out)
+	}
 }
 
-/// Takes `get` on at `now`, asking `peers` through `buffer`: from what's
-/// held first, each answer held for `hold` too. What's next, but to ask:
+/// Takes `get` on at `now`, with `fetch`: from what's held first. What's next:
 /// to wait, or that it's ended.
 fn drive(
 	get: &mut Get,
-	kept: &mut Kept,
-	hold: (Why, u32),
-	(peers, pace, buffer): (&[Peer], &mut Pace, &mut [u8; MAX_PACKET_SIZE]),
-	now: Micros,
+	kept: &Kept,
+	(now, fetch): (Micros, &mut Fetch),
 	out: &mut impl Out,
 ) -> Next {
-	loop {
-		// What's held already isn't asked for: of this block, or of any
-		// with the same subtree there.
-		while let Some((at, hash)) = get.want() {
-			let held = match kept.answer(&get.id, at) {
-				Ok(None) => kept.answer_like(at, &hash),
-				held => held,
-			};
-			match held {
-				Ok(Some(answer)) if answer.check(at, &hash) => {
-					if let Err(e) = kept.put((&get.id, get.height), at, hold, &answer) {
-						out.log(format_args!("Aux leaves: {e}"));
-					}
-					get.took(at, &answer);
-				}
-				Ok(_) => break,
-				Err(e) => {
-					out.log(format_args!("Aux leaves: {e}"));
-					break;
-				}
-			}
-		}
-		let ready = |peer: usize| match peers[peer].on && !peers[peer].banned {
-			false => Ready::Off,
-			true => match pace.when(peer, now, MAX_PACKET_SIZE) {
-				at if at > now => Ready::At(at),
-				_ => Ready::Now,
-			},
+	// What's held already isn't asked for: of this block, or of any with
+	// the same subtree there.
+	while let Some((at, hash)) = get.want() {
+		let held = match kept.answer(&get.id, at) {
+			Ok(None) => kept.answer_like(at, &hash),
+			held => held,
 		};
-		match get.next(now, ready) {
-			Next::Ask(peer, at) => {
-				pace.take(peer, now, MAX_PACKET_SIZE);
-				let to = peers[peer].theirs;
-				let len = packet::leaves_of(Type::GetLeaves, to, (&get.id, at), buffer);
-				out.send(peer, &buffer[..len]);
+		match held {
+			Ok(Some(answer)) if answer.check(at, &hash) => get.had(at, hash, answer),
+			Ok(_) => break,
+			Err(e) => {
+				out.log(format_args!("Aux leaves: {e}"));
+				break;
 			}
-			next => return next,
 		}
 	}
+	get.next(now, fetch)
 }
 
 /// The files the leaves of the block `id` at `height` under `at` name,
@@ -2236,7 +2089,7 @@ fn stamps_before<D: Disk>(
 		aux.back = Some(height - 1);
 		if let Ok(Some(header)) = store.header(height)
 			&& header.aux != [0; 32]
-			&& !aux.kept.has_run(&header.id())
+			&& !aux.kept.has_stamps(&header.id(), 1)
 		{
 			return Some(((header.id(), height, BRANCH), aux_node::BACK_ROUNDS));
 		}
@@ -2282,7 +2135,7 @@ fn sent_stamps<D: Disk>(
 				Ok(None) => continue,
 				Err(e) => Err(e),
 			},
-			Ok(None) if header.aux == [0; 32] || aux.kept.has_run(&id) => {
+			Ok(None) if header.aux == [0; 32] || aux.kept.has_stamps(&id, 1) => {
 				out.log(format_args!(
 					"Block {height} took the payment for the stamp of {} without it",
 					Hex(&hash)
@@ -2354,9 +2207,9 @@ fn find_followers(
 	Some(next)
 }
 
-/// Begins fetching the file `hash`, of at most `max` bytes, of `peers`
-/// peers, as the operator asked: what came of it. Allocates.
-fn begin_file(aux: &mut Aux, hash: &Hash, max: u64, peers: usize) -> Result<FileFetching, Error> {
+/// Begins fetching the file `hash`, of at most `max` bytes, as the operator
+/// asked: what came of it. Allocates.
+fn begin_file(aux: &mut Aux, hash: &Hash, max: u64) -> Result<FileFetching, Error> {
 	if let Some(get) = &aux.file_get {
 		return Ok(FileFetching::Busy(get.hash));
 	}
@@ -2367,7 +2220,7 @@ fn begin_file(aux: &mut Aux, hash: &Hash, max: u64, peers: usize) -> Result<File
 	if followed == Some(*hash) {
 		return Ok(FileFetching::Busy(*hash));
 	}
-	let get = FileGet::new(aux.files.dir(), hash, max, peers, aux_node::FILE_ROUNDS);
+	let get = FileGet::new(aux.files.dir(), hash, max, aux_node::FILE_ROUNDS);
 	aux.file_get = Some(get);
 	Ok(FileFetching::Begun)
 }
@@ -2380,7 +2233,6 @@ fn get_named(
 	(id, height): (&Hash, u32),
 	at: Position,
 	max: u64,
-	peers: usize,
 	out: &mut impl Out,
 ) {
 	let mut leaves = match aux.kept.leaves(id) {
@@ -2402,7 +2254,7 @@ fn get_named(
 		return;
 	};
 	let hex = Hex(&leaf.value);
-	match begin_file(aux, &leaf.value, max, peers) {
+	match begin_file(aux, &leaf.value, max) {
 		Ok(FileFetching::Begun) => out.log(format_args!("{place} names file {hex}: fetching it")),
 		Ok(FileFetching::Held) => {
 			out.log(format_args!("{place} names file {hex}: held already"));
@@ -2414,40 +2266,18 @@ fn get_named(
 	}
 }
 
-/// Takes `get` on at `now`, asking `peers` through `buffer`: what's next,
-/// but to ask.
-fn drive_file(
-	get: &mut FileGet,
-	(peers, buffer): (&[Peer], &mut [u8; MAX_PACKET_SIZE]),
-	now: Micros,
-	out: &mut impl Out,
-) -> aux_file::Next {
-	loop {
-		let on = |peer: usize| peers[peer].on && !peers[peer].banned;
-		match get.next(now, on) {
-			aux_file::Next::Ask(peer, part) => {
-				let to = peers[peer].theirs;
-				let len = packet::file_of(Type::GetFile, to, (&get.hash, part), buffer);
-				out.send(peer, &buffer[..len]);
-			}
-			next => return next,
-		}
-	}
-}
-
 /// The file fetches taken on, the operator's and the rules', and those
 /// done held: when they're next to be looked at.
 fn drive_files(
 	aux: &mut Aux,
-	peers: &[Peer],
-	buffer: &mut [u8; MAX_PACKET_SIZE],
 	now: Micros,
+	fetch: &mut Fetch,
 	out: &mut impl Out,
 ) -> Option<Micros> {
 	let mut wake = None;
 	if let Some(get) = &mut aux.file_get {
 		let (hash, max) = (get.hash, get.max);
-		match drive_file(get, (peers, buffer), now, out) {
+		match get.next(now, fetch) {
 			aux_file::Next::Wait(at) => wake = Some(at),
 			aux_file::Next::Done => {
 				let get = aux.file_get.take().expect("one");
@@ -2467,7 +2297,7 @@ fn drive_files(
 				));
 				aux.file_get = None;
 			}
-			aux_file::Next::GivenUp | aux_file::Next::Ask(..) => {
+			aux_file::Next::GivenUp => {
 				out.log(format_args!(
 					"Gave up fetching file {}: no peer has it",
 					Hex(&hash)
@@ -2503,7 +2333,6 @@ fn drive_files(
 				aux.files.dir(),
 				&wanted.hash,
 				wanted.max,
-				peers.len(),
 				aux_node::RULE_FILE_ROUNDS,
 			);
 			aux.file_follow = Some((get, wanted));
@@ -2511,7 +2340,7 @@ fn drive_files(
 		let (get, wanted) = aux.file_follow.as_mut().expect("one");
 		let wanted = *wanted;
 		let (hash, (_, height)) = (wanted.hash, wanted.block);
-		match drive_file(get, (peers, buffer), now, out) {
+		match get.next(now, fetch) {
 			aux_file::Next::Wait(at) => {
 				wake = Some(wake.map_or(at, |wake: Micros| wake.min(at)));
 				break;
@@ -2541,7 +2370,7 @@ fn drive_files(
 				aux.file_follow = None;
 			}
 			// Many leaves name no file: given up on quietly.
-			aux_file::Next::GivenUp | aux_file::Next::Ask(..) => aux.file_follow = None,
+			aux_file::Next::GivenUp => aux.file_follow = None,
 		}
 	}
 	wake
@@ -2558,7 +2387,7 @@ fn have_leaves(
 ) {
 	for (peer, to) in peers.iter().enumerate() {
 		if to.on && !to.banned && aux.follows_over(peer, at) {
-			let len = packet::leaves_of(Type::HaveLeaves, to.theirs, (id, at), buffer);
+			let len = packet::have_leaves(to.theirs, (id, at), buffer);
 			out.send(peer, &buffer[..len]);
 		}
 	}
@@ -3905,10 +3734,11 @@ mod tests {
 		net.run(|net| {
 			net.nodes[2].logged("Fetched the aux leaves of block 1 under (4, 15): 1 leaves")
 		});
-		// c holds the subtree it asked for, and its proof checks.
+		// c holds the subtree it asked for (and the rest, as the root's answer
+		// lists so few), and its proof checks.
 		let held = said_text(&mut net.nodes[2], "aux 1");
 		assert!(
-			held.contains("1 of its leaves are held") && held.contains(&hex(2)),
+			held.contains("42 of its leaves are held") && held.contains(&hex(2)),
 			"{held}"
 		);
 		let id = first.id();
@@ -4021,8 +3851,15 @@ mod tests {
 			let line = format!(
 				"Fetched the aux leaves of block {height} under (4, 15), followed: 1 leaves"
 			);
-			let mut told = 0;
+			let (mut told, mut miner_told) = (0, 0);
 			let took = net.run(|net| {
+				miner_told += (net.nodes[0].sent.packets.iter())
+					.filter(|(to, len, bytes)| {
+						*to == 1
+							&& packet::Header::parse(&bytes[..*len]).unwrap().kind
+								== Type::HaveLeaves
+					})
+					.count();
 				told += (net.nodes[1].sent.packets.iter())
 					.filter(|(to, len, bytes)| {
 						*to == 2
@@ -4035,6 +3872,7 @@ mod tests {
 			assert!(took < aux_get::LATER, "{took}");
 			// b told c it has them, as c follows them too.
 			assert!(told > 0);
+			assert!(miner_told > 0);
 		}
 		let list = said_text(&mut net.nodes[1], "aux list");
 		assert!(list.contains("followed to 6"), "{list}");
@@ -4181,28 +4019,41 @@ mod tests {
 		);
 		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
 		// A FILE that doesn't hold bans its sender: b's answer to c's next
-		// ask is lost, and one of false values comes.
+		// ask is lost, and a false one comes.
 		said_text(&mut net.nodes[2], &format!("file get {hex}"));
-		net.run(|net| {
-			(net.nodes[2].sent.packets.iter()).any(|(_, len, bytes)| {
-				packet::Header::parse(&bytes[..*len]).unwrap().kind == Type::GetFile
-			})
-		});
-		net.nodes[2].sent.packets.retain(|(_, len, bytes)| {
-			packet::Header::parse(&bytes[..*len]).unwrap().kind != Type::GetFile
-		});
-		let mut lie = [0; MAX_PACKET_SIZE];
-		let part = crate::aux_file::Part::ROOT;
-		let size = packet::file(
-			challenge(2, 1),
-			(&hash, part),
-			len as u64,
-			&[7; 64],
-			&mut lie,
-		);
-		net.nodes[1].sent.packets.push((2, size, lie));
-		net.run(|net| !net.nodes[2].sent.bans.is_empty());
+		let (id, _) = lost_ask(&mut net, 2, 1, Type::GetFile);
+		answered_with(&mut net, 2, 1, (Type::File, id), &[7; 64]);
 		assert_eq!(net.nodes[2].sent.bans, [1]);
+	}
+
+	/// The next ask of `kind` from `node` to `peer`, lost on its way: its ID,
+	/// and what it asked.
+	fn lost_ask(
+		net: &mut Net,
+		node: usize,
+		peer: usize,
+		kind: Type,
+	) -> ([u8; 16], packet::GetBlock) {
+		let is = |(to, len, bytes): &(usize, usize, [u8; MAX_PACKET_SIZE])| {
+			let header = packet::Header::parse(&bytes[..*len]).unwrap();
+			*to == peer && header.kind == kind
+		};
+		net.run(|net| net.nodes[node].sent.packets.iter().any(is));
+		let packets = &mut net.nodes[node].sent.packets;
+		let at = packets.iter().position(is).unwrap();
+		let (_, len, bytes) = packets.remove(at);
+		let header = packet::Header::parse(&bytes[..len]).unwrap();
+		(header.id, packet::read_get_block(&bytes[..len]).unwrap())
+	}
+
+	/// `node` gets `piece` (of a packet's bytes at the most) from its
+	/// connection `from`, in answer to the ask `id`.
+	fn answered_with(net: &mut Net, node: usize, from: usize, of: (Type, [u8; 16]), piece: &[u8]) {
+		let mut packet = [0; MAX_PACKET_SIZE];
+		let len = packet::piece_fragment(of, piece, 0, &mut packet);
+		let at = (net.now, now());
+		let node = &mut net.nodes[node];
+		(node.keeper.packet(from, &packet[..len], at, &mut node.sent)).unwrap();
 	}
 
 	#[test]
@@ -4216,16 +4067,18 @@ mod tests {
 		let aux = a.keeper.aux_mut().unwrap();
 		// Block 7 has 40 leaves under the rule, the first naming a file held.
 		let (id, at) = ([9; 32], Position::new(4, 0).unwrap());
+		let mut taken = Vec::new();
 		for index in 0..40 {
 			let leaf = crate::aux_tree::Leaf {
 				at: Position::new(12, index).unwrap(),
 				value: if index == 0 { held } else { [index as u8; 32] },
 			};
 			let answer = crate::aux_tree::Answer::of(&[leaf], leaf.at);
-			aux.kept
-				.put((&id, 7), leaf.at, (Why::Followed, 8), &answer)
-				.unwrap();
+			let hash = answer.hash_at(leaf.at, leaf.at).unwrap();
+			taken.push((leaf.at, hash, answer));
 		}
+		let hold = (Why::Followed, 8);
+		aux.kept.put((&id, 7), hold, &taken, false).unwrap();
 		queue_files(aux, (&id, 7), at, 0, &mut a.sent);
 		// The held one's held for the rule too; the rest, up to 32, queued.
 		let file = aux.files.get(&held).unwrap();
@@ -4239,8 +4092,9 @@ mod tests {
 			until: 10,
 			max: 1000,
 		});
-		let mut buffer = [0; MAX_PACKET_SIZE];
-		drive_files(aux, &[], &mut buffer, 0, &mut a.sent);
+		let Keeper { fetch, world } = &mut a.keeper;
+		let aux = world.aux.as_mut().unwrap();
+		drive_files(aux, 0, fetch, &mut a.sent);
 		assert!(aux.file_queue.is_empty());
 		assert_eq!(aux.files.get(&held).unwrap().until, 10);
 	}
@@ -4469,7 +4323,7 @@ mod tests {
 		// Of the hash alone, it says so.
 		let said = say(b, format!("verify-proof {proof_name}"));
 		let hash = Hex(&stamp.hash).to_string();
-		assert!(said.starts_with(&format!("Valid: something with the BLAKE3 hash {hash}")));
+		assert!(said.starts_with(&format!("Valid: the hash {hash}")));
 		assert!(said.contains("No document was checked"), "{said}");
 		// Not a document that's changed, nor by a stamp of another block.
 		fs::write(&path, b"Signed").unwrap();
@@ -4642,10 +4496,44 @@ mod tests {
 		let line = format!("verify-proof {} \"{name}\"", proof.display());
 		let said = prompted(&mut net.nodes[2], line).remove(0);
 		assert!(said.starts_with("Proven: "), "{said}");
-		net.run(|net| net.nodes[2].keeper.aux().unwrap().kept.has_run(&first.id()));
-		// (No faster than a answers: what's asked of it is counted.)
-		let asked = &net.nodes[2].keeper.aux().unwrap().asked;
-		assert!(asked.when(0, 0, aux_node::BURST as usize) > 0);
+		net.run(|net| {
+			net.nodes[2]
+				.keeper
+				.aux()
+				.unwrap()
+				.kept
+				.has_stamps(&first.id(), 1)
+		});
+		// Its hash does for the document, at either.
+		let of_hash = prompted(&mut net.nodes[0], format!("verify {hash}")).remove(0);
+		assert!(of_hash.starts_with(&format!("Proven: the hash {hash} existed by")));
+		assert!(of_hash.contains("---Begin stamp proof---"));
+		let mut check = |hash: &str| {
+			let line = format!("verify-proof {} {hash}", proof.display());
+			prompted(&mut net.nodes[2], line).remove(0)
+		};
+		assert!(check(&hash).starts_with(&format!("Proven: the hash {hash} existed by")));
+		// And with neither, it says what it's of, and how it's there.
+		let alone = check("");
+		assert!(
+			alone.starts_with(&format!("Valid: the hash {hash} existed by")),
+			"{alone}"
+		);
+		for line in [
+			format!("leaf    {hash} at (4, 15) in the block's aux tree"),
+			format!("root    {}", Hex(&first.aux)),
+			format!("the header of block {}", Hex(&first.id())),
+		] {
+			assert!(alone.contains(&line), "{alone}");
+		}
+		assert_eq!(alone.matches("\n  beside  ").count(), 4);
+		let wrong = Hex(&[1; 32]).to_string();
+		assert_eq!(
+			check(&wrong),
+			format!("Not proven: this proof is of another hash, {hash}")
+		);
+		let none = prompted(&mut net.nodes[0], format!("verify {wrong}")).remove(0);
+		assert!(none.contains("has no stamp made here"), "{none}");
 
 		// d takes the payment for another without its stamp: a says so, and
 		// it may be sent again.
@@ -4672,7 +4560,14 @@ mod tests {
 		net.nodes[1].mine(aux_node::BACK + 2);
 		net.run(|net| net.synced(3, 1));
 		with_aux(&mut net.nodes[3]);
-		net.run(|net| net.nodes[3].keeper.aux().unwrap().kept.has_run(&first.id()));
+		net.run(|net| {
+			net.nodes[3]
+				.keeper
+				.aux()
+				.unwrap()
+				.kept
+				.has_stamps(&first.id(), 1)
+		});
 		let leaves = net.nodes[3]
 			.keeper
 			.aux_mut()
@@ -5044,93 +4939,88 @@ mod tests {
 		said_text(&mut c, "aux follow 4 15");
 		let mut net = Net::new(vec![a, c]);
 		net.connect(0, 1);
-		// c's ask is lost: having asked its only peer, it waits for its next
+		// a hasn't them yet: c, having asked its only peer, waits for its next
 		// round.
-		net.run(|net| {
-			(net.nodes[1].sent.packets.iter()).any(|(_, len, bytes)| {
-				packet::Header::parse(&bytes[..*len]).unwrap().kind == Type::GetLeaves
-			})
-		});
-		net.nodes[1].sent.packets.retain(|(_, len, bytes)| {
-			packet::Header::parse(&bytes[..*len]).unwrap().kind != Type::GetLeaves
-		});
+		let aux = net.nodes[0].keeper.world.aux.take();
+		lost_ask(&mut net, 1, 0, Type::GetLeaves);
 		let begun = net.now;
-		net.run(|net| net.now >= begun + aux_get::WAIT + SECOND);
+		net.run(|net| net.now >= begun + aux_get::LATER / 2);
 		let line = "Fetched the aux leaves of block 1 under (4, 15), followed: 1 leaves";
+		net.nodes[0].keeper.world.aux = aux;
+		let begun = net.now;
+		net.run(|net| net.now >= begun + SECOND);
 		assert!(!net.nodes[1].logged(line));
 		// a says it has them: asked at once.
 		let mut have = [0; MAX_PACKET_SIZE];
-		let len = packet::leaves_of(
-			Type::HaveLeaves,
-			challenge(1, 0),
-			(&id, Position::ROOT),
-			&mut have,
-		);
+		let len = packet::have_leaves(challenge(1, 0), (&id, Position::ROOT), &mut have);
 		net.nodes[0].sent.packets.push((1, len, have));
 		let took = net.run(|net| net.nodes[1].logged(line));
 		assert!(took < SECOND, "{took}");
 	}
 
 	#[test]
-	fn aux_leaves_are_served_at_a_pace_and_a_false_answer_bans_its_sender() {
-		use crate::aux_tree::{Answer, Leaf};
+	fn a_false_answer_of_leaves_bans_its_sender_and_none_held_is_said() {
+		use crate::aux_tree::{ANSWER_BYTES, Answer, Leaf};
 		let hex = |byte: u8| Hex(&[byte; 32]).to_string();
-		let mut a = Node::new("keeper-aux-pace-a");
+		let mut a = Node::new("keeper-aux-false-a");
 		with_aux(&mut a);
 		said_text(&mut a, &format!("aux keep 4 0 {}", hex(1)));
 		a.mine(1);
-		let id = a.keeper.tip().id();
-		let mut b = Node::new("keeper-aux-pace-b");
+		let mut b = Node::new("keeper-aux-false-b");
 		with_aux(&mut b);
+		said_text(&mut b, "unfollow 4 15");
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
-		net.run(|net| net.synced(1, 0));
-		// b asks a 40 times at once: a answers 32 of them.
-		let mut ask = [0; MAX_PACKET_SIZE];
-		let len = packet::leaves_of(
-			Type::GetLeaves,
-			challenge(0, 1),
-			(&id, Position::ROOT),
-			&mut ask,
-		);
+		net.run(|net| net.synced(1, 0) && net.now >= SECOND);
+		// b fetches block 1's: its ask, given to a with another block's id, is
+		// answered that there are none.
+		said_text(&mut net.nodes[1], "aux get 1");
+		let (id, ask) = lost_ask(&mut net, 1, 0, Type::GetLeaves);
+		assert_eq!(ask.asked, packet::Asked::Leaves(Position::ROOT));
+		let mut other = [0; MAX_PACKET_SIZE];
+		let block = [9; 32];
+		let len = packet::get_block(id, &packet::GetBlock { block, ..ask }, &mut other);
+		let at = (net.now, now());
 		let a = &mut net.nodes[0];
 		a.sent.packets.clear();
-		let at = (net.now, now());
-		for _ in 0..1000 {
-			a.keeper.packet(1, &ask[..len], at, &mut a.sent).unwrap();
-		}
-		let answers: Vec<usize> = (a.sent.packets.iter())
-			.filter(|(to, len, bytes)| {
-				*to == 1 && packet::Header::parse(&bytes[..*len]).unwrap().kind == Type::Leaves
-			})
-			.map(|(_, len, _)| *len)
-			.collect();
-		// As many as its bytes allow.
-		assert_eq!(answers.len(), crate::aux_node::BURST as usize / answers[0]);
+		(a.keeper.packet(1, &other[..len], at, &mut a.sent)).unwrap();
+		let (to, len, bytes) = a.sent.packets[0];
+		assert_eq!((to, &bytes[..len]), (1, &packet::no_block(id)[..]));
 		a.sent.packets.clear();
-		// b fetches block 1's: a's answer is lost, and one that doesn't
-		// rebuild comes as if from a in its place. a is banned.
-		said_text(&mut net.nodes[1], "aux get 1");
-		net.run(|net| {
-			(net.nodes[1].sent.packets.iter()).any(|(_, len, bytes)| {
-				packet::Header::parse(&bytes[..*len]).unwrap().kind == Type::GetLeaves
-			})
-		});
-		net.nodes[1].sent.packets.clear();
-		let wrong = Answer::of(
-			&[Leaf {
-				at: Position::new(4, 0).unwrap(),
-				value: [2; 32],
-			}],
-			Position::ROOT,
-		);
-		let mut forged = [0; MAX_PACKET_SIZE];
-		let len = packet::leaves(challenge(1, 0), (&id, Position::ROOT), &wrong, &mut forged);
+		// One that can't be read is as one not held, and the log says so.
+		let held = a.dir.join("leaves");
+		let away = a.dir.join("away");
+		fs::rename(&held, &away).unwrap();
+		let mut asked = [0; MAX_PACKET_SIZE];
+		let len = packet::get_block(id, &ask, &mut asked);
+		(a.keeper.packet(1, &asked[..len], at, &mut a.sent)).unwrap();
+		a.keeper.poll(at, &mut a.sent).unwrap();
+		a.keeper.poll(at, &mut a.sent).unwrap();
+		assert!(a.logged("Aux leaves or files, to serve: "));
+		let (_, len, bytes) = a.sent.packets[0];
+		assert_eq!(&bytes[..len], &packet::no_block(id)[..]);
+		a.sent.packets.clear();
+		fs::rename(&away, &held).unwrap();
+		// a's true answer lost, and one that doesn't rebuild comes as if from
+		// it: it's banned. So is one that isn't an answer.
+		let at = Position::new(4, 0).unwrap();
+		let value = [2; 32];
+		let wrong = Answer::of(&[Leaf { at, value }], Position::ROOT);
+		let mut bytes = vec![0; ANSWER_BYTES];
+		let len = wrong.write(&mut bytes);
+		answered_with(&mut net, 1, 0, (Type::Leaves, id), &bytes[..len]);
+		assert_eq!(net.nodes[1].sent.bans, [0]);
+		assert!(aux_tree::Answer::read(&[7; 9]).is_none());
 		let b = &mut net.nodes[1];
-		b.keeper
-			.packet(0, &forged[..len], (net.now, now()), &mut b.sent)
-			.unwrap();
-		assert_eq!(b.sent.bans, [0]);
+		let leaves = packet::Asked::Leaves(Position::ROOT);
+		let id = b.keeper.tip().id();
+		assert!(!b.keeper.world.aux_came(&id, leaves, &[7; 9], &mut b.sent));
+		// Pieces nobody's fetching are let be.
+		assert!(
+			b.keeper
+				.world
+				.aux_came(&[3; 32], leaves, &bytes[..len], &mut b.sent)
+		);
 	}
 
 	#[test]

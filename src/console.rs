@@ -81,7 +81,7 @@ pub enum Reply {
 		path: String,
 		then: String,
 	},
-	/// The document at `path` to be hashed, then asked about (`stamp-of
+	/// The document at `path` to be hashed, unless that's its hash, then asked about (`stamp-of
 	/// HASH PATH`); its proof goes to the file at `to`, if that's told.
 	Verify {
 		path: String,
@@ -136,8 +136,9 @@ stamp FILE|HASH [pay] [FEE]     Prove a document was there by now: its hash goes
                                 any other, or with pay, sends it with a payment to yourself, at FEE
                                 units a byte, once you agree to it (stamps go under (4, 15))
 stamp                           What's being stamped, and what it waits for
-verify FILE [> PROOF]           Whether a document's stamped, and its proof: shown, or saved to PROOF
-verify-proof PROOF [FILE]       Check a proof, and that it's of FILE (paths with spaces in quotes)
+verify FILE|HASH [> PROOF]      Whether a document's stamped, and its proof: shown, or saved to PROOF
+verify-proof PROOF [FILE|HASH]  Check a proof, and that it's of FILE, or of HASH (paths with spaces
+                                in quotes)
 aux ...                         For developers: aux leaves, block by block ('aux help')
 file ...                        For developers: the files held, by hash ('file help')
 seed                            Print the wallet recovery phrase
@@ -1224,7 +1225,7 @@ fn to_prove(told: &str) -> Result<Request, String> {
 	use std::path::Path;
 	let is_there = |path: &str| Path::new(path).is_file();
 	let (proof, document) = crate::share::proof_and_document(told, is_there)
-		.ok_or("verify-proof PROOF [FILE]: a path with spaces goes in quotes")?;
+		.ok_or("verify-proof PROOF [FILE|HASH]: a path with spaces goes in quotes")?;
 	let stamp = stamp::read_file(Path::new(&proof))
 		.map_err(|e| format!("'{proof}' couldn't be read: {e}"))?
 		.map_err(|why| match why {
@@ -1232,8 +1233,18 @@ fn to_prove(told: &str) -> Result<Request, String> {
 			Unread::Damaged => format!("The proof in '{proof}' is damaged, or not all there"),
 		})?;
 	if let Some(document) = &document {
-		let hash = crate::aux_own::file_hash(Path::new(document))
-			.map_err(|e| format!("'{document}' couldn't be read: {e}"))?;
+		let known = crate::aux_console::hex(document);
+		let hash = match known {
+			Some(hash) => hash,
+			None => crate::aux_own::file_hash(Path::new(document))
+				.map_err(|e| format!("'{document}' couldn't be read: {e}"))?,
+		};
+		if known.is_some_and(|hash| hash != stamp.hash) {
+			return Err(format!(
+				"Not proven: this proof is of another hash, {}",
+				Hex(&stamp.hash)
+			));
+		}
 		if hash != stamp.hash {
 			return Err(format!(
 				"Not proven: '{document}' isn't what this proof is of, or it has changed since"
@@ -1294,7 +1305,11 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 			}
 		}
 		Reply::Verify { path, to } => {
-			let hash = match crate::aux_own::file_hash(std::path::Path::new(&path)) {
+			let hash = match crate::aux_console::hex(&path) {
+				Some(hash) => Ok(hash),
+				None => crate::aux_own::file_hash(std::path::Path::new(&path)),
+			};
+			let hash = match hash {
 				Ok(hash) => hash,
 				Err(e) => {
 					terminal.say(&format!("'{path}' couldn't be read: {e}"));

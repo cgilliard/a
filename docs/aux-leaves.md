@@ -74,11 +74,12 @@ opposite things **[agreed]**:
   mines, its own next one; on any other, whichever takes the payment it's sent
   with ([Stamps sent with transactions](stamps.md)). The document is neither
   copied nor served.
-- `verify contract.pdf`: whether it's stamped, by the hash of what's in it now,
+- `verify contract.pdf` (or its hash): whether it's stamped, by the hash of what's in it now,
   and its proof. With `> contract.proof`, the proof is saved there, in place of
   nothing but another proof.
 - `verify-proof contract.proof contract.pdf`: checks the document against a
-  proof from anyone, and the proof against our chain's headers. Without the
+  proof from anyone, and the proof against our chain's headers. The document's hash
+  does in its place, for whoever has only that. Without the
   document it says only that something with that hash was stamped.
 
 A proof is text, and can be pasted in a mail; what's around it, and a mail's
@@ -187,12 +188,12 @@ proof.
 
 Any node answers for what it holds **[agreed]**: the leaves of blocks it mined,
 and whatever it fetched, whole blocks or single subtrees. For anything else it
-answers `NO_LEAVES`. That's no fault: the asker asks its next peer. A node never
+answers `NO_BLOCK`. That's no fault: the asker asks its next peer. A node never
 fetches on another's behalf.
 
 So leaves spread as nodes opt in. Node 1 mines a block with a leaf; node 2
 fetches it from node 1; node 3 can then fetch it from either. Before node 2 has
-it, node 3's request to node 2 gets `NO_LEAVES`.
+it, node 3's request to node 2 gets `NO_BLOCK`.
 
 If nobody fetched a block's leaves, only its miner holds them, and they're gone
 with it. A timestamp's owner keeps their own proof, so that's fine there; a
@@ -204,22 +205,49 @@ A subtree is fetched the way state units are (`src/state_unit.rs`): from the top
 down, each answer checked against a hash the asker already has **[agreed]**.
 
 - `GET_LEAVES` asks for the subtree at a position of a block.
-- If the subtree holds at most 32 leaves **[agreed]**, the answer is the
-  leaves.
+- If the subtree holds at most 2,048 leaves, the answer is the leaves: 76 KB at
+  the most.
 - Otherwise it's the 16 hashes 4 levels down **[agreed]**, and the asker goes
   down into each one that isn't zero.
 - Each answer must rebuild to the hash the asker expected: the header's `aux` at
   the top, then the hashes of the answer above. A node takes only answers to its
   own requests, and bans a peer whose answer doesn't rebuild, as for a block that
   fails its checks.
-- Each peer is sent at most 64 KiB of answers at once (`LEAVES` and `FILE`
-  together), then 256 KiB a second: an ask past that isn't answered, and its
-  asker asks another peer, as for one lost. (Not state serving's pace, which is
-  for multi-part answers: an answer here is one packet.)
 
-Either answer fits one packet, with no reassembly. A node can fetch a single
-subtree alone: one under (4, 0) goes down from the root's hashes and never sees
-the rest of the block.
+A node can fetch a single subtree alone: one under (4, 0) goes down from the root's
+hashes and never sees the rest of the block. (A block with few leaves has them all in
+its first answer.)
+
+### Downloading, as blocks are
+
+An answer, of leaves or of a file, is a **piece**: many packets, fetched by what
+fetches blocks and the state (`src/fetch.rs`) and sent by what serves them
+(`src/serve.rs`). So each has all that they have:
+
+- **At the pace of each peer's way,** measured as pieces come, with lost packets
+  asked for again alone. No fixed rate holds it back; `--serve-rate` still holds all
+  that a node sends.
+- **From any peers that have it.** Many pieces are asked for at once (16 of a block's
+  leaves, 32 of a file), each of one peer. One that answers `NO_BLOCK` isn't asked for
+  more of that block or file, until all are asked again.
+- **What the chain needs goes first.** A node asks for blocks, headers and the state
+  before pieces. A node serving sends a peer what it asked for of those before its
+  pieces; and peers that ask only for pieces wait behind those that ask for the rest,
+  but for no more than a second, so they're never starved.
+
+Each is given up on only when every peer connected has said it hasn't it, or nothing
+came for 20 seconds, so many rounds in a row, 10 seconds apart (8 when the operator
+asked; 3 for files a rule names; 2 for stamps looked back for).
+
+In the simulator, over a way of 100 Mbit/s and a round trip of 100 ms with one
+packet in a hundred lost, from one peer (`leaves_and_files_come_as_fast_as_blocks`):
+
+| | Just after a block came | A connection nothing came over yet |
+|---|---:|---:|
+| A few stamps | 0.1 s | 0.1 s |
+| The most stamps followers take of a block, 1 MiB | 0.5 s | 1.4 s |
+| A file of 1 MB | 0.4 s | 1.5 s |
+| A file of 20 MB | 2.1 s | 2.9 s |
 
 ### Files
 
@@ -231,31 +259,33 @@ consensus file does.
   keyed hashing, so anyone can check it with `b3sum`.
 - **Fetched by hash [agreed]:** `GET_FILE` goes down BLAKE3's own tree from
   the top, the same way as the leaves. Inner answers are chaining values, and
-  the bottom answers are the 1 KiB chunks BLAKE3 hashes in, which fit a packet.
-  Each is checked as it comes, so a bad part is caught at once and its sender
-  banned. The first answer gives the file's length, so a file over the limit is
-  skipped before any of it is fetched.
+  the bottom answers are the file's bytes, 64 KiB at a time.
+  Each is checked as it comes, so a bad piece is caught at once and its sender
+  banned. The first answer shows the file's length, so a file over the limit is
+  skipped before any of it is written.
 - **Held and served** like leaves: a node serves the files it holds, and answers
   that it hasn't any other.
 
 As built:
 
-- **A part** is a node of BLAKE3's tree: its first chunk and how many. The
-  answer for a part is the chaining values of the parts 5 levels below it (or
-  as far as chunks go), at most 32, so one packet; for a chunk, its bytes. The
-  first ask is for the root, whatever it is (a count of 0), and every answer
-  gives the file's length, so the shape of the tree is known from the first.
-  A length that's false fails the checks: the values at the root only make the
-  hash in the true shape, and a chunk's value covers its bytes.
+- **A part** is a node of BLAKE3's tree: its first 1 KiB chunk and how many. The
+  answer for one of up to 64 chunks is its bytes. For a larger one it's the chaining
+  values of the parts below it, at most 1,024: of 64 chunks each, or if there would be
+  more, of 65,536, and so on. So a file of up to 64 MiB takes one answer of values, and
+  then its bytes.
+- **The first ask** is for the root, whatever it is (a count of 0). Its answer begins
+  with the file's length and proves it: a file of up to 64 KiB is all there, and for a
+  larger one, after the values come its last chunk and the values that lead to it.
+  (A chunk's value depends on its place in the file.) If the length were only said, a
+  peer could say a false one, and those that said the true one would seem to lie.
 - **Held** in the data dir's `files/`: the file, named by its hash in hex,
-  and `HASH.tree`, the chaining values of its whole, aligned subtrees, about
-  two a chunk (6% beside the file). So an answer is read, never hashed; the
-  few nodes on the right edge that aren't whole are made of their children.
+  and `HASH.tree`, the chaining values of its whole, aligned parts of 64 chunks or
+  more (0.1% beside the file), made again as the node starts if it isn't as it should
+  be. So an answer is read, and little of it hashed.
   `files.dat` says why each is held (added, fetched, followed to a height, or
-  ours: named by a leaf of our miner's): a file goes when nothing holds it. What a crash leaves half done is let go of
-  as the node starts.
-- **Fetched** a part at a time, up to 8 asked at once, of the peers that
-  haven't said they haven't it; each answer is checked as it comes and written
+  ours: named by a leaf of our miner's): a file goes when nothing holds it. What a
+  crash leaves half done is let go of as the node starts.
+- **Fetched** in pieces, each checked as it comes and written
   in place (`HASH.part`), with the values it gave and made into the tree, so a
   file fetched whole needs no second pass. It's renamed when whole.
 - **`file add PATH`** copies the file into `files/`, hashing it and making its
@@ -274,8 +304,6 @@ As built:
   is taken from what's held, not asked for. What's followed is let go of only
   once the rules' fetches have caught up with the tip, so what the new blocks
   have again is never let go of on the way.
-- **Paced:** each peer is sent at most 64 KiB of answers at once, leaves and
-  files together, then 256 KiB a second.
 
 ## Following
 
@@ -320,15 +348,12 @@ As built:
   (`aux_node::BACK`) are looked at too: anything from before is for
   `aux get`. Each block's subtree is fetched once (a fetch given up on can be
   had again, by a `HAVE_LEAVES`); at most 64 wait, the oldest let go of.
-- Rule fetches go one block at a time, beside the operator's `aux get`, with up to
-  16 of its positions asked for at once, no faster than a peer answers (256 KiB a
-  second). What's held already, by mining or another fetch, or as the same
+- Rule fetches go one block at a time, beside the operator's `aux get`. What's held already, by mining or another fetch, or as the same
   leaves of another block, isn't asked for again: it's held for the rule too.
 - For stamps, a node that starts, or was behind, looks back over all the blocks it
   keeps them of, once there's nothing newer to fetch.
-- What a rule at (4, 15) fetches of a block is one file, `leaves/ID.leaves`, with
-  one entry in memory (`src/aux_run.rs`). The rest is in `leaves.dat`, an entry an
-  answer.
+- What's held of a block, mined, fetched or followed, is one file, `leaves/ID.leaves`
+  (`src/aux_kept.rs`): its answers, found and served with one read each.
 - A rule's fetch that finds leaves logs it; one that finds none says nothing.
   One stopped at `max` logs the leaves and bytes it took, and keeps them.
 
@@ -446,20 +471,20 @@ Follow rules can also be given at startup, repeatably:
 
 ## Messages
 
-All are single packets **[agreed]**. Sizes are after the 22-byte packet header.
+Sizes are after the 22-byte packet header. The four that fetch are laid out as those
+for blocks and the state are (see [the protocol](protocol.md)); the rest are single
+packets.
 
 | Message | Carries |
 |---|---|
-| `GET_LEAVES` | block id (32), depth (1), index (4) |
-| `LEAVES` | block id, depth, index, then either up to 32 leaves (depth 1, index 4, value 32 each) or 16 hashes (512) |
-| `NO_LEAVES` | block id, depth, index |
-| `FOLLOWS` | the sender's rules: up to 4, each depth, index and whether files |
+| `GET_LEAVES` | as `GET_BLOCK`: block id (32), and in place of the height, depth (1), index (4) |
+| `LEAVES` | a part of the answer, as `STATE` is of a unit: up to 2,048 leaves (depth 1, index 4, value 32 each), or 16 hashes (512) and up to 8 leaves above them |
+| `FOLLOWS` | the sender's rules: up to 5, each depth, index and whether files |
 | `GET_FOLLOWERS` | depth, index |
 | `FOLLOWERS` | depth, index, then up to about 200 addresses (6 bytes each) |
 | `HAVE_LEAVES` | block id, depth, index |
-| `GET_FILE` | file hash (32), the part of its tree: first chunk (8), count (8; 0 for the root) |
-| `FILE` | file hash, the part, its length (8), then chaining values or a 1 KiB chunk |
-| `NO_FILE` | file hash, the part |
+| `GET_FILE` | as `GET_BLOCK`: file hash (32), and in place of the height, the part of its tree: first chunk (8), count (8; 0 for the root) |
+| `FILE` | a part of the answer: chaining values, or up to 64 KiB of the file; for the root, after its length (8), and with what proves it |
 
 A `HAVE_LEAVES` for a block we don't know, or a subtree we don't follow, is
 dropped.

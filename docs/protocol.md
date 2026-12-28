@@ -170,24 +170,22 @@ any state:
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
 | 10 | `TIP` | 1, 302 to 1,382 bytes | Sent to each connected peer | The sender's last header, its block's length, the next output's position after it, its chain's work (rounded) and the hashes of the block's sections, carrying the receiver's challenge. *(Decided.)* |
 | 11 | `GET_BLOCK` | 1, 85 to 145 bytes | The asker sends; the responder sends the parts | Asks for runs of parts of a block, carrying the responder's challenge and the pace to send at. *(Decided.)* |
-| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not on that chain", repeating the `GET_HEADERS`'; or "I don't serve that point" (`NO_STATE`), repeating the `GET_STATE`'s. *(Decided.)* |
+| 12 | `NO_BLOCK` | 1, exactly 22 bytes | The responder | "I don't have that block", repeating the `GET_BLOCK`'s ID; or "I'm not on that chain", repeating the `GET_HEADERS`'; or "I don't serve that point" (`NO_STATE`), repeating the `GET_STATE`'s; or "I don't hold that", repeating a `GET_LEAVES`' or `GET_FILE`'s. *(Decided.)* |
 | 13 | `GET_HEADERS` | 1, 85 to 145 bytes | The asker sends; the responder sends `HEADERS` | Asks for runs of parts of a batch of 2,048 headers of the chain to a tip, laid out as `GET_BLOCK` is; see [Header sync](#header-sync). *(Decided.)* |
 | 14 | `HEADERS` | 1..410 | The asker | A part of a batch: 5 whole headers (the last part fewer), answering a `GET_HEADERS`. *(Decided.)* |
 | 15 | `GET_STATE` | 1, 99 to 159 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's tree, height and index in place of the height; see [State download](#state-download). *(Implemented: served.)* |
-| 16 | `STATE` | 1..96 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
+| 16 | `STATE` | 1..75 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
 | 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 18 | `HAVE` | 1, at most 1,390 bytes | Chain thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
 | 19 | `GET_TX` | 1, 85 to 145 bytes | The asker sends; the responder sends `TX_FRAGMENT`s | Asks for runs of parts of a transaction, laid out as `GET_BLOCK` is. *(Proposed.)* |
-| 20 | `GET_LEAVES` | 1, exactly 59 bytes | Chain thread: sent for a fetch the operator asked for (`aux get`), and for each block under the follow rules, that for stamps among them | Asks for the answer for a position of a block's aux tree: the block's id (32), the position's depth (1) and index (4, little-endian), carrying the receiver's challenge. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
-| 21 | `LEAVES` | 1, 61 to 1,245 bytes | Chain thread | The answer to a `GET_LEAVES`: its block and position, then up to 32 leaves, or 16 hashes and up to 8 leaves above them, checked against the hash the asker holds. Each peer is sent at most 64 KiB of answers at once (with `FILE`s), then 256 KiB a second. *(Implemented.)* |
-| 22 | `NO_LEAVES` | 1, exactly 59 bytes | Chain thread | "I don't hold that": a `GET_LEAVES`'s block and position, back. No fault: the asker asks its next peer. *(Implemented.)* |
+| 20 | `GET_LEAVES` | 1, 86 to 146 bytes | The asker sends, for a fetch the operator asked for (`aux get`), and for each block under the follow rules, that for stamps among them; the responder sends `LEAVES` | Asks for runs of parts of the answer for a position of a block's aux tree, laid out as `GET_BLOCK` is but for the position's depth (1) and index (4, little-endian) in place of the height. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
+| 21 | `LEAVES` | 1..75 | The asker | A part of the answer, as `STATE` is of a unit: up to 2,048 leaves, or 16 hashes and up to 8 leaves above them, checked whole against the hash the asker holds. *(Implemented.)* |
 | 23 | `FOLLOWS` | 1, 23 to 53 bytes | Chain thread: sent once connected, if the node follows anything, and to every peer whenever its rules change | The subtrees of blocks' aux trees the sender follows: a count (at most 5), then for each a depth (1), an index (4, little-endian) and whether it follows files (1); none overlapping. Carries the receiver's challenge. See [Aux leaves](aux-leaves.md#following). *(Implemented.)* |
 | 24 | `GET_FOLLOWERS` | 1, exactly 1,400 bytes | Any node or wallet, to find a protocol's nodes; this node asks while fewer than 2 of its peers follow a subtree it does | "Which nodes do you know that follow this?": a depth (1) and index (4), padded to the largest packet, so the answer is never larger. Answered at most once a second a peer. *(Implemented.)* |
 | 25 | `FOLLOWERS` | 1, 29 to 1,229 bytes | Chain thread | The answer: the position, then a count (2) and up to 200 addresses (6 each) of the answerer's other peers whose `FOLLOWS` overlap it; addresses on the answerer's own network only to an asker on it. Ignored unless asked for; the asker tries 2 of them. *(Implemented.)* |
-| 26 | `HAVE_LEAVES` | 1, exactly 59 bytes | Chain thread | "I hold the leaves of this block under this subtree", laid out as `GET_LEAVES`: sent, as the sender comes to hold them (by mining or fetching), to the peers that follow an overlapping subtree. Never what they are: a peer fetching them asks the sender next; one that isn't, for a block among its last 8, under a rule of its own, fetches them; otherwise it's dropped. *(Implemented.)* |
-| 27 | `GET_FILE` | 1, exactly 70 bytes | Chain thread: sent only for a fetch the operator asked for (`file get`, or a follow rule with `files`) | Asks for a part of a held file's tree: the file's BLAKE3 hash (32), the part's first chunk and count of chunks (8 each, little-endian; a count of 0 for the root, whatever it is), carrying the receiver's challenge. See [Aux leaves](aux-leaves.md#files). *(Implemented.)* |
-| 28 | `FILE` | 1, 78 to 1,102 bytes | Chain thread | The answer: the hash and the part as asked, the file's length (8), then the chaining values of the parts up to 5 levels below (at most 32, 32 bytes each) or, for a chunk, its bytes (at most 1,024). Checked against the value the asker holds (the hash, at the root); one that doesn't hold bans its sender. Paced with `LEAVES`: each peer is sent at most 64 KiB at once, then 256 KiB a second. *(Implemented.)* |
-| 29 | `NO_FILE` | 1, exactly 70 bytes | Chain thread | "I don't hold that file": a `GET_FILE`'s hash and part, back. No fault: that peer isn't asked for it again that round. *(Implemented.)* |
+| 26 | `HAVE_LEAVES` | 1, exactly 59 bytes | Chain thread | "I hold the leaves of this block under this subtree": the block's id (32), the subtree's depth (1) and index (4, little-endian): sent, as the sender comes to hold them (by mining or fetching), to the peers that follow an overlapping subtree. Never what they are: a peer fetching them asks the sender next; one that isn't, for a block among its last 8, under a rule of its own, fetches them; otherwise it's dropped. *(Implemented.)* |
+| 27 | `GET_FILE` | 1, 97 to 157 bytes | The asker sends, only for a fetch the operator asked for (`file get`, or a follow rule with `files`); the responder sends `FILE` | Asks for runs of parts of the answer for a part of a held file's tree, laid out as `GET_BLOCK` is but for the file's BLAKE3 hash in place of the block's id, and the part's first chunk and count of chunks (8 each, little-endian; a count of 0 for the root, whatever it is) in place of the height. See [Aux leaves](aux-leaves.md#files). *(Implemented.)* |
+| 28 | `FILE` | 1..75 | The asker | A part of the answer: up to 64 KiB of the file, or the chaining values of up to 1,024 parts below; for the root, after the file's length and with what proves it. Checked whole against the value the asker holds (the hash, at the root); one that doesn't hold bans its sender. *(Implemented.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
 Blocks: see [Blocks between nodes](#blocks-between-nodes); transactions:
@@ -1297,7 +1295,9 @@ lately) is gone over to by taking the state at a point of it (see
   (the chain went on another way, say).
 - **When an ask is over:** when its last part has come (what's missing
   before it was lost), or a part of a later ask to the same peer (a peer
-  sends its asks in turn), or when nothing has come for twice the round
+  sends its asks in turn, but pieces of aux leaves and files after all else:
+  so one of those coming says that a block's ask was lost only two round
+  trips after it was sent), or when nothing has come for twice the round
   trip and a few parts' time (between 100 ms and 10 s). An ask behind
   another to the same peer isn't judged until it's at the front. What's
   missing goes back to be asked for; a part that comes late for an ask
@@ -1319,10 +1319,14 @@ what's lost (as BBR does it):
   from its first part to its last. The best of the last 10 asks is what the
   way delivers: what's lost at random lowers an ask's, but not the best.
 - **Beginning:** the rate asked for is twice the best, until the best stops
-  growing by a quarter for three asks. It starts at 2 Mbit/s.
+  growing by a quarter for three asks. It starts at 2 Mbit/s. (An ask
+  that came as fast as it was asked to, sent before the last doubling,
+  isn't one of the three. With many small asks out at once, as for units and
+  pieces, those ended the doubling early.)
 - **Then:** a quarter under the best for one ask, to empty what the doubling
   queued on the way; the best for six; a quarter over for one, to find more
   room; and round again.
+  The faster rate is kept till an ask is sent at it, so it's always tried.
 - **The round trip:** from an ask sent with no other out to its first part:
   the last, and the least of the last 10 s. It sizes asks and the waits.
 - **Each `GET_BLOCK` says the rate, and the burst** (4 ms at the rate, 1 to
@@ -1354,6 +1358,11 @@ is answered `NO_BLOCK` at once.
   every turn for 24 minutes each.) So where many ask for the same new block, a
   few have it soon and can send it on, where all would else have it late
   and together.
+- **What the chain needs first:** a host's asks for aux leaves and files
+  (`GET_LEAVES`, `GET_FILE`) wait behind its others. A host that asks for
+  nothing else waits behind those that do, but for no more than a second
+  (`YIELD`), so it's never starved; its share is a piece, 75 parts
+  (`PIECE_SHARE`), and it doesn't keep its turn once it has nothing more.
 - **At the pace asked:** a host served sends its first job's parts at the
   job's rate, a burst at a time. Sending that falls behind (a thread woken
   late) catches up 50 ms at the most, so it never bursts into a way after
@@ -1926,6 +1935,9 @@ named on the command line with `@<file>`:
   lock; with `--debug` it's every packet, which is fine for diagnosing.
 
 ## Threads
+
+A new design is up for review: [Threads, and the node under load](threads.md). What
+follows is as the node is now, and as it was planned before.
 
 ```
             ┌──────────────── reader thread ─────────────────┐    ┌── timer thread ─┐

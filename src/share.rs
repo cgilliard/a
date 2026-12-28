@@ -181,11 +181,11 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			Some((path, to)) => {
 				return Reply::Verify { path, to };
 			}
-			None => Err(String::from("verify FILE [> PROOF]")),
+			None => Err(String::from("verify FILE|HASH [> PROOF]")),
 		},
-		("verify", _) => Err(String::from("verify FILE [> PROOF]")),
+		("verify", _) => Err(String::from("verify FILE|HASH [> PROOF]")),
 		("verify-proof", [_, ..]) => return Reply::VerifyProof(after(line, 1).to_string()),
-		("verify-proof", _) => Err(String::from("verify-proof PROOF [FILE]")),
+		("verify-proof", _) => Err(String::from("verify-proof PROOF [FILE|HASH]")),
 		_ => Err(format!("There's no command '{command}' like that")),
 	};
 	Reply::Text(said.unwrap_or_else(|said| said))
@@ -643,14 +643,14 @@ fn stamped_already<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	Some(format!(
 		"That's stamped already, in block {}: {} gives its proof",
 		stamp.block.1,
-		verify_text(name)
+		verify_text(name, hash)
 	))
 }
 
-fn verify_text(name: Option<&str>) -> String {
+fn verify_text(name: Option<&str>, hash: &Hash) -> String {
 	match name {
 		Some(name) => format!("'verify {name}'"),
-		None => String::from("'verify' with the document"),
+		None => format!("'verify {}'", Hex(hash)),
 	}
 }
 
@@ -659,7 +659,7 @@ fn stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	hash: &Hash,
 	name: Option<&str>,
 ) -> Result<String, String> {
-	let proof = verify_text(name);
+	let proof = verify_text(name, hash);
 	if let Some(said) = stamped_already(keeper, hash, name) {
 		return Ok(said);
 	}
@@ -768,6 +768,14 @@ fn when<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	format!("existed by {made} (block {height}). {last}")
 }
 
+/// How what was told as `name` is said: a document's path, or a hash.
+fn called(name: &str) -> String {
+	match hex(name) {
+		Some(hash) => format!("the hash {}", Hex(&hash)),
+		None => format!("'{name}'"),
+	}
+}
+
 /// What `verify` says of the document called `name`, by what this node has,
 /// and its proof, if there's one. Allocates.
 fn stamp_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
@@ -775,13 +783,14 @@ fn stamp_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	hash: &Hash,
 	name: &str,
 ) -> Reply {
+	let name = called(name);
 	let aux = keeper.aux().expect("kept");
 	let stamp = aux.stamps.get(hash);
 	let why = match stamp.as_ref().map(|stamp| stands(keeper, stamp)) {
 		Some(Ok(time)) => {
 			let stamp = stamp.expect("there's one");
 			return Reply::Proof {
-				said: format!("Proven: '{name}' {}", when(keeper, stamp.block.1, time)),
+				said: format!("Proven: {name} {}", when(keeper, stamp.block.1, time)),
 				proof: stamp.text(),
 			};
 		}
@@ -791,20 +800,50 @@ fn stamp_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	let waits = (aux.mine.leaves().iter()).any(|own| own.kind == Kind::Once && own.value == *hash);
 	if !waits && let Some((state, waiting)) = sent_state(keeper, hash) {
 		return Reply::Text(match waiting {
-			true => format!("Not yet: '{name}' is {state}"),
-			false => format!("Not stamped: '{name}': {state}"),
+			true => format!("Not yet: {name} is {state}"),
+			false => format!("Not stamped: {name}: {state}"),
 		});
 	}
 	Reply::Text(match (waits, why) {
-		(true, None) => format!("Not yet: '{name}' is waiting for a block of ours"),
+		(true, None) => format!("Not yet: {name} is waiting for a block of ours"),
 		(true, Some(why)) => {
-			format!("Not now: '{name}' was stamped, but {why}. It's to go in another block of ours")
+			format!("Not now: {name} was stamped, but {why}. It's to go in another block of ours")
 		}
-		(false, Some(why)) => format!("Not proven: '{name}' was stamped, but {why}"),
+		(false, Some(why)) => format!("Not proven: {name} was stamped, but {why}"),
 		(false, None) => format!(
-			"'{name}' has no stamp made here, as it is now. If you have its proof: verify-proof PROOF FILE"
+			"{name} has no stamp made here, as it is now. If you have its proof: verify-proof PROOF FILE|HASH"
 		),
 	})
+}
+
+/// The way from the hash of `stamp`, that holds, up to its block's header:
+/// each position, and the hash the path comes to there.
+fn path_text(stamp: &Stamp) -> String {
+	let mut said = format!("Its Merkle path, to the header of block {}:", stamp.block.1);
+	let mut hash = stamp.hash;
+	for (k, (at, beside)) in stamp.paths.iter().enumerate() {
+		let tree = match k + 1 == stamp.paths.len() {
+			true => "the block's aux tree",
+			false => "a tree of documents",
+		};
+		let _ = write!(
+			said,
+			"\n  leaf    {} at {} in {tree}",
+			Hex(&hash),
+			place(*at)
+		);
+		for hash in beside {
+			let _ = write!(said, "\n  beside  {}", Hex(hash));
+		}
+		hash = crate::aux_tree::root_of(&hash, *at, beside).expect("it holds");
+		let _ = write!(said, "\n  root    {}", Hex(&hash));
+	}
+	let _ = write!(
+		said,
+		"\n  which is the aux in the header of block {}",
+		Hex(&stamp.block.0)
+	);
+	said
 }
 
 /// What `verify-proof` says of `stamp`: of the document called `name`, whose
@@ -816,12 +855,14 @@ pub fn proven<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 ) -> String {
 	match (stands(keeper, stamp), name) {
 		(Ok(time), Some(name)) => {
-			format!("Proven: '{name}' {}", when(keeper, stamp.block.1, time))
+			let name = called(name);
+			format!("Proven: {name} {}", when(keeper, stamp.block.1, time))
 		}
 		(Ok(time), None) => format!(
-			"Valid: something with the BLAKE3 hash {} {}\nNo document was checked against it: verify-proof PROOF FILE does",
+			"Valid: the hash {} {}\n{}\nNo document was checked against it: verify-proof PROOF FILE|HASH does",
 			Hex(&stamp.hash),
-			when(keeper, stamp.block.1, time)
+			when(keeper, stamp.block.1, time),
+			path_text(stamp)
 		),
 		(Err(why), _) => format!("Not proven: {why}"),
 	}

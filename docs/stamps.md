@@ -155,19 +155,16 @@ operator adds by `stamp`. Pools and large miners can have tools of their own to
 take stamps in other ways. (One leaf can stand for any number of documents: see
 [Many documents, one leaf](aux-leaves.md#what-its-for).)
 
-**What was built for a few leaves is done differently for these:**
+**How it's kept and fetched** ([aux leaves](aux-leaves.md#downloading-as-blocks-are)):
 
-- **Keeping.** `leaves.dat` keeps each answer in a record of 1,243 bytes, with an
-  entry in memory for each. A week of the fullest blocks would be 4.7 GB and
-  3.8 million entries. So a block's stamps are one file instead (`src/aux_run.rs`):
-  1.25 MB for the fullest, and one entry in memory. An answer is found in it with a
-  few short reads.
-- **Fetching.** One answer at a time, the fullest block's 3,800 would take 6 minutes at
-  100 ms each. Up to 16 are asked for at once, no faster than a peer answers: about
-  30 seconds, with one packet in a hundred lost.
+- **Keeping.** A block's stamps are one file: 1.05 MB for the fullest, of 16 answers.
+  A week of those opens in a fraction of a second.
+- **Fetching.** As a block is, at each peer's own pace, from any peers that have them:
+  about half a second for the fullest, at 100 ms with one packet in a hundred lost, and
+  one round trip for a few.
 
 Both have a test at that size (`slow_a_week_of_the_fullest_blocks_is_held`,
-`slow_the_fullest_blocks_stamps_are_fetched_well_within_a_block`).
+`leaves_and_files_come_as_fast_as_blocks`).
 
 ## When it isn't stamped
 
