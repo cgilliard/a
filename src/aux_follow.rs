@@ -6,6 +6,11 @@
 //! them all. Those set at the prompt are kept (`follow_rules.dat`);
 //! those given at startup hold for the run, over any kept one they
 //! overlap.
+//!
+//! Blocks' stamps ([`STAMPS`]) are followed by every node unless it's told
+//! not to, so that a proof can get from the block's miner to whoever sent
+//! the stamp (see `docs/stamps.md`). A rule at that position takes its
+//! place, and so does one it overlaps.
 
 use crate::aux_tree::Position;
 use crate::error::{Code, Error};
@@ -17,11 +22,15 @@ use std::path::{Path, PathBuf};
 
 /// The file's name, in the data dir.
 pub const FILE: &str = "follow_rules.dat";
-const VERSION: u8 = 1;
+/// The version before had no word on stamps.
+const VERSION: u8 = 2;
+const BEFORE_STAMPS: u8 = 1;
 const ENTRY: usize = 1 + 4 + 1 + 8 + 4;
 
-/// The most rules a node has, and so a `FOLLOWS` carries.
-pub const MOST: usize = 4;
+/// The operator's rules, at most, but for one at [`STAMPS`]' position; and all of
+/// them with that.
+pub const RULES: usize = 4;
+pub const MOST: usize = RULES + 1;
 /// The bytes fetched for a block under a rule, if it doesn't say: the
 /// reference's largest file, or about 28,000 leaves.
 pub const MAX: u64 = 1 << 20;
@@ -41,6 +50,14 @@ pub struct Rule {
 	pub keep: u32,
 }
 
+/// The rule every node has, unless it's told otherwise.
+pub const STAMPS: Rule = Rule {
+	at: crate::stamp::BRANCH,
+	files: false,
+	max: MAX,
+	keep: crate::state::MAX_REORG as u32,
+};
+
 /// What a peer says it follows (`FOLLOWS`): a subtree, and whether the
 /// files too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +74,7 @@ pub type Follows = [Option<Follow>; MOST];
 pub enum Refusal {
 	/// It overlaps the rule at this position.
 	Overlaps(Position),
-	/// There are [`MOST`] already.
+	/// There are [`RULES`] already.
 	Full,
 	/// No rule follows that position.
 	Unknown,
@@ -136,6 +153,8 @@ pub struct Rules {
 	set: Vec<Rule>,
 	/// Given at startup: for the run.
 	given: Vec<Rule>,
+	/// [`STAMPS`] is followed, if no other overlaps it: kept.
+	stamps: bool,
 }
 
 fn io_error(e: &io::Error) -> Error {
@@ -154,14 +173,16 @@ impl Rules {
 			tmp: dir.join(format!("{FILE}.tmp")),
 			set: Vec::with_capacity(MOST),
 			given: Vec::with_capacity(MOST),
+			stamps: true,
 		};
 		if platform::exists(&rules.path) {
 			let bytes = fs::read(&rules.path).map_err(|e| io_error(&e))?;
-			rules.set = decode(&bytes).ok_or(Error::new(Code::FollowRulesCorrupt))?;
+			(rules.set, rules.stamps) =
+				decode(&bytes).ok_or(Error::new(Code::FollowRulesCorrupt))?;
 		}
 		for rule in given {
 			if rules.given.iter().any(|other| other.at.overlaps(rule.at))
-				|| rules.given.len() == MOST
+				|| (rule.at != STAMPS.at && rules.own_given() == RULES)
 			{
 				return Err(Error::new(Code::InvalidFollow));
 			}
@@ -170,12 +191,25 @@ impl Rules {
 		Ok(rules)
 	}
 
+	/// How many given aren't at [`STAMPS`]' position.
+	fn own_given(&self) -> usize {
+		(self.given.iter())
+			.filter(|rule| rule.at != STAMPS.at)
+			.count()
+	}
+
 	/// The rules followed now: those given, then those set that none
-	/// given overlaps, to [`MOST`].
+	/// given overlaps, to [`RULES`]; and blocks' stamps'.
 	pub fn all(&self) -> impl Iterator<Item = &Rule> {
 		let given = &self.given;
 		let set = (self.set.iter()).filter(|rule| !given.iter().any(|g| g.at.overlaps(rule.at)));
-		given.iter().chain(set).take(MOST)
+		let others = given.iter().chain(set);
+		let over = |rule: &&Rule| rule.at.overlaps(STAMPS.at);
+		let stamps = self.stamps && !others.clone().any(|rule| over(&rule));
+		let own = |rule: &&Rule| rule.at != STAMPS.at;
+		(others.clone().filter(own).take(RULES))
+			.chain(others.filter(move |rule| !own(rule)))
+			.chain(stamps.then_some(&STAMPS))
 	}
 
 	/// The rule whose subtree overlaps `at`, if one does.
@@ -201,12 +235,17 @@ impl Rules {
 			return Ok(Err(Refusal::Overlaps(other.at)));
 		}
 		self.given.retain(|other| other.at != rule.at);
-		let full = self.all().count() == MOST;
+		let others = (self.all().map(|other| other.at))
+			.filter(|at| ![rule.at, STAMPS.at].contains(at))
+			.count();
+		let full = rule.at != STAMPS.at && others == RULES;
 		match self.set.iter_mut().find(|other| other.at == rule.at) {
 			Some(other) => *other = rule,
 			None if full => return Ok(Err(Refusal::Full)),
 			None => self.set.push(rule),
 		}
+		// (Followed again as every node does, once this rule goes.)
+		self.stamps |= rule.at == STAMPS.at;
 		self.save()?;
 		Ok(Ok(()))
 	}
@@ -217,17 +256,18 @@ impl Rules {
 		let (set, given) = (self.set.len(), self.given.len());
 		self.set.retain(|rule| rule.at != at);
 		self.given.retain(|rule| rule.at != at);
-		if (set, given) == (self.set.len(), self.given.len()) {
+		let stamps = at == STAMPS.at && std::mem::take(&mut self.stamps);
+		if (set, given) == (self.set.len(), self.given.len()) && !stamps {
 			return Ok(Err(Refusal::Unknown));
 		}
-		if set != self.set.len() {
+		if set != self.set.len() || stamps {
 			self.save()?;
 		}
 		Ok(Ok(()))
 	}
 
 	fn save(&self) -> Result<(), Error> {
-		let bytes = encode(&self.set);
+		let bytes = encode(&self.set, self.stamps);
 		let written = platform::create(&self.tmp)
 			.and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
 			.and_then(|()| platform::rename(&self.tmp, &self.path));
@@ -238,8 +278,8 @@ impl Rules {
 	}
 }
 
-fn encode(rules: &[Rule]) -> Vec<u8> {
-	let mut out = vec![VERSION, rules.len() as u8];
+fn encode(rules: &[Rule], stamps: bool) -> Vec<u8> {
+	let mut out = vec![VERSION, u8::from(stamps), rules.len() as u8];
 	for rule in rules {
 		out.push(rule.at.depth);
 		out.extend(rule.at.index.to_le_bytes());
@@ -250,14 +290,15 @@ fn encode(rules: &[Rule]) -> Vec<u8> {
 	out
 }
 
-fn decode(bytes: &[u8]) -> Option<Vec<Rule>> {
-	let (&[version, count], rest) = bytes.split_first_chunk::<2>()?;
+/// The rules kept, and whether stamps are followed besides.
+fn decode(bytes: &[u8]) -> Option<(Vec<Rule>, bool)> {
+	let (stamps, count, rest) = match *bytes {
+		[BEFORE_STAMPS, count, ref rest @ ..] => (true, count, rest),
+		[VERSION, stamps @ 0..=1, count, ref rest @ ..] => (stamps == 1, count, rest),
+		_ => return None,
+	};
 	let (entries, tail) = rest.as_chunks::<ENTRY>();
-	if version != VERSION
-		|| !tail.is_empty()
-		|| entries.len() != usize::from(count)
-		|| entries.len() > MOST
-	{
+	if !tail.is_empty() || entries.len() != usize::from(count) || entries.len() > MOST {
 		return None;
 	}
 	let mut rules: Vec<Rule> = Vec::with_capacity(MOST);
@@ -280,7 +321,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<Rule>> {
 		}
 		rules.push(rule);
 	}
-	Some(rules)
+	Some((rules, stamps))
 }
 
 /// A `FOLLOWS`' body: a count, then for each a depth (1), an index (4,
@@ -396,14 +437,21 @@ mod tests {
 			rules.follow(rule("8 1").unwrap()).unwrap(),
 			Err(Refusal::Overlaps(at(4, 0)))
 		);
-		rules.follow(rule("4 1").unwrap()).unwrap().unwrap();
-		rules.follow(rule("4 2").unwrap()).unwrap().unwrap();
+		// Four, besides the stamps'.
+		for k in 1..4 {
+			(rules.follow(rule(&format!("4 {k}")).unwrap()).unwrap()).unwrap();
+		}
 		assert_eq!(
-			rules.follow(rule("4 3").unwrap()).unwrap(),
+			rules.follow(rule("4 4").unwrap()).unwrap(),
 			Err(Refusal::Full)
 		);
-		assert_eq!(rules.unfollow(at(4, 3)).unwrap(), Err(Refusal::Unknown));
-		rules.unfollow(at(4, 2)).unwrap().unwrap();
+		(rules.follow(rule("4 3 keep=9").unwrap()).unwrap()).unwrap();
+		(rules.follow(rule("4 15 keep=20").unwrap()).unwrap()).unwrap();
+		assert_eq!(rules.all().count(), MOST);
+		assert_eq!(rules.unfollow(at(4, 4)).unwrap(), Err(Refusal::Unknown));
+		for k in 2..4 {
+			rules.unfollow(at(4, k)).unwrap().unwrap();
+		}
 		// Kept; one given at startup over the one it overlaps, for the run.
 		drop(rules);
 		let given = rule("8 0 keep=5").unwrap();
@@ -411,8 +459,8 @@ mod tests {
 		let all: Vec<Rule> = rules.all().copied().collect();
 		assert_eq!(all.len(), 3);
 		assert_eq!(all[0], given);
-		assert_eq!(all[1].at, at(4, 15));
-		assert_eq!(all[1].keep, 20);
+		assert_eq!(all[1].at, at(4, 1));
+		assert_eq!((all[2].at, all[2].keep), (at(4, 15), 20));
 		assert_eq!(rules.over(at(12, 0)), Some(&given));
 		assert_eq!(rules.over(at(4, 9)), None);
 		let follows = rules.follows();
@@ -425,6 +473,61 @@ mod tests {
 		// A damaged file is said to be.
 		fs::write(dir.join(FILE), [VERSION, 1, 4]).unwrap();
 		assert!(Rules::open(&dir, &[]).is_err());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn stamps_are_followed_until_the_operator_says_not_to() {
+		let dir = dir("aux-follow-stamps");
+		let ats = |rules: &Rules| rules.all().map(|rule| rule.at).collect::<Vec<_>>();
+		let mut rules = Rules::open(&dir, &[]).unwrap();
+		assert_eq!(rules.all().collect::<Vec<_>>(), [&STAMPS]);
+		assert_eq!((STAMPS.at, STAMPS.keep), (at(4, 15), 1008));
+		// One of the operator's in its place, then neither: and kept so.
+		let own = rule("4 15 keep=20").unwrap();
+		rules.follow(own).unwrap().unwrap();
+		assert_eq!(rules.all().collect::<Vec<_>>(), [&own]);
+		rules.unfollow(STAMPS.at).unwrap().unwrap();
+		assert_eq!(ats(&rules), []);
+		let unknown = Err(Refusal::Unknown);
+		assert_eq!(rules.unfollow(STAMPS.at).unwrap(), unknown);
+		rules.follow(rule("4 0").unwrap()).unwrap().unwrap();
+		let mut rules = Rules::open(&dir, &[]).unwrap();
+		assert_eq!(ats(&rules), [at(4, 0)]);
+		// Given for a run, it's no more than that; followed again, kept.
+		let given = Rules::open(&dir, &[own]).unwrap();
+		assert_eq!(
+			ats(&given),
+			[own.at, at(4, 0)][..]
+				.iter()
+				.rev()
+				.copied()
+				.collect::<Vec<_>>()
+		);
+		rules.follow(STAMPS).unwrap().unwrap();
+		let rules = Rules::open(&dir, &[]).unwrap();
+		assert_eq!(ats(&rules), [at(4, 0), at(4, 15)]);
+		// One over or under it, in its place.
+		for other in ["0 0", "8 241"] {
+			let given = Rules::open(&dir, &[rule(other).unwrap()]).unwrap();
+			assert!(!ats(&given).contains(&STAMPS.at));
+		}
+		// Rules kept by a node before stamps were: followed besides.
+		let mut before = encode(&[rule("4 0").unwrap()], true);
+		before.remove(1);
+		before[0] = BEFORE_STAMPS;
+		fs::write(dir.join(FILE), &before).unwrap();
+		let rules = Rules::open(&dir, &[]).unwrap();
+		assert_eq!(ats(&rules), [at(4, 0), at(4, 15)]);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn stamps_unfollowed_are_so_after_a_restart() {
+		let dir = dir("aux-follow-no-stamps");
+		let mut rules = Rules::open(&dir, &[]).unwrap();
+		rules.unfollow(STAMPS.at).unwrap().unwrap();
+		assert_eq!(Rules::open(&dir, &[]).unwrap().all().count(), 0);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -449,6 +552,7 @@ mod tests {
 				at: at(32, u32::MAX),
 				files: false,
 			}),
+			None,
 			None,
 			None,
 		];

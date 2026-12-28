@@ -82,7 +82,9 @@ use crate::rand::Rng;
 use crate::scrypt;
 use crate::sphincs::{self, SIGNATURE_SIZE, SecretKey};
 use crate::state_tree::{OUTPUT, Output};
-use crate::transaction::{self, Address, COUNTS, Draft, INPUT, Input, Memo, SIGNER, Transaction};
+use crate::transaction::{
+	self, Address, COUNTS, Draft, INPUT, Input, Memo, SIGNER, STAMP, Transaction,
+};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -280,6 +282,17 @@ struct Spent {
 	owned: Owned,
 }
 
+/// What a transaction does besides paying: operations on names, updates of
+/// them (each under the wallet's address of that number), what those come
+/// to, and its stamp.
+#[derive(Clone, Copy, Default)]
+struct Does<'a> {
+	ops: &'a [Op],
+	updates: &'a [(u32, name::Record)],
+	naming: Option<Naming>,
+	stamp: Option<Hash>,
+}
+
 /// What a row of the history is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -293,6 +306,9 @@ pub enum Kind {
 	/// first byte of its memo what's done ([`name::COMMIT`],
 	/// [`name::REVEAL`], [`name::UPDATE`], or [`GIVE`]).
 	Named = 2,
+	/// A stamp sent for a block to have, and nothing paid but the fee: its
+	/// `to` is the stamp.
+	Stamped = 3,
 }
 
 /// What a row of [`Kind::Named`] says of a name handed on to another owner.
@@ -436,6 +452,8 @@ pub struct Plan {
 	pub cancels: bool,
 	/// What it does to a name, if anything.
 	pub naming: Option<Naming>,
+	/// The stamp it sends, if any.
+	pub stamp: Option<Hash>,
 }
 
 /// How many bytes a transaction of these counts is.
@@ -1065,12 +1083,11 @@ impl Wallet {
 			outputs.push(transaction::output(&self.addresses[0], change, &[0; 4]));
 		}
 		let paid = (to, memo, amount);
-		self.planned(&chosen, outputs, fee, None, paid, (&[], &[], None))
+		self.planned(&chosen, outputs, fee, None, paid, Does::default())
 	}
 
 	/// What `naming` does, paying `rate` units a byte, the rest of what it
-	/// spends back to address 0: what's to be signed. It spends the wallet's
-	/// largest outputs first, as few as pay the fee and leave at least dust.
+	/// spends back to address 0: what's to be signed.
 	pub fn plan_names(&self, naming: Naming, rate: u64, rules: &Rules) -> Result<Plan, Unpaid> {
 		let record = *naming.record();
 		let salt = || self.salt(&record.name).ok_or(Unpaid::NoNamesKey);
@@ -1092,6 +1109,37 @@ impl Wallet {
 			}
 			Naming::Update { owner, .. } => (Vec::new(), vec![(owner, record)]),
 		};
+		let does = Does {
+			ops: &ops,
+			updates: &updates,
+			naming: Some(naming),
+			stamp: None,
+		};
+		self.plan_own((&self.addresses[0], 0), does, rate, rules)
+	}
+
+	/// The stamp `stamp` sent for a block to have (`docs/stamps.md`), paying
+	/// `rate` units a byte, the rest of what it spends back to address 0:
+	/// what's to be signed.
+	pub fn plan_stamp(&self, stamp: &Hash, rate: u64, rules: &Rules) -> Result<Plan, Unpaid> {
+		let does = Does {
+			stamp: Some(*stamp),
+			..Does::default()
+		};
+		self.plan_own((stamp, 0), does, rate, rules)
+	}
+
+	/// What `does` does, all it spends but the fee back to address 0; its
+	/// row to say it's to `to`. It spends the wallet's largest outputs
+	/// first, as few as pay the fee and leave at least dust.
+	fn plan_own(
+		&self,
+		(to, amount): (&Hash, u64),
+		does: Does<'_>,
+		rate: u64,
+		rules: &Rules,
+	) -> Result<Plan, Unpaid> {
+		let Does { ops, updates, .. } = does;
 		let mut free: Vec<(u32, Owned)> = (self.spendable())
 			.map(|owned| {
 				let number = self.number(transaction::address(&owned.output));
@@ -1104,7 +1152,7 @@ impl Wallet {
 		let change = |value| transaction::output(&self.addresses[0], value, &[0; 4]);
 		let fee_of = |chosen: &[(u32, Owned)]| -> Result<u64, Unpaid> {
 			// (Its length is the same whatever the change.)
-			let draft = self.draft(chosen, &[change(1)], (&ops, &updates));
+			let draft = self.draft(chosen, &[change(1)], does);
 			let length = draft.as_bytes().len();
 			match length <= rules.max_tx {
 				true => Ok(rate.saturating_mul(length as u64)),
@@ -1116,6 +1164,7 @@ impl Wallet {
 		let signers = 1 + usize::from(updates.iter().any(|(owner, _)| *owner != 0));
 		let kinds = (ops.iter().map(Op::kind)).chain(updates.iter().map(|_| name::UPDATE));
 		let extra: usize = kinds.map(|kind| name::len_of(kind).expect("one")).sum();
+		let extra = extra + does.stamp.map_or(0, |_| STAMP);
 		let alone = rate.saturating_mul((bytes(signers, 1, 1) + extra) as u64);
 		let mut need = alone.saturating_add(rules.dust);
 		for owned in free {
@@ -1124,23 +1173,17 @@ impl Wallet {
 			let fee = fee_of(&chosen)?;
 			need = fee.saturating_add(rules.dust);
 			if have >= need {
-				let (to, memo) = (&self.addresses[0], &[0; 4]);
 				let outputs = vec![change(have - fee)];
-				let named = (&ops[..], &updates[..], Some(naming));
-				return self.planned(&chosen, outputs, fee, None, (to, memo, 0), named);
+				let paid = (to, &[0; 4], amount);
+				return self.planned(&chosen, outputs, fee, None, paid, does);
 			}
 		}
 		Err(Unpaid::Short { have, need })
 	}
 
-	/// The transaction spending `chosen`, making `outputs`, and doing `ops`
-	/// and `updates` (each under the wallet's address of that number).
-	fn draft(
-		&self,
-		chosen: &[(u32, Owned)],
-		outputs: &[Output],
-		(ops, updates): (&[Op], &[(u32, name::Record)]),
-	) -> Draft {
+	/// The transaction spending `chosen`, making `outputs`, and doing what
+	/// `does` does.
+	fn draft(&self, chosen: &[(u32, Owned)], outputs: &[Output], does: Does<'_>) -> Draft {
 		let inputs: Vec<(Address, Input)> = (chosen.iter())
 			.map(|(n, owned)| {
 				(
@@ -1149,10 +1192,14 @@ impl Wallet {
 				)
 			})
 			.collect();
-		let updates: Vec<(Address, name::Record)> = (updates.iter())
+		let updates: Vec<(Address, name::Record)> = (does.updates.iter())
 			.map(|(n, record)| (self.addresses[*n as usize], *record))
 			.collect();
-		Draft::with_names(&inputs, outputs, ops, &updates).expect("a transaction")
+		let draft = Draft::with_names(&inputs, outputs, does.ops, &updates).expect("a transaction");
+		match &does.stamp {
+			Some(stamp) => draft.stamped(stamp),
+			None => draft,
+		}
 	}
 
 	fn planned(
@@ -1162,11 +1209,11 @@ impl Wallet {
 		fee: u64,
 		replaces: Option<u32>,
 		(to, memo, amount): (&Address, &Memo, u64),
-		(ops, updates, naming): (&[Op], &[(u32, name::Record)], Option<Naming>),
+		does: Does<'_>,
 	) -> Result<Plan, Unpaid> {
-		let draft = self.draft(chosen, &outputs, (ops, updates));
+		let draft = self.draft(chosen, &outputs, does);
 		let mut signers: Vec<u32> = chosen.iter().map(|(n, _)| *n).collect();
-		signers.extend(updates.iter().map(|(n, _)| *n));
+		signers.extend(does.updates.iter().map(|(n, _)| *n));
 		signers.sort_unstable();
 		signers.dedup();
 		Ok(Plan {
@@ -1178,7 +1225,8 @@ impl Wallet {
 			fee,
 			replaces,
 			cancels: false,
-			naming,
+			naming: does.naming,
+			stamp: does.stamp,
 		})
 	}
 
@@ -1195,9 +1243,9 @@ impl Wallet {
 	}
 
 	fn replace(&self, number: u32, rate: u64, rules: &Rules, cancel: bool) -> Result<Plan, Unpaid> {
-		let row = self.row(number).filter(|row| {
-			matches!(row.kind, Kind::Sent | Kind::Named) && row.stage == Stage::Pending
-		});
+		let row = self
+			.row(number)
+			.filter(|row| row.kind != Kind::Received && row.stage == Stage::Pending);
 		let row = row.ok_or(Unpaid::NoRow)?;
 		let sending = self
 			.sending
@@ -1233,6 +1281,8 @@ impl Wallet {
 			true => (self.addresses[0], [0; 4]),
 			false => (row.to, row.memo),
 		};
+		// So with its stamp.
+		let stamp = transaction.stamp().copied().filter(|_| !cancel);
 		let count = if cancel {
 			1
 		} else {
@@ -1240,6 +1290,7 @@ impl Wallet {
 		};
 		let kinds = (ops.iter().map(Op::kind)).chain(updates.iter().map(|_| name::UPDATE));
 		let extra: usize = kinds.map(|kind| name::len_of(kind).expect("one")).sum();
+		let extra = extra + stamp.map_or(0, |_| STAMP);
 		let length = (bytes(signers, chosen.len(), count) + extra) as u64;
 		// The pool's rule: the fee it replaces, and its own floor besides.
 		let fee = rate
@@ -1264,8 +1315,8 @@ impl Wallet {
 				// one of the wallet's.
 				let more = fee - old_fee;
 				let mut kept: Vec<Output> = transaction.outputs().to_vec();
-				// (One on a name's has only its change.)
-				let least = usize::from(row.kind != Kind::Named);
+				// (One on a name, or for a stamp, has only its change.)
+				let least = usize::from(row.kind == Kind::Sent);
 				let change = (kept.len() > least).then(|| kept.len() - 1);
 				let Some(change) = change else {
 					return Err(Unpaid::Short {
@@ -1285,8 +1336,13 @@ impl Wallet {
 			}
 		};
 		let paid = (&to, &memo, amount);
-		let named = (&ops[..], &updates[..], naming);
-		let mut plan = self.planned(&chosen, outputs, fee, Some(number), paid, named)?;
+		let does = Does {
+			ops: &ops,
+			updates: &updates,
+			naming,
+			stamp,
+		};
+		let mut plan = self.planned(&chosen, outputs, fee, Some(number), paid, does)?;
 		plan.cancels = cancel;
 		Ok(plan)
 	}
@@ -1330,6 +1386,8 @@ impl Wallet {
 			.expect("taken by the pool")
 			.commitment(&self.network);
 		let (kind, to, memo) = match plan.naming.filter(|_| !plan.cancels) {
+			// (A payment is never of nothing.)
+			None if plan.stamp.is_some() && plan.amount == 0 => (Kind::Stamped, plan.to, plan.memo),
 			None => (Kind::Sent, plan.to, plan.memo),
 			Some(naming) => {
 				let record = naming.record();
@@ -1570,6 +1628,7 @@ impl Wallet {
 				0 => Kind::Sent,
 				1 => Kind::Received,
 				2 => Kind::Named,
+				3 => Kind::Stamped,
 				_ => return Err(corrupt()),
 			};
 			let (stage, value) = (r.u8()?, r.u64()?);
@@ -2666,6 +2725,52 @@ mod tests {
 		assert_eq!(opened.salt(&bob.name), world.wallet.salt(&bob.name));
 		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
 		assert!(read.has_names_key());
+	}
+
+	#[test]
+	fn a_stamp_is_sent_for_its_fee_and_kept_when_that_goes_up() {
+		let mut world = World::new("wallet-stamp");
+		let a = world.address(0);
+		let length = (bytes(1, 1, 1) + STAMP) as u64;
+		let stamp = [9; 32];
+		// Nothing to pay it with: what it would take, and dust to leave.
+		assert_eq!(
+			world.wallet.plan_stamp(&stamp, 30, &RULES).unwrap_err(),
+			Unpaid::Short {
+				have: 0,
+				need: 30 * length + RULES.dust
+			}
+		);
+		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
+		let plan = world.wallet.plan_stamp(&stamp, 30, &RULES).unwrap();
+		assert_eq!((plan.fee, plan.amount), (30 * length, 0));
+		assert_eq!((plan.stamp, plan.to), (Some(stamp), stamp));
+		assert_eq!(plan.draft.as_bytes().len() as u64, length);
+		let first = world.send(&plan).unwrap();
+		let row = *world.wallet.row(first).unwrap();
+		assert_eq!((row.kind, row.to), (Kind::Stamped, stamp));
+		// Its bytes are kept with it, and its row, in the file.
+		world.wallet.save().unwrap();
+		let read = Wallet::read(&world.wallet.path.clone(), &DEV);
+		let read = read.unwrap().unwrap();
+		assert_eq!(read.row(first), Some(&row));
+		let sent = Transaction::read(read.bytes_of(first).unwrap()).unwrap();
+		assert_eq!(sent.stamp(), Some(&stamp));
+		// Paying more, it's still there; cancelled, it isn't.
+		let bumped = world.wallet.bump(first, 100, &RULES).unwrap();
+		assert_eq!((bumped.fee, bumped.stamp), (100 * length, Some(stamp)));
+		let second = world.send(&bumped).unwrap();
+		assert_eq!(world.wallet.row(second).unwrap().kind, Kind::Stamped);
+		let sent = world.wallet.bytes_of(second).unwrap();
+		assert_eq!(Transaction::read(sent).unwrap().stamp(), Some(&stamp));
+		let cancel = world.wallet.cancel(second, 0, &RULES).unwrap();
+		assert_eq!(cancel.stamp, None);
+		assert_eq!(cancel.fee, 100 * length + 25 * bytes(1, 1, 1) as u64);
+		let third = world.send(&cancel).unwrap();
+		assert_eq!(world.wallet.row(third).unwrap().kind, Kind::Sent);
+		world.mine();
+		let stage = world.wallet.row(third).unwrap().stage;
+		assert_eq!(stage, Stage::Confirmed(2));
 	}
 
 	#[test]

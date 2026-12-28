@@ -21,8 +21,9 @@
 //!   transaction's parts all come from one peer: if it's asked of another,
 //!   it's begun again.
 //! - **Whole:** it's the caller's to offer to the pool, which says whether
-//!   its sender is to be banned; then it's no longer waited for, whatever
-//!   came of it.
+//!   its sender is to be banned; then it's no longer waited for, unless it
+//!   was refused for what's wrong with that copy alone: then it's asked of
+//!   the next that told of it.
 
 use crate::domain::Hash;
 use crate::fetch::{MILLI, Micros, SECOND};
@@ -357,6 +358,12 @@ impl Relay {
 		let r = self.rooms[room].take().expect("a room whole");
 		self.peers[usize::from(r.from.peer)].fetching -= 1;
 		self.end(r.wait);
+	}
+
+	/// The transaction whole in `room` was refused for what another peer's
+	/// copy may not have: the next that told of it is asked.
+	pub fn ask_another(&mut self, room: usize) {
+		self.give_up(room);
 	}
 
 	/// A `NO_BLOCK` from `peer`, answering `id`: whether it was of an ask
@@ -768,6 +775,18 @@ mod tests {
 			panic!("whole");
 		};
 		assert_eq!(relay.whole(room), (&id(1), &tx[..]));
+		// Refused for what's wrong with that copy: the next is asked.
+		relay.ask_another(room);
+		relay.poll(1, &NOTHING, &mut sent);
+		let [(0, of, ask)] = sent.asks()[..] else {
+			panic!("asked of the other");
+		};
+		assert_eq!(of, id(1));
+		let mut came = Came::Nothing;
+		for (header, bytes) in &self::parts(ask, &tx) {
+			came = relay.fragment(0, header, bytes, 1);
+		}
+		assert_eq!(came, Came::Whole(room));
 		relay.offered(room);
 		assert_eq!(relay.waiting(), 0);
 		relay.poll(2, &NOTHING, &mut sent);

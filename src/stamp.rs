@@ -1,11 +1,15 @@
-//! Timestamps (`stamp`, `verify`): proof that a document was there by the
-//! time a block was made. See `docs/aux-leaves.md`.
+//! Timestamps (`stamp`, `verify`, `verify-proof`): proof that a document was
+//! there by the time a block was made. See `docs/aux-leaves.md`.
 //!
 //! The document's hash is a once leaf of a block of ours, under
 //! [`BRANCH`]; nothing else of it leaves the machine. Once the block's the
-//! chain's, its stamp is written: where the leaf is, the hashes beside its
+//! chain's, its stamp is kept: where the leaf is, the hashes beside its
 //! path, and the block. With that and the block's header, which every node
 //! keeps, anyone can check it, and nobody has to keep anything for it.
+//!
+//! The leaf can be the root of a tree of many documents, made as an aux
+//! tree is: then each one's stamp has its path in that tree too. That's how
+//! a service stamps for others, all with one leaf.
 //!
 //! The branch is these commands' convention, so that stamps and published
 //! files keep off each other's path. A stamp says where its leaf is, so one
@@ -18,7 +22,7 @@ use crate::mining::Hex;
 use crate::platform;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Where stamps go, by convention.
@@ -29,84 +33,130 @@ pub const BRANCH: Position = Position {
 
 /// The stamps' directory, in the data dir.
 pub const DIR: &str = "stamps";
+const BEGIN: &str = "---Begin stamp proof---";
+const END: &str = "---End stamp proof---";
 const FIRST_LINE: &str = "tabminer stamp 1";
-/// The most bytes of a stamp's file: 32 hashes beside the path, and more
-/// than what's around them.
-pub const MOST: u64 = 4096;
+/// The most bytes of a file a proof is read from: a mail with one in it.
+pub const MOST: u64 = 1 << 20;
+/// The most trees a stamp goes up through, the block's included.
+pub const TREES: usize = 4;
 
 /// A document's stamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stamp {
-	/// The document's plain BLAKE3 hash: the leaf's value.
+	/// The document's plain BLAKE3 hash.
 	pub hash: Hash,
 	/// The block, and its height.
 	pub block: (Hash, u32),
-	pub at: Position,
-	/// The hashes beside the leaf's path, from it up.
-	pub beside: Vec<Hash>,
+	/// Where it is in a tree, and the hashes beside its path, from it up;
+	/// then where that tree's root is in the next, and so on. The last is
+	/// the block's.
+	pub paths: Vec<(Position, Vec<Hash>)>,
+}
+
+/// Why a text has no stamp to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+	/// There's none in it.
+	Missing,
+	/// There is, but not all of it, or it was changed.
+	Damaged,
 }
 
 impl Stamp {
-	/// Whether the block with `aux` in its header has the leaf.
+	/// Whether the block with `aux` in its header has it.
 	pub fn holds(&self, aux: &Hash) -> bool {
-		aux_tree::verify(&self.hash, self.at, &self.beside, aux)
+		let up = |hash: Hash, (at, beside): &(Position, Vec<Hash>)| {
+			aux_tree::root_of(&hash, *at, beside)
+		};
+		!self.paths.is_empty() && self.paths.iter().try_fold(self.hash, up) == Some(*aux)
 	}
 
-	/// As it's written: lines of text. Allocates.
+	/// The proof, as it's told and saved: lines of text, none longer than a
+	/// mail's. Allocates.
 	pub fn text(&self) -> String {
 		let mut out = format!(
-			"{FIRST_LINE}\nhash {}\nblock {} {}\nleaf {} {}\n",
+			"{BEGIN}\n{FIRST_LINE}\nhash {}\nblock {} {}\n",
 			Hex(&self.hash),
 			self.block.1,
 			Hex(&self.block.0),
-			self.at.depth,
-			self.at.index
 		);
-		for hash in &self.beside {
-			let _ = writeln!(out, "beside {}", Hex(hash));
+		for (at, beside) in &self.paths {
+			let _ = writeln!(out, "leaf {} {}", at.depth, at.index);
+			for hash in beside {
+				let _ = writeln!(out, "beside {}", Hex(hash));
+			}
 		}
+		out.push_str(END);
+		out.push('\n');
 		out
 	}
 
-	/// The stamp `text` is, if it's one. Allocates.
-	pub fn read(text: &str) -> Option<Self> {
-		let hex = crate::aux_console::hex;
-		let mut lines = text.lines();
-		if lines.next()? != FIRST_LINE {
-			return None;
+	/// The first stamp in `text`, whatever's around it; a mail's quote
+	/// marks and spaces are passed over. Allocates.
+	pub fn read(text: &str) -> Result<Self, Unread> {
+		let mut lines = (text.lines())
+			.map(|line| line.trim_start_matches(['>', ' ', '\t']).trim_end())
+			.filter(|line| !line.is_empty());
+		// One kept before there were these lines around it is all there is.
+		let whole = match lines.find(|line| [BEGIN, FIRST_LINE].contains(line)) {
+			None => return Err(Unread::Missing),
+			Some(line) => line == FIRST_LINE,
+		};
+		if !whole && lines.next() != Some(FIRST_LINE) {
+			return Err(Unread::Damaged);
 		}
+		Self::read_lines(lines, whole).ok_or(Unread::Damaged)
+	}
+
+	/// The rest, after the first line, to the last: the end of the text if
+	/// it's the `whole` of it.
+	fn read_lines<'a>(mut lines: impl Iterator<Item = &'a str>, whole: bool) -> Option<Self> {
+		let hex = crate::aux_console::hex;
 		let hash = hex(lines.next()?.strip_prefix("hash ")?)?;
 		let (height, id) = lines.next()?.strip_prefix("block ")?.split_once(' ')?;
 		let block = (hex(id)?, height.parse().ok()?);
-		let (depth, index) = lines.next()?.strip_prefix("leaf ")?.split_once(' ')?;
-		let at = Position::new(depth.parse().ok()?, index.parse().ok()?)?;
-		let mut beside = Vec::new();
-		for line in lines {
-			beside.push(hex(line.strip_prefix("beside ")?)?);
+		let mut paths: Vec<(Position, Vec<Hash>)> = Vec::new();
+		loop {
+			let line = match lines.next() {
+				Some(END) => break,
+				None if whole => break,
+				line => line?,
+			};
+			if let Some(at) = line.strip_prefix("leaf ") {
+				let (depth, index) = at.split_once(' ')?;
+				let at = Position::new(depth.parse().ok()?, index.parse().ok()?)?;
+				if paths.len() == TREES {
+					return None;
+				}
+				paths.push((at, Vec::new()));
+			} else {
+				let (_, beside) = paths.last_mut()?;
+				beside.push(hex(line.strip_prefix("beside ")?)?);
+			}
 		}
-		(beside.len() == usize::from(at.depth)).then_some(Self {
-			hash,
-			block,
-			at,
-			beside,
-		})
+		let full = |(at, beside): &(Position, Vec<Hash>)| beside.len() == usize::from(at.depth);
+		(!paths.is_empty() && paths.iter().all(full)).then_some(Self { hash, block, paths })
 	}
 }
 
-/// The stamp in the file at `path`: `None` if there's no file, or it isn't
-/// one. Allocates.
-pub fn read_file(path: &Path) -> Option<Stamp> {
-	if fs::metadata(path).ok()?.len() > MOST {
-		return None;
-	}
-	Stamp::read(&fs::read_to_string(path).ok()?)
+/// The stamp in the file at `path`: or why there's none. Allocates.
+pub fn read_file(path: &Path) -> io::Result<Result<Stamp, Unread>> {
+	let mut bytes = Vec::new();
+	fs::File::open(path)?.take(MOST).read_to_end(&mut bytes)?;
+	Ok(Stamp::read(&String::from_utf8_lossy(&bytes)))
 }
 
-/// The stamp's file beside the document at `path`: `NAME.stamp`.
-pub fn beside(path: &Path) -> PathBuf {
-	let mut name = path.as_os_str().to_owned();
-	name.push(".stamp");
-	name.into()
+/// Saves `proof` at `path`, in place of nothing but another proof: or why
+/// it isn't.
+pub fn save_proof(path: &Path, proof: &str) -> Result<(), String> {
+	if platform::exists(path) && !matches!(read_file(path), Ok(Ok(_) | Err(Unread::Damaged))) {
+		return Err(format!(
+			"'{}' is there already, and isn't a proof: nothing's saved",
+			path.display()
+		));
+	}
+	save(path, proof).map_err(|e| format!("'{}' couldn't be written: {e}", path.display()))
 }
 
 fn save(path: &Path, text: &str) -> io::Result<()> {
@@ -133,8 +183,7 @@ fn io_error(e: &io::Error) -> Error {
 }
 
 /// The stamps made here, each kept for good in the data dir's `stamps/`
-/// (`HASH.stamp`), and where the document was (`HASH.to`), if it's known,
-/// for a copy beside it.
+/// (`HASH.stamp`).
 pub struct Stamps {
 	dir: PathBuf,
 	/// Those seen to be written: each document, and its block.
@@ -155,18 +204,14 @@ impl Stamps {
 		&self.dir
 	}
 
-	fn path(&self, hash: &Hash, kind: &str) -> PathBuf {
-		self.dir.join(format!("{}.{kind}", Hex(hash)))
-	}
-
-	/// The document `hash` is at `path`: its stamp is to be put beside it.
-	pub fn is_at(&self, hash: &Hash, path: &str) -> Result<(), Error> {
-		save(&self.path(hash, "to"), path).map_err(|e| io_error(&e))
+	fn path(&self, hash: &Hash) -> PathBuf {
+		self.dir.join(format!("{}.stamp", Hex(hash)))
 	}
 
 	/// The stamp made here of the document `hash`, if there's one.
 	pub fn get(&self, hash: &Hash) -> Option<Stamp> {
-		read_file(&self.path(hash, "stamp")).filter(|stamp| stamp.hash == *hash)
+		let stamp = read_file(&self.path(hash)).ok()?.ok()?;
+		(stamp.hash == *hash).then_some(stamp)
 	}
 
 	/// Whether the stamp of the document `hash` in the block `id` is
@@ -188,23 +233,12 @@ impl Stamps {
 		self.written.retain(|(written, _)| written != hash);
 	}
 
-	/// Writes `stamp`, and a copy beside its document, unless what's there
-	/// isn't a stamp: where to look for it, the copy if there is one.
-	pub fn write(&mut self, stamp: &Stamp) -> Result<PathBuf, Error> {
-		let path = self.path(&stamp.hash, "stamp");
-		let text = stamp.text();
-		save(&path, &text).map_err(|e| io_error(&e))?;
+	/// Keeps `stamp`, in place of the document's one before.
+	pub fn write(&mut self, stamp: &Stamp) -> Result<(), Error> {
+		save(&self.path(&stamp.hash), &stamp.text()).map_err(|e| io_error(&e))?;
 		self.written.retain(|(hash, _)| *hash != stamp.hash);
 		self.written.push((stamp.hash, stamp.block.0));
-		let Ok(document) = fs::read_to_string(self.path(&stamp.hash, "to")) else {
-			return Ok(path);
-		};
-		let copy = beside(Path::new(&document));
-		let free = !platform::exists(&copy) || read_file(&copy).is_some();
-		match free && save(&copy, &text).is_ok() {
-			true => Ok(copy),
-			false => Ok(path),
-		}
+		Ok(())
 	}
 }
 
@@ -214,30 +248,31 @@ mod tests {
 	use crate::aux_tree::Leaf;
 	use crate::test_support::temp_dir;
 
-	fn stamp() -> (Stamp, Hash) {
-		let at = |depth, index| Position::new(depth, index).unwrap();
-		let mut leaves = [
-			Leaf {
-				at: at(4, 0),
-				value: [1; 32],
-			},
-			Leaf {
-				at: at(5, 30),
-				value: [2; 32],
-			},
-			Leaf {
-				at: at(5, 31),
-				value: [3; 32],
-			},
-		];
+	fn at(depth: u8, index: u32) -> Position {
+		Position::new(depth, index).unwrap()
+	}
+
+	/// A tree of `leaves`, the one at `of`'s path in it, and its root.
+	fn tree(leaves: &[(Position, u8)], of: Position) -> ((Position, Vec<Hash>), Hash) {
+		let mut leaves: Vec<Leaf> = (leaves.iter())
+			.map(|&(at, value)| Leaf {
+				at,
+				value: [value; 32],
+			})
+			.collect();
 		aux_tree::sort(&mut leaves);
+		((of, aux_tree::proof(&leaves, of)), aux_tree::root(&leaves))
+	}
+
+	fn stamp() -> (Stamp, Hash) {
+		let leaves = [(at(4, 0), 1), (at(5, 30), 2), (at(5, 31), 3)];
+		let (path, aux) = tree(&leaves, at(5, 31));
 		let stamp = Stamp {
 			hash: [3; 32],
 			block: ([9; 32], 77),
-			at: at(5, 31),
-			beside: aux_tree::proof(&leaves, at(5, 31)),
+			paths: vec![path],
 		};
-		(stamp, aux_tree::root(&leaves))
+		(stamp, aux)
 	}
 
 	#[test]
@@ -245,67 +280,136 @@ mod tests {
 		let (stamp, aux) = stamp();
 		assert!(stamp.holds(&aux) && !stamp.holds(&[0; 32]));
 		let text = stamp.text();
-		let read = Stamp::read(&text).unwrap();
-		assert_eq!(read, stamp);
-		// Any change to what it says: no stamp, or one that doesn't hold.
+		assert!(text.starts_with("---Begin stamp proof---\n"));
+		assert!(text.ends_with("---End stamp proof---\n"));
+		assert!(text.lines().all(|line| line.len() < 78));
+		assert_eq!(Stamp::read(&text), Ok(stamp.clone()));
+		// Any line gone: no stamp.
 		for (line, _) in text.lines().enumerate() {
 			let less: Vec<&str> = (text.lines().enumerate())
 				.filter(|(k, _)| *k != line)
 				.map(|(_, line)| line)
 				.collect();
-			assert_eq!(Stamp::read(&less.join("\n")), None, "{line}");
+			let read = Stamp::read(&less.join("\n"));
+			// Without the line it begins with, it's one as they were kept,
+			// which its last line is no part of.
+			assert!(
+				read.is_err() || (line == 0 && read == Ok(stamp.clone())),
+				"{line}"
+			);
 		}
-		assert_eq!(Stamp::read(&format!("{text}more\n")), None);
-		assert_eq!(Stamp::read(&text.replace("leaf 5 31", "leaf 5 32")), None);
-		let moved = Stamp::read(&text.replace("leaf 5 31", "leaf 5 30")).unwrap();
-		assert!(!moved.holds(&aux));
-		// The deepest there can be fits.
-		let deepest = Stamp {
-			at: Position::new(32, u32::MAX).unwrap(),
-			beside: vec![[7; 32]; 32],
-			block: ([9; 32], u32::MAX),
-			..stamp
-		};
-		assert!(deepest.text().len() as u64 <= MOST);
+		let damaged = |from: &str, to: &str| Stamp::read(&text.replace(from, to));
+		assert_eq!(damaged("leaf 5 31", "leaf 5 32"), Err(Unread::Damaged));
+		assert_eq!(damaged("leaf 5 31", "leaf 4 15"), Err(Unread::Damaged));
+		assert_eq!(damaged("leaf 5 31\n", ""), Err(Unread::Damaged));
+		let more = format!("beside {}\n---End", Hex(&[0; 32]));
+		assert_eq!(damaged("---End", &more), Err(Unread::Damaged));
+		assert_eq!(damaged("---End", "more\n---End"), Err(Unread::Damaged));
+		assert!(!damaged("leaf 5 31", "leaf 5 30").unwrap().holds(&aux));
+		assert_eq!(Stamp::read("nothing\nhere"), Err(Unread::Missing));
 	}
 
 	#[test]
-	fn a_stamp_is_kept_and_put_beside_its_document_over_nothing_but_a_stamp() {
+	fn a_stamp_is_found_in_a_mail_and_as_it_was_kept_before() {
+		let (stamp, _) = stamp();
+		let text = stamp.text();
+		let mail = format!("Hello,\nhere it is:\n\n{text}\nBye\nhash of nothing\n");
+		assert_eq!(Stamp::read(&mail), Ok(stamp.clone()));
+		let quoted: String = mail.lines().map(|line| format!(">> {line} \r\n")).collect();
+		assert_eq!(Stamp::read(&quoted), Ok(stamp.clone()));
+		let bare = text.replace("---Begin stamp proof---\n", "");
+		let bare = bare.replace("---End stamp proof---\n", "");
+		assert_eq!(Stamp::read(&bare), Ok(stamp));
+	}
+
+	#[test]
+	fn a_document_among_many_is_proven_by_the_one_leaf_of_them_all() {
+		let (mine, root) = tree(&[(at(3, 1), 7), (at(3, 2), 8), (at(1, 1), 9)], at(3, 2));
+		let mut leaves = [
+			Leaf {
+				at: at(4, 15),
+				value: root,
+			},
+			Leaf {
+				at: at(4, 0),
+				value: [1; 32],
+			},
+		];
+		aux_tree::sort(&mut leaves);
+		let aux = aux_tree::root(&leaves);
+		let stamp = Stamp {
+			hash: [8; 32],
+			block: ([9; 32], 77),
+			paths: vec![
+				mine.clone(),
+				(at(4, 15), aux_tree::proof(&leaves, at(4, 15))),
+			],
+		};
+		assert!(stamp.holds(&aux));
+		assert_eq!(Stamp::read(&stamp.text()), Ok(stamp.clone()));
+		// Not another's hash, nor either path alone.
+		let mut other = stamp.clone();
+		other.hash = [7; 32];
+		assert!(!other.holds(&aux));
+		for k in 0..2 {
+			let mut less = stamp.clone();
+			less.paths.remove(k);
+			assert!(!less.holds(&aux));
+		}
+		let none = Stamp {
+			paths: Vec::new(),
+			hash: aux,
+			..stamp.clone()
+		};
+		assert!(!none.holds(&aux));
+		// As many trees as there may be, and one more.
+		let mut many = stamp;
+		many.paths = vec![mine; TREES];
+		assert_eq!(Stamp::read(&many.text()), Ok(many.clone()));
+		many.paths.push(many.paths[0].clone());
+		assert_eq!(Stamp::read(&many.text()), Err(Unread::Damaged));
+	}
+
+	#[test]
+	fn a_stamp_is_kept_and_its_proof_saved_over_nothing_but_a_proof() {
 		let dir = temp_dir("stamps");
 		let (stamp, _) = stamp();
 		let mut stamps = Stamps::open(&dir).unwrap();
 		assert!(!stamps.has(&stamp.hash, &stamp.block.0));
-		// Where the document is isn't known: in the data dir alone.
-		let kept = dir.join(DIR).join(format!("{}.stamp", Hex(&stamp.hash)));
-		assert_eq!(stamps.write(&stamp).unwrap(), kept);
+		stamps.write(&stamp).unwrap();
 		assert_eq!(stamps.get(&stamp.hash), Some(stamp.clone()));
-		// Known: beside it too, and in place of a stamp there.
-		let document = dir.join("a document.pdf");
-		stamps
-			.is_at(&stamp.hash, &document.display().to_string())
-			.unwrap();
-		let copy = dir.join("a document.pdf.stamp");
-		assert_eq!(stamps.write(&stamp).unwrap(), copy);
 		let again = Stamp {
 			block: ([8; 32], 78),
 			..stamp.clone()
 		};
-		assert_eq!(stamps.write(&again).unwrap(), copy);
-		assert_eq!(read_file(&copy), Some(again.clone()));
+		stamps.write(&again).unwrap();
+		assert_eq!(stamps.get(&stamp.hash), Some(again.clone()));
 		assert!(!stamps.has(&stamp.hash, &stamp.block.0));
-		// Something else there is left alone; as is one where it can't go.
-		fs::write(&copy, "mine").unwrap();
-		assert_eq!(stamps.write(&stamp).unwrap(), kept);
-		assert_eq!(fs::read_to_string(&copy).unwrap(), "mine");
-		let nowhere = dir.join("not").join("there").display().to_string();
-		stamps.is_at(&stamp.hash, &nowhere).unwrap();
-		assert_eq!(stamps.write(&stamp).unwrap(), kept);
 		// Known to be written as it's opened again.
 		let mut stamps = Stamps::open(&dir).unwrap();
-		assert!(stamps.has(&stamp.hash, &stamp.block.0));
-		assert!(!stamps.has(&stamp.hash, &again.block.0));
+		assert!(stamps.has(&stamp.hash, &again.block.0));
+		assert!(!stamps.has(&stamp.hash, &stamp.block.0));
 		stamps.settled(&stamp.hash);
-		assert!(stamps.has(&stamp.hash, &stamp.block.0));
+		assert!(stamps.has(&stamp.hash, &again.block.0));
+		// Another's in its place is none of its own.
+		fs::copy(stamps.path(&stamp.hash), stamps.path(&[4; 32])).unwrap();
+		assert_eq!(stamps.get(&[4; 32]), None);
+		// A proof saved: over a proof, whole or not, and nothing else.
+		let path = dir.join("a.proof");
+		save_proof(&path, &stamp.text()).unwrap();
+		save_proof(&path, &again.text()).unwrap();
+		assert_eq!(read_file(&path).unwrap(), Ok(again.clone()));
+		fs::write(&path, &again.text()[..100]).unwrap();
+		save_proof(&path, &again.text()).unwrap();
+		fs::write(&path, "mine").unwrap();
+		assert!(
+			save_proof(&path, &again.text())
+				.unwrap_err()
+				.contains("isn't a proof")
+		);
+		assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+		assert!(save_proof(&dir, &again.text()).is_err());
+		assert!(save_proof(&dir.join("no").join("a.proof"), "").is_err());
 		fs::remove_dir_all(&dir).unwrap();
 	}
 }

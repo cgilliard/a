@@ -16,11 +16,16 @@
 //! ([`Mine::root`]), laid out each time something changes, not for each
 //! block: so a job is made without allocating. The layout before is kept
 //! too, for a block made of it as it changed.
+//!
+//! A block has the stamps its transactions bring besides
+//! ([`Mine::with_stamps`]), laid out under [`stamp::BRANCH`] after our own
+//! once leaves there: anew for each job that has any. The leaves of the
+//! last few such jobs are kept, for the block made of one.
 
 use crate::aux_tree::{self, Leaf, MAX_DEPTH, Position};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
-use crate::platform;
+use crate::{mining, platform, stamp};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +33,14 @@ use std::path::{Path, PathBuf};
 /// The file's name, in the data dir.
 pub const FILE: &str = "own_leaves.dat";
 const VERSION: u8 = 1;
+/// Jobs with stamps whose leaves are kept: a new one is made only as the tip
+/// moves or our leaves change, and what's mined is of the last but for one
+/// handed in just then.
+const JOBS: usize = 4;
+/// The most stamps a job's transactions bring: one each. Far below what
+/// nodes pass on of a block's.
+const STAMPS_MOST: usize = mining::CHANGES;
+const _: () = assert!(STAMPS_MOST * aux_tree::LEAF_BYTES < 1 << 20);
 const ENTRY: usize = 32 + 1 + 1 + 4 + 1 + 1 + 1 + 4 + 32 + 1 + 4;
 
 /// Where a leaf goes.
@@ -117,6 +130,10 @@ pub struct Mine {
 	layout: Vec<(Leaf, usize)>,
 	root: Hash,
 	before: Option<(Hash, Vec<(Leaf, usize)>)>,
+	/// The leaves of the last jobs with stamps, each with its root; and
+	/// which is written next.
+	jobs: [(Hash, Vec<Leaf>); JOBS],
+	next: usize,
 }
 
 fn io_error(e: &io::Error) -> Error {
@@ -157,6 +174,8 @@ impl Mine {
 			layout: Vec::new(),
 			root: [0; 32],
 			before: None,
+			jobs: std::array::from_fn(|_| ([0; 32], Vec::new())),
+			next: 0,
 		};
 		if platform::exists(&mine.path) {
 			let bytes = fs::read(&mine.path).map_err(|e| io_error(&e))?;
@@ -174,6 +193,57 @@ impl Mine {
 	/// What the blocks made now commit to.
 	pub fn root(&self) -> Hash {
 		self.root
+	}
+
+	/// What a block commits to that has our leaves, and `stamps`, its
+	/// transactions': each value once under [`stamp::BRANCH`]. If one of our
+	/// own leaves is in the way there, they're left out. Allocates nothing.
+	pub fn with_stamps(&mut self, stamps: impl Iterator<Item = Hash>) -> Hash {
+		let branch = Place::Under(stamp::BRANCH);
+		let blocked = |own: &Own| {
+			own.is_in() && own.place != branch && own.place.position().overlaps(stamp::BRANCH)
+		};
+		if self.leaves.iter().any(blocked) {
+			return self.root;
+		}
+		let (kept, leaves) = &mut self.jobs[self.next];
+		*kept = [0; 32];
+		leaves.clear();
+		let ours = self
+			.leaves
+			.iter()
+			.filter(|o| o.place == branch && o.is_in());
+		let ours = ours.map(|own| own.value);
+		let count = ours.clone().count();
+		// Their places are given once it's known how many there are.
+		let leaf = |value| Leaf {
+			at: stamp::BRANCH,
+			value,
+		};
+		leaves.extend(ours.map(leaf));
+		for value in stamps.take(STAMPS_MOST) {
+			if !leaves.iter().any(|leaf| leaf.value == value) {
+				leaves.push(leaf(value));
+			}
+		}
+		if leaves.len() == count {
+			return self.root;
+		}
+		let levels = levels(leaves.len());
+		for (j, leaf) in (0..).zip(leaves.iter_mut()) {
+			leaf.at = Position {
+				depth: stamp::BRANCH.depth + levels,
+				index: (stamp::BRANCH.index << levels) | j,
+			};
+		}
+		let others = self.layout.iter().map(|(leaf, _)| *leaf);
+		leaves.extend(others.filter(|leaf| !stamp::BRANCH.contains(leaf.at)));
+		aux_tree::sort(leaves);
+		debug_assert!(aux_tree::is_tree(leaves));
+		let root = aux_tree::root(leaves);
+		*kept = root;
+		self.next = (self.next + 1) % JOBS;
+		root
 	}
 
 	/// The leaves of the blocks made now.
@@ -304,9 +374,12 @@ impl Mine {
 		(height, id): (u32, &Hash),
 		aux: &Hash,
 	) -> Result<Option<Vec<Leaf>>, Error> {
-		let layout = match &self.before {
+		let of_job = self.jobs.iter().find(|(root, _)| root == aux);
+		let layout: Vec<(Leaf, usize)> = match (&self.before, of_job) {
 			_ if *aux == self.root => self.layout.clone(),
-			Some((root, layout)) if root == aux => layout.clone(),
+			(Some((root, layout)), _) if root == aux => layout.clone(),
+			// (Which are ours is found by what they are.)
+			(_, Some((_, leaves))) => leaves.iter().map(|leaf| (*leaf, usize::MAX)).collect(),
 			_ => return Ok(None),
 		};
 		let mut went = false;
@@ -364,6 +437,10 @@ impl Mine {
 	}
 
 	fn lay_out(&mut self) {
+		for (_, leaves) in &mut self.jobs {
+			let most = self.leaves.len() + STAMPS_MOST;
+			leaves.reserve(most.saturating_sub(leaves.len()));
+		}
 		let mut layout: Vec<(Leaf, usize)> = Vec::new();
 		let mut placed: Vec<Position> = Vec::new();
 		for (k, own) in self.leaves.iter().enumerate() {
@@ -504,6 +581,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<Own>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_support::allocations_during;
 
 	fn dir(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("tabminer-{name}-{}", std::process::id()));
@@ -606,6 +684,85 @@ mod tests {
 		mine.undone(|_| None).unwrap();
 		assert_eq!(mine.root(), with);
 		assert!(mine.leaves()[1].went.is_none());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_block_has_its_transactions_stamps_besides_ours() {
+		let dir = dir("aux-own-stamps");
+		let mut mine = Mine::open(&dir).unwrap();
+		let stamps = |values: &[u8]| values.iter().map(|v| [*v; 32]).collect::<Vec<Hash>>();
+		// None, and it's ours alone; one, at the branch itself.
+		assert_eq!(mine.with_stamps([].into_iter()), [0; 32]);
+		let one = [Leaf {
+			at: at(4, 15),
+			value: [9; 32],
+		}];
+		let root = mine.with_stamps(stamps(&[9]).into_iter());
+		assert_eq!(root, aux_tree::root(&one));
+		assert_eq!(mine.mined((1, &[1; 32]), &root).unwrap().unwrap(), one);
+		// Beside ours, elsewhere and there: ours first, each value once, at
+		// the depth all of them need. One of ours that's off isn't there.
+		let standing = own(1, Place::At(at(4, 0)), Kind::Standing);
+		let once = own(2, Place::Under(at(4, 15)), Kind::Once);
+		let off = own(8, Place::Under(at(4, 15)), Kind::Once);
+		for own in [standing, once, off] {
+			mine.add(own).unwrap().unwrap();
+		}
+		let which = Which::Value([8; 32]);
+		mine.switch(which, false).unwrap().unwrap();
+		let ours = mine.root();
+		assert_eq!(mine.with_stamps(stamps(&[2, 2]).into_iter()), ours);
+		let given = stamps(&[3, 2, 4, 3]);
+		let mut root = [0; 32];
+		let n = allocations_during(|| root = mine.with_stamps(given.iter().copied()));
+		assert_eq!(n, 0);
+		let expected = [(4, 0, 1), (6, 60, 2), (6, 61, 3), (6, 62, 4)].map(|(d, i, v)| Leaf {
+			at: at(d, i),
+			value: [v; 32],
+		});
+		assert_eq!(root, aux_tree::root(&expected));
+		// What we'd commit to with none is as it was.
+		assert_eq!(mine.root(), ours);
+		// Mined, after a few more jobs, as ours changed: ours is in it.
+		mine.remove(Which::At(at(4, 0))).unwrap().unwrap();
+		for k in 0..JOBS as u8 - 1 {
+			mine.with_stamps(stamps(&[20 + k]).into_iter());
+		}
+		let leaves = mine.mined((7, &[7; 32]), &root).unwrap().unwrap();
+		assert_eq!(leaves, expected);
+		let went = mine.leaves()[0].went.unwrap();
+		assert_eq!((went.height, went.at), (7, at(6, 60)));
+		// One job more, and it's not known: nor if that has no stamps.
+		let last = mine.with_stamps(stamps(&[30]).into_iter());
+		assert_eq!(mine.mined((8, &[8; 32]), &root).unwrap(), None);
+		for k in 0..JOBS as u8 - 1 {
+			mine.with_stamps(stamps(&[40 + k]).into_iter());
+		}
+		mine.with_stamps([].into_iter());
+		assert_eq!(mine.mined((8, &[8; 32]), &last).unwrap(), None);
+		// Our own leaf in the way: ours alone. Switched off, it isn't.
+		mine.remove(Which::Value([2; 32])).unwrap().unwrap();
+		mine.remove(which).unwrap().unwrap();
+		let in_the_way = own(5, Place::At(at(5, 31)), Kind::Standing);
+		mine.add(in_the_way).unwrap().unwrap();
+		assert_eq!(mine.with_stamps(stamps(&[9]).into_iter()), mine.root());
+		mine.switch(Which::At(at(5, 31)), false).unwrap().unwrap();
+		let root = mine.with_stamps(stamps(&[9]).into_iter());
+		assert_eq!(root, aux_tree::root(&one));
+		// As many as a job may bring, and no more.
+		let many = |n: u32| {
+			(0..n).map(|n| {
+				let mut value = [7; 32];
+				value[..4].copy_from_slice(&n.to_le_bytes());
+				value
+			})
+		};
+		let mut root = [0; 32];
+		let n = allocations_during(|| root = mine.with_stamps(many(STAMPS_MOST as u32 + 1)));
+		assert_eq!(n, 0);
+		let leaves = mine.mined((9, &[9; 32]), &root).unwrap().unwrap();
+		assert_eq!(leaves.len(), STAMPS_MOST);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

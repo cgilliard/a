@@ -499,7 +499,8 @@ options:
                                   under a subtree: DEPTH:INDEX[:files][:max=SIZE]
                                   [:keep=BLOCKS], e.g. 4:15:keep=1008 (repeatable,
                                   up to 4; max default 1M a block, keep 0 = for
-                                  good, needed with files)
+                                  good, needed with files). Stamps, 4:15, are
+                                  followed anyway: 1M a block, kept 1008
       --no-wallet                 run with no wallet: no keys, no prompt commands
                                   of the wallet's
       --restore                   make the wallet again from its 12 words, asked
@@ -812,7 +813,11 @@ options:
 				let rule =
 					crate::aux_follow::Rule::parse(value.split(':')).map_err(|_| invalid())?;
 				let overlaps = self.follow.iter().any(|other| other.at.overlaps(rule.at));
-				if overlaps || self.follow.len() == crate::aux_follow::MOST {
+				// (One for stamps, that every node follows, is besides.)
+				let stamps = crate::stamp::BRANCH;
+				let own = self.follow.iter().filter(|other| other.at != stamps);
+				let full = rule.at != stamps && own.count() == crate::aux_follow::RULES;
+				if overlaps || full {
 					return Err(invalid());
 				}
 				self.follow.push(rule);

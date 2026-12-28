@@ -34,6 +34,10 @@ pub const QUEUE: usize = 64;
 /// How many blocks back from the tip are fetched under the rules, as a
 /// rule is made or the node starts: those from before are for `aux get`.
 pub const BACK: u32 = 8;
+/// But for blocks' stamps, that a node that was off fetches as far back as
+/// they're kept: every peer is asked this many times for those of each
+/// block, as those from before are on every node or on none.
+pub const BACK_ROUNDS: u32 = 2;
 /// How often a peer's `GET_FOLLOWERS` is answered, at most.
 pub const FOLLOWERS_EVERY: Micros = 1_000_000;
 
@@ -135,7 +139,17 @@ pub struct Aux {
 	/// When each peer's `GET_FOLLOWERS` was last answered.
 	followers_at: Vec<Option<Micros>>,
 	/// Each peer's bytes to spare, and when they were last counted.
-	served: Vec<(u64, Micros)>,
+	served: Pace,
+	/// The height reached as the last blocks were queued, and the next to
+	/// have its stamps looked for, down from there.
+	pub reached: u32,
+	pub back: Option<u32>,
+	/// The blocks that took a payment of ours and hadn't its stamp among
+	/// the leaves nodes keep: each block, and the stamp.
+	pub left_out: Vec<(Hash, Hash)>,
+	/// What each peer may be asked for yet: as it answers no more than that,
+	/// each counted as the largest.
+	pub asked: Pace,
 	/// The tip's height when what our blocks below the horizon held was
 	/// last let go of.
 	pub expired: u32,
@@ -143,6 +157,46 @@ pub struct Aux {
 	/// the rules' fetches have caught up, so what a new block has again
 	/// isn't let go of and fetched again.
 	pub files_expired: u32,
+}
+
+/// How much more each peer is sent, or may be asked for: [`RATE`] a second,
+/// up to [`BURST`]. Its bytes to spare, and when they were last counted.
+pub struct Pace(Vec<(u64, Micros)>);
+
+impl Pace {
+	pub(crate) fn new(peers: usize) -> Self {
+		Self(vec![(BURST, 0); peers])
+	}
+
+	/// Whether `peer` has `bytes` to spare at `now`: then they're spent.
+	pub fn take(&mut self, peer: usize, now: Micros, bytes: usize) -> bool {
+		let Some((spare, at)) = self.0.get_mut(peer) else {
+			return false;
+		};
+		let earned = now.saturating_sub(*at) * RATE / 1_000_000;
+		if *spare + earned >= BURST {
+			(*spare, *at) = (BURST, now);
+		} else if earned > 0 {
+			// What's over a whole byte is kept for next time.
+			*spare += earned;
+			*at += earned * 1_000_000 / RATE;
+		}
+		let bytes = bytes as u64;
+		if *spare < bytes {
+			return false;
+		}
+		*spare -= bytes;
+		true
+	}
+
+	/// When `peer` has `bytes` (at most [`BURST`]) to spare: `now`, or later.
+	pub fn when(&self, peer: usize, now: Micros, bytes: usize) -> Micros {
+		let Some((spare, at)) = self.0.get(peer) else {
+			return now;
+		};
+		let short = (bytes as u64).saturating_sub(*spare);
+		now.max(at + (short * 1_000_000).div_ceil(RATE))
+	}
 }
 
 impl Aux {
@@ -171,7 +225,11 @@ impl Aux {
 			tell: false,
 			follows: vec![[None; MOST]; peers],
 			followers_at: vec![None; peers],
-			served: vec![(BURST, 0); peers],
+			served: Pace::new(peers),
+			reached: 0,
+			back: None,
+			left_out: Vec::new(),
+			asked: Pace::new(peers),
 			expired: 0,
 			files_expired: 0,
 		})
@@ -231,23 +289,7 @@ impl Aux {
 	/// Whether `peer` is sent an answer of `bytes` at `now`: [`RATE`] a
 	/// second is spared, up to [`BURST`].
 	pub fn may_serve(&mut self, peer: usize, now: Micros, bytes: usize) -> bool {
-		let Some((spare, at)) = self.served.get_mut(peer) else {
-			return false;
-		};
-		let earned = now.saturating_sub(*at) * RATE / 1_000_000;
-		if *spare + earned >= BURST {
-			(*spare, *at) = (BURST, now);
-		} else if earned > 0 {
-			// What's over a whole byte is kept for next time.
-			*spare += earned;
-			*at += earned * 1_000_000 / RATE;
-		}
-		let bytes = bytes as u64;
-		if *spare < bytes {
-			return false;
-		}
-		*spare -= bytes;
-		true
+		self.served.take(peer, now, bytes)
 	}
 
 	/// Queues the file `wanted` names to be fetched under a rule: if it's

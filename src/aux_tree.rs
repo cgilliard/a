@@ -168,9 +168,9 @@ pub fn is_tree(leaves: &[Leaf]) -> bool {
 		.all(|two| two[0].at.end() <= two[1].at.start())
 }
 
-/// Puts `leaves` in a tree's order: by where each begins.
+/// Puts `leaves` in a tree's order: by where each begins. Allocates nothing.
 pub fn sort(leaves: &mut [Leaf]) {
-	leaves.sort_by_key(|leaf| order(leaf.at));
+	leaves.sort_unstable_by_key(|leaf| order(leaf.at));
 }
 
 /// Where `at` comes in a tree's order.
@@ -373,8 +373,14 @@ fn slot(at: Position, k: usize) -> Position {
 /// Whether `value` is at `at` of the tree whose root is `root`, by
 /// `beside`: the hashes beside its path, from the leaf's own level up.
 pub fn verify(value: &Hash, at: Position, beside: &[Hash], root: &Hash) -> bool {
+	root_of(value, at, beside).is_some_and(|hash| hash == *root)
+}
+
+/// The root of the tree that has `value` at `at`, by `beside` (see
+/// [`verify`]), if that's as many hashes as its path has.
+pub fn root_of(value: &Hash, at: Position, beside: &[Hash]) -> Option<Hash> {
 	if beside.len() != usize::from(at.depth) {
-		return false;
+		return None;
 	}
 	let mut hash = leaf_hash(value);
 	let mut pos = at;
@@ -385,7 +391,7 @@ pub fn verify(value: &Hash, at: Position, beside: &[Hash], root: &Hash) -> bool 
 		};
 		pos = pos.above(pos.depth - 1);
 	}
-	hash == *root
+	Some(hash)
 }
 
 /// The hashes beside the path of `at`, from its own level up, of `leaves`
@@ -412,6 +418,17 @@ mod tests {
 		Leaf {
 			at: at(depth, index),
 			value: [value; 32],
+		}
+	}
+
+	#[test]
+	fn a_path_has_as_many_hashes_beside_it_as_its_deep() {
+		let at = Position::new(2, 1).unwrap();
+		let beside = [[1; 32], [2; 32], [3; 32]];
+		let root = root_of(&[9; 32], at, &beside[..2]).unwrap();
+		assert!(verify(&[9; 32], at, &beside[..2], &root));
+		for len in [0, 1, 3] {
+			assert_eq!(root_of(&[9; 32], at, &beside[..len]), None);
 		}
 	}
 

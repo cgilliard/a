@@ -32,9 +32,11 @@ which takes them in only as part of the header's hash.
   consensus file for onion routing, a timestamp, a network's settings) belongs
   to whatever is built on top. Unlike the reference (`tmp/z/src/consensus.rs`),
   this node counts no votes and reads no file.
-- **Opt-in only [agreed].** No node ever fetches leaves or files on its own. It
-  fetches only what its operator asked for, by a one-off `aux get` or a follow
-  rule, and it serves only what it holds.
+- **Opt-in only, but for stamps [agreed].** A node fetches only what its operator
+  asked for, by a one-off `aux get` or a follow rule, and it serves only what it
+  holds. The one exception is the leaves under (4, 15): every node fetches and
+  serves them for a week unless told not to, so that a stamp's proof gets to
+  its owner ([Stamps](stamps.md#getting-the-proof-back)).
 - **Scales linearly [agreed].** What a node keeps grows with what its operator
   asks for and what its miner commits to, like the outputs set grows with use,
   and what it fetched under a rule expires on that rule's keep (see
@@ -52,7 +54,7 @@ opposite things **[agreed]**:
 | What's in it | public, spread to followers | private: only its hash leaves the machine |
 | Who needs it | whoever uses that protocol | its owner |
 | What lasts | nothing: old ones go | the proof, for good |
-| Costs the network | an ask a block for each follower, and the file when it changes | nothing |
+| Costs the network | an ask a block for each follower, and the file when it changes | 37 bytes at each node for a week, and its payment's fee if it was sent with one |
 
 **Shared files:**
 
@@ -68,19 +70,43 @@ opposite things **[agreed]**:
 
 **Timestamps:**
 
-- `stamp contract.pdf`: the document's hash goes in the next block of ours, and
-  then `contract.pdf.stamp` is written beside it (and kept in the data dir's
-  `stamps/`). The document is neither copied nor served.
-- `verify contract.pdf`: checks the document against its stamp, and the stamp
-  against our chain's headers.
+- `stamp contract.pdf`: the document's hash goes in a block: on a node that
+  mines, its own next one; on any other, whichever takes the payment it's sent
+  with ([Stamps sent with transactions](stamps.md)). The document is neither
+  copied nor served.
+- `verify contract.pdf`: whether it's stamped, by the hash of what's in it now,
+  and its proof. With `> contract.proof`, the proof is saved there, in place of
+  nothing but another proof.
+- `verify-proof contract.proof contract.pdf`: checks the document against a
+  proof from anyone, and the proof against our chain's headers. Without the
+  document it says only that something with that hash was stamped.
 
-A stamp's file is text: the document's hash, the block, the leaf's position,
-and the hashes beside its path. Every node keeps every header, so that's all
-that's ever needed to check it, and nobody has to keep a stamp but its owner.
-It's written as the block is taken; if a reorg undoes the block, the leaf goes in
-another, and the stamp is written again. Only a miner can stamp. A service for
-those who don't mine can gather many hashes into a tree of its own and have a
-miner stamp its root: that's outside this node.
+A proof is text, and can be pasted in a mail; what's around it, and a mail's
+quote marks, are passed over:
+
+```
+---Begin stamp proof---
+tabminer stamp 1
+hash HASH               the document's plain BLAKE3 hash
+block HEIGHT ID         the block that has it
+leaf DEPTH INDEX        where it is in the block's aux tree
+beside HASH             DEPTH of them: the hashes beside its path, from it up
+---End stamp proof---
+```
+
+Every node keeps every header, so that's all that's ever needed to check it. The
+time it proves is the block's, as its miner set it within the chain's rules.
+This node keeps each stamp it made for good (`stamps/` in the data dir), but
+nobody else does: lost with the data dir, it can't be had again, nor from the
+wallet's 12 words. It's kept as the block is taken; if a reorg undoes the block, the
+leaf goes in another, and the stamp is made again. It's final 1,008 blocks after.
+
+**Many documents, one leaf [agreed].** A service can stamp for others: it makes a
+tree of their hashes, by the rules of [the tree](#the-tree), and its miner
+stamps the root (`stamp ROOT`). Each document's proof then has two paths: first its
+`leaf` and `beside` lines in the service's tree, and then those of the root in the
+block's (up to 4 trees). The service can refuse to stamp, but not lie about when.
+The service itself, and how it's paid, are outside this node.
 
 **Where they go, by convention [agreed]:**
 
@@ -90,9 +116,10 @@ miner stamp its root: that's outside this node.
 | (4, 1) to (4, 14) | any other protocol's; each can be split at depth 5 and below |
 | under (4, 15) | timestamps |
 
-Only the commands know of it: `publish` and `follow` refuse what overlaps
-(4, 15), so a file is never on a stamp's path. It's no rule of the chain, and
-`verify` takes a stamp from anywhere in the tree, as the stamp says where its
+Only the node's commands, its miner and its default rule know of it: `publish`
+refuses what overlaps (4, 15), and `follow` takes it only without files, so a file
+is never on a stamp's path. It's no rule of the chain, and
+`verify-proof` takes a proof from anywhere in the tree, as the proof says where its
 leaf is. `aux` works with any position.
 
 ## The tree
@@ -145,7 +172,7 @@ A change counts from the next block the miner starts. The set is kept in the
 data dir, so a restart keeps it **[agreed]**. The miner also keeps the leaves
 of every block it made, as long as it keeps the block, so it can serve them: they
 differ from block to block as once leaves come and go. A node keeps blocks back
-to the horizon (`state::MAX_REORG`, 1,008 blocks, three weeks at 30-minute
+to the horizon (`state::MAX_REORG`, 1,008 blocks, a week at 10-minute
 blocks), so that's how long.
 
 The once leaves under a subtree are laid out anew for each block, at one depth
@@ -284,8 +311,8 @@ that don't advertise and for blocks from before the rule was made.
 
 As built:
 
-- A node has at most 4 rules, none overlapping another: a `FOLLOWS` carries
-  them all. A rule at the position of one it has replaces it. Rules given with
+- A node has at most 4 rules of its operator's and the one for stamps, none
+  overlapping another: a `FOLLOWS` carries them all. A rule at the position of one it has replaces it. Rules given with
   `--follow` hold for the run, over any kept one they overlap; `aux unfollow`
   of one of them is for the run too.
 - A block is queued for each rule as it becomes the tip, once the node isn't
@@ -293,9 +320,15 @@ As built:
   (`aux_node::BACK`) are looked at too: anything from before is for
   `aux get`. Each block's subtree is fetched once (a fetch given up on can be
   had again, by a `HAVE_LEAVES`); at most 64 wait, the oldest let go of.
-- Rule fetches go one at a time, beside the operator's `aux get`. What's held
-  already, by mining or another fetch, isn't asked for again: it's held for
-  the rule too.
+- Rule fetches go one block at a time, beside the operator's `aux get`, with up to
+  16 of its positions asked for at once, no faster than a peer answers (256 KiB a
+  second). What's held already, by mining or another fetch, or as the same
+  leaves of another block, isn't asked for again: it's held for the rule too.
+- For stamps, a node that starts, or was behind, looks back over all the blocks it
+  keeps them of, once there's nothing newer to fetch.
+- What a rule at (4, 15) fetches of a block is one file, `leaves/ID.leaves`, with
+  one entry in memory (`src/aux_run.rs`). The rest is in `leaves.dat`, an entry an
+  answer.
 - A rule's fetch that finds leaves logs it; one that finds none says nothing.
   One stopped at `max` logs the leaves and bytes it took, and keeps them.
 
@@ -304,8 +337,9 @@ Examples:
 - **Onion routing:** `aux follow 4 0 files`. The node fetches each block's
   leaf, the consensus file it names, and advertises both. What the file says is
   for the onion layer to read.
-- **Every block's stamps:** `aux follow 4 15`, for whoever wants to collect
-  them. Nobody has to: a stamp's owner has its proof.
+- **Every block's stamps:** followed by every node, at most 1 MiB a block, each
+  kept 1,008 blocks. `follow 4 15 keep=BLOCKS max=SIZE` changes that, and
+  `unfollow 4 15` stops it; both are kept over a restart.
 
 With no rule, a node fetches nothing and advertises nothing **[agreed]**.
 
@@ -334,7 +368,7 @@ lying in `PEERS`. A node that follows nothing never asks. It answers each peer a
 most once a second, with its other connected peers' addresses, as it reaches
 them; addresses on its own network only to an asker on it, as for `PEERS`. The
 request is padded to the largest packet, so the answer is never larger. Each peer's follows sit
-in fixed slots in the peer table, 4 a peer **[agreed]**, so nothing is
+in fixed slots in the peer table, 5 a peer **[agreed]**, so nothing is
 allocated.
 
 ## Keeping
@@ -379,9 +413,10 @@ At the prompt **[agreed]**:
 | `follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]` | fetch the file named there whenever it changes (keep 100, max 1 MiB a block) |
 | `follow` / `unfollow DEPTH INDEX` | what's followed / stop |
 | `show DEPTH INDEX` | what the last 100 blocks name there, and where each file is |
-| `stamp PATH` / `stamp HASH` | put a document's hash in a block, and write its stamp |
+| `stamp FILE` / `stamp HASH` | put a document's hash in a block |
 | `stamp` | what's being stamped |
-| `verify PATH` | check a document against its stamp |
+| `verify FILE [> PROOF]` | whether a document's stamped, and its proof: shown, or saved |
+| `verify-proof PROOF [FILE]` | check a proof, and that it's of the document (paths with spaces in quotes) |
 
 And for developers, the parts these are made of:
 

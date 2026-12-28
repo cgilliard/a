@@ -1438,7 +1438,8 @@ mod tests {
 		use aux_tree::Position;
 		let at = Position::new(4, 15).unwrap();
 		let mut out = [0; MAX_PACKET_SIZE];
-		let told = [Some(Follow { at, files: true }), None, None, None];
+		let mut told = [None; MOST];
+		told[0] = Some(Follow { at, files: true });
 		let len = follows(ID, &told, &mut out);
 		assert_eq!(len, HEADER_SIZE + 7);
 		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::Follows);

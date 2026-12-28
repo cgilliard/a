@@ -26,9 +26,9 @@
 
 use crate::aux_file::{self, FileGet, Part};
 use crate::aux_follow::Rules as FollowRules;
-use crate::aux_get::{self, Get, Next};
+use crate::aux_get::{self, Get, Next, Ready};
 use crate::aux_kept::{Kept, Why};
-use crate::aux_node::{self, Aux};
+use crate::aux_node::{self, Aux, Pace};
 use crate::aux_own::Mine;
 use crate::aux_tree::{self, Position};
 use crate::block_body;
@@ -46,12 +46,13 @@ use crate::peers::Link;
 use crate::pool::{self, AtTip, Pool};
 use crate::relay::{Came, Relay};
 use crate::serve::{self, Host, Serve};
+use crate::stamp::BRANCH;
 use crate::state::MAX_CHANGES;
 use crate::store::Store;
 use crate::sync_file::{Ours, SyncFile};
 use crate::touch;
 use crate::transaction::Transaction;
-use crate::wallet::{Incoming, Wallet};
+use crate::wallet::{Incoming, Kind, Stage, Wallet};
 
 /// What's served: the store's, and the pool's transactions.
 struct Served<'a, D: Disk, H> {
@@ -657,6 +658,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 					let mut unspent = AtTip { state, next };
 					let offered = world.pool.offer(tx, Some(id), secs, &mut unspent)?;
 					let len = tx.len() as u32;
+					let stamped = Transaction::read(tx).is_ok_and(|tx| tx.stamp().is_some());
+					let another = offered.is_err_and(|r| r.is_of_this_copy(stamped));
 					match offered {
 						Ok(id) => world.relay.taken(&id, len),
 						Err(refused) if refused.bans() => {
@@ -665,7 +668,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 						}
 						Err(_) => {}
 					}
-					world.relay.offered(room);
+					match another {
+						true => world.relay.ask_another(room),
+						false => world.relay.offered(room),
+					}
 					true
 				}
 				Came::Ban => {
@@ -862,7 +868,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				let store = &world.store;
 				let id_at = |height| store.header(height).ok().flatten().map(|h| h.id());
 				aux.mine.undone(id_at)?;
-				aux.mine.root()
+				let stamps = into
+					.transactions()
+					.map(|tx| tx.transaction().stamp().copied());
+				aux.mine.with_stamps(stamps.flatten())
 			}
 			None => [0; 32],
 		};
@@ -1267,8 +1276,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			peers,
 			packet: buffer,
 			store,
+			wallet,
 			..
 		} = self;
+		let wallet = wallet.as_ref();
 		let aux = aux.as_mut()?;
 		if aux.stamped != Some(tip_id) {
 			aux.stamped = Some(tip_id);
@@ -1283,7 +1294,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			}
 		}
 		if !syncing && aux.followed != Some(tip_id) {
-			aux.followed = Some(tip_id);
+			let again = aux.followed.replace(tip_id).is_none();
 			let back = tip.saturating_sub(aux_node::BACK - 1).max(1);
 			for height in back..=tip {
 				let header = match store.header(height) {
@@ -1298,6 +1309,12 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					aux.queue((&header.id(), height), follow.at);
 				}
 			}
+			// The node was off, or its rules are others: the stamps before.
+			if again || tip > aux.reached + aux_node::BACK {
+				aux.back = Some(back - 1);
+			}
+			aux.reached = tip;
+			sent_stamps(aux, wallet, store, tip, out);
 		}
 		let mut wake: Option<Micros> = match syncing {
 			true => None,
@@ -1308,7 +1325,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				get,
 				&mut aux.kept,
 				(Why::Fetched, 0),
-				(peers, buffer),
+				(peers, &mut aux.asked, buffer),
 				now,
 				out,
 			);
@@ -1335,9 +1352,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				}
 			}
 		}
+		let mut ran = false;
 		loop {
 			if aux.follow.is_none() {
-				let Some((id, height, at)) = aux.queue.pop_front() else {
+				let queued = aux.queue.pop_front().map(|next| (next, aux_get::ROUNDS));
+				let before = || (!syncing).then(|| stamps_before(aux, store, tip)).flatten();
+				let next = queued.or_else(before);
+				let Some(((id, height, at), rounds)) = next else {
 					break;
 				};
 				let Some(&rule) = aux.rules.all().find(|rule| rule.at == at) else {
@@ -1345,9 +1366,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				};
 				match store.header(height) {
 					Ok(Some(header)) if header.id() == id => {
+						// A block's stamps are held together: once.
+						if at == BRANCH && !aux.kept.begin_run((&id, height), rule.until(height)) {
+							continue;
+						}
 						let get =
 							Get::new((id, height), header.aux, at, peers.len()).budget(rule.max);
-						aux.follow = Some((get, rule.until(height)));
+						aux.follow = Some((get.rounds(rounds), rule.until(height)));
 					}
 					Ok(_) => continue,
 					Err(e) => {
@@ -1361,12 +1386,19 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				get,
 				&mut aux.kept,
 				(Why::Followed, *until),
-				(peers, buffer),
+				(peers, &mut aux.asked, buffer),
 				now,
 				out,
 			);
 			let (height, target, id, leaves, spent) =
 				(get.height, get.target, get.id, get.leaves, get.spent);
+			let whole = matches!(next, Next::Done | Next::Over);
+			ran |= whole && target == BRANCH;
+			if !matches!(next, Next::Wait(_))
+				&& let Err(e) = aux.kept.finish_run(whole)
+			{
+				out.log(format_args!("Aux leaves: {e}"));
+			}
 			match next {
 				Next::Wait(at) => {
 					wake = Some(wake.map_or(at, |wake| wake.min(at)));
@@ -1389,6 +1421,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 						target.depth, target.index
 					));
 					aux.follow = None;
+					have_leaves(aux, peers, buffer, (&id, target), out);
 					queue_files(aux, (&id, height), target, spent, out);
 				}
 				Next::GivenUp | Next::Ask(..) => {
@@ -1400,6 +1433,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					aux.given_up(&id, target);
 				}
 			}
+		}
+		if ran {
+			sent_stamps(aux, wallet, store, tip, out);
 		}
 		let files = drive_files(aux, peers, buffer, now, out);
 		// Caught up: the tip's blocks queued, and fetched.
@@ -2050,7 +2086,7 @@ fn drive(
 	get: &mut Get,
 	kept: &mut Kept,
 	hold: (Why, u32),
-	(peers, buffer): (&[Peer], &mut [u8; MAX_PACKET_SIZE]),
+	(peers, pace, buffer): (&[Peer], &mut Pace, &mut [u8; MAX_PACKET_SIZE]),
 	now: Micros,
 	out: &mut impl Out,
 ) -> Next {
@@ -2076,9 +2112,16 @@ fn drive(
 				}
 			}
 		}
-		let on = |peer: usize| peers[peer].on && !peers[peer].banned;
-		match get.next(now, on) {
+		let ready = |peer: usize| match peers[peer].on && !peers[peer].banned {
+			false => Ready::Off,
+			true => match pace.when(peer, now, MAX_PACKET_SIZE) {
+				at if at > now => Ready::At(at),
+				_ => Ready::Now,
+			},
+		};
+		match get.next(now, ready) {
 			Next::Ask(peer, at) => {
+				pace.take(peer, now, MAX_PACKET_SIZE);
 				let to = peers[peer].theirs;
 				let len = packet::leaves_of(Type::GetLeaves, to, (&get.id, at), buffer);
 				out.send(peer, &buffer[..len]);
@@ -2151,18 +2194,16 @@ fn write_stamps(aux: &mut Aux, tip: u32, out: &mut impl Out) {
 			Ok(Some((value, beside))) if value == *hash => aux.stamps.write(&crate::stamp::Stamp {
 				hash: *hash,
 				block: (went.id, went.height),
-				at: went.at,
-				beside,
+				paths: vec![(went.at, beside)],
 			}),
 			Ok(_) => continue,
 			Err(e) => Err(e),
 		};
 		match made {
-			Ok(path) => out.log(format_args!(
-				"Stamped {} in block {}: {}",
+			Ok(()) => out.log(format_args!(
+				"Stamped {} in block {}",
 				Hex(hash),
-				went.height,
-				path.display()
+				went.height
 			)),
 			Err(e) => out.log(format_args!("The stamp of {}: {e}", Hex(hash))),
 		}
@@ -2172,6 +2213,96 @@ fn write_stamps(aux: &mut Aux, tip: u32, out: &mut impl Out) {
 	match aux.mine.settle(horizon, |hash| stamps.get(hash).is_some()) {
 		Ok(gone) => gone.iter().for_each(|hash| aux.stamps.settled(hash)),
 		Err(e) => out.log(format_args!("Aux leaves: {e}")),
+	}
+}
+
+/// The next block, down from the last few, whose stamps aren't held and
+/// may be had still: for [`Aux::queue`]'s place, once there's nothing in it.
+fn stamps_before<D: Disk>(
+	aux: &mut Aux,
+	store: &Store<D>,
+	tip: u32,
+) -> Option<((Hash, u32, Position), u32)> {
+	let most = crate::state::MAX_REORG as u32;
+	let rule = aux.rules.all().find(|rule| rule.at == BRANCH);
+	let keep = rule.map(|rule| match rule.keep {
+		0 => most,
+		keep => keep.min(most),
+	});
+	while let (Some(height), Some(keep)) = (aux.back, keep) {
+		if height == 0 || height + keep <= tip {
+			break;
+		}
+		aux.back = Some(height - 1);
+		if let Ok(Some(header)) = store.header(height)
+			&& header.aux != [0; 32]
+			&& !aux.kept.has_run(&header.id())
+		{
+			return Some(((header.id(), height, BRANCH), aux_node::BACK_ROUNDS));
+		}
+	}
+	aux.back = None;
+	None
+}
+
+/// Writes the stamps sent with the wallet's payments, that are in a block
+/// that could be undone still, whose leaves are here; and has those looked
+/// for that aren't. Undone, a payment waits for a block again, and its
+/// stamp with it. Allocates only for those not written yet.
+fn sent_stamps<D: Disk>(
+	aux: &mut Aux,
+	wallet: Option<&Wallet>,
+	store: &Store<D>,
+	tip: u32,
+	out: &mut impl Out,
+) {
+	let horizon = tip.saturating_sub(crate::state::MAX_REORG as u32);
+	for row in wallet.iter().flat_map(|wallet| wallet.rows()) {
+		let height = match (row.kind, row.stage) {
+			(Kind::Stamped, Stage::Confirmed(height)) => height as u32,
+			_ => continue,
+		};
+		if height <= horizon && height != 0 {
+			continue;
+		}
+		let Ok(Some(header)) = store.header(height) else {
+			continue;
+		};
+		let (id, hash) = (header.id(), row.to);
+		if aux.stamps.has(&hash, &id) || aux.left_out.contains(&(id, hash)) {
+			continue;
+		}
+		let made = match aux.kept.leaf_of(&id, &hash) {
+			Ok(Some(at)) => match aux.kept.proof(&id, at) {
+				Ok(Some((_, beside))) => aux.stamps.write(&crate::stamp::Stamp {
+					hash,
+					block: (id, height),
+					paths: vec![(at, beside)],
+				}),
+				Ok(None) => continue,
+				Err(e) => Err(e),
+			},
+			Ok(None) if header.aux == [0; 32] || aux.kept.has_run(&id) => {
+				out.log(format_args!(
+					"Block {height} took the payment for the stamp of {} without it",
+					Hex(&hash)
+				));
+				aux.left_out.push((id, hash));
+				continue;
+			}
+			Ok(None) => {
+				// (By a rule for more than them, if there's one.)
+				if let Some(at) = aux.rules.over(BRANCH).map(|rule| rule.at) {
+					aux.queue((&id, height), at);
+				}
+				continue;
+			}
+			Err(e) => Err(e),
+		};
+		match made {
+			Ok(()) => out.log(format_args!("Stamped {} in block {height}", Hex(&hash))),
+			Err(e) => out.log(format_args!("The stamp of {}: {e}", Hex(&hash))),
+		}
 	}
 }
 
@@ -3749,6 +3880,9 @@ mod tests {
 		with_aux(&mut b);
 		let mut c = Node::new("keeper-aux-c");
 		with_aux(&mut c);
+		for node in [&mut a, &mut b, &mut c] {
+			said_text(node, "unfollow 4 15");
+		}
 		let mut net = Net::new(vec![a, b, c]);
 		net.connect(0, 1);
 		net.connect(1, 2);
@@ -3812,6 +3946,7 @@ mod tests {
 		// c, behind b, follows it for good.
 		let mut a = Node::new("keeper-follow-a");
 		with_aux(&mut a);
+		said_text(&mut a, "unfollow 4 15");
 		said_text(&mut a, &format!("aux keep 4 15 {}", hex(1)));
 		let mut b = Node::new("keeper-follow-b");
 		with_aux(&mut b);
@@ -4129,8 +4264,14 @@ mod tests {
 
 	/// What `node`'s prompt says to `line`, typed.
 	fn prompted(node: &mut Node, line: String) -> Vec<String> {
-		let mut lines = Lines([line].into(), Vec::new());
-		crate::console::prompt::<Signing>(&mut lines, &crate::network::DEV, &mut |request| {
+		all_prompted(node, &[&line])
+	}
+
+	/// And to `typed`, line by line.
+	fn all_prompted(node: &mut Node, typed: &[&str]) -> Vec<String> {
+		let typed = typed.iter().map(|line| line.to_string()).collect();
+		let mut lines = Lines(typed, Vec::new());
+		crate::console::prompt::<Signing>(&mut lines, &MAIN, &mut |request| {
 			let keeper = &mut node.keeper;
 			Some(crate::console::answer(keeper, request, now(), 3, None))
 		});
@@ -4250,78 +4391,106 @@ mod tests {
 		with_aux(&mut b);
 		let path = a.dir.join("the contract.pdf");
 		let name = path.display().to_string();
-		let stamp_path = a.dir.join("the contract.pdf.stamp");
 		fs::write(&path, b"signed").unwrap();
-		let verify = |node: &mut Node| {
-			let said = prompted(node, format!("verify {name}"));
+		let say = |node: &mut Node, line: String| {
+			let said = prompted(node, line);
 			assert_eq!(said.len(), 1, "{said:?}");
 			said[0].clone()
 		};
-		assert!(verify(&mut a).contains("has no stamp"));
-		let said = prompted(&mut a, format!("stamp {name}"));
+		let verify = |node: &mut Node| say(node, format!("verify {name}"));
+		assert!(verify(&mut a).contains("has no stamp made here"));
+		let said = say(&mut a, format!("stamp {name}"));
 		assert!(
-			said.len() == 1 && said[0].ends_with("the contract.pdf.stamp"),
-			"{said:?}"
+			said.ends_with(&format!("'verify {name}' gives its proof")),
+			"{said}"
 		);
-		assert!(prompted(&mut a, "stamp".into())[0].contains("waiting for a block of ours"));
+		assert!(verify(&mut a).starts_with("Not yet: "));
+		assert!(say(&mut a, "stamp".into()).contains("waiting for a block of ours"));
 		// Others in the same block; one by its hash alone.
 		let other = Hex(&[6; 32]).to_string();
-		assert!(prompted(&mut a, format!("stamp {other}"))[0].starts_with("Stamping "));
-		assert!(!stamp_path.exists());
+		assert!(say(&mut a, format!("stamp {other}")).starts_with("Stamping "));
+		// Nothing's saved while there's no proof.
+		let proof_path = a.dir.join("my own.proof");
+		let proof_name = proof_path.display().to_string();
+		say(&mut a, format!("verify {name} > {proof_name}"));
+		assert!(!proof_path.exists());
 		a.mine(1);
 		polled(&mut a);
 		assert!(a.logged("Stamped "), "{:?}", a.sent.lines);
-		let stamp = crate::stamp::read_file(&stamp_path).unwrap();
+		let said = verify(&mut a);
+		assert!(
+			said.starts_with(&format!("Proven: '{name}' existed by ")),
+			"{said}"
+		);
+		assert!(
+			said.contains("(block 1). Final in 1008 more blocks"),
+			"{said}"
+		);
+		let stamp = crate::stamp::Stamp::read(&said).unwrap();
 		assert_eq!(
 			(stamp.hash, stamp.block.1),
 			(crate::blake3::hash(b"signed"), 1)
 		);
-		assert!(crate::stamp::BRANCH.contains(stamp.at));
-		assert!(a.dir.join("stamps").join(format!("{other}.stamp")).exists());
+		assert!(crate::stamp::BRANCH.contains(stamp.paths[0].0));
+		// Saved, it's the same; and there's nothing else beside it.
+		let said = say(&mut a, format!("verify {name} > {proof_name}"));
+		assert!(
+			said.ends_with(&format!("Its proof is saved in '{proof_name}'")),
+			"{said}"
+		);
+		assert_eq!(fs::read_to_string(&proof_path).unwrap(), stamp.text());
+		assert!(!a.dir.join("the contract.pdf.stamp").exists());
+		let said = say(&mut a, format!("verify {name} > {name}"));
+		assert!(said.contains("isn't a proof: nothing's saved"), "{said}");
+		assert_eq!(fs::read(&path).unwrap(), b"signed");
 		// The document isn't held, nor served; its leaf's in one block.
 		assert!(a.keeper.aux().unwrap().files.held().is_empty());
-		assert!(verify(&mut a).starts_with("Good: "));
 		a.mine(1);
 		polled(&mut a);
 		assert_eq!(a.keeper.tip().aux, [0; 32]);
-		assert!(
-			prompted(&mut a, format!("stamp {name}"))[0].contains("stamped already, in block 1")
-		);
+		assert!(say(&mut a, format!("stamp {name}")).contains("stamped already, in block 1"));
 		// Anyone with the chain can check it, having no leaves at all; and
 		// not before they have it.
-		assert!(verify(&mut b).contains("our chain is only at 0"));
+		let of_both = format!("verify-proof \"{proof_name}\" \"{name}\"");
+		let prove = |node: &mut Node| say(node, of_both.clone());
+		assert!(prove(&mut b).contains("our chain is only at 0"));
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
-		let said = verify(&mut net.nodes[1]);
+		let b = &mut net.nodes[1];
+		assert!(verify(b).contains("has no stamp made here"));
+		let said = prove(b);
 		assert!(
-			said.starts_with("Good: ") && said.contains("1 blocks since"),
+			said.starts_with(&format!("Proven: '{name}' existed by ")),
 			"{said}"
 		);
-		assert!(net.nodes[1].keeper.aux().unwrap().kept.held().is_empty());
+		assert!(said.contains("Final in 1007 more blocks"), "{said}");
+		assert!(b.keeper.aux().unwrap().kept.held().is_empty());
+		// Of the hash alone, it says so.
+		let said = say(b, format!("verify-proof {proof_name}"));
+		let hash = Hex(&stamp.hash).to_string();
+		assert!(said.starts_with(&format!("Valid: something with the BLAKE3 hash {hash}")));
+		assert!(said.contains("No document was checked"), "{said}");
 		// Not a document that's changed, nor by a stamp of another block.
 		fs::write(&path, b"Signed").unwrap();
-		assert!(verify(&mut net.nodes[1]).starts_with("Not good: "));
+		assert!(prove(b).contains("isn't what this proof is of"));
 		fs::write(&path, b"signed").unwrap();
-		let lie = |stamp: crate::stamp::Stamp| fs::write(&stamp_path, stamp.text()).unwrap();
+		let lie = |stamp: &crate::stamp::Stamp| fs::write(&proof_path, stamp.text()).unwrap();
 		let mut false_one = stamp.clone();
-		false_one.block = (net.nodes[1].keeper.tip().id(), 2);
-		lie(false_one);
-		assert!(verify(&mut net.nodes[1]).contains("doesn't have what it says"));
+		false_one.block = (b.keeper.tip().id(), 2);
+		lie(&false_one);
+		assert!(prove(b).contains("doesn't have what it says"));
 		let mut false_one = stamp.clone();
 		false_one.block.0 = [1; 32];
-		lie(false_one);
-		assert!(verify(&mut net.nodes[1]).contains("isn't in our chain"));
-		// Another document's beside it: the maker's own is gone by.
-		let mut anothers = stamp.clone();
-		anothers.hash = [6; 32];
-		lie(anothers);
-		assert!(verify(&mut net.nodes[0]).starts_with("Good: "));
-		assert!(verify(&mut net.nodes[1]).contains("isn't what was stamped"));
-		// The one beside it gone: the maker's own is still kept.
-		fs::remove_file(&stamp_path).unwrap();
-		assert!(verify(&mut net.nodes[0]).starts_with("Good: "));
-		assert!(verify(&mut net.nodes[1]).contains("has no stamp"));
+		lie(&false_one);
+		assert!(prove(b).contains("isn't in our chain"));
+		fs::write(&proof_path, &stamp.text()[..200]).unwrap();
+		assert!(prove(b).contains("is damaged, or not all there"));
+		fs::write(&proof_path, b"else").unwrap();
+		assert!(prove(b).contains("has no stamp proof in it"));
+		fs::remove_file(&proof_path).unwrap();
+		assert!(prove(b).contains("couldn't be read"));
+		assert!(say(b, "verify-proof a b c".into()).contains("goes in quotes"));
 		// One a crash kept from being written is, at the next tip.
 		let kept = net.nodes[0]
 			.dir
@@ -4334,7 +4503,7 @@ mod tests {
 		polled(&mut net.nodes[0]);
 		assert!(kept.exists());
 		// Its leaf is let go of once no reorg undoes the block, and not
-		// before; nor without its stamp.
+		// before; nor without its stamp. The proof's still had.
 		let node = &mut net.nodes[0];
 		let aux = node.keeper.aux_mut().unwrap();
 		assert_eq!(aux.mine.leaves().len(), 2);
@@ -4342,10 +4511,11 @@ mod tests {
 		assert_eq!(aux.mine.leaves().len(), 2);
 		write_stamps(aux, 2 + 1008, &mut node.sent);
 		assert!(aux.mine.leaves().is_empty());
-		// A node that doesn't mine can't.
-		let a = &mut net.nodes[0];
-		a.keeper.aux_mut().unwrap().mines = false;
-		assert!(prompted(a, format!("stamp {name}"))[0].contains("This node doesn't mine"));
+		assert!(verify(node).starts_with("Proven: "));
+		// A node that doesn't mine, or has no wallet to pay with, can't.
+		node.keeper.aux_mut().unwrap().mines = false;
+		let said = say(node, format!("stamp {name}"));
+		assert!(said.contains("A stamp is paid for by a wallet"), "{said}");
 	}
 
 	#[test]
@@ -4366,16 +4536,254 @@ mod tests {
 		prompted(b, format!("stamp {}", path.display()));
 		b.mine(1);
 		polled(b);
-		assert!(verify(&mut net).contains("block 2 was made"));
+		assert!(verify(&mut net).contains("(block 2)"));
 		// Meanwhile a mines two, of more work than b's one.
 		net.nodes[0].mine(2);
 		net.run(|net| net.synced(1, 0));
-		assert!(verify(&mut net).contains("isn't in our chain"));
+		let said = verify(&mut net);
+		assert!(
+			said.starts_with("Not now: ") && said.contains("isn't in our chain"),
+			"{said}"
+		);
+		assert!(said.contains("to go in another block of ours"), "{said}");
 		let b = &mut net.nodes[1];
 		b.mine(1);
 		polled(b);
-		assert!(verify(&mut net).contains("block 4 was made"));
-		assert!(verify(&mut net).starts_with("Good: "));
+		let said = verify(&mut net);
+		assert!(
+			said.starts_with("Proven: ") && said.contains("(block 4)"),
+			"{said}"
+		);
+	}
+
+	#[test]
+	fn a_document_is_stamped_with_a_payment_by_a_node_that_doesnt_mine() {
+		// a pays; b, its peer, mines; c is a's peer alone. d mines and knows
+		// of no stamps.
+		let mut a = Node::new("keeper-paid-stamp-a");
+		let keys = with_wallet(&mut a, 1);
+		a.mine_to(6, keys.addresses()[0]);
+		with_aux(&mut a);
+		a.keeper.aux_mut().unwrap().mines = false;
+		let [mut b, mut c, d] =
+			["b", "c", "d"].map(|name| Node::new(&format!("keeper-paid-stamp-{name}")));
+		for node in [&mut b, &mut c] {
+			with_aux(node);
+			node.keeper.aux_mut().unwrap().mines = false;
+		}
+		b.keeper.aux_mut().unwrap().mines = true;
+		let path = a.dir.join("my deed.txt");
+		fs::write(&path, b"mine").unwrap();
+		let hash = Hex(&crate::blake3::hash(b"mine")).to_string();
+		let name = path.display().to_string();
+		let mut net = Net::new(vec![a, b, c, d]);
+		for to in [1, 2, 3] {
+			net.connect(0, to);
+		}
+		net.run(|net| (1..4).all(|k| net.synced(k, 0)));
+
+		// It's agreed to first, at the pool's least fee or the one told.
+		let ask = |net: &mut Net, line: String| all_prompted(&mut net.nodes[0], &[&line, "n"]);
+		let said = ask(&mut net, format!("stamp {name}"));
+		assert_eq!(said.last().unwrap(), "Not sent.");
+		assert!(net.nodes[0].keeper.pool().is_empty());
+		let fee_of = |net: &Net, line: &str| match net.nodes[0].keeper.wallet() {
+			Some(wallet) => {
+				let rate = line.parse().unwrap();
+				let rules = net.nodes[0].keeper.rules();
+				wallet.plan_stamp(&[1; 32], rate, &rules).unwrap().fee
+			}
+			None => unreachable!(),
+		};
+		assert_eq!(fee_of(&net, "50"), 2 * fee_of(&net, "25"));
+		let sent = all_prompted(&mut net.nodes[0], &[&format!("stamp {name} 50"), "y"]);
+		assert!(
+			sent.last().unwrap().contains("Sent, as row")
+				&& sent
+					.last()
+					.unwrap()
+					.contains("The stamp is made once a block has it"),
+			"{sent:?}"
+		);
+		let row = *net.nodes[0].keeper.wallet().unwrap().rows().last().unwrap();
+		assert_eq!(row.fee, fee_of(&net, "50"));
+		let state = |net: &mut Net| said_text(&mut net.nodes[0], "stamp");
+		let said = state(&mut net);
+		assert!(
+			said.contains(&format!("{hash} waiting for a block to take its payment")),
+			"{said}"
+		);
+		let verify = |net: &mut Net, k: usize| {
+			prompted(&mut net.nodes[k], format!("verify {name}")).remove(0)
+		};
+		assert!(verify(&mut net, 0).starts_with("Not yet: "));
+		// Not twice.
+		let again = ask(&mut net, format!("stamp {name}")).remove(0);
+		assert!(again.starts_with("That's being stamped already"), "{again}");
+
+		// b mines it: a finds its proof among the leaves, and c, that has
+		// them from a, checks it.
+		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.nodes[1].mine(1);
+		let first = *net.nodes[1].keeper.tip();
+		net.run(|net| net.nodes[0].logged(&format!("Stamped {hash} in block 7")));
+		let said = verify(&mut net, 0);
+		assert!(
+			said.starts_with("Proven: ") && said.contains("(block 7)"),
+			"{said}"
+		);
+		assert!(state(&mut net).contains(&format!("{hash} in block 7")));
+		let again = ask(&mut net, format!("stamp {name}")).remove(0);
+		assert!(again.starts_with("That's stamped already"), "{again}");
+		let proof = net.nodes[0].dir.join("deed.proof");
+		let line = format!("verify {name} > {}", proof.display());
+		prompted(&mut net.nodes[0], line);
+		net.run(|net| net.synced(2, 0));
+		let line = format!("verify-proof {} \"{name}\"", proof.display());
+		let said = prompted(&mut net.nodes[2], line).remove(0);
+		assert!(said.starts_with("Proven: "), "{said}");
+		net.run(|net| net.nodes[2].keeper.aux().unwrap().kept.has_run(&first.id()));
+		// (No faster than a answers: what's asked of it is counted.)
+		let asked = &net.nodes[2].keeper.aux().unwrap().asked;
+		assert!(asked.when(0, 0, aux_node::BURST as usize) > 0);
+
+		// d takes the payment for another without its stamp: a says so, and
+		// it may be sent again.
+		let other = Hex(&[5; 32]).to_string();
+		all_prompted(&mut net.nodes[0], &[&format!("stamp {other}"), "y"]);
+		net.run(|net| net.nodes[3].keeper.pool().len() == 1 && net.synced(3, 0));
+		net.nodes[3].mine(1);
+		net.run(|net| net.synced(0, 3) && net.synced(1, 3) && net.synced(2, 3));
+		let said = state(&mut net);
+		assert!(
+			said.contains(&format!(
+				"{other} block 8 took its payment, but not the stamp"
+			)),
+			"{said}"
+		);
+		let sent = all_prompted(&mut net.nodes[0], &[&format!("stamp {other}"), "y"]);
+		assert!(sent.last().unwrap().contains("Sent, as row"), "{sent:?}");
+		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.nodes[1].mine(1);
+		net.run(|net| net.nodes[0].logged(&format!("Stamped {other} in block 9")));
+
+		// d, once it keeps leaves, has them of blocks further back than the
+		// last few, from a, that has only fetched them.
+		net.nodes[1].mine(aux_node::BACK + 2);
+		net.run(|net| net.synced(3, 1));
+		with_aux(&mut net.nodes[3]);
+		net.run(|net| net.nodes[3].keeper.aux().unwrap().kept.has_run(&first.id()));
+		let leaves = net.nodes[3]
+			.keeper
+			.aux_mut()
+			.unwrap()
+			.kept
+			.leaves(&first.id());
+		assert_eq!(leaves.unwrap().len(), 1);
+		assert!(net.nodes.iter().all(|n| n.sent.bans.is_empty()));
+	}
+
+	#[test]
+	fn a_stamps_proof_is_had_late_if_nobody_had_its_leaves_before() {
+		let mut a = Node::new("keeper-late-proof-a");
+		let keys = with_wallet(&mut a, 1);
+		a.mine_to(3, keys.addresses()[0]);
+		with_aux(&mut a);
+		a.keeper.aux_mut().unwrap().mines = false;
+		let mut b = Node::new("keeper-late-proof-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let hash = Hex(&[5; 32]).to_string();
+		all_prompted(&mut net.nodes[0], &[&format!("stamp {hash}"), "y"]);
+		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		// b's block has it, but b doesn't serve its leaves: a gives up.
+		net.nodes[1].mine(1);
+		let aux = net.nodes[1].keeper.world.aux.take();
+		net.run(|net| net.nodes[0].logged("Gave up fetching the aux leaves of block 4"));
+		let waits = format!("{hash} in block 4, waiting for a peer to send");
+		assert!(said_text(&mut net.nodes[0], "stamp").contains(&waits));
+		// Long after, it does: at the next block a asks again.
+		// (Come one by one, or a would look back over them all.)
+		for _ in 0..aux_node::BACK + 2 {
+			net.nodes[1].mine(1);
+			net.run(|net| net.synced(0, 1));
+		}
+		assert!(said_text(&mut net.nodes[0], "stamp").contains(&waits));
+		net.run(|net| {
+			let aux = net.nodes[0].keeper.aux().unwrap();
+			aux.follow.is_none() && aux.queue.is_empty()
+		});
+		net.nodes[1].keeper.world.aux = aux;
+		net.nodes[1].mine(1);
+		net.run(|net| net.nodes[0].logged(&format!("Stamped {hash} in block 4")));
+	}
+
+	#[test]
+	fn stamps_are_looked_back_for_as_far_as_theyre_kept() {
+		let mut a = Node::new("keeper-look-back");
+		with_aux(&mut a);
+		a.mine(1);
+		said_text(&mut a, &format!("aux keep 4 15 {}", Hex(&[5; 32])));
+		a.mine(11);
+		let looked = |a: &mut Node| {
+			let World { aux, store, .. } = &mut a.keeper.world;
+			let aux = aux.as_mut().unwrap();
+			aux.back = Some(11);
+			let next = || stamps_before(aux, store, 12).map(|((_, height, _), _)| height);
+			std::iter::from_fn(next).collect::<Vec<u32>>()
+		};
+		// (Block 1 has none.)
+		assert_eq!(looked(&mut a), (2..=11).rev().collect::<Vec<_>>());
+		said_text(&mut a, "follow 4 15 keep=4");
+		assert_eq!(looked(&mut a), [11, 10, 9]);
+		said_text(&mut a, "follow 4 15 keep=0");
+		assert_eq!(looked(&mut a).len(), 10);
+		said_text(&mut a, "unfollow 4 15");
+		assert_eq!(looked(&mut a), []);
+	}
+
+	#[test]
+	fn a_stamp_paid_for_waits_again_if_its_block_is_undone() {
+		let mut a = Node::new("keeper-paid-again-a");
+		let keys = with_wallet(&mut a, 1);
+		a.mine_to(3, keys.addresses()[0]);
+		with_aux(&mut a);
+		let b = Node::new("keeper-paid-again-b");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		// With `pay`, by a miner too: its own block may have it.
+		let hash = Hex(&[5; 32]).to_string();
+		let a = &mut net.nodes[0];
+		let sent = all_prompted(a, &[&format!("stamp {hash} pay"), "y"]);
+		assert!(sent.last().unwrap().contains("Sent, as row"), "{sent:?}");
+		assert!(a.keeper.aux().unwrap().mine.leaves().is_empty());
+		a.mine(1);
+		polled(a);
+		assert!(a.logged(&format!("Stamped {hash} in block 4")));
+		// b mines two without it, of more work.
+		net.nodes[1].mine(2);
+		net.run(|net| net.synced(0, 1));
+		let said = said_text(&mut net.nodes[0], "stamp");
+		assert!(
+			said.contains(&format!("{hash} waiting for a block")),
+			"{said}"
+		);
+		let a = &mut net.nodes[0];
+		a.mine(1);
+		polled(a);
+		assert!(a.logged(&format!("Stamped {hash} in block 6")));
+		// Cancelled, one isn't made; nor asked for without the leaves.
+		let other = Hex(&[6; 32]).to_string();
+		all_prompted(a, &[&format!("stamp {other} pay"), "y"]);
+		let row = a.keeper.wallet().unwrap().rows().last().unwrap().number;
+		all_prompted(a, &[&format!("cancel {row}"), "y"]);
+		assert!(!said_text(a, "stamp").contains(&other));
+		said_text(a, "unfollow 4 15");
+		let said = said_text(a, &format!("stamp {other} pay"));
+		assert!(said.contains("'follow 4 15' first"), "{said}");
 	}
 
 	#[test]
@@ -4406,8 +4814,16 @@ mod tests {
 			said.contains("What 5 have there isn't known here: 'follow 4 0' fetches them"),
 			"{said}"
 		);
+		// Stamps, unless told not to.
+		assert!(
+			said_text(b, "follow")
+				.ends_with("Following:\n(4, 15), at most 1048576 bytes a block, kept 1008 blocks")
+		);
+		assert!(said_text(b, "follow 4 15 files").contains("is where stamps go"));
+		assert!(said_text(b, "follow 8 241").contains("is where stamps go"));
+		assert!(said_text(b, "unfollow 4 15").starts_with("No longer following"));
 		assert!(said_text(b, "follow").starts_with("Following nothing"));
-		assert!(said_text(b, "follow 4 15").contains("is where stamps go"));
+		assert!(said_text(b, "follow 4 15 max=2M").contains("2097152 bytes a block, kept 1008"));
 		assert!(said_text(b, "follow 4 0 what").contains("follow DEPTH INDEX"));
 		let said = said_text(b, "follow 4 0");
 		assert!(
@@ -4451,6 +4867,7 @@ mod tests {
 		let nodes = ["a", "b", "c", "d"].map(|name| {
 			let mut node = Node::new(&format!("keeper-find-{name}"));
 			with_aux(&mut node);
+			said_text(&mut node, "unfollow 4 15");
 			node
 		});
 		let mut net = Net::new(nodes.into());
@@ -5326,6 +5743,93 @@ mod tests {
 		// Nor is it told again, or fetched: what's mined is seen.
 		net.run(|net| net.now >= 5 * SECOND);
 		assert!(net.nodes[0].keeper.pool().is_empty());
+	}
+
+	#[test]
+	fn a_stamp_sent_with_a_payment_is_in_the_block_that_has_it() {
+		// Sent at a, mined by b, whose block has it, to be had from b.
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut a = Node::new("keeper-sent-stamp-a");
+		a.mine_to(2, key.public_key().to_bytes());
+		let mut b = Node::new("keeper-sent-stamp-b");
+		with_aux(&mut a);
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let coin = net.nodes[0].keeper.store().state().get(0).unwrap().unwrap();
+		let value = crate::transaction::value(&coin);
+		let from = key.public_key().to_bytes();
+		let change = output(&from, value - 1_000_000, &[0; 4]);
+		let draft = Draft::new(&[(from, Input::of(0, &coin))], &[change]).unwrap();
+		let mut draft = draft.stamped(&[5; 32]);
+		assert!(draft.sign(&MAIN, &key));
+		let bytes = draft.as_bytes().to_vec();
+		let id = net.nodes[0].keeper.offer(&bytes, now()).unwrap().unwrap();
+		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		assert_eq!(net.nodes[1].keeper.pool().get(&id), Some(&bytes[..]));
+		let b = &mut net.nodes[1];
+		b.mine(1);
+		let tip = *b.keeper.tip();
+		let leaf = crate::aux_tree::Leaf {
+			at: crate::stamp::BRANCH,
+			value: [5; 32],
+		};
+		assert_eq!(tip.aux, crate::aux_tree::root(&[leaf]));
+		let kept = &mut b.keeper.aux_mut().unwrap().kept;
+		assert_eq!(kept.leaves(&tip.id()).unwrap(), [leaf]);
+		// The next has none.
+		b.mine(1);
+		assert_eq!(b.keeper.tip().aux, [0; 32]);
+		net.run(|net| net.synced(0, 1));
+		assert!(net.nodes.iter().all(|n| n.sent.bans.is_empty()));
+	}
+
+	#[test]
+	fn another_peers_copy_is_asked_for_when_one_isnt_good() {
+		// Told first by one that put a stamp on it that it doesn't pay for:
+		// that's refused, and the next that told of it is asked.
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut a = Node::new("keeper-copy-a");
+		a.mine_to(2, key.public_key().to_bytes());
+		let (b, c) = (Node::new("keeper-copy-b"), Node::new("keeper-copy-c"));
+		let mut net = Net::new(vec![a, b, c]);
+		net.connect(0, 1);
+		net.connect(0, 2);
+		net.run(|net| net.synced(1, 0) && net.synced(2, 0));
+		let paying = payment(&net.nodes[0], &key, 0, [9; 32], 25 * 6_320);
+		let id = Transaction::read(&paying).unwrap().commitment(&MAIN);
+		let longer = [&paying[..], &[7; 48]].concat();
+		let a = &mut net.nodes[0];
+		let at = (net.now, now());
+		for peer in [1, 2] {
+			let mut have = [0; MAX_PACKET_SIZE];
+			let entry = [(id, paying.len() as u32)];
+			let len = packet::have(challenge(0, peer), &entry, &mut have);
+			a.keeper
+				.packet(peer, &have[..len], at, &mut a.sent)
+				.unwrap();
+		}
+		for (peer, copy) in [(1, &longer), (2, &paying)] {
+			assert!(a.keeper.pool().is_empty());
+			a.sent.packets.clear();
+			a.keeper.poll(at, &mut a.sent).unwrap();
+			let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
+				let get = packet::read_get_block(&bytes[..*len])?;
+				(*to == peer && get.asked == packet::Asked::Tx)
+					.then(|| packet::Header::parse(&bytes[..*len]).unwrap().id)
+			});
+			let asked = asked.expect("asked for");
+			for seq in 0..packet::parts_of(copy.len()) {
+				let mut part = [0; MAX_PACKET_SIZE];
+				let len = packet::tx_fragment(asked, copy, seq, &mut part);
+				a.keeper
+					.packet(peer, &part[..len], at, &mut a.sent)
+					.unwrap();
+			}
+		}
+		assert_eq!(a.keeper.pool().get(&id), Some(&paying[..]));
+		assert!(a.sent.bans.is_empty());
 	}
 
 	#[test]

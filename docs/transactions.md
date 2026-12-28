@@ -203,6 +203,9 @@ A transaction has **[agreed]**:
 
 Numbers are little-endian.
 
+As it's relayed, a stamp may follow it, 48 bytes that are no part of it
+**[agreed]**: see [Stamps](stamps.md#whats-sent).
+
 **A key signs once, however many of its outputs are spent.** The prototype
 needed a signature for each input. An input doesn't repeat the address: that's
 the signer's key.

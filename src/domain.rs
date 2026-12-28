@@ -134,6 +134,10 @@ pub enum Domain {
 	AuxLeaf = 47,
 	/// A node of a header's aux tree: the two under it.
 	AuxNode = 48,
+	/// Not of the chain's rules either: the randomizer of the first
+	/// signature of a transaction with a stamp, of the stamp and its salt
+	/// ([`crate::transaction::Transaction::stamp`]).
+	Stamped = 49,
 }
 
 impl Domain {

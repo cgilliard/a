@@ -15,6 +15,10 @@
 //! file is opened: nothing here is the chain's, and what's lost can be
 //! fetched again. A slot let go of is used again.
 //!
+//! What's held of a followed block's stamps is apart, a file a block
+//! ([`crate::aux_run`]): there may be thousands of answers to each. They're
+//! found here as the rest are.
+//!
 //! # In memory
 //!
 //! An entry for each record, in the order of the block's id and the
@@ -24,6 +28,7 @@
 //! subtree held of one block is never fetched again for another
 //! ([`Kept::answer_like`]).
 
+use crate::aux_run::Runs;
 use crate::aux_tree::{ANSWER_BYTES, Answer, Leaf, Position, STEP};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
@@ -90,17 +95,14 @@ pub struct Held {
 	pub until: u32,
 	pub answers: usize,
 	pub leaves: usize,
+	/// On disk.
+	pub bytes: usize,
 }
 
 impl Held {
 	/// Whether any answer is held for `why`.
 	pub fn is(&self, why: Why) -> bool {
 		self.whys & why as u8 != 0
-	}
-
-	/// Its bytes on disk.
-	pub fn bytes(&self) -> usize {
-		self.answers * RECORD
 	}
 }
 
@@ -113,6 +115,7 @@ pub struct Kept {
 	free: Vec<u32>,
 	slots: u32,
 	record: Box<[u8; RECORD]>,
+	runs: Runs,
 }
 
 fn io_error(e: &io::Error) -> Error {
@@ -147,6 +150,7 @@ impl Kept {
 			free: Vec::new(),
 			slots: (len / RECORD as u64) as u32,
 			record: Box::new([0; RECORD]),
+			runs: Runs::open(path.parent().expect("in a directory"))?,
 		};
 		for slot in 0..kept.slots {
 			match kept.read_slot(slot)? {
@@ -209,7 +213,7 @@ impl Kept {
 	/// isn't. Allocates nothing.
 	fn read(&mut self, id: &Hash, at: Position) -> Result<Option<Answer>, Error> {
 		let Ok(k) = self.find(id, at) else {
-			return Ok(None);
+			return self.runs.answer(id, at);
 		};
 		let slot = self.entries[k].slot;
 		if self.read_slot(slot)?.is_none() {
@@ -237,6 +241,37 @@ impl Kept {
 		Ok(None)
 	}
 
+	/// What's held under a rule of the block `id` at `height` from now on,
+	/// to the height `until`, is to be a run of its own, until it's finished
+	/// or given up ([`Kept::finish_run`]). False, and nothing done, if it's
+	/// held so already.
+	pub fn begin_run(&mut self, (id, height): (&Hash, u32), until: u32) -> bool {
+		let mut held = self.runs.held().iter();
+		if held.any(|run| run.id == *id && run.until >= until) {
+			return false;
+		}
+		self.runs.begin((id, height), until);
+		true
+	}
+
+	/// Whether a run of the block `id` is held: all of its stamps that are
+	/// ever to be.
+	pub fn has_run(&self, id: &Hash) -> bool {
+		self.runs.held().iter().any(|run| run.id == *id)
+	}
+
+	/// The run being taken, if there's one, is held, if it's `whole`, or as
+	/// much of it as there's to be; or else let go of. Allocates.
+	pub fn finish_run(&mut self, whole: bool) -> Result<(), Error> {
+		match whole {
+			true => self.runs.finish(),
+			false => {
+				self.runs.give_up();
+				Ok(())
+			}
+		}
+	}
+
 	/// Holds `answer`, for `at` of the block `id` at `height`, checked, for
 	/// `why`: if that's [`Why::Followed`], to the height `until`. One held
 	/// already is held for this too. Allocates.
@@ -247,6 +282,10 @@ impl Kept {
 		(why, until): (Why, u32),
 		answer: &Answer,
 	) -> Result<(), Error> {
+		if why == Why::Followed && self.runs.is_open(id) {
+			self.runs.put(at, answer);
+			return Ok(());
+		}
 		let until = match why {
 			Why::Followed => until,
 			_ => 0,
@@ -328,7 +367,7 @@ impl Kept {
 		let before = self.entries.len();
 		self.clear_where(Why::Mined, |entry| entry.height < horizon)?;
 		self.clear_where(Why::Followed, |entry| entry.until < tip)?;
-		Ok(before - self.entries.len())
+		Ok(before - self.entries.len() + self.runs.expire(tip)?)
 	}
 
 	/// Holds no longer for `why` those that `gone` says: how many were.
@@ -378,19 +417,14 @@ impl Kept {
 			.partition_point(|(pos, h, _)| (*pos, *h) < (at, *hash));
 		match self.like.get(k) {
 			Some(&(pos, h, id)) if pos == at && h == *hash => self.read(&id, at),
-			_ => Ok(None),
+			_ => self.runs.answer_like(at, hash),
 		}
-	}
-
-	/// Whether the answer for `at` of the block `id` is held.
-	pub fn holds_at(&self, id: &Hash, at: Position) -> bool {
-		self.find(id, at).is_ok()
 	}
 
 	/// Whether anything is held of the block `id`.
 	pub fn holds(&self, id: &Hash) -> bool {
 		let k = self.entries.partition_point(|entry| entry.id < *id);
-		self.entries.get(k).is_some_and(|entry| entry.id == *id)
+		self.entries.get(k).is_some_and(|entry| entry.id == *id) || self.runs.holds(id)
 	}
 
 	/// What's held, block by block: for `aux list`. Allocates.
@@ -401,6 +435,7 @@ impl Kept {
 				Some(last) if last.id == entry.id => {
 					last.answers += 1;
 					last.leaves += usize::from(entry.leaves);
+					last.bytes += RECORD;
 					last.whys |= entry.whys;
 					last.until = last.until.max(entry.until);
 				}
@@ -411,9 +446,20 @@ impl Kept {
 					until: entry.until,
 					answers: 1,
 					leaves: usize::from(entry.leaves),
+					bytes: RECORD,
 				}),
 			}
 		}
+		// (A block of ours that's followed too is there twice: for each.)
+		held.extend(self.runs.held().iter().map(|run| Held {
+			id: run.id,
+			height: run.height,
+			whys: Why::Followed as u8,
+			until: run.until,
+			answers: run.answers as usize,
+			leaves: run.leaves as usize,
+			bytes: run.bytes as usize,
+		}));
 		held.sort_by_key(|held| (held.height, held.id));
 		held
 	}
@@ -431,9 +477,19 @@ impl Kept {
 				leaves.extend_from_slice(answer.leaves());
 			}
 		}
+		(self.runs).each(id, |_, answer| leaves.extend_from_slice(answer.leaves()))?;
 		crate::aux_tree::sort(&mut leaves);
 		leaves.dedup();
 		Ok(leaves)
+	}
+
+	/// Where the leaf of `value` under [`crate::stamp::BRANCH`] is in the
+	/// block `id`, if it's held. Allocates.
+	pub fn leaf_of(&mut self, id: &Hash, value: &Hash) -> Result<Option<Position>, Error> {
+		let leaves = self.leaves(id)?;
+		let branch = crate::stamp::BRANCH;
+		let mut under = leaves.iter().filter(|leaf| branch.contains(leaf.at));
+		Ok(under.find(|leaf| leaf.value == *value).map(|leaf| leaf.at))
 	}
 
 	/// The value at `at` of the block `id`, and the hashes beside its path
@@ -583,6 +639,41 @@ mod tests {
 	}
 
 	#[test]
+	fn a_run_is_held_apart_once_and_to_its_height() {
+		let dir = dir("aux-kept-run");
+		let mut kept = Kept::open(&dir.join(FILE)).unwrap();
+		let leaf = Leaf {
+			at: crate::stamp::BRANCH,
+			value: [5; 32],
+		};
+		let (id, top) = ([1; 32], Answer::of(&[leaf], Position::ROOT));
+		let put = |kept: &mut Kept, why| kept.put((&id, 7), Position::ROOT, (why, 9), &top);
+		assert!(kept.begin_run((&id, 7), 9));
+		assert!(!kept.has_run(&id));
+		put(&mut kept, Why::Followed).unwrap();
+		kept.finish_run(true).unwrap();
+		assert!(kept.has_run(&id) && kept.entries.is_empty());
+		assert_eq!(kept.leaves(&id).unwrap(), [leaf]);
+		assert_eq!(kept.leaf_of(&id, &[5; 32]).unwrap(), Some(leaf.at));
+		assert_eq!(kept.leaf_of(&id, &[6; 32]).unwrap(), None);
+		let held = kept.held();
+		assert_eq!((held.len(), held[0].until, held[0].leaves), (1, 9, 1));
+		// Not again, unless it's to be held for longer.
+		assert!(!kept.begin_run((&id, 7), 9) && !kept.begin_run((&id, 7), 8));
+		assert!(kept.begin_run((&id, 7), 10));
+		// Given up, the one before stands. What's held otherwise is as ever.
+		kept.finish_run(false).unwrap();
+		assert_eq!(kept.held()[0].until, 9);
+		put(&mut kept, Why::Fetched).unwrap();
+		assert_eq!(kept.entries.len(), 1);
+		kept.expire(0, 9).unwrap();
+		assert!(kept.has_run(&id));
+		kept.expire(0, 10).unwrap();
+		assert!(!kept.has_run(&id) && kept.holds(&id));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
 	fn a_fetched_answer_is_held_until_let_go_and_a_damaged_one_is_dropped() {
 		let dir = dir("aux-kept-fetched");
 		let path = dir.join(FILE);
@@ -680,8 +771,8 @@ mod tests {
 		let held = kept.held();
 		let third = held.iter().find(|held| held.id == [3; 32]).unwrap();
 		assert_eq!((third.whys, third.until), (Why::Fetched as u8, 0));
-		assert!(kept.holds_at(&[2; 32], Position::ROOT));
-		assert!(!kept.holds_at(&[2; 32], Position::new(4, 2).unwrap()));
+		assert!(kept.find(&[2; 32], Position::ROOT).is_ok());
+		assert!(kept.find(&[2; 32], Position::new(4, 2).unwrap()).is_err());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -136,6 +136,18 @@ impl Refusal {
 	pub fn bans(self) -> bool {
 		matches!(self, Self::Unreadable | Self::NotAsked | Self::Unsigned)
 	}
+
+	/// Whether another peer's copy of the transaction may do: its ID covers
+	/// neither its signatures nor its stamp, if it's `stamped`, whose bytes
+	/// it pays for.
+	pub fn is_of_this_copy(self, stamped: bool) -> bool {
+		self.bans()
+			|| stamped
+				&& matches!(
+					self,
+					Self::FeeTooLow | Self::ReplacementTooCheap | Self::Full | Self::TooLong
+				)
+	}
 }
 
 /// No place in the heap: an entry that isn't held, or is taken out of it
@@ -469,7 +481,9 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			Err(refused) => refused,
 		};
 		// What another copy might pass is forgotten, as the ID doesn't
-		// cover the signatures; and what's refused for the state, as the
+		// cover the signatures, nor a stamp: so one that pays too little for
+		// its bytes may be somebody's payment with a stamp put on it, and
+		// that payment is still to be had. And what's refused for the state, as the
 		// state may change: what's missing may come in a block, and a reorg
 		// may move what's there.
 		if !matches!(
@@ -483,7 +497,8 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 				| Refusal::NoCommitment
 				| Refusal::NotRegistered
 				| Refusal::NotOwner
-		) {
+		) && !refused.is_of_this_copy(transaction.stamp().is_some())
+		{
 			self.seen.add(id);
 		}
 		Ok(Err(refused))
@@ -1400,6 +1415,57 @@ mod tests {
 			assert!(refused.bans());
 		}
 		world.check();
+	}
+
+	#[test]
+	fn a_stamp_comes_with_its_transaction_and_pays_for_its_bytes() {
+		let mut world = world();
+		let floor = 25 * (6_320 + 48);
+		let stamped = |world: &mut World, fee: u64| {
+			let at = world.coin(0, COIN);
+			let draft = world.draft(&[(0, at)], &[(1, COIN - fee)]);
+			let mut draft = draft.stamped(&[9; 32]);
+			draft.sign(&DEV, &world.keys[0]);
+			draft.as_bytes().to_vec()
+		};
+		let bytes = stamped(&mut world, floor);
+		let id = world.offer(&bytes).unwrap();
+		assert_eq!(world.pool.get(&id), Some(&bytes[..]));
+		let low = stamped(&mut world, floor - 1);
+		assert_eq!(world.offer(&low), Err(Refusal::FeeTooLow));
+		// Undone with its block, it's back with its stamp.
+		let spent: Vec<u64> = Transaction::read(&bytes).unwrap().positions().collect();
+		world.pool.taken(spent);
+		assert_eq!(world.pool.get(&id), None);
+		let next = world.next;
+		world.undone(next);
+		assert_eq!(world.pool.get(&id), Some(&bytes[..]));
+		// Another's put in its place: the sender's to be banned.
+		let mut other = stamped(&mut world, floor);
+		let end = other.len();
+		other[end - 48] ^= 1;
+		assert_eq!(world.offer(&other), Err(Refusal::Unsigned));
+		world.check();
+	}
+
+	#[test]
+	fn a_payment_isnt_refused_for_the_stamp_somebody_put_on_it() {
+		// It pays just enough for itself, and not for 48 bytes more.
+		let mut world = world();
+		let bytes = world.paying(25 * 6_320);
+		let longer = [&bytes[..], &[7; 48]].concat();
+		assert_eq!(world.offer(&longer), Err(Refusal::FeeTooLow));
+		assert!(world.offer(&bytes).is_ok());
+		for refused in [
+			Refusal::FeeTooLow,
+			Refusal::ReplacementTooCheap,
+			Refusal::Full,
+			Refusal::TooLong,
+		] {
+			assert!(refused.is_of_this_copy(true) && !refused.is_of_this_copy(false));
+		}
+		assert!(Refusal::Unsigned.is_of_this_copy(false));
+		assert!(!Refusal::Dust.is_of_this_copy(true));
 	}
 
 	#[test]

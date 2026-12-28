@@ -46,9 +46,9 @@ pub enum Request {
 	Signed(Box<Plan>, Vec<u8>),
 	/// The wallet's secret, locked anew.
 	Record(Vec<u8>),
-	/// Whether this stamp of the document called so stands (`verify`): the
-	/// document has its hash.
-	Verify(String, crate::stamp::Stamp),
+	/// Whether this stamp stands (`verify-proof`), and the document it was
+	/// found to be of, if one was given.
+	Proof(crate::stamp::Stamp, Option<String>),
 }
 
 /// What the chain thread answers.
@@ -81,12 +81,20 @@ pub enum Reply {
 		path: String,
 		then: String,
 	},
-	/// The file at `path` to be hashed, and its stamp read, from beside it
-	/// or from `stamps`; then asked about ([`Request::Verify`]).
+	/// The document at `path` to be hashed, then asked about (`stamp-of
+	/// HASH PATH`); its proof goes to the file at `to`, if that's told.
 	Verify {
 		path: String,
-		stamps: std::path::PathBuf,
+		to: Option<String>,
 	},
+	/// What `verify` found: what to say, and the proof, to show or save.
+	Proof {
+		said: String,
+		proof: String,
+	},
+	/// The proof, and the document if there's one, that `verify-proof` was
+	/// told, to be read; then asked about ([`Request::Proof`]).
+	VerifyProof(String),
 }
 
 pub const HELP: &str = "\
@@ -123,11 +131,13 @@ follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]
 follow                          What we follow
 unfollow DEPTH INDEX            Stop
 show DEPTH INDEX                What the last 100 blocks name there, and where each file is
-stamp PATH|HASH                 Prove a document was there by now: its hash goes in a block of ours,
-                                and its stamp is written beside it, PATH.stamp. Nobody sees the
-                                document. (Stamps go under (4, 15))
-stamp                           What's being stamped
-verify PATH                     Check a document against its stamp
+stamp FILE|HASH [pay] [FEE]     Prove a document was there by now: its hash goes in a block. Nobody
+                                sees the document. A node that mines puts it in its own next block;
+                                any other, or with pay, sends it with a payment to yourself, at FEE
+                                units a byte, once you agree to it (stamps go under (4, 15))
+stamp                           What's being stamped, and what it waits for
+verify FILE [> PROOF]           Whether a document's stamped, and its proof: shown, or saved to PROOF
+verify-proof PROOF [FILE]       Check a proof, and that it's of FILE (paths with spaces in quotes)
 aux ...                         For developers: aux leaves, block by block ('aux help')
 file ...                        For developers: the files held, by hash ('file help')
 seed                            Print the wallet recovery phrase
@@ -207,11 +217,13 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			}
 			None => Reply::Text(String::from(NO_WALLET)),
 		},
-		Request::Verify(name, stamp) => Reply::Text(crate::share::verified(keeper, &name, &stamp)),
+		Request::Proof(stamp, name) => {
+			Reply::Text(crate::share::proven(keeper, &stamp, name.as_deref()))
+		}
 	}
 }
 
-const NO_WALLET: &str = "There's no wallet: the node was started with --no-wallet.";
+pub(crate) const NO_WALLET: &str = "There's no wallet: the node was started with --no-wallet.";
 
 /// Whether `line` is `peers`: if so, with `all` or not, or `None` for
 /// anything else after it.
@@ -911,9 +923,11 @@ fn rows(wallet: &Wallet, coming: &[Incoming], which: Option<&str>) -> String {
 			Kind::Sent => ("sent", coins(row.amount)),
 			Kind::Received => ("received", coins(row.amount)),
 			Kind::Named => named_text(row),
+			// (The whole of it is in the row's own.)
+			Kind::Stamped => ("stamp", format!("{:.12}..", Hex(&row.to).to_string())),
 		};
 		let fee = match row.kind {
-			Kind::Sent | Kind::Named => coins(row.fee),
+			Kind::Sent | Kind::Named | Kind::Stamped => coins(row.fee),
 			Kind::Received => String::new(),
 		};
 		let _ = write!(
@@ -979,8 +993,17 @@ fn row_whole(wallet: &Wallet, row: &wallet::Row) -> String {
 				stage(&row.stage)
 			);
 		}
+		Kind::Stamped => {
+			let _ = write!(
+				said,
+				"stamp {}, fee {}, {}",
+				Hex(&row.to),
+				coins(row.fee),
+				stage(&row.stage)
+			);
+		}
 	}
-	if row.kind != Kind::Named {
+	if matches!(row.kind, Kind::Sent | Kind::Received) {
 		let _ = write!(
 			said,
 			", memo {}, {}",
@@ -989,7 +1012,7 @@ fn row_whole(wallet: &Wallet, row: &wallet::Row) -> String {
 		);
 	}
 	let what = match row.kind {
-		Kind::Sent | Kind::Named => "transaction",
+		Kind::Sent | Kind::Named | Kind::Stamped => "transaction",
 		Kind::Received => "output",
 	};
 	let _ = write!(said, "\nThe {what}'s ID: {}", Hex(&row.id));
@@ -997,7 +1020,7 @@ fn row_whole(wallet: &Wallet, row: &wallet::Row) -> String {
 }
 
 /// What's to be asked of the one who signs `plan`; or why there's none.
-fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>) -> Reply {
+pub(crate) fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>) -> Reply {
 	let plan = match plan {
 		Ok(plan) => plan,
 		Err(unpaid) => return Reply::Text(unpaid_text(unpaid)),
@@ -1014,6 +1037,9 @@ fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>) -> Reply {
 			Naming::Update { .. } => format!("Give {name} to {to}"),
 		}
 	});
+	let stamped = (plan.stamp.filter(|_| plan.amount == 0))
+		.map(|stamp| format!("Send the stamp {} for a block to have", Hex(&stamp)));
+	let named = named.or(stamped);
 	let mut ask = match (plan.replaces, named) {
 		(Some(row), Some(named)) => format!("Replace row {row}: {named}"),
 		(None, Some(named)) => named,
@@ -1082,7 +1108,11 @@ fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				Ok(()) => String::new(),
 				Err(e) => format!(" (The wallet's file couldn't be written: {e})"),
 			};
-			format!("Sent, as row {row}: {}{saved}", Hex(&id))
+			let then = match plan.stamp.is_some() && plan.amount == 0 {
+				true => "\nThe stamp is made once a block has it: 'stamp' says how far it is",
+				false => "",
+			};
+			format!("Sent, as row {row}: {}{saved}{then}", Hex(&id))
 		}
 		Ok(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
 		Err(e) => format!("The pool couldn't take it: {e}"),
@@ -1187,28 +1217,30 @@ fn asked(
 	true
 }
 
-/// The document at `path` to be verified, and its stamp: what to ask of the
-/// chain thread, or what to say. The stamp beside it is gone by, unless it's
-/// another document's: then the one kept in `stamps`, if there is.
-fn to_verify(path: &str, stamps: &std::path::Path) -> Result<Request, String> {
-	let document = std::path::Path::new(path);
-	let hash = crate::aux_own::file_hash(document)
-		.map_err(|e| format!("'{path}' couldn't be read: {e}"))?;
-	let beside = crate::stamp::beside(document);
-	let by_it = crate::stamp::read_file(&beside);
-	let kept = || crate::stamp::read_file(&stamps.join(format!("{}.stamp", Hex(&hash))));
-	let known = by_it.is_some();
-	match by_it.filter(|stamp| stamp.hash == hash).or_else(kept) {
-		Some(stamp) if stamp.hash == hash => Ok(Request::Verify(path.to_string(), stamp)),
-		_ if known => Err(format!(
-			"Not good: '{path}' isn't what was stamped: it has changed since, or '{}' is another's",
-			beside.display()
-		)),
-		_ => Err(format!(
-			"'{path}' has no stamp: there's none at '{}', nor one made here",
-			beside.display()
-		)),
+/// The proof `told` of (`PROOF [FILE]`), read, to ask the chain thread of;
+/// or what to say.
+fn to_prove(told: &str) -> Result<Request, String> {
+	use crate::stamp::{self, Unread};
+	use std::path::Path;
+	let is_there = |path: &str| Path::new(path).is_file();
+	let (proof, document) = crate::share::proof_and_document(told, is_there)
+		.ok_or("verify-proof PROOF [FILE]: a path with spaces goes in quotes")?;
+	let stamp = stamp::read_file(Path::new(&proof))
+		.map_err(|e| format!("'{proof}' couldn't be read: {e}"))?
+		.map_err(|why| match why {
+			Unread::Missing => format!("'{proof}' has no stamp proof in it"),
+			Unread::Damaged => format!("The proof in '{proof}' is damaged, or not all there"),
+		})?;
+	if let Some(document) = &document {
+		let hash = crate::aux_own::file_hash(Path::new(document))
+			.map_err(|e| format!("'{document}' couldn't be read: {e}"))?;
+		if hash != stamp.hash {
+			return Err(format!(
+				"Not proven: '{document}' isn't what this proof is of, or it has changed since"
+			));
+		}
 	}
+	Ok(Request::Proof(stamp, document))
 }
 
 /// `line`, typed: whether the chain thread is still there.
@@ -1253,19 +1285,44 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 		}
 		Reply::Hash { path, then } => {
 			let document = std::path::Path::new(&path);
-			let full = std::path::absolute(document);
-			match crate::aux_own::file_hash(document).and_then(|hash| Ok((hash, full?))) {
-				Ok((hash, full)) => {
-					let line = format!("{then} {} {}", Hex(&hash), full.display());
-					return asked(terminal, chain, Request::Line(line));
+			match crate::aux_own::file_hash(document) {
+				Ok(hash) => {
+					let line = format!("{then} {} {path}", Hex(&hash));
+					return typed::<H>(terminal, network, chain, line);
 				}
 				Err(e) => terminal.say(&format!("'{path}' couldn't be read: {e}")),
 			}
 		}
-		Reply::Verify { path, stamps } => match to_verify(&path, &stamps) {
+		Reply::Verify { path, to } => {
+			let hash = match crate::aux_own::file_hash(std::path::Path::new(&path)) {
+				Ok(hash) => hash,
+				Err(e) => {
+					terminal.say(&format!("'{path}' couldn't be read: {e}"));
+					return true;
+				}
+			};
+			let line = format!("stamp-of {} {path}", Hex(&hash));
+			match (chain(Request::Line(line)), to) {
+				(Some(Reply::Proof { said, proof }), None) => terminal.say(&format!(
+					"{said}\n{proof}Keep a copy: only this node has it"
+				)),
+				(Some(Reply::Proof { said, proof }), Some(to)) => {
+					match crate::stamp::save_proof(std::path::Path::new(&to), &proof) {
+						Ok(()) => terminal.say(&format!("{said}\nIts proof is saved in '{to}'")),
+						Err(e) => terminal.say(&format!("{said}\n{e}")),
+					}
+				}
+				(Some(Reply::Text(text)), _) => terminal.say(&text),
+				(Some(_), _) => {}
+				(None, _) => return false,
+			}
+		}
+		Reply::VerifyProof(told) => match to_prove(&told) {
 			Ok(request) => return asked(terminal, chain, request),
 			Err(said) => terminal.say(&said),
 		},
+		// Only ever the answer to what `verify` asks.
+		Reply::Proof { said, .. } => terminal.say(&said),
 		Reply::Secret { record, set: false } => {
 			if let Some(entropy) = unlock(terminal, &record) {
 				let words = crate::phrase::phrase(&entropy);
@@ -1556,7 +1613,7 @@ mod tests {
 					self.records.push(record);
 					Reply::Text(String::from("Set"))
 				}
-				Request::Verify(..) => unreachable!("no stamps here"),
+				Request::Proof(..) => unreachable!("no stamps here"),
 			})
 		}
 	}

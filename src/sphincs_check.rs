@@ -322,5 +322,22 @@ mod tests {
 			assert!(verify(&external(context, message), sig.as_ref(), &pk));
 			assert!(!verify(&external(context, b"abd"), sig.as_ref(), &pk));
 		}
+		// One to a stamp: the salt of the secret, the stamp and the message,
+		// and the randomizer of those (`docs/stamps.md`).
+		let (message, context, stamp) = ([3; 32], crate::transaction::CONTEXT, [4; 32]);
+		let bind = |salt: &[u8; N]| {
+			let mut key = [0; 32];
+			key[0] = 49;
+			let hash = blake3::keyed_hash_parts(&key, &[&stamp, salt]);
+			*hash.first_chunk::<N>().unwrap()
+		};
+		let made = key.sign_to(&message, context, &stamp, bind);
+		let (sig, salt) = made.unwrap();
+		let m = external(context, &message);
+		assert!(verify(&m, sig.as_ref(), &pk));
+		let mut expected = [0; N];
+		let prf = &key.to_bytes()[N..2 * N];
+		blake3::hash_parts(&[prf, &stamp, &m], &mut expected);
+		assert_eq!((salt, &sig[..N]), (expected, &bind(&salt)[..]));
 	}
 }

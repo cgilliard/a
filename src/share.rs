@@ -1,6 +1,6 @@
 //! The prompt's commands for what aux leaves are for (see
 //! `docs/aux-leaves.md`): files shared at a position (`publish`, `follow`,
-//! `show`), and timestamps (`stamp`, `verify`). `aux` and `file` are the
+//! `show`), and timestamps (`stamp`, `verify`, `verify-proof`). `aux` and `file` are the
 //! parts these are made of ([`crate::aux_console`]).
 
 use crate::aux_console::{self, block, file_place, hex, place, position, rule_text};
@@ -15,15 +15,18 @@ use crate::keeper::Keeper;
 use crate::logger::UtcTime;
 use crate::mining::Hex;
 use crate::page_file::Disk;
-use crate::stamp::{self, BRANCH, Stamp};
+use crate::stamp::{BRANCH, Stamp};
+use crate::wallet::{Kind as RowKind, Stage};
 use std::fmt::Write as _;
-use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 /// The blocks back from the tip `show` and `publish` count.
 const LAST: u32 = 100;
 /// The blocks a followed file is kept, unless told.
 const KEEP: &str = "keep=100";
+/// And blocks' stamps.
+const KEEP_STAMPS: &str = "keep=1008";
+const _: () = assert!(crate::state::MAX_REORG == 1008);
 
 const NO_AUX: &str = "This node keeps no aux leaves";
 const NOT_MINING: &str = "This node doesn't mine";
@@ -38,6 +41,58 @@ pub(crate) fn after(line: &str, n: usize) -> &str {
 	rest
 }
 
+/// `path` without the quotes around it, if it has any.
+fn unquoted(path: &str) -> &str {
+	(path.strip_prefix('"'))
+		.and_then(|path| path.strip_suffix('"'))
+		.unwrap_or(path)
+}
+
+/// The document of `FILE [> PROOF]`, and where its proof is to go: a `>`
+/// after a space, out of quotes, as a shell has it. `None` if either's
+/// missing.
+fn document_and_place(text: &str) -> Option<(String, Option<String>)> {
+	let (mut quoted, mut spaced, mut split) = (false, true, None);
+	for (k, c) in text.char_indices() {
+		match c {
+			'"' => quoted = !quoted,
+			'>' if spaced && !quoted => split = Some(k),
+			_ => {}
+		}
+		spaced = c.is_whitespace();
+	}
+	let part = |text: &str| Some(unquoted(text.trim()).to_string()).filter(|s| !s.is_empty());
+	match split {
+		None => Some((part(text)?, None)),
+		Some(k) => Some((part(&text[..k])?, Some(part(&text[k + 1..])?))),
+	}
+}
+
+/// The paths of `PROOF [FILE]`: apart by spaces, but for those in quotes,
+/// and one path with spaces that `is_there`. `None` if they're more than
+/// two.
+pub fn proof_and_document(
+	text: &str,
+	is_there: impl Fn(&str) -> bool,
+) -> Option<(String, Option<String>)> {
+	if is_there(text) {
+		return Some((text.to_string(), None));
+	}
+	let mut rest = text.trim();
+	let mut paths = Vec::new();
+	while !rest.is_empty() {
+		let (path, after) = match rest.strip_prefix('"') {
+			Some(quoted) => quoted.split_once('"')?,
+			None => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+		};
+		paths.push(path.to_string());
+		rest = after.trim_start();
+	}
+	let mut paths = paths.into_iter();
+	let two = (paths.next()?, paths.next());
+	paths.next().is_none().then_some(two)
+}
+
 /// Whether `command` is one of these.
 pub fn is_command(command: &str) -> bool {
 	[
@@ -49,7 +104,10 @@ pub fn is_command(command: &str) -> bool {
 		"show",
 		"stamp",
 		"stamped",
+		"stamp-paid",
 		"verify",
+		"verify-proof",
+		"stamp-of",
 	]
 	.contains(&command)
 }
@@ -72,7 +130,7 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				Ok(()) => {
 					return Reply::Import {
 						dir: keeper.aux().expect("kept").files.dir().to_path_buf(),
-						path: after(line, 3).to_string(),
+						path: unquoted(after(line, 3)).to_string(),
 						then: format!("published {depth} {index}"),
 					};
 				}
@@ -101,17 +159,33 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			Ok(reply) => return reply,
 			Err(said) => Err(said),
 		},
-		// The prompt's: the document's hash, and where it is.
+		// The prompt's: the document's hash, and what it's called.
 		("stamped", [hash, _, ..]) => hex(hash)
 			.ok_or(String::from("not a hash"))
 			.and_then(|hash| stamp(keeper, &hash, Some(after(line, 2)))),
-		("verify", [_, ..]) => {
-			return Reply::Verify {
-				path: after(line, 1).to_string(),
-				stamps: keeper.aux().expect("kept").stamps.dir().to_path_buf(),
-			};
+		("stamp-paid", [fee, hash, _, ..]) => {
+			let fee = fee.parse().ok();
+			match hex(hash).ok_or(String::from("not a hash")) {
+				Ok(hash) => match pay_stamp(keeper, &hash, Some(after(line, 3)), fee) {
+					Ok(reply) => return reply,
+					Err(said) => Err(said),
+				},
+				Err(said) => Err(said),
+			}
 		}
-		("verify", _) => Err(String::from("verify PATH")),
+		("stamp-of", [hash, _, ..]) => match hex(hash) {
+			Some(hash) => return stamp_of(keeper, &hash, after(line, 2)),
+			None => Err(String::from("not a hash")),
+		},
+		("verify", [_, ..]) => match document_and_place(after(line, 1)) {
+			Some((path, to)) => {
+				return Reply::Verify { path, to };
+			}
+			None => Err(String::from("verify FILE [> PROOF]")),
+		},
+		("verify", _) => Err(String::from("verify FILE [> PROOF]")),
+		("verify-proof", [_, ..]) => return Reply::VerifyProof(after(line, 1).to_string()),
+		("verify-proof", _) => Err(String::from("verify-proof PROOF [FILE]")),
 		_ => Err(format!("There's no command '{command}' like that")),
 	};
 	Reply::Text(said.unwrap_or_else(|said| said))
@@ -261,6 +335,23 @@ fn follow<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	words: &[&str],
 ) -> Result<String, String> {
 	let mut words = words.to_vec();
+	// Stamps name no files.
+	if let [depth, index, ..] = words[..]
+		&& position(depth, index) == Ok(BRANCH)
+	{
+		if !(words.iter()).any(|word| word.to_ascii_lowercase().starts_with("keep=")) {
+			words.push(KEEP_STAMPS);
+		}
+		let rule = Rule::parse(words.into_iter())
+			.map_err(|why| format!("follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]: {why}"))?;
+		return match rule.files {
+			true => Err(format!(
+				"{} is where stamps go, which name no files",
+				place(BRANCH)
+			)),
+			false => aux_console::follow_rule(keeper, rule),
+		};
+	}
 	if !(words.iter()).any(|word| word.to_ascii_lowercase().starts_with("keep=")) {
 		words.push(KEEP);
 	}
@@ -362,43 +453,215 @@ fn show<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	Ok(said.join("\n"))
 }
 
-/// `stamp`'s `what`: a document's path, or its hash.
+/// What `stamp FILE|HASH [pay] [FEE]` says.
+#[derive(Debug, PartialEq, Eq)]
+struct ToStamp {
+	what: String,
+	pay: bool,
+	fee: Option<u64>,
+}
+
+/// `stamp`'s words: a path in quotes, or all of them if a file of that name
+/// `is_there`, or what's before `pay` and a number at the end.
+fn stamp_words(text: &str, is_there: impl Fn(&str) -> bool) -> Option<ToStamp> {
+	let text = text.trim();
+	let whole = |what: &str| ToStamp {
+		what: what.to_string(),
+		pay: false,
+		fee: None,
+	};
+	if is_there(text) {
+		return Some(whole(text));
+	}
+	let quoted = (text.strip_prefix('"')).and_then(|rest| rest.split_once('"'));
+	let (path, mut rest) = match quoted {
+		Some((path, rest)) => (Some(path), rest),
+		None => (None, text),
+	};
+	let last = |rest: &str| {
+		let at = rest.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+		// (Without quotes, the first word is the document's.)
+		(at > 0 || path.is_some()).then_some(at)
+	};
+	let mut said = whole("");
+	if let Some(at) = last(rest)
+		&& let Ok(fee) = rest[at..].parse::<u64>()
+	{
+		(said.fee, said.pay) = (Some(fee), true);
+		rest = rest[..at].trim_end();
+	}
+	if let Some(at) = last(rest)
+		&& rest[at..].eq_ignore_ascii_case("pay")
+	{
+		said.pay = true;
+		rest = rest[..at].trim_end();
+	}
+	said.what = match path {
+		Some(path) if rest.trim().is_empty() => path.to_string(),
+		Some(_) => return None,
+		None => rest.to_string(),
+	};
+	(!said.what.is_empty()).then_some(said)
+}
+
+/// `stamp`, of `text`: a document's path, or its hash, to go in a block of
+/// ours if we mine and it isn't to be paid for; or else with a payment.
 fn to_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
-	what: &str,
+	text: &str,
 ) -> Result<Reply, String> {
-	if !keeper.aux().expect("kept").mines {
-		return Err(format!(
-			"{NOT_MINING}, and only a miner puts stamps in blocks: 'stamp' on one that does takes the document, or its BLAKE3 hash alone"
-		));
+	let is_there = |path: &str| std::path::Path::new(path).is_file();
+	let ToStamp { what, pay, fee } =
+		stamp_words(text, is_there).ok_or("stamp FILE|HASH [pay] [FEE]")?;
+	let pay = pay || !keeper.aux().expect("kept").mines;
+	if pay {
+		// Before a large document is read for nothing.
+		may_pay(keeper)?;
 	}
-	match hex(what) {
+	match hex(&what) {
+		Some(hash) if pay => pay_stamp(keeper, &hash, None, fee),
 		Some(hash) => stamp(keeper, &hash, None).map(Reply::Text),
 		None => Ok(Reply::Hash {
-			path: what.to_string(),
-			then: String::from("stamped"),
+			path: what,
+			then: match (pay, fee) {
+				(false, _) => String::from("stamped"),
+				(true, None) => String::from("stamp-paid -"),
+				(true, Some(fee)) => format!("stamp-paid {fee}"),
+			},
 		}),
+	}
+}
+
+/// Whether a stamp can be sent with a payment, and its proof got back.
+fn may_pay<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+) -> Result<(), String> {
+	if keeper.wallet().is_none() {
+		return Err(format!(
+			"{} A stamp is paid for by a wallet, unless the node mines",
+			crate::console::NO_WALLET
+		));
+	}
+	let rules = &keeper.aux().expect("kept").rules;
+	match rules.over(BRANCH) {
+		Some(rule) if rule.at.contains(BRANCH) => Ok(()),
+		_ => Err(String::from(
+			"This node doesn't follow (4, 15), where stamps go, so the proof wouldn't get here: 'follow 4 15' first",
+		)),
+	}
+}
+
+/// The document `hash`, called `name`, to be stamped with a payment of
+/// `fee` units a byte, or the pool's least: to be agreed to.
+fn pay_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	hash: &Hash,
+	name: Option<&str>,
+	fee: Option<u64>,
+) -> Result<Reply, String> {
+	may_pay(keeper)?;
+	if let Some(said) = stamped_already(keeper, hash, name) {
+		return Err(said);
+	}
+	if let Some((state, true)) = sent_state(keeper, hash) {
+		return Err(format!("That's being stamped already: {state}"));
+	}
+	let (wallet, rules) = (keeper.wallet().expect("one"), keeper.rules());
+	let plan = wallet.plan_stamp(hash, fee.unwrap_or(rules.min_fee), &rules);
+	let mut reply = crate::console::to_sign(wallet, plan);
+	if let Reply::Sign { plan, ask, .. } = &mut reply {
+		let what = name.map_or_else(|| Hex(hash).to_string(), |name| format!("'{name}'"));
+		*ask = format!(
+			"Stamp {what} with a payment to yourself, fee: {}?",
+			crate::console::coins(plan.fee)
+		);
+	}
+	Ok(reply)
+}
+
+/// How far the stamp of `hash` last sent with a payment is, if there's one
+/// that may be made still, or that came to nothing in the last week; and
+/// whether there's nothing to do but wait.
+fn sent_state<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	hash: &Hash,
+) -> Option<(String, bool)> {
+	let aux = keeper.aux().expect("kept");
+	let stamps = (keeper.wallet()?.rows().iter()).filter(|row| row.kind == RowKind::Stamped);
+	// (One replaced by a payment that pays more is that one's.)
+	let mut stands = stamps.filter(|row| !matches!(row.stage, Stage::Replaced(_)));
+	let row = stands.rfind(|row| row.to == *hash)?;
+	let tip = keeper.tip();
+	let number = row.number;
+	Some(match row.stage {
+		Stage::Pending => (
+			format!(
+				"waiting for a block to take its payment, row {number} ('bump {number}' pays more)"
+			),
+			true,
+		),
+		Stage::Confirmed(height) => {
+			let height = height as u32;
+			let deep = tip.height.saturating_sub(height);
+			let header = keeper.store().header(height).ok().flatten()?;
+			let id = header.id();
+			if (aux.stamps.get(hash)).is_some_and(|stamp| stamp.block.0 == id) {
+				(format!("in block {height}"), true)
+			} else if aux.left_out.contains(&(id, *hash)) {
+				(
+					format!(
+						"block {height} took its payment, but not the stamp, or it had more than nodes keep: 'stamp' it again"
+					),
+					false,
+				)
+			} else if deep >= crate::state::MAX_REORG as u32 {
+				return None;
+			} else {
+				(
+					format!("in block {height}, waiting for a peer to send that block's stamps"),
+					true,
+				)
+			}
+		}
+		_ if row.secs + 7 * 86_400 > tip.time => (
+			String::from("its payment was dropped before a block took it: 'stamp' it again"),
+			false,
+		),
+		_ => return None,
+	})
+}
+
+/// What to say if `hash` has a stamp that stands: one made already is older,
+/// so better.
+fn stamped_already<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	hash: &Hash,
+	name: Option<&str>,
+) -> Option<String> {
+	let stamp = keeper.aux().expect("kept").stamps.get(hash)?;
+	stands(keeper, &stamp).ok()?;
+	Some(format!(
+		"That's stamped already, in block {}: {} gives its proof",
+		stamp.block.1,
+		verify_text(name)
+	))
+}
+
+fn verify_text(name: Option<&str>) -> String {
+	match name {
+		Some(name) => format!("'verify {name}'"),
+		None => String::from("'verify' with the document"),
 	}
 }
 
 fn stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
 	hash: &Hash,
-	path: Option<&str>,
+	name: Option<&str>,
 ) -> Result<String, String> {
-	// One made already is older, so better.
-	if let Some(stamp) = keeper.aux().expect("kept").stamps.get(hash)
-		&& stands(keeper, &stamp).is_ok()
-	{
-		return Ok(format!(
-			"That's stamped already, in block {}: {}",
-			stamp.block.1,
-			keeper.aux().expect("kept").stamps.dir().display()
-		));
-	}
-	let aux = keeper.aux().expect("kept");
-	if let Some(path) = path {
-		(aux.stamps.is_at(hash, path)).map_err(|e| format!("The stamp couldn't be begun: {e}"))?;
+	let proof = verify_text(name);
+	if let Some(said) = stamped_already(keeper, hash, name) {
+		return Ok(said);
 	}
 	let own = Own {
 		value: *hash,
@@ -411,14 +674,8 @@ fn stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		.map_err(|e| format!("The file of our leaves couldn't be written: {e}"))?;
 	match added {
 		Ok(()) | Err(aux_own::Refusal::Known) => Ok(format!(
-			"Stamping {} in the next block of ours. Then its stamp is written: {}",
-			Hex(hash),
-			match path {
-				Some(path) => stamp::beside(Path::new(path)).display().to_string(),
-				None => (keeper.aux().expect("kept").stamps.dir())
-					.display()
-					.to_string(),
-			}
+			"Stamping {} in the next block of ours. Once it's there, {proof} gives its proof",
+			Hex(hash)
 		)),
 		Err(refusal) => Err(aux_console::refusal_text(refusal)),
 	}
@@ -437,10 +694,30 @@ fn stamps<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>)
 		};
 		said.push(format!("{} {state}", Hex(&own.value)));
 	}
-	if said.is_empty() {
-		said.push(String::from("Nothing's being stamped: stamp PATH"));
+	// Those sent with payments: the last week's, each once.
+	let since = keeper
+		.tip()
+		.height
+		.saturating_sub(crate::state::MAX_REORG as u32);
+	let rows = keeper.wallet().map_or(&[][..], |wallet| wallet.rows());
+	let mut seen = Vec::new();
+	for row in rows.iter().filter(|row| row.kind == RowKind::Stamped) {
+		let old = matches!(row.stage, Stage::Confirmed(height) if height < u64::from(since));
+		if old || seen.contains(&row.to) {
+			continue;
+		}
+		seen.push(row.to);
+		if let Some((state, _)) = sent_state(keeper, &row.to) {
+			said.push(format!("{} {state}", Hex(&row.to)));
+		}
 	}
-	said.push(format!("Stamps are kept in {}", aux.stamps.dir().display()));
+	if said.is_empty() {
+		said.push(String::from("Nothing's being stamped: stamp FILE"));
+	}
+	said.push(format!(
+		"'verify FILE' gives a document's proof. They're kept in {}",
+		aux.stamps.dir().display()
+	));
 	said.join("\n")
 }
 
@@ -472,30 +749,140 @@ fn stands<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-/// What `verify` says of the document called `name`, whose hash is that of
-/// `stamp`. Allocates.
-pub fn verified<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+/// When it was, and whether that can change, for a stamp of `height` whose
+/// block was made at `time`.
+fn when<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<D, P>,
-	name: &str,
-	stamp: &Stamp,
+	height: u32,
+	time: u64,
 ) -> String {
-	match stands(keeper, stamp) {
-		Ok(time) => {
-			let height = stamp.block.1;
-			let made = UNIX_EPOCH
-				.checked_add(Duration::from_secs(time))
-				.map_or(String::from("at no time"), |at| {
-					format!("{} UTC", UtcTime(at))
-				});
-			let after = keeper.tip().height - height;
-			let settled = match after as usize >= crate::state::MAX_REORG {
-				true => "for good",
-				false => "a reorg could still undo it, less likely with each block",
+	let made = UNIX_EPOCH
+		.checked_add(Duration::from_secs(time))
+		.map_or(String::from("no time"), |at| format!("{} UTC", UtcTime(at)));
+	let since = keeper.tip().height - height;
+	let left = (crate::state::MAX_REORG as u32).saturating_sub(since);
+	let last = match left {
+		0 => String::from("Final."),
+		left => format!("Final in {left} more blocks: until then a reorg could undo it."),
+	};
+	format!("existed by {made} (block {height}). {last}")
+}
+
+/// What `verify` says of the document called `name`, by what this node has,
+/// and its proof, if there's one. Allocates.
+fn stamp_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	hash: &Hash,
+	name: &str,
+) -> Reply {
+	let aux = keeper.aux().expect("kept");
+	let stamp = aux.stamps.get(hash);
+	let why = match stamp.as_ref().map(|stamp| stands(keeper, stamp)) {
+		Some(Ok(time)) => {
+			let stamp = stamp.expect("there's one");
+			return Reply::Proof {
+				said: format!("Proven: '{name}' {}", when(keeper, stamp.block.1, time)),
+				proof: stamp.text(),
 			};
-			format!(
-				"Good: '{name}' was there, as it is now, when block {height} was made, {made}. {after} blocks since: {settled}"
-			)
 		}
-		Err(why) => format!("Not good: '{name}' is what was stamped, but {why}"),
+		Some(Err(why)) => Some(why),
+		None => None,
+	};
+	let waits = (aux.mine.leaves().iter()).any(|own| own.kind == Kind::Once && own.value == *hash);
+	if !waits && let Some((state, waiting)) = sent_state(keeper, hash) {
+		return Reply::Text(match waiting {
+			true => format!("Not yet: '{name}' is {state}"),
+			false => format!("Not stamped: '{name}': {state}"),
+		});
+	}
+	Reply::Text(match (waits, why) {
+		(true, None) => format!("Not yet: '{name}' is waiting for a block of ours"),
+		(true, Some(why)) => {
+			format!("Not now: '{name}' was stamped, but {why}. It's to go in another block of ours")
+		}
+		(false, Some(why)) => format!("Not proven: '{name}' was stamped, but {why}"),
+		(false, None) => format!(
+			"'{name}' has no stamp made here, as it is now. If you have its proof: verify-proof PROOF FILE"
+		),
+	})
+}
+
+/// What `verify-proof` says of `stamp`: of the document called `name`, whose
+/// hash it's been found to have; or of the hash alone. Allocates.
+pub fn proven<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	stamp: &Stamp,
+	name: Option<&str>,
+) -> String {
+	match (stands(keeper, stamp), name) {
+		(Ok(time), Some(name)) => {
+			format!("Proven: '{name}' {}", when(keeper, stamp.block.1, time))
+		}
+		(Ok(time), None) => format!(
+			"Valid: something with the BLAKE3 hash {} {}\nNo document was checked against it: verify-proof PROOF FILE does",
+			Hex(&stamp.hash),
+			when(keeper, stamp.block.1, time)
+		),
+		(Err(why), _) => format!("Not proven: {why}"),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_stamps_document_pay_and_fee_are_told_apart() {
+		let split = |text| {
+			let there = |path: &str| ["report 5", "to pay"].contains(&path);
+			stamp_words(text, there).map(|to| (to.what, to.pay, to.fee))
+		};
+		let is = |what: &str, pay, fee| Some((what.to_string(), pay, fee));
+		assert_eq!(split("a.pdf"), is("a.pdf", false, None));
+		assert_eq!(split("my file.pdf"), is("my file.pdf", false, None));
+		assert_eq!(split("my file.pdf 30"), is("my file.pdf", true, Some(30)));
+		assert_eq!(split("a.pdf pay"), is("a.pdf", true, None));
+		assert_eq!(split("a.pdf  PAY  30 "), is("a.pdf", true, Some(30)));
+		// A file of that name, or in quotes; and one called what they are.
+		assert_eq!(split("report 5"), is("report 5", false, None));
+		assert_eq!(split("to pay"), is("to pay", false, None));
+		assert_eq!(split("report 5 6"), is("report 5", true, Some(6)));
+		assert_eq!(split("\"a 5\""), is("a 5", false, None));
+		assert_eq!(split("\"a 5\" 6"), is("a 5", true, Some(6)));
+		assert_eq!(split("\"a pay\" pay"), is("a pay", true, None));
+		assert_eq!(split("pay"), is("pay", false, None));
+		assert_eq!(split("5"), is("5", false, None));
+		assert_eq!(split("\"a\" b"), None);
+		assert_eq!(split("\"\""), None);
+		assert_eq!(split(""), None);
+	}
+
+	#[test]
+	fn a_documents_path_and_its_proofs_are_told_apart() {
+		let two = |a: &str, b: &str| Some((a.to_string(), Some(b.to_string())));
+		let one = |a: &str| Some((a.to_string(), None));
+		let split = document_and_place;
+		assert_eq!(split("a.pdf"), one("a.pdf"));
+		assert_eq!(split("my file.pdf"), one("my file.pdf"));
+		assert_eq!(split("a.pdf > a.proof"), two("a.pdf", "a.proof"));
+		assert_eq!(
+			split("my file.pdf >my own.proof"),
+			two("my file.pdf", "my own.proof")
+		);
+		assert_eq!(split("\"a > b\" > \"c > d\""), two("a > b", "c > d"));
+		assert_eq!(split("a->b"), one("a->b"));
+		assert_eq!(split("a >"), None);
+		assert_eq!(split("> a"), None);
+		assert_eq!(split("\"\""), None);
+		let split = |text| proof_and_document(text, |path| path == "a mail.txt");
+		assert_eq!(split("a.proof"), one("a.proof"));
+		assert_eq!(split("a.proof  a.pdf"), two("a.proof", "a.pdf"));
+		assert_eq!(split("a mail.txt"), one("a mail.txt"));
+		assert_eq!(
+			split("\"a mail.txt\" \"my file\""),
+			two("a mail.txt", "my file")
+		);
+		assert_eq!(split("a.proof my file.pdf"), None);
+		assert_eq!(split("\"a.proof"), None);
 	}
 }

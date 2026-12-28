@@ -428,7 +428,7 @@ pub(crate) fn follow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		)),
 		Ok(Err(aux_follow::Refusal::Full)) => Err(format!(
 			"There are {} rules already, the most",
-			aux_follow::MOST
+			aux_follow::RULES
 		)),
 		Ok(Err(aux_follow::Refusal::Unknown)) => Err(String::from("No such rule")),
 		Err(e) => Err(format!("The file of our rules couldn't be written: {e}")),
@@ -697,12 +697,10 @@ fn list_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, 
 		let _ = write!(
 			said,
 			"\n{:<8} {why:<37} {:<7} {}",
-			one.height,
-			one.leaves,
-			one.bytes()
+			one.height, one.leaves, one.bytes
 		);
 		leaves += one.leaves;
-		bytes += one.bytes();
+		bytes += one.bytes;
 	}
 	let _ = write!(
 		said,

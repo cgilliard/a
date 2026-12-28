@@ -178,10 +178,10 @@ any state:
 | 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 18 | `HAVE` | 1, at most 1,390 bytes | Chain thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
 | 19 | `GET_TX` | 1, 85 to 145 bytes | The asker sends; the responder sends `TX_FRAGMENT`s | Asks for runs of parts of a transaction, laid out as `GET_BLOCK` is. *(Proposed.)* |
-| 20 | `GET_LEAVES` | 1, exactly 59 bytes | Chain thread: sent only for a fetch the operator asked for (`aux get`) | Asks for the answer for a position of a block's aux tree: the block's id (32), the position's depth (1) and index (4, little-endian), carrying the receiver's challenge. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
+| 20 | `GET_LEAVES` | 1, exactly 59 bytes | Chain thread: sent for a fetch the operator asked for (`aux get`), and for each block under the follow rules, that for stamps among them | Asks for the answer for a position of a block's aux tree: the block's id (32), the position's depth (1) and index (4, little-endian), carrying the receiver's challenge. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
 | 21 | `LEAVES` | 1, 61 to 1,245 bytes | Chain thread | The answer to a `GET_LEAVES`: its block and position, then up to 32 leaves, or 16 hashes and up to 8 leaves above them, checked against the hash the asker holds. Each peer is sent at most 64 KiB of answers at once (with `FILE`s), then 256 KiB a second. *(Implemented.)* |
 | 22 | `NO_LEAVES` | 1, exactly 59 bytes | Chain thread | "I don't hold that": a `GET_LEAVES`'s block and position, back. No fault: the asker asks its next peer. *(Implemented.)* |
-| 23 | `FOLLOWS` | 1, 23 to 47 bytes | Chain thread: sent once connected, if the node follows anything, and to every peer whenever its rules change | The subtrees of blocks' aux trees the sender follows: a count (at most 4), then for each a depth (1), an index (4, little-endian) and whether it follows files (1); none overlapping. Carries the receiver's challenge. See [Aux leaves](aux-leaves.md#following). *(Implemented.)* |
+| 23 | `FOLLOWS` | 1, 23 to 53 bytes | Chain thread: sent once connected, if the node follows anything, and to every peer whenever its rules change | The subtrees of blocks' aux trees the sender follows: a count (at most 5), then for each a depth (1), an index (4, little-endian) and whether it follows files (1); none overlapping. Carries the receiver's challenge. See [Aux leaves](aux-leaves.md#following). *(Implemented.)* |
 | 24 | `GET_FOLLOWERS` | 1, exactly 1,400 bytes | Any node or wallet, to find a protocol's nodes; this node asks while fewer than 2 of its peers follow a subtree it does | "Which nodes do you know that follow this?": a depth (1) and index (4), padded to the largest packet, so the answer is never larger. Answered at most once a second a peer. *(Implemented.)* |
 | 25 | `FOLLOWERS` | 1, 29 to 1,229 bytes | Chain thread | The answer: the position, then a count (2) and up to 200 addresses (6 each) of the answerer's other peers whose `FOLLOWS` overlap it; addresses on the answerer's own network only to an asker on it. Ignored unless asked for; the asker tries 2 of them. *(Implemented.)* |
 | 26 | `HAVE_LEAVES` | 1, exactly 59 bytes | Chain thread | "I hold the leaves of this block under this subtree", laid out as `GET_LEAVES`: sent, as the sender comes to hold them (by mining or fetching), to the peers that follow an overlapping subtree. Never what they are: a peer fetching them asks the sender next; one that isn't, for a block among its last 8, under a rule of its own, fetches them; otherwise it's dropped. *(Implemented.)* |
@@ -1536,7 +1536,12 @@ of 0. A transaction is at most 48 parts.
 
 **`TX_FRAGMENT` (7): a part of a transaction,** as `BLOCK_FRAGMENT` is of
 a block, answering a `GET_TX`: its `id` the request's, `seq` the part,
-`count` how many. (Until now `TX_FRAGMENT` was to be pushed unasked.)
+`count` how many. (Until now `TX_FRAGMENT` was to be pushed unasked.) After the
+transaction's own bytes may come 48 more: a stamp, and the salt that ties it to
+the first signature ([Stamps](stamps.md#whats-sent)). Its length in `HAVE`, and the
+fee it needs, count them. They're no part of its id or of a block. So two peers can
+have copies of one id with a stamp and without: if one's refused for what's only
+its copy's, the next peer that told of the id is asked for its own.
 
 **`NO_BLOCK` (12)** answers a `GET_TX` too: "I don't have that one".
 

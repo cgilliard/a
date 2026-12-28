@@ -266,16 +266,44 @@ impl<H: Params> SecretKey<H> {
 		Some(self.sign_parts([&header, context, message], random))
 	}
 
+	/// The same, with the randomizer `randomizer` makes of a salt, which is
+	/// given back: so the signature vouches for whatever it was made of too,
+	/// `to`, though a verifier that doesn't look sees one like any other.
+	///
+	/// Nobody else can change it: the rest of the signature is made over the
+	/// randomizer. The salt is of the key's secret, `to` and the message, so
+	/// a randomizer hashed from it can't be known before it's signed, as
+	/// it mustn't be; and the same is signed the same way again.
+	pub fn sign_to(
+		&self,
+		message: &[u8],
+		context: &[u8],
+		to: &[u8; 32],
+		randomizer: impl FnOnce(&[u8; N]) -> [u8; N],
+	) -> Option<(H::Signature, [u8; N])> {
+		let header = header(context)?;
+		let mut salt = [0; N];
+		H::hash(&[&self.prf, to, &header, context, message], &mut salt);
+		let message = [&header[..], context, message];
+		Some((self.sign_with(message, &randomizer(&salt)), salt))
+	}
+
 	/// FIPS 205's `slh_sign_internal`.
 	fn sign_parts(&self, message: [&[u8]; 3], random: Option<&Node>) -> H::Signature {
+		let [a, b, c] = message;
+		let random = random.unwrap_or(&self.public.seed);
+		let mut randomizer = [0; N];
+		H::hash(&[&self.prf, random, a, b, c], &mut randomizer);
+		self.sign_with(message, &randomizer)
+	}
+
+	/// The rest of it, once there's a randomizer.
+	fn sign_with(&self, message: [&[u8]; 3], randomizer: &Node) -> H::Signature {
 		let public = &self.public;
 		let mut signature = H::EMPTY;
-		let (randomizer, rest) = signature.as_mut().split_at_mut(N);
+		let (first, rest) = signature.as_mut().split_at_mut(N);
+		first.copy_from_slice(randomizer);
 		let (fors, hypertree) = rest.split_at_mut(H::FORS_SIZE);
-
-		let [a, b, c] = message;
-		let random = random.unwrap_or(&public.seed);
-		H::hash(&[&self.prf, random, a, b, c], randomizer);
 		let digest = Digest::new(public, randomizer, message);
 
 		// FORS signs the message's hash.
