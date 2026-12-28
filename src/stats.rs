@@ -63,7 +63,8 @@ pub struct Counters {
 	requests: AtomicU64,
 	/// Reader only: their latencies added up, in nanoseconds.
 	latency_nanos: AtomicU64,
-	/// Reader only: request-log entries dropped because its queue was full.
+	/// Reader, and every thread that sends if the log is verbose:
+	/// request-log lines dropped because its queue was full.
 	log_dropped: AtomicU64,
 	/// Reader and timer: failed sends.
 	send_errors: AtomicU64,
@@ -123,9 +124,10 @@ impl Counters {
 		bump(&self.latency_nanos, nanos(latency));
 	}
 
-	/// Reader only: a request-log entry dropped, the queue being full.
+	/// Any thread: a request-log line dropped, the queue being full. (The
+	/// reader's alone, unless the log is verbose.)
 	pub fn log_dropped(&self) {
-		bump(&self.log_dropped, 1);
+		self.log_dropped.fetch_add(1, Relaxed);
 	}
 
 	/// Any thread: a failed send.

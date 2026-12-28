@@ -17,7 +17,7 @@ use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply, State};
 use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
-use crate::request_log::RequestLog;
+use crate::request_log::{Fate, PacketLog, RequestLog};
 use crate::seeds::{self, LookupProblem, MAX_PEER_ADDRESSES, MAX_SEED_ADDRESSES};
 use crate::stats::{Counters, StatLog};
 use crate::store;
@@ -119,8 +119,11 @@ pub struct Server {
 	/// there.
 	chain: Queue,
 	/// The queue to the request-log thread, which `bind` starts.
-	/// `None` with `--disable-request-log`.
+	/// `None` with `--disable-request-log`, or if the log is verbose.
 	requests: Option<RequestLog>,
+	/// With `--verbose-request-log`: every packet goes there, in place of
+	/// the entries of `requests`.
+	verbose: Option<PacketLog>,
 	/// Failed sends and receives are logged at most once per
 	/// `ERROR_INTERVAL` each, so they can't flood the main log.
 	send_errors: Throttle,
@@ -230,12 +233,16 @@ impl Server {
 		#[cfg(not(test))]
 		panic_log::install(paths.main_log.clone());
 		// Only written with `log` (file only), so tests need no quiet version.
-		let requests = if config.disable_request_log {
-			None
-		} else {
+		let stats = Arc::new(Counters::default());
+		let (mut requests, mut verbose) = (None, None);
+		if !config.disable_request_log {
 			let logger = Logger::new(config.request_log_config(&paths))?;
-			Some(RequestLog::start(logger, config.request_log_queue))
-		};
+			let queue = config.request_log_queue;
+			match config.verbose_request_log {
+				true => verbose = Some(PacketLog::start(logger, queue, &stats)),
+				false => requests = Some(RequestLog::start(logger, queue)),
+			}
+		}
 		let mut rng = Rng::new()?;
 		let socket = UdpSocket::bind(config.listener).map_err(|e| bind_error(&e))?;
 		let local_addr = match socket.local_addr().map_err(|e| unknown_io_error(&e))? {
@@ -253,7 +260,6 @@ impl Server {
 		let most = MAX_PEER_ADDRESSES * peer_names.len();
 		let (peer_addrs, peer_problems) = seeds::resolve(&peer_names, most, lookup);
 		let fixed_peers = peer_addrs.iter().map(|&addr| (addr, rng.bytes()));
-		let stats = Arc::new(Counters::default());
 		let mut table = Peers::new(config.peer_limits(), fixed_peers, Instant::now(), &stats);
 		// Not in unit tests: many start a server, and in a debug build this
 		// takes a while. `address_book` has a test of it.
@@ -291,7 +297,8 @@ impl Server {
 			Arc::clone(&stats),
 			book_file,
 		)
-		.with_check_in(config.check_in);
+		.with_check_in(config.check_in)
+		.with_verbose(verbose.as_ref().map(PacketLog::another));
 		let stat_log = StatLog::new(
 			Logger::new(config.stat_log_config(&paths))?,
 			&stats,
@@ -342,6 +349,9 @@ impl Server {
 			socket: socket.try_clone().map_err(|e| unknown_io_error(&e))?,
 			peers: Arc::downgrade(&peers),
 			logger: logger.try_clone()?,
+			verbose: verbose.as_ref().map(PacketLog::another),
+			#[cfg(any(test, feature = "dev"))]
+			no_proofs: config.dev.no_proofs,
 			exchange: exchange.clone(),
 			wallet,
 			aux: Some(Aux::open(&paths.data_dir, sizes.peers, &config.follow)?),
@@ -353,11 +363,11 @@ impl Server {
 				let queue = chain.clone();
 				let handed_in = Box::new(move || queue.mined());
 				#[cfg(any(test, feature = "dev"))]
-				let last = config.dev.blocks;
+				let how = config.dev.mines();
 				#[cfg(not(any(test, feature = "dev")))]
-				let last = None;
+				let how = crate::mining::How::default();
 				let rng = Rng::new()?;
-				let network = (genesis, last);
+				let network = (genesis, how);
 				Some(Mining::new(to, network, logger, rng, exchange, handed_in))
 			}
 			_ => None,
@@ -378,6 +388,7 @@ impl Server {
 			phrase,
 			chain,
 			requests,
+			verbose,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			recv_errors: Throttle::new(ERROR_INTERVAL),
 			started,
@@ -436,6 +447,7 @@ impl Server {
 			setting("request_log_max_age", &Span(config.request_log.max_age));
 			setting("request_log_max_size", &Size(config.request_log.max_size));
 			setting("request_log_queue", &Count(config.request_log_queue as u64));
+			setting("verbose_request_log", &config.verbose_request_log);
 		}
 		setting("peers_file", &Quoted(&paths.peers_file));
 		setting("peers_write_interval", &Span(config.peers_write_interval));
@@ -477,6 +489,16 @@ impl Server {
 		setting("debug", &config.debug);
 		if config.debug {
 			log.log_all_warning("--debug set. Must not be set in prod environment.");
+		}
+		if config.verbose_request_log {
+			log.log_all_warning(
+				"--verbose-request-log set: anyone's packets fill the disk. \
+				 Must not be set in prod environment.",
+			);
+		}
+		#[cfg(any(test, feature = "dev"))]
+		if config.dev.no_proofs {
+			log.log_all_warning("--no-proofs set: blocks are taken whether or not they're proven.");
 		}
 		for (name, problem) in startup.peer_problems {
 			log.log_all_warning(format_args!("peer {name} not used: {problem}"));
@@ -591,6 +613,9 @@ impl Server {
 		self.stats.packet();
 		if packet.len() > MAX_PACKET_SIZE {
 			self.on_oversized(from);
+			if let Some(log) = &mut self.verbose {
+				log.came((packet, None), from, Fate::Dropped, start);
+			}
 			return;
 		}
 		#[cfg(test)]
@@ -608,6 +633,9 @@ impl Server {
 				if self.debug {
 					self.logger
 						.log_all(format_args!("dropped invalid packet from {from}: {e}"));
+				}
+				if let Some(log) = &mut self.verbose {
+					log.came((packet, None), from, Fate::Dropped, start);
 				}
 				return;
 			}
@@ -658,7 +686,7 @@ impl Server {
 			#[cfg(test)]
 			Type::TestStop => Err("a test's stop"),
 		};
-		match handled {
+		let fate = match handled {
 			Ok(Handled::Logged) => {
 				let entry = request.log_entry();
 				self.stats.request(entry.latency);
@@ -667,9 +695,19 @@ impl Server {
 				{
 					self.stats.log_dropped();
 				}
+				Fate::Acted(request.response)
 			}
-			Ok(Handled::Unlogged) => {}
-			Err(reason) => self.dropped(&request, reason),
+			Ok(Handled::Unlogged) => Fate::Acted(request.response),
+			Ok(Handled::Queued) => Fate::Queued,
+			Err(reason) => {
+				self.dropped(&request, reason);
+				Fate::Dropped
+			}
+		};
+		// All there is of the verbose log, without it.
+		if let Some(log) = &mut self.verbose {
+			let kind = Some(request.header.kind);
+			log.came((packet, kind), from, fate, start);
 		}
 	}
 
@@ -900,13 +938,16 @@ impl Server {
 			_ => return Err("not connected"),
 		}
 		self.chain.packet(request.packet, request.from)?;
-		Ok(Handled::Unlogged)
+		Ok(Handled::Queued)
 	}
 
 	/// Sends `packet` back to the request's sender, and records it as the
 	/// request's response.
 	fn reply(&mut self, request: &mut Request, packet: &[u8], kind: Type) {
 		request.response = Some(kind);
+		if let Some(log) = &mut self.verbose {
+			log.replies(packet, request.from);
+		}
 		self.send(packet, kind, request.from);
 	}
 
@@ -979,6 +1020,9 @@ enum Handled {
 	/// introduction). Anyone can forge those, so they stay out of the
 	/// request log.
 	Unlogged,
+	/// Handed to the chain thread, which acts on it: not in the request log
+	/// either, unless it's verbose.
+	Queued,
 }
 
 /// How many of `peers` and `seeds` a socket bound to `listener` can't send
@@ -1800,6 +1844,7 @@ mod tests {
 				setting("request_log_max_age", "1 hr".into()),
 				setting("request_log_max_size", "1 MiB".into()),
 				setting("request_log_queue", "8,192".into()),
+				setting("verbose_request_log", "false".into()),
 				setting(
 					"peers_file",
 					format!("'{}'", dir.join("state").join("peers.dat").display()),
@@ -2643,6 +2688,170 @@ mod tests {
 		assert!(totals.latency_nanos > 0);
 		assert_eq!(totals.log_dropped, 0);
 		server.stop();
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn a_node_told_no_proofs_mines_and_a_peer_told_so_takes_its_blocks() {
+		let dirs = ["no_proofs_mines", "no_proofs_takes"].map(temp_dir);
+		let told = |dir: &Path| {
+			let mut config = test_config(dir, false);
+			config.dev = crate::dev::Dev {
+				network: true,
+				no_proofs: true,
+				..crate::dev::Dev::default()
+			};
+			config
+		};
+		let logged = |dir: &Path, what: &str| {
+			let log = fs::read_to_string(dir.join("main.log")).unwrap_or_default();
+			log.contains(what)
+		};
+		let mut config = told(&dirs[0]);
+		(config.no_mine, config.no_wallet) = (false, false);
+		config.dev.blocks = Some(2);
+		config.dev.block_every = Some(Duration::from_millis(1));
+		let miner = spawn(Server::bind(&config).unwrap());
+		// Its own blocks are taken as any are.
+		wait_until("mined", || logged(&dirs[0], "] Mined block 2 "));
+		let mut config = told(&dirs[1]);
+		config.peers = vec![miner.addr.to_string()];
+		let peer = spawn(Server::bind(&config).unwrap());
+		wait_until("taken", || logged(&dirs[1], "] Took block 2 "));
+		peer.stop();
+		miner.stop();
+		for dir in dirs {
+			let _ = fs::remove_dir_all(dir);
+		}
+	}
+
+	#[test]
+	fn a_verbose_request_log_has_every_packet_from_every_thread() {
+		let dir = temp_dir("verbose_request_log");
+		let mut config = test_config(&dir, false);
+		config.verbose_request_log = true;
+		config.request_log.max_size = NodeConfig::VERBOSE_LOG_MAX_SIZE;
+		config.dev = crate::dev::Dev {
+			network: true,
+			no_proofs: true,
+			..crate::dev::Dev::default()
+		};
+		// A peer to be: the timer's HELLO is the first it hears.
+		let called = client();
+		config.peers = vec![address_of(&called).to_string()];
+		let server = spawn(Server::bind(&config).unwrap());
+		let addr = server.addr;
+		let client = client();
+		let from = address_of(&client);
+		let hex =
+			|bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+		// Not a packet, too long a one, and a stranger's: dropped, and
+		// answered.
+		let long = [7u8; MAX_PACKET_SIZE + 9];
+		client.send_to(b"hello", addr).unwrap();
+		client.send_to(&long, addr).unwrap();
+		client.send_to(&ping([1; 16]), addr).unwrap();
+		let (reset, _) = next_packet(&client);
+		// The introduction and its answer, and then a PING's.
+		client
+			.send_to(&packet::hello(LOW_ID, NO_ECHO), addr)
+			.unwrap();
+		let (answer, _) = next_packet(&client);
+		let id = Header::parse(&answer).unwrap().id;
+		client.send_to(&packet::hello(LOW_ID, id), addr).unwrap();
+		wait_until("connected", || server.is_connected(from));
+		client.send_to(&ping(id), addr).unwrap();
+		let (pong, _) = next_packet(&client);
+		assert_eq!(Header::parse(&pong).unwrap().kind, Type::Pong);
+		// A packet that is one, but false.
+		let false_hello = packet::hello([5; 16], [6; 16]);
+		client.send_to(&false_hello, addr).unwrap();
+		// What the chain thread answers.
+		let mut runs = [packet::Run::default(); packet::MAX_RUNS];
+		runs[0] = packet::Run { first: 0, count: 1 };
+		let ask = packet::GetBlock {
+			asked: packet::Asked::Block,
+			challenge: id,
+			block: [5; 32],
+			height: 1,
+			rate: 1_000_000,
+			burst: 4,
+			runs,
+			len: 1,
+		};
+		let mut out = [0; MAX_PACKET_SIZE];
+		let len = packet::get_block([3; 16], &ask, &mut out);
+		client.send_to(&out[..len], addr).unwrap();
+		let none = packet::no_block([3; 16]);
+		while next_packet(&client).0 != none {}
+		let path = dir.join("request.log");
+		let of = |kind: Type| format!("{kind} {}", kind as u8);
+		let long = format!("{}+9", hex(&long[..MAX_PACKET_SIZE]));
+		let get = of(Header::parse(&out[..len]).unwrap().kind);
+		let lines = [
+			format!("? 0 -> dropped data={}", hex(b"hello")),
+			format!("? 0 -> dropped data={long}"),
+			format!("PING 1 -> RESET data={}", hex(&ping([1; 16]))),
+			format!("<- {} data={}", of(Type::Reset), hex(&reset)),
+			format!(
+				"HELLO 3 -> HELLO data={}",
+				hex(&packet::hello(LOW_ID, NO_ECHO))
+			),
+			format!("<- HELLO 3 data={}", hex(&answer)),
+			format!("HELLO 3 -> none data={}", hex(&packet::hello(LOW_ID, id))),
+			format!("PING 1 -> PONG data={}", hex(&ping(id))),
+			format!("<- PONG 2 data={}", hex(&pong)),
+			format!("HELLO 3 -> dropped data={}", hex(&false_hello)),
+			format!("{get} -> queued data={}", hex(&out[..len])),
+			format!("<- {} data={}", of(Type::NoBlock), hex(&none)),
+		];
+		let peer = format!("{from} ");
+		// The lines, without their times and latencies.
+		let logged = || -> Vec<String> {
+			let log = fs::read_to_string(&path).unwrap_or_default();
+			let of_client = log
+				.lines()
+				.filter_map(|line| line.get(26..)?.strip_prefix(&peer));
+			of_client
+				.map(|line| {
+					let words = line.split(' ').filter(|word| {
+						let micros = word.strip_suffix("us").map(str::parse::<u64>);
+						!matches!(micros, Some(Ok(_)))
+					});
+					words.collect::<Vec<_>>().join(" ")
+				})
+				.collect()
+		};
+		wait_until("the lines", || {
+			lines.iter().all(|line| logged().contains(line))
+		});
+		// In order, those of one thread; and what went between them is what
+		// the timer sent.
+		let logged = logged();
+		let at = |line: &String| logged.iter().position(|other| other == line).unwrap();
+		let places: Vec<usize> = lines[..11].iter().map(at).collect();
+		assert!(places.is_sorted(), "{places:?}");
+		for line in &logged {
+			assert!(lines.contains(line) || line.starts_with("<- "), "{line}");
+		}
+		let (first, _) = next_packet(&called);
+		let called = address_of(&called);
+		let first = format!("] {called} <- HELLO 3 data={}", hex(&first));
+		wait_until("the timer's", || {
+			let log = fs::read_to_string(&path).unwrap();
+			log.lines().any(|line| line.ends_with(&first))
+		});
+		server.stop();
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		for said in [
+			"] verbose_request_log:     true\n",
+			"] request_log_max_size:    1 GiB\n",
+			"\nWARNING: --verbose-request-log set: anyone's packets fill the disk. Must not be \
+			 set in prod environment.\n",
+			"\nWARNING: --no-proofs set: blocks are taken whether or not they're proven.\n",
+		] {
+			assert!(log.contains(said), "{said}: {log}");
+		}
 		let _ = fs::remove_dir_all(dir);
 	}
 

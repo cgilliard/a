@@ -44,6 +44,7 @@ use crate::packet::{
 use crate::panic_log::named_thread;
 use crate::peers::{DEAD_AFTER, DIAL_TRIES, Due, Limits, Peers, addresses_for};
 use crate::rand::Rng;
+use crate::request_log::PacketLog;
 use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
 use crate::touch;
@@ -139,6 +140,8 @@ pub struct Timer {
 	/// With `--debug`, every packet sent and every dropped peer is logged, to
 	/// the main log and stderr.
 	debug: bool,
+	/// With `--verbose-request-log`, every packet sent goes there.
+	verbose: Option<PacketLog>,
 	/// Failed sends are logged at most once per `ERROR_INTERVAL`.
 	send_errors: Throttle,
 	/// How long to sleep between ticks: `TICK`. A field so tests can make it
@@ -218,6 +221,7 @@ impl Timer {
 			peers: Arc::downgrade(peers),
 			logger,
 			debug,
+			verbose: None,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 			interval: TICK,
 			rng,
@@ -249,6 +253,12 @@ impl Timer {
 	/// With `--check-in` `check_in` (`CheckIn::Auto` otherwise).
 	pub fn with_check_in(mut self, check_in: CheckIn) -> Self {
 		self.check_in = check_in;
+		self
+	}
+
+	/// With each packet it sends logged to `verbose`, if there's one.
+	pub fn with_verbose(mut self, verbose: Option<PacketLog>) -> Self {
+		self.verbose = verbose;
 		self
 	}
 
@@ -592,6 +602,9 @@ impl Timer {
 	}
 
 	fn send(&mut self, packet: &[u8], kind: Type, to: SocketAddrV4) {
+		if let Some(log) = &self.verbose {
+			log.sends(packet, to);
+		}
 		match self.socket.send_to(packet, to) {
 			Ok(_) => {
 				if self.debug {
@@ -758,9 +771,30 @@ mod tests {
 		assert_eq!((header.kind, header.id), (Type::Hello, [5; 16]));
 		assert_eq!(hello_echo(&buf[..len]), Some(NO_ECHO));
 		assert_eq!(logged(&dir), [format!("sent HELLO to {fixed_peer_addr}")]);
+		let sent = buf[..len].to_vec();
 		// Not due again for another second.
 		timer.tick(&mut due, now);
 		assert!(due.is_empty());
+		// With a verbose request log, what it sends is there too.
+		let path = dir.join("request.log");
+		let config = LogConfig {
+			path: Some(path.clone()),
+			..LogConfig::default()
+		};
+		let log = PacketLog::start(Logger::new(config).unwrap(), 4, &Arc::default());
+		let mut timer = timer.with_verbose(Some(log));
+		timer.send(&sent, Type::Hello, fixed_peer_addr);
+		drop(timer);
+		let hex: String = sent.iter().map(|byte| format!("{byte:02x}")).collect();
+		let line = format!("] {fixed_peer_addr} <- HELLO 3 data={hex}\n");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !fs::read_to_string(&path)
+			.unwrap_or_default()
+			.ends_with(&line)
+		{
+			assert!(Instant::now() < deadline, "not logged: {line}");
+			thread::sleep(Duration::from_millis(5));
+		}
 		let _ = fs::remove_dir_all(dir);
 	}
 

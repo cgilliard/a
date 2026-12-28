@@ -185,9 +185,13 @@ pub enum Code {
 	FillAndGenesisOutputs,
 	/// `--blocks` with `--no-mine`.
 	BlocksWithoutMine,
+	/// `--debug-block-every` with `--no-mine`.
+	BlockEveryWithoutMine,
 	/// The dev network's first state was left half made, as the node was
 	/// stopped while making it.
 	DevStateHalfMade,
+	/// `--verbose-request-log` with `--disable-request-log`.
+	VerboseWithoutRequestLog,
 	/// This option expects a size, like `10M`.
 	InvalidSize(&'static str),
 	/// `--pool-size` isn't from 1M to 64G.
@@ -428,6 +432,12 @@ impl fmt::Display for Code {
 			}
 			Code::BlocksWithoutMine => {
 				f.write_str("--blocks is the height mined to: not with --no-mine")
+			}
+			Code::BlockEveryWithoutMine => {
+				f.write_str("--debug-block-every is how often to mine: not with --no-mine")
+			}
+			Code::VerboseWithoutRequestLog => {
+				f.write_str("--verbose-request-log is of the request log: not with --disable-request-log")
 			}
 			Code::DevStateHalfMade => f.write_str(
 				"the dev network's first state was left half made; start again from an empty data directory",
@@ -786,6 +796,14 @@ mod tests {
 				"--blocks is the height mined to: not with --no-mine",
 			),
 			(
+				Code::BlockEveryWithoutMine,
+				"--debug-block-every is how often to mine: not with --no-mine",
+			),
+			(
+				Code::VerboseWithoutRequestLog,
+				"--verbose-request-log is of the request log: not with --disable-request-log",
+			),
+			(
 				Code::DevStateHalfMade,
 				"the dev network's first state was left half made; start again from an empty data directory",
 			),
@@ -1141,6 +1159,8 @@ mod tests {
 				| Code::InvalidDevNumber(_)
 				| Code::FillAndGenesisOutputs
 				| Code::BlocksWithoutMine
+				| Code::BlockEveryWithoutMine
+				| Code::VerboseWithoutRequestLog
 				| Code::DevStateHalfMade
 				| Code::InvalidSize(_)
 				| Code::InvalidPoolSize

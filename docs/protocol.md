@@ -1847,6 +1847,14 @@ named on the command line with `@<file>`:
 - **`--disable-request-log`** turns the request log off: no file, no queue
   and no thread. The stat log still counts requests. The other two logs are
   small and always on.
+- **`--verbose-request-log`**, for debugging, gives the request log a line
+  for every packet that comes or goes, on any thread, with its bytes in hex,
+  so what came can be sent again (see [load testing](load-test.md)). It's
+  the one option with which strangers' packets are written to disk, so the
+  node warns as it starts. The lines have a queue of their own, of whole
+  packets (12 MB at the default length), in place of the 24-byte entries'.
+  **Without it none of that's made** (**Decided**): the reader, the timer
+  and the chain thread look once a packet at an `Option` that's `None`.
 - **The request log** (`src/request_log.rs`) has a line for each packet the
   reader acts on from a sender whose address is proven: a PING it answers, a
   PONG it accepts, a HELLO echoing our challenge (completing a handshake, or
@@ -2007,7 +2015,7 @@ otherwise.
   state of many outputs, its root and next position in the first header and
   in where every chain's proof begins (`Reach`). Everything else is the main
   network's: the work, and the network blocks are proven of, so the proofs'
-  names are too, and **blocks are proven for real**. No node of either takes
+  names are too, and **blocks are proven for real** (unless told `--no-proofs`). No node of either takes
   a block of the other.
 - **The first outputs** (`--debug-fill-outputs <n>` or
   `--debug-genesis-outputs <n>`) are made from their numbers alone, one every
@@ -2026,6 +2034,13 @@ otherwise.
   state is taken after a few blocks rather than 288. Every node of a dev
   network is to be told the same.
 - `--blocks <h>`: mine to the height `h`, and no further (not with `--no-mine`).
+- `--no-proofs`, for load tests: blocks are taken whether or not the chain's
+  proof in them is one, all else of them checked as ever, and mined with
+  bytes of a proof's size in its place. The node warns as it starts. Nodes
+  that weren't told it take none of these blocks, and ban who sends them, so
+  it's all of a dev network's nodes or none.
+- `--debug-block-every <time>`: mine no block sooner than this after the last
+  (with `--no-proofs`, 10 s if it isn't given; not with `--no-mine`).
 
 **The full sync test** (`tests/scale.rs`, `a_fresh_node_takes_a_large_state`)
 runs two nodes, each its own process, at 127.0.0.1: one writes the first
@@ -3148,7 +3163,7 @@ and correctness comes from always being able to recover from that.
 | `RESET` for a connected peer's `PING` without our challenge (its view is out of date); every proven restart accepted, request-logged once a minute; restart simulation test (160 cases) | done |
 | `HELLO` handshake, `--peer`, `--max-peers` (default 256), the shared peer table, the timer thread (introductions with backoff, `PING`s, expiry), strangers limited to `HELLO` | done |
 | Logs: main, request and stat configured (path, max age, max size, `--logs-dir`, `--data-dir` with Bitcoin-style defaults); the main log is sync and shared by the reader and timer; startup configuration logged; debug lines to the file and stderr | done |
-| Request log: a line per packet acted on, written by its own thread from a fixed-size queue (`--request-log-queue`), drops counted | done |
+| Request log: a line per packet acted on, written by its own thread from a fixed-size queue (`--request-log-queue`), drops counted; every packet with its bytes, from every thread, with `--verbose-request-log` | done |
 | Stat log and its thread: a line per interval (`--stat-log-interval`, default 10 s), a summary every 6; counters and the peer table's connection counts as atomics, so the stat thread locks nothing (no locked instruction on the reader's path) | done |
 | Packet counters (packets, bytes, oversized, bad headers): **unit tests only** (`cfg(test)`), so tests can tell when packets have arrived. Normal builds have none | done |
 | `TEST_STOP` (unit tests only) | done |
@@ -3157,7 +3172,7 @@ and correctness comes from always being able to recover from that.
 | SPHINCS+ signatures (FIPS 205, 128s) with BLAKE3, tested with SHAKE256 against NIST's vectors; signing tests in a CI job of their own | done, not used yet |
 | Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; the real state, with its hashes and undo records; every night on all platforms at 100 million | done |
 | Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
-| The dev network (`dev`, the `dev` feature): a first header of many outputs, written or only their root, sync points closer, mining to a height; and the full sync test (`tests/scale.rs`), a new node taking a state from another by the real proof, in CI at 2 million outputs and every night at 180 million on every platform | done |
+| The dev network (`dev`, the `dev` feature): a first header of many outputs, written or only their root, sync points closer, mining to a height, blocks without proofs (`--no-proofs`); and the full sync test (`tests/scale.rs`), a new node taking a state from another by the real proof, in CI at 2 million outputs and every night at 180 million on every platform | done |
 | Reading pages ahead (`read_ahead`) | done, used by `state` |
 | Transactions (`transaction`), what a block's do together (`block_body`), new coins (`coins`), and the networks' nonces (`network`): see [Transactions](transactions.md) | done, not used yet |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |

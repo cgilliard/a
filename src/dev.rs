@@ -25,13 +25,21 @@
 //! `k` blocks apart, so a state is taken after a few blocks rather than
 //! hundreds; and `--blocks <h>`, to mine to the height `h` and no further.
 //! Nodes of one dev network are to be told the same count and spacing.
+//!
+//! And for load tests (see `docs/load-test.md`), `--no-proofs`: blocks are
+//! taken whether or not the chain's proof in them is one, and mined without
+//! proving. All else of a block is checked as ever, but only the proof says
+//! that whoever spends an output may, so a node told this follows a chain
+//! nobody else would: it's for the dev network alone. Without proving, blocks
+//! would be mined as fast as they can be sent, so they come no sooner than
+//! [`BLOCK_EVERY`] after one another, or `--debug-block-every <time>`.
 
 use crate::blake3;
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::genesis::{self, Genesis};
 use crate::logger::Logger;
-use crate::mining::Hex;
+use crate::mining::{Hex, How};
 use crate::page_file::Disk;
 use crate::past::{LEVELS, SYNC_EVERY};
 use crate::state::State;
@@ -40,7 +48,7 @@ use crate::state_unit::{LIST, PIECE_OUTPUTS, Tree};
 use crate::store::Store;
 use crate::target::{Schedule, Target};
 use crate::work::Params;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// When the dev network began: the start of 2025. A chain of it is well
 /// behind its time, so its target stays the easiest.
@@ -61,6 +69,10 @@ const WORK: Params = genesis::WORK;
 #[cfg(test)]
 const WORK: Params = crate::block_proof::tests::SMALL;
 
+/// With `--no-proofs`, how long after a block the next is mined, at the
+/// least, if it isn't told.
+pub const BLOCK_EVERY: Duration = Duration::from_secs(10);
+
 /// The most first outputs: their positions are below 2^41.
 pub const MOST_OUTPUTS: u64 = 1 << 38;
 
@@ -74,7 +86,10 @@ Dev builds only (the dev network, for trying the node at scale):
                                   written to the state as the node starts
       --debug-genesis-outputs <n> the same network, its state taken from a peer
       --debug-sync-every <k>      sync points <k> blocks apart (default 144)
-      --blocks <h>                mine to the height <h> only";
+      --blocks <h>                mine to the height <h> only
+      --debug-block-every <time>  mine no block sooner than this after the last
+      --no-proofs                 take blocks without checking their proofs, and
+                                  mine without proving, a block every 10s";
 
 /// A dev option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,15 +99,26 @@ pub enum Opt {
 	GenesisOutputs,
 	SyncEvery,
 	Blocks,
+	BlockEvery,
+	NoProofs,
 }
 
-/// The dev options, as `config`'s are: every one takes a value.
-pub const OPTIONS: [(&str, Opt); 5] = [
+impl Opt {
+	/// Whether a value follows it.
+	pub fn takes_value(self) -> bool {
+		self != Opt::NoProofs
+	}
+}
+
+/// The dev options, as `config`'s are.
+pub const OPTIONS: [(&str, Opt); 7] = [
 	("--network", Opt::Network),
 	("--debug-fill-outputs", Opt::FillOutputs),
 	("--debug-genesis-outputs", Opt::GenesisOutputs),
 	("--debug-sync-every", Opt::SyncEvery),
 	("--blocks", Opt::Blocks),
+	("--debug-block-every", Opt::BlockEvery),
+	("--no-proofs", Opt::NoProofs),
 ];
 
 /// What a node is told of the dev network.
@@ -108,6 +134,10 @@ pub struct Dev {
 	pub sync_every: Option<u64>,
 	/// `--blocks`.
 	pub blocks: Option<u32>,
+	/// `--debug-block-every`.
+	pub block_every: Option<Duration>,
+	/// `--no-proofs`.
+	pub no_proofs: bool,
 }
 
 impl Dev {
@@ -135,6 +165,10 @@ impl Dev {
 				self.sync_every = Some(every);
 			}
 			Opt::Blocks => self.blocks = Some(number(u64::from(u32::MAX))? as u32),
+			Opt::BlockEvery => {
+				self.block_every = Some(crate::config::duration_value(value, flag)?);
+			}
+			Opt::NoProofs => self.no_proofs = true,
 		}
 		Ok(())
 	}
@@ -147,6 +181,8 @@ impl Dev {
 			(self.genesis.is_some(), "--debug-genesis-outputs"),
 			(self.sync_every.is_some(), "--debug-sync-every"),
 			(self.blocks.is_some(), "--blocks"),
+			(self.block_every.is_some(), "--debug-block-every"),
+			(self.no_proofs, "--no-proofs"),
 		];
 		if let Some((_, flag)) = told.iter().find(|(told, _)| *told && !self.network) {
 			return Err(Error::new(Code::NotDevNetwork(flag)));
@@ -157,7 +193,19 @@ impl Dev {
 		if self.blocks.is_some() && !mines {
 			return Err(Error::new(Code::BlocksWithoutMine));
 		}
+		if self.block_every.is_some() && !mines {
+			return Err(Error::new(Code::BlockEveryWithoutMine));
+		}
 		Ok(())
+	}
+
+	/// How the node mines.
+	pub fn mines(&self) -> How {
+		How {
+			last: self.blocks,
+			every: self.block_every.or(self.no_proofs.then_some(BLOCK_EVERY)),
+			unproven: self.no_proofs,
+		}
 	}
 
 	/// The network the node is of, as `genesis` has it, logged if it's the
@@ -333,6 +381,8 @@ mod tests {
 			("--debug-genesis-outputs", "7"),
 			("--debug-sync-every", "3"),
 			("--blocks", "12"),
+			("--debug-block-every", "2m"),
+			("--no-proofs", ""),
 		])
 		.unwrap();
 		let want = Dev {
@@ -340,6 +390,8 @@ mod tests {
 			genesis: Some(7),
 			sync_every: Some(3),
 			blocks: Some(12),
+			block_every: Some(Duration::from_secs(120)),
+			no_proofs: true,
 			fill: None,
 		};
 		assert_eq!(dev, want);
@@ -349,9 +401,15 @@ mod tests {
 		assert_eq!((fill.fill, fill.outputs()), (Some(9), 9));
 		assert_eq!(Dev::default().outputs(), 0);
 		// Each in the help, as wide as the rest of it.
-		for (name, _) in OPTIONS {
-			assert!(USAGE.contains(&format!("{name} <")), "{name}");
+		for (name, opt) in OPTIONS {
+			let shown = match opt.takes_value() {
+				true => format!("{name} <"),
+				false => format!("{name}  "),
+			};
+			assert!(USAGE.contains(&shown), "{name}");
 		}
+		let every = told(&[("--debug-block-every", "soon")]);
+		assert_eq!(code(every), Code::InvalidDuration("--debug-block-every"));
 		assert!(USAGE.lines().all(|line| line.len() <= 80));
 		assert!(!told(&[("--network", "main")]).unwrap().network);
 		// Each in its range.
@@ -383,6 +441,8 @@ mod tests {
 			("--debug-genesis-outputs", "1"),
 			("--debug-sync-every", "1"),
 			("--blocks", "1"),
+			("--debug-block-every", "1"),
+			("--no-proofs", ""),
 		] {
 			let dev = told(&[(flag, value)]).unwrap();
 			assert_eq!(
@@ -405,7 +465,32 @@ mod tests {
 			blocks.check(false).unwrap_err().code(),
 			&Code::BlocksWithoutMine
 		);
+		let every = told(&[("--network", "dev"), ("--debug-block-every", "3")]).unwrap();
+		assert_eq!(
+			every.check(false).unwrap_err().code(),
+			&Code::BlockEveryWithoutMine
+		);
 		Dev::default().check(false).unwrap();
+		// A node that doesn't mine may still take blocks with no proof.
+		let unproven = told(&[("--network", "dev"), ("--no-proofs", "")]).unwrap();
+		unproven.check(false).unwrap();
+	}
+
+	#[test]
+	fn how_the_node_mines() {
+		let mines = |args: &[(&'static str, &str)]| told(args).unwrap().mines();
+		assert_eq!(mines(&[]), How::default());
+		let some = mines(&[("--blocks", "7"), ("--debug-block-every", "3")]);
+		let every = Some(Duration::from_secs(3));
+		assert_eq!(
+			(some.last, some.every, some.unproven),
+			(Some(7), every, false)
+		);
+		// With no proving to wait for, it waits.
+		let quick = mines(&[("--no-proofs", "")]);
+		assert_eq!((quick.every, quick.unproven), (Some(BLOCK_EVERY), true));
+		let told = mines(&[("--no-proofs", ""), ("--debug-block-every", "2")]);
+		assert_eq!(told.every, Some(Duration::from_secs(2)));
 	}
 
 	#[test]

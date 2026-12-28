@@ -33,6 +33,7 @@ use crate::mining::{self, Exchange, Job};
 use crate::packet::{MAX_PACKET_SIZE, Type};
 use crate::panic_log::named_thread;
 use crate::peers::{Link, Peers};
+use crate::request_log::PacketLog;
 use crate::serve::{self, host_of};
 use crate::store::Store;
 use crate::sync_file::SyncFile;
@@ -163,6 +164,9 @@ pub struct ChainThread {
 	socket: UdpSocket,
 	peers: Weak<Mutex<Peers>>,
 	logger: Logger,
+	verbose: Option<PacketLog>,
+	#[cfg(any(test, feature = "dev"))]
+	no_proofs: bool,
 	exchange: Option<Arc<Exchange>>,
 	wallet: Option<Wallet>,
 	aux: Option<Aux>,
@@ -180,6 +184,12 @@ pub struct Parts {
 	pub socket: UdpSocket,
 	pub peers: Weak<Mutex<Peers>>,
 	pub logger: Logger,
+	/// With `--verbose-request-log`: where each packet it sends goes too.
+	pub verbose: Option<PacketLog>,
+	/// `--no-proofs`: blocks are taken whether or not they're proven (dev
+	/// builds only: see `dev`).
+	#[cfg(any(test, feature = "dev"))]
+	pub no_proofs: bool,
 	/// When the node mines: where the miner's jobs and blocks go.
 	pub exchange: Option<Arc<Exchange>>,
 	/// The node's wallet, if it has one; and how many of its addresses are
@@ -207,6 +217,9 @@ impl ChainThread {
 			socket: parts.socket,
 			peers: parts.peers,
 			logger: parts.logger,
+			verbose: parts.verbose,
+			#[cfg(any(test, feature = "dev"))]
+			no_proofs: parts.no_proofs,
 			exchange: parts.exchange,
 			wallet: parts.wallet,
 			aux: parts.aux,
@@ -232,7 +245,13 @@ impl ChainThread {
 		let nodes = main_nodes();
 		let mut checking = Checking::new(&nodes, &chained::MAIN);
 		let mut into = Chained::of(&nodes);
+		#[cfg(any(test, feature = "dev"))]
+		let no_proofs = self.no_proofs;
 		let proof = |proof: &[u8], begin: &Hash, end: &Hash| {
+			#[cfg(any(test, feature = "dev"))]
+			if no_proofs {
+				return true;
+			}
 			checking.received(proof, begin, end, &mut into)
 		};
 		let peers = self.sizes.peers;
@@ -247,6 +266,7 @@ impl ChainThread {
 			addrs: vec![None; peers],
 			peers: self.peers.clone(),
 			logger: self.logger,
+			verbose: self.verbose,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
 		if let Some(mut aux) = self.aux {
@@ -458,6 +478,7 @@ struct Wire {
 	/// The peer table, where bans are kept.
 	peers: Weak<Mutex<Peers>>,
 	logger: Logger,
+	verbose: Option<PacketLog>,
 	send_errors: Throttle,
 }
 
@@ -466,6 +487,9 @@ impl serve::Out for Wire {
 		let Some(to) = self.addrs[peer] else {
 			return;
 		};
+		if let Some(log) = &self.verbose {
+			log.sends(packet, to);
+		}
 		if let Err(e) = self.socket.send_to(packet, to)
 			&& let Some(held_back) = self.send_errors.check(Instant::now())
 		{
@@ -600,15 +624,36 @@ mod tests {
 
 	#[test]
 	fn the_thread_hands_out_jobs_and_takes_what_s_mined_as_any_block() {
-		// A job of the tip, as it starts; a block made on it handed back,
-		// and checked as any block is, the chain's proof for real: one of
-		// the quick provers' isn't one, so mining stops. A packet from an
-		// address that isn't a peer's is let go. With its queue gone, it
-		// ends.
+		// The chain's proof is checked for real: one of the quick provers'
+		// isn't one, so mining stops.
+		let line = "A block this node made isn't one: Proof";
+		mined("chain-mined", false, |_| {}, line);
+	}
+
+	#[test]
+	fn without_proofs_all_else_of_a_block_is_checked() {
+		let mined = |change: fn(&mut Vec<u8>), line| mined("chain-unproven", true, change, line);
+		mined(|_| {}, "Mined block 1 ");
+		mined(|block| block.truncate(500), "Mined block 1 ");
+		// Its work, what it says of itself, what it makes, and its layout.
+		const BODY: usize = crate::header::BYTES;
+		mined(|block| block[BODY - 1] ^= 1, "isn't one: Header(Work)");
+		mined(|block| block[40] ^= 1, "isn't one: Header(Late)");
+		mined(|block| block[BODY + 40] ^= 1, "isn't one: Unread");
+		mined(|block| block.truncate(BODY + 9), "isn't one: Unread");
+	}
+
+	/// Has a chain thread, checking proofs or not, take a block that the
+	/// quick provers made, changed by `change`; and waits for it to log
+	/// `line`. A job of the tip comes as it starts, the block's made on it
+	/// and handed back, and another job comes if it's taken. A packet from
+	/// an address that isn't a peer's is let go. With its queue gone, the
+	/// thread ends.
+	fn mined(name: &str, no_proofs: bool, change: impl FnOnce(&mut Vec<u8>), line: &str) {
 		use crate::mine::Miner;
 		use crate::mining::tests::{Quick, begins};
 		use crate::mining::{Proves, mine_on};
-		let dir = crate::test_support::temp_dir("chain-mined");
+		let dir = crate::test_support::temp_dir(name);
 		let begins = begins();
 		let rules = begins.rules();
 		let stats = Arc::new(crate::stats::Counters::default());
@@ -643,6 +688,8 @@ mod tests {
 			socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
 			peers: Arc::downgrade(&table),
 			logger: Logger::without_stderr(config).unwrap(),
+			verbose: None,
+			no_proofs,
 			exchange: Some(Arc::clone(&exchange)),
 			wallet: None,
 			aux: None,
@@ -667,21 +714,27 @@ mod tests {
 			&mut bytes,
 			|| false,
 		);
+		change(&mut bytes);
 		assert!(exchange.hand_in(&bytes, made.unwrap().unwrap()));
 		queue
 			.packet(&[0; 22], SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
 			.unwrap();
 		queue.mined();
 		let deadline = Instant::now() + Duration::from_secs(5);
-		let line = "A block this node made isn't one: Proof";
 		while !std::fs::read_to_string(&log)
 			.unwrap_or_default()
 			.contains(line)
 		{
-			assert!(Instant::now() < deadline, "not refused");
+			let log = || std::fs::read_to_string(&log).unwrap();
+			assert!(Instant::now() < deadline, "not logged: {line}: {}", log());
 			thread::sleep(Duration::from_millis(2));
 		}
-		assert!(!exchange.fresh());
+		let taken = line.starts_with("Mined");
+		while taken && !exchange.fresh() {
+			assert!(Instant::now() < deadline, "no other job");
+			thread::sleep(Duration::from_millis(2));
+		}
+		assert_eq!(exchange.fresh(), taken);
 		drop(queue);
 		running.join().unwrap();
 		std::fs::remove_dir_all(&dir).unwrap();
@@ -715,6 +768,8 @@ mod tests {
 				socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
 				peers: std::sync::Weak::new(),
 				logger: Logger::without_stderr(config).unwrap(),
+				verbose: None,
+				no_proofs: false,
 				exchange: mines.then(|| Arc::new(Exchange::new())),
 				wallet: None,
 				aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
@@ -769,6 +824,7 @@ mod tests {
 			addrs: vec![None; 2],
 			peers: Arc::downgrade(&table),
 			logger: Logger::without_stderr(config).unwrap(),
+			verbose: None,
 			send_errors: Throttle::new(ERROR_INTERVAL),
 		};
 		let peer = link(1, 1);
@@ -780,6 +836,16 @@ mod tests {
 		keeper::Out::ban(&mut wire, 1);
 		keeper::Out::ban(&mut wire, 0);
 		assert!(table.lock().unwrap().is_banned(&peer.addr, Instant::now()));
+		// With a verbose request log, what it sends is there; but nothing to
+		// who isn't a peer.
+		let verbose = crate::logger::LogConfig {
+			path: Some(dir.join("request.log")),
+			..crate::logger::LogConfig::default()
+		};
+		let verbose = Logger::without_stderr(verbose).unwrap();
+		wire.verbose = Some(PacketLog::start(verbose, 4, &stats));
+		serve::Out::send(&mut wire, 1, &crate::packet::no_block([3; 16]));
+		serve::Out::send(&mut wire, 0, &crate::packet::no_block([4; 16]));
 		apply(Change::Gone(1), &mut keeper, &mut wire);
 		assert!(!keeper.connected(1));
 		assert_eq!(wire.addrs, [None, None]);
@@ -791,6 +857,21 @@ mod tests {
 		let of = |what: &str| format!("Banned {} for {what}: it sent what isn't", peer.addr);
 		assert!(lines[0].ends_with(&of("10 minutes")), "{log}");
 		assert!(lines[1].ends_with(&of("1 hour")), "{log}");
+		let bytes = crate::packet::no_block([3; 16]);
+		let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+		let kind = Type::NoBlock;
+		let line = format!("] {} <- {kind} {} data={hex}\n", peer.addr, kind as u8);
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let sent = || std::fs::read_to_string(dir.join("request.log")).unwrap_or_default();
+		while !sent().ends_with('\n') {
+			assert!(Instant::now() < deadline, "not logged");
+			thread::sleep(Duration::from_millis(2));
+		}
+		assert!(
+			sent().ends_with(&line) && sent().lines().count() == 1,
+			"{}",
+			sent()
+		);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

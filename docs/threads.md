@@ -178,19 +178,17 @@ blocks, but a reorg of a day would take hours. See
 ## Showing that it works at scale
 
 **[agreed]** The network is simulated by its messages. Peers are only UDP packets
-to a node, so one program, **the swarm**, sends and answers the packets of
-thousands of peers, over real sockets, to a real node. No peer of the swarm has a
-state, a pool or a prover: only a socket, what it's doing, and a chain made
-beforehand that all of them share. So a network of thousands costs little more
-than its traffic.
+to a node, so one program sends and answers the packets of all its peers, over real
+sockets, to a real node. What it sends is a log: recorded from a real node, or made.
+How is in [load testing](load-test.md).
 
 ### Run as a seed would be, at the network's capacity
 
 **[agreed]** The node is the real program, with a state of 180 million outputs and
-all 256 of its peers connected, as a seed or any well-connected node will be. The
-swarm is made of **drivers**, one for each kind of thing that goes on. Each runs at
-the rate the network has when it's at its capacity, with a margin. Each can run
-alone, to find what's to blame; the test is all of them at once.
+all 256 of its peers connected, as a seed or any well-connected node will be. There's
+a log, or **driver**, for each kind of thing that goes on. Each runs at the rate the
+network has when it's at its capacity, with a margin. Each can run alone, to find
+what's to blame; the test is all of them at once.
 
 **[proposed]** The rates. A node dials 16 others by default, so about one in 16 of
 a well-connected node's 240 inbound peers gets any one thing from it: **15 copies**
@@ -223,18 +221,14 @@ needs an upload of about 50 Mbit/s.
    to know where the limit is, what gives first, and that the node then slows or
    refuses, and recovers, and doesn't stop.
 
-Each simulated peer has a delay, a speed and a loss of its own, as real
-connections do, which the swarm applies to its own packets.
-
 **What's measured:** how long each answer took, by driver, and that each was right.
-The node measures itself too: each thread that answers peers keeps its **longest
-pause**, shown by `status`. That's of use to an operator as well, and makes a
-failure easy to trace.
+A few peers ask for something small all the time: the longest any of them waits is
+the node's **longest pause**.
 
 **The node is also killed at random** and started again. At the end it must have the
-swarm's best chain, with the state its header says, and be following it.
+log's best chain, with the state its header says, and be following it.
 
-**The other way round,** a node with nothing syncs from the swarm: the headers, the
+**The other way round,** a node with nothing syncs from the tool: the headers, the
 state, and the blocks after, with some peers slow, some gone and some lying.
 
 ### How fast things spread
@@ -244,22 +238,20 @@ going out, and how soon each set of eight peers has it whole. How long a block
 takes to cross a network of thousands follows from that, and is worked out from
 it, not measured.
 
-### What the swarm can't show
+### What simulated peers can't show
 
-- **That real nodes agree with each other.** The swarm only knows what we taught it,
+- **That real nodes agree with each other.** The tool only knows what we taught it,
   so a mistake made in both wouldn't show. Three real nodes on one machine, as
   tried by hand until now, become a test of their own.
 - **What real routers, providers and clocks do.** For that, a public test network
-  runs for weeks before launch, with the swarm against some of its nodes.
+  runs for weeks before launch, with the tool against some of its nodes.
 
 ### Full blocks without weeks of proving
 
-A full block's proof takes hundreds of parts, more than a test can prove. So the
-swarm's tests use a network of their own, in `dev` builds only, whose blocks have a
-stand-in for the proof: of the same size, and each node also checks one real proof
-for each, so the cost is right. Its first header differs from every other
-network's, so no other node takes its blocks. The full sync test keeps real
-proofs.
+A full block's proof takes hundreds of parts, more than a test can prove. So the node
+is told not to check proofs, on the dev network only: see
+[blocks without proofs](load-test.md#blocks-without-proofs). The full sync test keeps
+real proofs.
 
 ### What passes
 
@@ -267,7 +259,7 @@ proofs.
 
 | | At most |
 |---|---|
-| Longest pause of a thread that answers peers, during any block or reorg | 50 ms, 250 ms on CI's shared machines |
+| Longest any peer waits for something small, during any block or reorg | 50 ms, 250 ms on CI's shared machines |
 | Downloads from the node, while it applies a block | no more than 20% slower than while idle |
 | From a block's last part arriving to offering it on | 50 ms |
 | A new 2 MB block whole at the first eight peers, on a 100 Mbit/s upload | 2 s |
@@ -286,7 +278,7 @@ hold.
 |---|---|---|
 | All drivers against a node, at the tested rates | 2 million outputs, a few minutes | every push |
 | The same | 180 million outputs, an hour | every night |
-| A node syncing from the swarm | 2 million; 180 million | every push; every night |
+| A node syncing from the tool | 2 million; 180 million | every push; every night |
 | Three real nodes | a few minutes | every push |
 | A day at full blocks | 180 million outputs | before each release |
 
@@ -294,10 +286,9 @@ hold.
 
 **[proposed]** Tests first, and the node works after every step.
 
-1. **The load network, the pause meter, and the swarm with its chain, mempool, and
-   files and leaves drivers,** run against today's node. They have to fail: that
-   shows they see the problem, and gives numbers to compare with. The other
-   drivers follow, one at a time.
+1. **[Load testing](load-test.md),** first of blocks and transactions, run against
+   today's node. It has to fail: that shows it sees the problem, and gives numbers to
+   compare with. The other drivers follow, one at a time.
 2. **Views** in the page file, with its tests of power cuts, and new ones of
    reading while it's written.
 3. **The serving thread,** with eight a resource.

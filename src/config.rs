@@ -111,6 +111,9 @@ pub struct NodeConfig {
 	/// `--disable-request-log`: no request log at all, and no thread for it.
 	/// Its other options then do nothing.
 	pub disable_request_log: bool,
+	/// `--verbose-request-log`: a line for every packet that comes or goes,
+	/// with its bytes. For debugging: see `request_log`.
+	pub verbose_request_log: bool,
 	/// `--request-log-queue`: how many entries can wait for the request-log
 	/// thread. When it's full, entries are dropped (and counted).
 	pub request_log_queue: usize,
@@ -183,6 +186,7 @@ impl Default for NodeConfig {
 			main_log: LogOptions::default(),
 			request_log: LogOptions::default(),
 			disable_request_log: false,
+			verbose_request_log: false,
 			request_log_queue: Self::DEFAULT_REQUEST_LOG_QUEUE,
 			stat_log: LogOptions::default(),
 			stat_log_interval: Self::DEFAULT_STAT_LOG_INTERVAL,
@@ -229,6 +233,7 @@ enum Opt {
 	Log(LogName, LogOption),
 	RequestLogQueue,
 	DisableRequestLog,
+	VerboseRequestLog,
 	StatLogInterval,
 	PeersWriteInterval,
 	NoMine,
@@ -253,12 +258,17 @@ enum Opt {
 impl Opt {
 	/// Whether a value follows it. Only the switches have none.
 	fn takes_value(self) -> bool {
+		#[cfg(any(test, feature = "dev"))]
+		if let Opt::Dev(opt) = self {
+			return opt.takes_value();
+		}
 		!matches!(
 			self,
 			Opt::Help
 				| Opt::Version
 				| Opt::Debug
 				| Opt::DisableRequestLog
+				| Opt::VerboseRequestLog
 				| Opt::NoMine
 				| Opt::NoWallet
 				| Opt::Restore
@@ -276,7 +286,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 42] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 43] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -320,6 +330,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 42] = [
 	),
 	("--request-log-queue", None, Opt::RequestLogQueue),
 	("--disable-request-log", None, Opt::DisableRequestLog),
+	("--verbose-request-log", None, Opt::VerboseRequestLog),
 	("--stat-log", None, log(LogName::Stat, LogOption::Path)),
 	(
 		"--stat-log-max-age",
@@ -467,6 +478,9 @@ options:
       --request-log-queue <n>     request log entries that can wait to be written;
                                   more are dropped (default 8192)
       --disable-request-log       write no request log
+      --verbose-request-log       for debugging: log every packet that comes or
+                                  goes, with its bytes; the request log is then
+                                  rotated at 1G, if not told
       --stat-log <file>           stat log file (default <logs dir>/stat.log)
       --stat-log-max-age <time>
       --stat-log-max-size <size>
@@ -533,6 +547,10 @@ options:
 
 	/// The largest `--request-log-queue`.
 	pub const MAX_REQUEST_LOG_QUEUE: usize = 1 << 20;
+
+	/// `--request-log-max-size` with `--verbose-request-log`, if it isn't
+	/// given: at a busy node's rate the usual 1 MiB is a second or two.
+	pub const VERBOSE_LOG_MAX_SIZE: u64 = 1 << 30;
 
 	/// A stat log line every 10 seconds, so a summary every minute.
 	pub const DEFAULT_STAT_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -603,10 +621,21 @@ options:
 		for path in &files {
 			config.read_file(path, &mut set_by_files)?;
 		}
-		for (flag, opt, value) in options {
+		for &(flag, opt, value) in &options {
 			config.set(flag, opt, value)?;
 		}
 		config.config_files = files;
+		if config.verbose_request_log {
+			if config.disable_request_log {
+				return Err(Error::new(Code::VerboseWithoutRequestLog).into());
+			}
+			let size = Opt::Log(LogName::Request, LogOption::MaxSize);
+			let given = options.iter().any(|&(_, opt, _)| opt == size)
+				|| set_by_files.iter().any(|&(opt, ..)| opt == size);
+			if !given {
+				config.request_log.max_size = Self::VERBOSE_LOG_MAX_SIZE;
+			}
+		}
 		if config
 			.max_outbound_peers
 			.is_some_and(|n| n > config.max_peers)
@@ -715,6 +744,7 @@ options:
 			Opt::Version => self.version = true,
 			Opt::Debug => self.debug = true,
 			Opt::DisableRequestLog => self.disable_request_log = true,
+			Opt::VerboseRequestLog => self.verbose_request_log = true,
 			Opt::Listener => {
 				self.listener =
 					ipv4_value(value, Code::InvalidListenerAddress, Code::ListenerIsIpv6)?;
@@ -1197,7 +1227,7 @@ fn count(value: &str, min: u16, invalid: Code) -> Result<usize, Error> {
 /// added to it.
 const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-fn duration_value(value: &str, option: &'static str) -> Result<Duration, Error> {
+pub(crate) fn duration_value(value: &str, option: &'static str) -> Result<Duration, Error> {
 	let duration = parse_duration(value).filter(|&d| d <= MAX_DURATION);
 	duration.ok_or_else(|| Error::new(Code::InvalidDuration(option)))
 }
@@ -2008,6 +2038,38 @@ mod tests {
 	}
 
 	#[test]
+	fn the_request_log_can_be_verbose() {
+		let size = |args: &[&str]| {
+			let c = parse(args).unwrap();
+			(c.verbose_request_log, c.request_log.max_size)
+		};
+		assert_eq!(size(&[]), (false, 1 << 20));
+		// It's rotated less often, unless it's told how often: here, or in a
+		// file.
+		assert_eq!(size(&["--verbose-request-log"]), (true, 1 << 30));
+		let given = ["--request-log-max-size", "1M", "--verbose-request-log"];
+		assert_eq!(size(&given), (true, 1 << 20));
+		let dir = temp_dir("config_verbose");
+		let file = dir.join("a.conf");
+		fs::write(&file, "--request-log-max-size 2M\n").unwrap();
+		let at = format!("@{}", file.display());
+		assert_eq!(size(&[&at, "--verbose-request-log"]), (true, 2 << 20));
+		// (Another log's isn't its.)
+		let other = ["--verbose-request-log", "--main-log-max-size", "2M"];
+		assert_eq!(size(&other), (true, 1 << 30));
+		// A switch, and of a log there is.
+		assert_eq!(
+			parse_err(&["--verbose-request-log", "yes"]),
+			Code::UnknownArgument("yes".into())
+		);
+		assert_eq!(
+			parse_err(&["--disable-request-log", "--verbose-request-log"]),
+			Code::VerboseWithoutRequestLog
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
 	fn request_log_is_not_sync_and_uses_its_options() {
 		let c = parse(&["--request-log-max-age", "1d", "--request-log", "r.log"]).unwrap();
 		let paths = c.paths(Some("/d".into())).unwrap();
@@ -2416,7 +2478,16 @@ mod tests {
 			let dev = c.unwrap().dev;
 			let fields = (dev.network, dev.fill, dev.sync_every, dev.blocks);
 			assert_eq!(fields, (true, Some(100), Some(2), Some(6)));
+			// One's a switch.
+			let c = parse(&[&a, "--no-proofs", "--no-mine"]).unwrap();
+			assert!(c.dev.no_proofs);
+			let c = parse_err(&[&a, "--no-proofs", "yes"]);
+			assert_eq!(c, Code::UnknownArgument("yes".into()));
 			// Not but on it.
+			assert_eq!(
+				parse_err(&["--no-proofs"]),
+				Code::NotDevNetwork("--no-proofs")
+			);
 			let off = parse_err(&["--debug-genesis-outputs", "1"]);
 			assert_eq!(off, Code::NotDevNetwork("--debug-genesis-outputs"));
 			assert_eq!(parse_err(&["--network", "test"]), Code::InvalidNetwork);

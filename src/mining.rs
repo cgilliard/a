@@ -454,6 +454,19 @@ impl Exchange {
 		self.desk.lock().unwrap().fresh
 	}
 
+	/// Waits till `due`, or a job is waiting to be taken: whether one is.
+	fn fresh_by(&self, due: Instant) -> bool {
+		let mut desk = self.desk.lock().unwrap();
+		while !desk.fresh {
+			let left = due.saturating_duration_since(Instant::now());
+			if left.is_zero() {
+				return false;
+			}
+			desk = self.posted.wait_timeout(desk, left).unwrap().0;
+		}
+		true
+	}
+
 	/// Waits for a job, and takes it into `into`.
 	pub(crate) fn take(&self, into: &mut Job) {
 		let mut desk = self.desk.lock().unwrap();
@@ -494,13 +507,50 @@ impl Default for Exchange {
 	}
 }
 
+/// How a dev network is mined (see `dev`): on the main one, as fast as can
+/// be, on and on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct How {
+	/// The height to mine to.
+	pub last: Option<u32>,
+	/// How long after a block the next is begun, at the least.
+	pub every: Option<Duration>,
+	/// Without proving (dev builds only).
+	#[cfg(any(test, feature = "dev"))]
+	pub unproven: bool,
+}
+
+/// How long after a block the next is begun ([`How::every`]).
+struct Pace {
+	every: Option<Duration>,
+	/// The tip last mined on, and when it was first.
+	on: Option<(Hash, Instant)>,
+}
+
+impl Pace {
+	fn new(every: Option<Duration>) -> Self {
+		Self { every, on: None }
+	}
+
+	/// When the block after `tip` is to be begun, it being `now`: the same
+	/// for each job of that tip. `None` if at once.
+	fn due(&mut self, tip: &Header, now: Instant) -> Option<Instant> {
+		let every = self.every?;
+		let id = tip.id();
+		if self.on.is_none_or(|(on, _)| on != id) {
+			self.on = Some((id, now));
+		}
+		self.on.map(|(_, since)| since + every)
+	}
+}
+
 /// What mining is given: whom it pays, what it logs to, where its jobs
 /// come from, and what it calls when it has handed a block in.
 pub struct Mining {
 	to: Address,
-	/// The network mined, and the height to mine to, if not on and on.
+	/// The network mined, and how.
 	genesis: Genesis,
-	last: Option<u32>,
+	how: How,
 	logger: Logger,
 	rng: Rng,
 	exchange: Arc<Exchange>,
@@ -508,12 +558,12 @@ pub struct Mining {
 }
 
 impl Mining {
-	/// Mining for `to` on the network `genesis` (to the height `last`, if
-	/// it's given), logging to `logger`, its jobs from `exchange`; it calls
-	/// `handed_in` after it hands a block in.
+	/// Mining for `to` on the network `genesis`, as `how` says, logging to
+	/// `logger`, its jobs from `exchange`; it calls `handed_in` after it
+	/// hands a block in.
 	pub fn new(
 		to: Address,
-		(genesis, last): (Genesis, Option<u32>),
+		(genesis, how): (Genesis, How),
 		logger: Logger,
 		rng: Rng,
 		exchange: Arc<Exchange>,
@@ -522,7 +572,7 @@ impl Mining {
 		Self {
 			to,
 			genesis,
-			last,
+			how,
 			logger,
 			rng,
 			exchange,
@@ -546,6 +596,14 @@ impl Mining {
 	}
 
 	fn mine(&mut self) -> Result<(), Error> {
+		#[cfg(any(test, feature = "dev"))]
+		if self.how.unproven {
+			self.logger.log(format_args!(
+				"Mining: ready, without proving; blocks are paid to {}",
+				crate::address::encode(&self.to)
+			));
+			return self.go_on(&mut Unproven::new());
+		}
 		let begun = Instant::now();
 		let logger = &mut self.logger;
 		let genesis = self.genesis;
@@ -568,30 +626,44 @@ impl Mining {
 			proving: &mut proving,
 			chaining: &mut chaining,
 		};
-		let rules = genesis.rules();
+		self.go_on(&mut provers)
+	}
+
+	/// Mines what jobs there are, with `provers`, till a block it was to go
+	/// on from isn't one.
+	fn go_on(&mut self, provers: &mut impl Proves) -> Result<(), Error> {
+		let rules = self.genesis.rules();
+		let logger = &mut self.logger;
 		let mut miner = Miner::new(MAIN, CHANGES);
 		let mut chained = provers.chained();
 		let mut job = Job::new();
 		let mut bytes = Vec::with_capacity(block_bytes::MOST);
 		let exchange = &self.exchange;
 		let mut done = false;
+		let mut pace = Pace::new(self.how.every);
 		loop {
 			exchange.take(&mut job);
-			if !to_mine(&job, self.last) {
+			if !to_mine(&job, self.how.last) {
 				if !done {
 					done = true;
-					let last = self.last.unwrap_or_default();
+					let last = self.how.last.unwrap_or_default();
 					logger.log(format_args!(
 						"Mining: at the height {last}, the last to mine"
 					));
 				}
 				continue;
 			}
+			// (A job that comes meanwhile is of the newest there is.)
+			if let Some(due) = pace.due(&job.header, Instant::now())
+				&& exchange.fresh_by(due)
+			{
+				continue;
+			}
 			let to = (self.to, &mut self.rng);
 			let made = mine_on(
 				&job,
 				(&rules, &mut miner),
-				&mut provers,
+				provers,
 				&mut chained,
 				to,
 				&mut bytes,
@@ -629,6 +701,9 @@ pub(crate) trait Proves {
 	fn received(&mut self, bytes: &[u8], begin: &Hash, end: &Hash, into: &mut Chained) -> bool;
 	/// Room for a chain's proof.
 	fn chained(&self) -> Chained;
+	/// `block` is made, and written, its proof last: nothing more to do, but
+	/// for what makes no proofs ([`Unproven`]).
+	fn written(&self, _block: &mut Vec<u8>) {}
 }
 
 impl Proves for Provers<'_, '_> {
@@ -653,6 +728,55 @@ impl Proves for Provers<'_, '_> {
 
 	fn chained(&self) -> Chained {
 		self.chaining.chained()
+	}
+}
+
+/// What a node that doesn't look at proofs mines with (`--no-proofs`): in a
+/// block goes a proof of nothing, as long as a real one, so blocks are as
+/// large as they'll be. On the dev network only: see `dev`.
+#[cfg(any(test, feature = "dev"))]
+struct Unproven {
+	nodes: crate::node::Nodes,
+	/// How much shorter a proof of nothing is than a real one.
+	short: usize,
+}
+
+#[cfg(any(test, feature = "dev"))]
+impl Unproven {
+	/// How long a real one is: they're 415 to 421 KB, whatever's proven.
+	const LONG: usize = 419_000;
+	const _LONG: () = assert!(Self::LONG <= crate::chained::PROOF_MOST);
+
+	fn new() -> Self {
+		let nodes = main_nodes();
+		let short = Self::LONG - Chained::of(&nodes).bytes();
+		Self { nodes, short }
+	}
+}
+
+#[cfg(any(test, feature = "dev"))]
+impl Proves for Unproven {
+	fn prove(
+		&mut self,
+		_: &mut Miner,
+		_: (&Tip, &Job),
+		_: &[Signed],
+		chained: &mut Chained,
+	) -> Result<(), Error> {
+		chained.name = Some(*b"tabminer: a block with no proof.");
+		Ok(())
+	}
+
+	fn received(&mut self, _: &[u8], _: &Hash, _: &Hash, _: &mut Chained) -> bool {
+		true
+	}
+
+	fn chained(&self) -> Chained {
+		Chained::of(&self.nodes)
+	}
+
+	fn written(&self, block: &mut Vec<u8>) {
+		block.resize(block.len() + self.short, 0);
 	}
 }
 
@@ -707,6 +831,7 @@ pub(crate) fn mine_on(
 	let worked = begun.elapsed() - proven;
 	bytes.clear();
 	miner.write(&made, chained, bytes);
+	provers.written(bytes);
 	Ok(Some(Made { proven, worked }))
 }
 
@@ -1122,6 +1247,117 @@ pub(crate) mod tests {
 		job.header.height = 4;
 		assert!(to_mine(&job, None) && to_mine(&job, Some(5)));
 		assert!(!to_mine(&job, Some(4)) && !to_mine(&job, Some(3)));
+	}
+
+	#[test]
+	fn blocks_with_no_proof_are_mined_as_long_as_with_one() {
+		// Made and gone on from by who doesn't look at proofs; not what
+		// anybody who does would take.
+		let dir = temp_dir("mining_unproven");
+		let begins = begins();
+		mine_to(&dir, &begins, &mut Unproven::new(), 2).unwrap();
+		let mut store = store::open(&dir, &begins.first(), &begins.rules()).unwrap();
+		assert_eq!(store.tip().height, 2);
+		let mut buf = vec![0; block_bytes::MOST];
+		let bytes = store.block(2, &mut buf).unwrap().unwrap();
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		let block = block_bytes::read(bytes, &mut spent).unwrap();
+		assert!(block.proof.starts_with(b"tabminer: a block with no proof."));
+		assert_eq!(block.proof.len(), Unproven::LONG);
+		let nodes = main_nodes();
+		let mut checking = crate::chained::Checking::new(&nodes, &crate::chained::MAIN);
+		let mut into = Chained::of(&nodes);
+		let (first, end) = (begins.rules().begin, block.header.statement);
+		assert!(!checking.received(block.proof, &first, &end, &mut into));
+		drop(store);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_block_comes_no_sooner_than_the_pace_after_the_last() {
+		let second = Duration::from_secs(1);
+		let start = Instant::now();
+		let first = begins().first();
+		let next = Header { height: 1, ..first };
+		assert_eq!(Pace::new(None).due(&first, start), None);
+		let mut pace = Pace::new(Some(10 * second));
+		assert_eq!(pace.due(&first, start), Some(start + 10 * second));
+		// Another job of the same tip changes nothing; another tip does, and
+		// so does the one before, come back.
+		let later = start + 7 * second;
+		assert_eq!(pace.due(&first, later), Some(start + 10 * second));
+		assert_eq!(pace.due(&next, later), Some(later + 10 * second));
+		assert_eq!(pace.due(&first, later), Some(later + 10 * second));
+	}
+
+	#[test]
+	fn mining_without_proofs_waits_and_hands_a_block_in() {
+		let dir = temp_dir("mining_paced");
+		let begins = begins();
+		let config = crate::logger::LogConfig {
+			path: Some(dir.join("main.log")),
+			..crate::logger::LogConfig::default()
+		};
+		let logger = Logger::without_stderr(config).unwrap();
+		let every = Duration::from_millis(300);
+		let how = How {
+			last: Some(1),
+			every: Some(every),
+			unproven: true,
+		};
+		let exchange = Arc::new(Exchange::new());
+		let (told, handed_in) = std::sync::mpsc::channel();
+		let tell = Box::new(move || told.send(Instant::now()).unwrap());
+		let rng = Rng::new().unwrap();
+		Mining::new(
+			[7; 32],
+			(begins, how),
+			logger,
+			rng,
+			Arc::clone(&exchange),
+			tell,
+		)
+		.spawn();
+		let mut store = store::open(&dir, &begins.first(), &begins.rules()).unwrap();
+		let mut job = Job::new();
+		let mut buf = vec![0; block_bytes::MOST];
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		job.of(&mut store, &mut buf, &mut spent).unwrap();
+		let posted = Instant::now();
+		exchange.post(&job);
+		let at = handed_in.recv_timeout(Duration::from_secs(20)).unwrap();
+		assert!(at >= posted + every);
+		let mut block = Vec::with_capacity(block_bytes::MOST);
+		assert!(exchange.take_block(&mut block).is_some());
+		let read = block_bytes::read(&block, &mut spent).unwrap();
+		assert_eq!((read.header.height, read.proof.len()), (1, Unproven::LONG));
+		// (Its thread waits for a job, till the process ends.)
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(log.contains("Mining: ready, without proving; "), "{log}");
+		drop(store);
+		// (Its log is still open.)
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_job_that_comes_ends_the_wait_for_the_next_block() {
+		let exchange = Exchange::new();
+		let start = Instant::now();
+		// None came by then: not before it, and at once if it's past.
+		let due = start + Duration::from_millis(30);
+		assert!(!exchange.fresh_by(due));
+		assert!(Instant::now() >= due);
+		assert!(!exchange.fresh_by(start));
+		// One comes, or is there.
+		let long = Instant::now() + Duration::from_secs(60);
+		thread::scope(|s| {
+			let waits = s.spawn(|| exchange.fresh_by(long));
+			thread::sleep(Duration::from_millis(5));
+			exchange.post(&Job::new());
+			assert!(waits.join().unwrap());
+		});
+		assert!(exchange.fresh_by(long) && exchange.fresh_by(start));
+		assert!(start.elapsed() < Duration::from_secs(30));
 	}
 
 	#[test]
