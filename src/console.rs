@@ -1136,6 +1136,21 @@ pub fn prompt<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	false
 }
 
+/// Tells the chain thread the file `hash` is imported, to be held as `why`
+/// says (`added`, or `ours`), and says its answer: whether it's still there.
+fn imported(
+	terminal: &mut dyn Terminal,
+	chain: &mut dyn FnMut(Request) -> Option<Reply>,
+	(why, hash): (&str, &Hash),
+) -> bool {
+	match chain(Request::Line(format!("file {why} {}", Hex(hash)))) {
+		Some(Reply::Text(text)) => terminal.say(&text),
+		Some(_) => {}
+		None => return false,
+	}
+	true
+}
+
 /// `line`, typed: whether the chain thread is still there.
 fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	terminal: &mut dyn Terminal,
@@ -1143,7 +1158,37 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	chain: &mut dyn FnMut(Request) -> Option<Reply>,
 	line: String,
 ) -> bool {
-	// A file in an aux value's place: hashed here, not on the chain thread.
+	// A file our blocks are to commit to: held first, so it's served by the
+	// time a block names it, and the hash is of the copy that's served.
+	let mut line = line;
+	if let Some(path) = crate::aux_console::file_named(&line) {
+		match chain(Request::Line(format!("file add {path}"))) {
+			Some(Reply::Import { dir, path }) => {
+				match crate::aux_file::import(&dir, std::path::Path::new(&path)) {
+					Ok((hash, _)) => {
+						if !imported(terminal, chain, ("ours", &hash)) {
+							return false;
+						}
+						line = crate::aux_console::with_value(&line, &hash);
+					}
+					Err(e) => {
+						terminal.say(&format!(
+							"'{path}' isn't 64 hex digits, nor a file that can be held: {e}"
+						));
+						return true;
+					}
+				}
+			}
+			Some(Reply::Text(text)) => {
+				terminal.say(&text);
+				return true;
+			}
+			Some(_) => return true,
+			None => return false,
+		}
+	}
+	// A file in another aux value's place: hashed here, not on the chain
+	// thread.
 	let line = match crate::aux_console::resolve(&line) {
 		Ok(line) => line,
 		Err(said) => {
@@ -1177,11 +1222,7 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 		}
 		Reply::Import { dir, path } => {
 			match crate::aux_file::import(&dir, std::path::Path::new(&path)) {
-				Ok((hash, _)) => match chain(Request::Line(format!("file added {}", Hex(&hash)))) {
-					Some(Reply::Text(text)) => terminal.say(&text),
-					Some(_) => {}
-					None => return false,
-				},
+				Ok((hash, _)) => return imported(terminal, chain, ("added", &hash)),
 				Err(e) => terminal.say(&format!("'{path}' couldn't be held: {e}")),
 			}
 		}

@@ -1,4 +1,4 @@
-//! A node's aux leaves (see `docs/aux.md`): what its miner commits to
+//! A node's aux leaves (see `docs/aux-leaves.md`): what its miner commits to
 //! ([`Mine`]), the answers it holds and serves ([`Kept`]), the fetch its
 //! operator asked for, if any ([`Get`]), its follow rules ([`Rules`]) and
 //! their fetches, the files it holds ([`Files`]) and fetches, what each
@@ -61,6 +61,9 @@ pub struct Aux {
 	pub file_answer: Box<[u8; ANSWER_MOST]>,
 	pub mine: Mine,
 	pub get: Option<Get>,
+	/// Whether the file the leaf fetched names is to be fetched then, and
+	/// its most bytes (`aux get ... files`).
+	pub get_file: Option<u64>,
 	pub rules: Rules,
 	/// The fetch under a rule going on, and the height what it takes is
 	/// held to.
@@ -104,6 +107,7 @@ impl Aux {
 			file_answer: Box::new([0; ANSWER_MOST]),
 			mine: Mine::open(dir)?,
 			get: None,
+			get_file: None,
 			rules: Rules::open(dir, given)?,
 			follow: None,
 			queue: VecDeque::with_capacity(QUEUE),

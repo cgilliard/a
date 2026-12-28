@@ -2,7 +2,7 @@
 //! serve (`GET_LEAVES`) and to show: those of the blocks its miner made,
 //! all of them; and those it fetched, as they came, by `aux get` or under
 //! a follow rule. An answer may be held for each of those at once: it's
-//! let go of when none holds it any more. See `docs/aux.md`.
+//! let go of when none holds it any more. See `docs/aux-leaves.md`.
 //!
 //! # The file
 //!

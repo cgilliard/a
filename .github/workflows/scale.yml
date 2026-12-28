@@ -1,13 +1,16 @@
 name: Scale
 
-# The storage benchmark on every platform, every night, to see what's slow or wrong on one
-# of them only. (CI runs it on Linux for every push, at the size of Bitcoin's
+# The storage benchmark on Linux and Windows, every night, to see what's slow
+# or wrong on one of them only. (CI runs it on Linux for every push, at the size of Bitcoin's
 # state.) Only a wrong result fails it, not a slow one: runners differ too
 # much. There's no riscv64 runner, and times under QEMU would say nothing.
 #
 # And the full sync (tests/scale.rs): a new node takes a state of 180 million
 # outputs from another at a sync point, on the dev network, by the chain's
 # real proof, and the blocks after it. CI runs it at 2 million for every push.
+#
+# Both run on macOS in macos.yml: its runners are often not to be had, and
+# this run then failed for that alone.
 on:
   schedule:
     # Not on the hour, when GitHub is busiest and may skip runs. UTC: 00:23
@@ -44,8 +47,6 @@ jobs:
             os: ubuntu-latest
           - name: linux-arm64
             os: ubuntu-26.04-arm # no -latest label for Linux arm64
-          - name: macos-arm64
-            os: macos-latest
           - name: windows-x64
             os: windows-latest
           - name: windows-arm64
@@ -94,8 +95,6 @@ jobs:
             os: ubuntu-latest
           - name: linux-arm64
             os: ubuntu-26.04-arm
-          - name: macos-arm64
-            os: macos-latest
           - name: windows-x64
             os: windows-latest
           - name: windows-arm64
@@ -140,12 +139,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           "TMP=$dir" >> $env:GITHUB_ENV
           "TEMP=$dir" >> $env:GITHUB_ENV
-      - name: Room (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          df -h "${RUNNER_TEMP}"
-          sysctl -n hw.ncpu hw.memsize
-          echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
       - run: |
           cargo test --release --locked --features dev --test scale -- \
             --ignored --nocapture | tee scale.txt

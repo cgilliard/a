@@ -1,5 +1,5 @@
 //! Fetching a block's aux leaves, or one subtree's: only ever because the
-//! node's operator asked, by `aux get` or a follow rule. See `docs/aux.md`.
+//! node's operator asked, by `aux get` or a follow rule. See `docs/aux-leaves.md`.
 //!
 //! The positions overlapping the subtree are asked for from the top down
 //! (`GET_LEAVES`), each answer checked against the hash its asker holds:

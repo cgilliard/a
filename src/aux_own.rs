@@ -1,5 +1,5 @@
 //! Our miner's leaves (`own_leaves.dat`): what the blocks it makes commit to
-//! in their headers' `aux` ([`crate::aux_tree`]). See `docs/aux.md`.
+//! in their headers' `aux` ([`crate::aux_tree`]). See `docs/aux-leaves.md`.
 //!
 //! Each leaf has a value, a place, a kind and a switch:
 //!
@@ -169,6 +169,12 @@ impl Mine {
 	/// The leaves of the blocks made now.
 	pub fn layout(&self) -> impl Iterator<Item = &Leaf> {
 		self.layout.iter().map(|(leaf, _)| leaf)
+	}
+
+	/// Whether one of our leaves, on or off, that isn't in a block for good
+	/// has the value `value`.
+	pub fn names(&self, value: &Hash) -> bool {
+		(self.leaves.iter()).any(|own| own.value == *value && own.went.is_none())
 	}
 
 	/// Adds `own`, kept, if it can be had. Allocates.

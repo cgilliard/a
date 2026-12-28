@@ -210,7 +210,7 @@ pub enum Type {
 	GetTx = 19,
 	/// Asks for the answer for a position of a block's aux tree (see
 	/// `aux_tree`): the block's id, the position's depth and index. The
-	/// header's id is the receiver's challenge. See `docs/aux.md`.
+	/// header's id is the receiver's challenge. See `docs/aux-leaves.md`.
 	GetLeaves = 20,
 	/// The answer for a position of a block's aux tree: the block's id, the
 	/// position, then the answer. The header's id is the receiver's

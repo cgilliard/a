@@ -1,5 +1,5 @@
 //! The tree a header's `aux` is the root of: by a convention of the nodes,
-//! and no rule of the chain (see `docs/aux.md`).
+//! and no rule of the chain (see `docs/aux-leaves.md`).
 //!
 //! # The tree
 //!

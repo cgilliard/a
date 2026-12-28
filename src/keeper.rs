@@ -449,31 +449,22 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	/// operator asked: what came of it. Allocates.
 	pub fn file_get(&mut self, hash: &Hash, max: u64) -> Result<FileFetching, Error> {
 		let peers = self.world.peers.len();
-		let Some(aux) = &mut self.world.aux else {
-			return Ok(FileFetching::NoAux);
-		};
-		if let Some(get) = &aux.file_get {
-			return Ok(FileFetching::Busy(get.hash));
+		match &mut self.world.aux {
+			Some(aux) => begin_file(aux, hash, max, peers),
+			None => Ok(FileFetching::NoAux),
 		}
-		if aux.files.hold(hash, aux_file::Why::Fetched, 0)? {
-			return Ok(FileFetching::Held);
-		}
-		if aux
-			.file_follow
-			.as_ref()
-			.is_some_and(|(get, _)| get.hash == *hash)
-		{
-			return Ok(FileFetching::Busy(*hash));
-		}
-		let get = FileGet::new(aux.files.dir(), hash, max, peers, aux_node::FILE_ROUNDS);
-		aux.file_get = Some(get);
-		Ok(FileFetching::Begun)
 	}
 
 	/// Begins fetching the subtree `target` of the leaves of our chain's
-	/// block at `height`, as the operator asked: what came of it.
-	/// Allocates.
-	pub fn aux_get(&mut self, height: u32, target: Position) -> Result<Fetching, Error> {
+	/// block at `height`, as the operator asked, and then, if it's one leaf
+	/// and `file` says, the file it names, of at most so many bytes: what
+	/// came of it. Allocates.
+	pub fn aux_get(
+		&mut self,
+		height: u32,
+		target: Position,
+		file: Option<u64>,
+	) -> Result<Fetching, Error> {
 		let world = &mut self.world;
 		let Some(aux) = &mut world.aux else {
 			return Ok(Fetching::NoAux);
@@ -489,6 +480,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		}
 		let of = (header.id(), height);
 		aux.get = Some(Get::new(of, header.aux, target, world.peers.len()));
+		aux.get_file = file;
 		Ok(Fetching::Begun)
 	}
 
@@ -1276,6 +1268,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					));
 					aux.get = None;
 					have_leaves(aux, peers, buffer, (&id, target), out);
+					if let Some(max) = aux.get_file.take() {
+						get_named(aux, (&id, height), target, max, peers.len(), out);
+					}
 				}
 				Next::GivenUp | Next::Ask(..) => {
 					out.log(format_args!(
@@ -1364,6 +1359,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				out.log(format_args!("Aux leaves: {e}"));
 			}
 			if let Err(e) = aux.files.expire(tip) {
+				out.log(format_args!("Aux files: {e}"));
+			}
+			// Our leaves' files, as long as their blocks' leaves.
+			let (mine, more) = (&aux.mine, crate::state::MAX_REORG as u32);
+			if let Err(e) = (aux.files).keep_ours(tip, more, |hash| mine.names(hash)) {
 				out.log(format_args!("Aux files: {e}"));
 			}
 		}
@@ -2079,6 +2079,66 @@ fn queue_files(
 	}
 }
 
+/// Begins fetching the file `hash`, of at most `max` bytes, of `peers`
+/// peers, as the operator asked: what came of it. Allocates.
+fn begin_file(aux: &mut Aux, hash: &Hash, max: u64, peers: usize) -> Result<FileFetching, Error> {
+	if let Some(get) = &aux.file_get {
+		return Ok(FileFetching::Busy(get.hash));
+	}
+	if aux.files.hold(hash, aux_file::Why::Fetched, 0)? {
+		return Ok(FileFetching::Held);
+	}
+	let followed = aux.file_follow.as_ref().map(|(get, _)| get.hash);
+	if followed == Some(*hash) {
+		return Ok(FileFetching::Busy(*hash));
+	}
+	let get = FileGet::new(aux.files.dir(), hash, max, peers, aux_node::FILE_ROUNDS);
+	aux.file_get = Some(get);
+	Ok(FileFetching::Begun)
+}
+
+/// The leaves under `at` of the block `id` at `height` are held, fetched
+/// with `files`: if there's one, begins fetching the file it names, of at
+/// most `max` bytes. Allocates.
+fn get_named(
+	aux: &mut Aux,
+	(id, height): (&Hash, u32),
+	at: Position,
+	max: u64,
+	peers: usize,
+	out: &mut impl Out,
+) {
+	let mut leaves = match aux.kept.leaves(id) {
+		Ok(leaves) => leaves,
+		Err(e) => {
+			out.log(format_args!("Aux leaves: {e}"));
+			return;
+		}
+	};
+	leaves.retain(|leaf| at.contains(leaf.at));
+	let place = format!("Block {height}'s leaf under ({}, {})", at.depth, at.index);
+	let [leaf] = leaves[..] else {
+		out.log(format_args!(
+			"No file fetched: block {height} has {} leaves under ({}, {}), not one",
+			leaves.len(),
+			at.depth,
+			at.index
+		));
+		return;
+	};
+	let hex = Hex(&leaf.value);
+	match begin_file(aux, &leaf.value, max, peers) {
+		Ok(FileFetching::Begun) => out.log(format_args!("{place} names file {hex}: fetching it")),
+		Ok(FileFetching::Held) => {
+			out.log(format_args!("{place} names file {hex}: held already"));
+		}
+		Ok(_) => out.log(format_args!(
+			"{place} names file {hex}: a file's being fetched, so 'file get' it after"
+		)),
+		Err(e) => out.log(format_args!("Aux files: {e}")),
+	}
+}
+
 /// Takes `get` on at `now`, asking `peers` through `buffer`: what's next,
 /// but to ask.
 fn drive_file(
@@ -2454,12 +2514,16 @@ mod tests {
 			let mut quick = Quick::new(false);
 			let mut chained = quick.chained();
 			let mut miner = Miner::new(DEV, 1024);
-			let mut job = Job::new();
+			let (mut given, mut job) = (Job::new(), Job::new());
+			let exchange = crate::mining::Exchange::new();
 			let mut bytes = Vec::with_capacity(block_bytes::MOST);
 			let mut rng = Rng::new().unwrap();
 			let mut ids = Vec::new();
 			for _ in 0..blocks {
-				assert!(self.keeper.job(&mut job).unwrap());
+				// Handed over as the node hands it to its miner's thread.
+				assert!(self.keeper.job(&mut given).unwrap());
+				exchange.post(&given);
+				exchange.take(&mut job);
 				let to = (to, &mut rng);
 				let made = mine_on(
 					&job,
@@ -3503,7 +3567,10 @@ mod tests {
 		with_aux(&mut a);
 		// A standing leaf, and a once leaf under a subtree.
 		let said = said_text(&mut a, &format!("aux keep 4 0 {}", hex(1)));
-		assert!(said.starts_with("Our blocks commit to "), "{said}");
+		assert!(
+			said.starts_with(&format!("Our blocks have the leaf {}", hex(1))),
+			"{said}"
+		);
 		said_text(&mut a, &format!("aux once {} under 4 15", hex(2)));
 		// And 40 under (8, 200): more than an answer lists, so fetching
 		// them goes down through answers of hashes.
@@ -3890,6 +3957,231 @@ mod tests {
 		drive_files(aux, &[], &mut buffer, 0, &mut a.sent);
 		assert!(aux.file_queue.is_empty());
 		assert_eq!(aux.files.get(&held).unwrap().until, 10);
+	}
+
+	/// A terminal with lines typed at it, and what's said.
+	struct Lines(std::collections::VecDeque<String>, Vec<String>);
+
+	impl crate::console::Terminal for Lines {
+		fn line(&mut self, _: &str) -> Option<String> {
+			self.0.pop_front()
+		}
+
+		fn secret(&mut self, _: &str) -> Option<String> {
+			None
+		}
+
+		fn say(&mut self, text: &str) {
+			self.1.push(text.into());
+		}
+	}
+
+	/// What `node`'s prompt says to `line`, typed.
+	fn prompted(node: &mut Node, line: String) -> Vec<String> {
+		let mut lines = Lines([line].into(), Vec::new());
+		crate::console::prompt::<Signing>(&mut lines, &crate::network::DEV, &mut |request| {
+			let keeper = &mut node.keeper;
+			Some(crate::console::answer(keeper, request, now(), 3, None))
+		});
+		lines.1
+	}
+
+	#[test]
+	fn aux_files_our_blocks_commit_to_are_held() {
+		let mut a = Node::new("keeper-keep-file");
+		with_aux(&mut a);
+		let holds = |a: &Node, bytes: &[u8]| {
+			let files = &a.keeper.aux().unwrap().files;
+			let hash = crate::blake3::hash(bytes);
+			let held = files
+				.get(&hash)
+				.is_some_and(|f| f.is(crate::aux_file::Why::Ours));
+			assert_eq!(held, files.dir().join(Hex(&hash).to_string()).exists());
+			held
+		};
+		let path = a.dir.join("named");
+		let name = path.display().to_string();
+		let once = |k: usize| match k {
+			0 => format!("aux keep 4 0 {name}"),
+			1 => format!("aux once {name} 4 1"),
+			_ => format!("AUX Once {name} UNDER 4 2"),
+		};
+		for k in 0..3 {
+			let bytes = [k as u8; 50];
+			fs::write(&path, bytes).unwrap();
+			let said = prompted(&mut a, once(k));
+			let hex = Hex(&crate::blake3::hash(&bytes)).to_string();
+			assert_eq!(said.len(), 2, "{said:?}");
+			assert!(
+				said[0].starts_with(&format!("Holding file {hex}: 50 bytes")),
+				"{said:?}"
+			);
+			assert!(said[1].contains(&hex), "{said:?}");
+			assert!(holds(&a, &bytes));
+			assert!(said_text(&mut a, "aux").contains(&hex));
+		}
+		// Held while a leaf names it: the standing one on; the once ones
+		// 1,008 blocks from the one they went in.
+		a.mine(1);
+		let poll = |a: &mut Node| a.keeper.poll((SECOND, now()), &mut a.sent).unwrap();
+		poll(&mut a);
+		let until = |a: &Node, k: u8| {
+			let hash = crate::blake3::hash(&[k; 50]);
+			a.keeper.aux().unwrap().files.get(&hash).unwrap().ours_until
+		};
+		assert_eq!([0, 1, 2].map(|k| until(&a, k)), [0, 1009, 1009]);
+		assert!(said_text(&mut a, "file").contains("ours to 1009"));
+		// The standing one's can't be let go of; once it's out, it's held on
+		// so long too, but can be.
+		let hex = Hex(&crate::blake3::hash(&[0; 50])).to_string();
+		let said = said_text(&mut a, &format!("file remove {hex}"));
+		assert!(said.contains("a leaf of ours names it"), "{said}");
+		assert!(holds(&a, &[0; 50]));
+		said_text(&mut a, "aux remove 4 0");
+		a.mine(1);
+		poll(&mut a);
+		assert_eq!([0, 1, 2].map(|k| until(&a, k)), [1010, 1009, 1009]);
+		// Named again: held as before.
+		said_text(&mut a, &format!("aux keep 4 0 {hex}"));
+		a.mine(1);
+		poll(&mut a);
+		assert_eq!(until(&a, 0), 0);
+		said_text(&mut a, "aux remove 4 0");
+		let said = said_text(&mut a, &format!("file remove {hex}"));
+		assert!(said.starts_with("Let go of file"), "{said}");
+		assert!(!holds(&a, &[0; 50]));
+		// To its height, and no further; unless it's added as well.
+		let files = &mut a.keeper.aux_mut().unwrap().files;
+		let hash = crate::blake3::hash(&[2; 50]);
+		files.hold(&hash, crate::aux_file::Why::Added, 0).unwrap();
+		files.keep_ours(1009, 1008, |_| false).unwrap();
+		assert!(holds(&a, &[1; 50]) && holds(&a, &[2; 50]));
+		let files = &mut a.keeper.aux_mut().unwrap().files;
+		files.keep_ours(1010, 1008, |_| false).unwrap();
+		assert!(files.get(&hash).unwrap().is(crate::aux_file::Why::Added));
+		assert_eq!(files.held().len(), 1);
+		// A line that doesn't read, or a hash: nothing's held.
+		fs::write(&path, [9; 50]).unwrap();
+		assert_eq!(prompted(&mut a, format!("aux keep 4 99 {name}")).len(), 1);
+		assert_eq!(
+			prompted(&mut a, format!("aux once {name} over 4 3")).len(),
+			1
+		);
+		let hex = Hex(&crate::blake3::hash(&[9; 50])).to_string();
+		assert_eq!(prompted(&mut a, format!("aux keep 4 5 {hex}")).len(), 1);
+		assert!(!holds(&a, &[9; 50]));
+		// Nor does taking a leaf out by its file hold it.
+		let said = prompted(&mut a, format!("aux remove {name}"));
+		assert_eq!(said.len(), 1, "{said:?}");
+		assert!(!said_text(&mut a, "aux").contains(&hex) && !holds(&a, &[9; 50]));
+		// No such file: said so, and no leaf.
+		let said = prompted(&mut a, format!("aux keep 4 6 {name}-not"));
+		assert!(
+			said.len() == 1 && said[0].contains("nor a file that can be held"),
+			"{said:?}"
+		);
+		assert!(!said_text(&mut a, "aux").contains("(4, 6)"));
+	}
+
+	#[test]
+	fn an_aux_file_is_got_by_its_position_and_only_if_its_changed() {
+		let mut a = Node::new("keeper-at-a");
+		with_aux(&mut a);
+		let path = a.dir.join("consensus");
+		let commit = |a: &mut Node, bytes: &[u8]| {
+			said_text(a, "aux remove 4 0");
+			fs::write(&path, bytes).unwrap();
+			prompted(a, format!("aux keep 4 0 {}", path.display()));
+			Hex(&crate::blake3::hash(bytes)).to_string()
+		};
+		// Blocks 1 and 2 name one file, 3 another, 4 none there, and 5 two
+		// leaves beside it.
+		let first = commit(&mut a, b"first");
+		said_text(&mut a, &format!("aux keep 4 1 {}", Hex(&[1; 32])));
+		a.mine(2);
+		let second = commit(&mut a, b"second");
+		a.mine(1);
+		said_text(&mut a, "aux remove 4 0");
+		a.mine(1);
+		let mut b = Node::new("keeper-at-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let asked = |net: &Net| {
+			(net.nodes[1].sent.packets.iter())
+				.filter(|(_, len, bytes)| {
+					packet::Header::parse(&bytes[..*len]).unwrap().kind == Type::GetFile
+				})
+				.count()
+		};
+		let mut get = |line: &str, log: String| {
+			let said = said_text(&mut net.nodes[1], line);
+			assert!(said.starts_with("Fetching block "), "{said}");
+			let mut asks = 0;
+			net.run(|net| {
+				asks += asked(net);
+				net.nodes[1].logged(&log)
+			});
+			asks
+		};
+		let names = |height: u32| format!("Block {height}'s leaf under (4, 0) names file ");
+		assert!(
+			get(
+				"aux get 1 4 0 files",
+				format!("Fetched file {first}: 5 bytes")
+			) > 0
+		);
+		// The same in the next: known from its hash, and not fetched.
+		let held = format!("{}{first}: held already", names(2));
+		assert_eq!(get("aux get 2 4 0 FILES", held), 0);
+		// Another in the next, too big, then not.
+		let skipped = format!("Skipped file {second}: 6 bytes, more than the most asked for, 5");
+		get("aux get 3 4 0 files max=5", skipped);
+		assert!(
+			get(
+				"aux get 3 4 0 files",
+				format!("Fetched file {second}: 6 bytes")
+			) > 0
+		);
+		// None there at the tip; and more than one under the root.
+		let none = "No file fetched: block 4 has 0 leaves under (4, 0), not one";
+		assert_eq!(get("aux get tip 4 0 files", none.into()), 0);
+		let two = "No file fetched: block 3 has 2 leaves under (0, 0), not one";
+		assert_eq!(get("aux get 3 0 0 files", two.into()), 0);
+		// Without files, no file's fetched.
+		let leaves = "Fetched the aux leaves of block 3 under (4, 1): 1 leaves";
+		assert_eq!(get("aux get 3 4 1", leaves.into()), 0);
+		let b = &mut net.nodes[1];
+		assert!(b.keeper.aux().unwrap().file_get.is_none());
+		assert!(said_text(b, "aux get 3 4 0 filed").starts_with("aux  "));
+		// Where each is: a path that opens, of a block, and of all held.
+		let place = |hex: &str| {
+			let path = std::path::absolute(b.dir.join("files").join(hex)).unwrap();
+			path.display().to_string()
+		};
+		let (one, two) = (place(&first), place(&second));
+		assert_eq!(fs::read(&one).unwrap(), b"first");
+		let said = said_text(b, "file at 2 4 0");
+		assert_eq!(said, format!("(4, 0) {first}: 5 bytes, {one}"));
+		assert_eq!(
+			said_text(b, "file at 4 0"),
+			format!(
+				"blocks 3 to 3 (1 held) (4, 0) {second}: 6 bytes, {two}\n\
+				 blocks 1 to 2 (2 held) (4, 0) {first}: 5 bytes, {one}"
+			)
+		);
+		// None there; one not held; no such block, nor position.
+		assert!(said_text(b, "file at tip 4 0").starts_with("No leaf of block 4 is held at"));
+		assert!(said_text(b, "file at 4 9").starts_with("No block's leaf is held at"));
+		let said = said_text(b, "file at 3 4 1");
+		assert!(
+			said.ends_with(": not held\n'aux get 3 4 1 files' fetches it"),
+			"{said}"
+		);
+		assert_eq!(said_text(b, "file at 9 4 0"), "There's no block 9");
+		assert!(said_text(b, "file at 3 4 99").contains("isn't a position"));
+		assert!(said_text(b, "aux get 3 4 0 files max=x").contains("isn't max=SIZE"));
 	}
 
 	#[test]

@@ -1,6 +1,6 @@
 //! Follow rules (`aux follow`, `--follow`): the subtrees of blocks' aux
 //! trees a node fetches as each block comes, keeps and serves, and tells
-//! its peers it follows (`FOLLOWS`). See `docs/aux.md`, "Following".
+//! its peers it follows (`FOLLOWS`). See `docs/aux-leaves.md`, "Following".
 //!
 //! At most [`MOST`] rules, none overlapping another: a `FOLLOWS` carries
 //! them all. Those set at the prompt are kept (`follow_rules.dat`);

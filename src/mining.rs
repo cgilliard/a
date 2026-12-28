@@ -292,25 +292,38 @@ impl Job {
 		}
 	}
 
-	/// The same as `other`. Allocates nothing.
+	/// The same as `other`. Allocates nothing. Each field by name, so one
+	/// that's added can't be left out.
 	fn copy_from(&mut self, other: &Job) {
-		(self.header, self.times) = (other.header, other.times);
-		(self.known, self.at) = (other.known, other.at);
-		self.proof.clear();
-		self.proof.extend_from_slice(&other.proof);
-		self.transactions.clear();
-		self.transactions.extend_from_slice(&other.transactions);
-		self.lens.clear();
-		self.lens.extend_from_slice(&other.lens);
-		self.spent.clear();
-		self.spent.extend_from_slice(&other.spent);
-		self.made.clear();
-		self.made.extend_from_slice(&other.made);
-		self.owners.clear();
-		self.owners.extend_from_slice(&other.owners);
-		self.slots.clear();
-		self.slots.extend_from_slice(&other.slots);
-		self.commits = other.commits;
+		fn copy<T: Clone>(to: &mut Vec<T>, from: &[T]) {
+			to.clear();
+			to.extend_from_slice(from);
+		}
+		let Job {
+			header,
+			times,
+			known,
+			at,
+			proof,
+			aux,
+			transactions,
+			lens,
+			spent,
+			made,
+			owners,
+			slots,
+			commits,
+		} = other;
+		(self.header, self.times) = (*header, *times);
+		(self.known, self.at) = (*known, *at);
+		(self.aux, self.commits) = (*aux, *commits);
+		copy(&mut self.proof, proof);
+		copy(&mut self.transactions, transactions);
+		copy(&mut self.lens, lens);
+		copy(&mut self.spent, spent);
+		copy(&mut self.made, made);
+		copy(&mut self.owners, owners);
+		copy(&mut self.slots, slots);
 	}
 }
 

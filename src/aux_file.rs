@@ -1,4 +1,4 @@
-//! Files named by aux leaves (see `docs/aux.md`, "Files"): held in the
+//! Files named by aux leaves (see `docs/aux-leaves.md`, "Files"): held in the
 //! data dir's `files/` and served (`GET_FILE`), fetched by hash
 //! ([`FileGet`]), checked part by part as they come.
 //!
@@ -35,8 +35,10 @@ use std::path::{Path, PathBuf};
 pub const DIR: &str = "files";
 /// Why each is held: in the data dir.
 pub const INDEX: &str = "files.dat";
-const VERSION: u8 = 1;
-const ENTRY: usize = 32 + 8 + 1 + 4;
+const VERSION: u8 = 2;
+const ENTRY: usize = 32 + 8 + 1 + 4 + 4;
+/// Version 1's, read still: it had no files held as ours.
+const ENTRY_1: usize = 32 + 8 + 1 + 4;
 
 pub const CHUNK: usize = crate::blake3::CHUNK_LEN;
 /// How far down an answer of values goes, and so how many it has at most.
@@ -61,8 +63,12 @@ pub enum Why {
 	Fetched = 2,
 	/// Named by a leaf fetched under a follow rule: to a height.
 	Followed = 4,
+	/// `aux keep` or `aux once` was given it: while a leaf of ours that's
+	/// yet to be in a block for the last time names it, and for so many
+	/// blocks after ([`Files::keep_ours`]).
+	Ours = 8,
 }
-const WHYS: u8 = 7;
+const WHYS: u8 = 15;
 
 fn io_error(e: &io::Error) -> Error {
 	Error::new(Code::UnknownIOError {
@@ -348,6 +354,9 @@ pub struct Held {
 	pub whys: u8,
 	/// Followed: the height it's held to.
 	pub until: u32,
+	/// Ours: the height it's held to, once no leaf of ours names it; 0
+	/// while one does.
+	pub ours_until: u32,
 }
 
 impl Held {
@@ -486,6 +495,7 @@ impl Files {
 				len,
 				whys: why as u8,
 				until,
+				ours_until: 0,
 			},
 		);
 		self.save()
@@ -506,6 +516,32 @@ impl Files {
 		Ok(before - self.held.len())
 	}
 
+	/// At the tip `tip`: those of our leaves' files that none of them names
+	/// (`named`) are held for `more` blocks from when that's first seen,
+	/// then no longer. Allocates only if something changes.
+	pub fn keep_ours(
+		&mut self,
+		tip: u32,
+		more: u32,
+		named: impl Fn(&Hash) -> bool,
+	) -> Result<(), Error> {
+		let mut changed = false;
+		for held in self.held.iter_mut().filter(|held| held.is(Why::Ours)) {
+			let until = match (named(&held.hash), held.ours_until) {
+				(true, _) => 0,
+				(false, 0) => tip.saturating_add(more),
+				(false, until) => until,
+			};
+			changed |= until != held.ours_until;
+			held.ours_until = until;
+		}
+		let over = |held: &Held| held.ours_until != 0 && held.ours_until < tip;
+		if self.clear_where(Why::Ours, over)? == 0 && changed {
+			self.save()?;
+		}
+		Ok(())
+	}
+
 	fn clear_where(&mut self, why: Why, gone: impl Fn(&Held) -> bool) -> Result<usize, Error> {
 		let bit = why as u8;
 		let mut cleared = 0;
@@ -520,6 +556,9 @@ impl Files {
 			self.held[k].whys &= !bit;
 			if why == Why::Followed {
 				self.held[k].until = 0;
+			}
+			if why == Why::Ours {
+				self.held[k].ours_until = 0;
 			}
 			if self.held[k].whys != 0 {
 				k += 1;
@@ -624,6 +663,7 @@ fn encode(held: &[Held]) -> Vec<u8> {
 		out.extend(held.len.to_le_bytes());
 		out.push(held.whys);
 		out.extend(held.until.to_le_bytes());
+		out.extend(held.ours_until.to_le_bytes());
 	}
 	out
 }
@@ -631,20 +671,26 @@ fn encode(held: &[Held]) -> Vec<u8> {
 fn decode(bytes: &[u8]) -> Option<Vec<Held>> {
 	let (&version, rest) = bytes.split_first()?;
 	let (count, rest) = rest.split_first_chunk::<4>()?;
-	let (entries, tail) = rest.as_chunks::<ENTRY>();
-	if version != VERSION
-		|| !tail.is_empty()
-		|| entries.len() != u32::from_le_bytes(*count) as usize
-	{
+	let size = match version {
+		1 => ENTRY_1,
+		VERSION => ENTRY,
+		_ => return None,
+	};
+	let count = u32::from_le_bytes(*count) as usize;
+	if rest.len() != count.checked_mul(size)? {
 		return None;
 	}
-	let mut held: Vec<Held> = Vec::with_capacity(entries.len());
-	for entry in entries {
+	let mut held: Vec<Held> = Vec::with_capacity(count);
+	for entry in rest.chunks_exact(size) {
 		let one = Held {
 			hash: entry[..32].try_into().ok()?,
 			len: u64::from_le_bytes(entry[32..40].try_into().ok()?),
 			whys: entry[40],
 			until: u32::from_le_bytes(entry[41..45].try_into().ok()?),
+			ours_until: match entry.get(45..49) {
+				Some(bytes) => u32::from_le_bytes(bytes.try_into().ok()?),
+				None => 0,
+			},
 		};
 		if one.whys == 0
 			|| one.whys & !WHYS != 0
@@ -1239,6 +1285,25 @@ mod tests {
 		assert!(files.release(&a, Why::Added).unwrap());
 		assert!(!files.release(&a, Why::Added).unwrap());
 		assert!(files.held().is_empty());
+		// Version 1's index is read: it's as this one, but for the last 4
+		// bytes of each entry.
+		let one = Held {
+			hash: [1; 32],
+			len: 5,
+			whys: Why::Added as u8,
+			until: 0,
+			ours_until: 0,
+		};
+		let mut old = encode(&[one]);
+		old[0] = 1;
+		old.truncate(old.len() - 4);
+		assert_eq!(decode(&old), Some(vec![one]));
+		let ours = Held {
+			whys: 8,
+			ours_until: 77,
+			..one
+		};
+		assert_eq!(decode(&encode(&[ours])), Some(vec![ours]));
 		// A damaged index is said to be.
 		fs::write(dir.join(INDEX), [VERSION, 1, 0, 0, 0, 1]).unwrap();
 		assert!(Files::open(&dir).is_err());

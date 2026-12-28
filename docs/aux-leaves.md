@@ -166,8 +166,8 @@ As built:
   and `HASH.tree`, the chaining values of its whole, aligned subtrees, about
   two a chunk (6% beside the file). So an answer is read, never hashed; the
   few nodes on the right edge that aren't whole are made of their children.
-  `files.dat` says why each is held (added, fetched, followed to a height): a
-  file goes when nothing holds it. What a crash leaves half done is let go of
+  `files.dat` says why each is held (added, fetched, followed to a height, or
+  ours: named by a leaf of our miner's): a file goes when nothing holds it. What a crash leaves half done is let go of
   as the node starts.
 - **Fetched** a part at a time, up to 8 asked at once, of the peers that
   haven't said they haven't it; each answer is checked as it comes and written
@@ -286,6 +286,11 @@ allocated.
   removed (`aux drop`, `file remove`).
 - **The miner's own leaves:** as long as the block: back to the horizon, 1,008
   blocks.
+- **The files our leaves name**, given to `aux keep` or `aux once` by path:
+  while the leaf is ours, on or off, then for 1,008 blocks after it's taken out
+  or, for a once leaf, after the block it went in **[agreed]**. So a file
+  committed anew each day doesn't pile up, and followers have time to fetch
+  each. `file add` as well keeps one for good.
 - **Unfollowing** stops fetching; what was fetched expires on the rule's keep.
 
 The default keep is forever for leaves alone, 37 bytes a leaf; with `files`, a
@@ -309,17 +314,22 @@ At the prompt **[agreed]**:
 | `aux once VALUE DEPTH INDEX` | a once leaf at that position |
 | `aux once VALUE under DEPTH INDEX` | a once leaf at the first free position under that subtree, deeper as it fills |
 | `aux off` / `aux on` / `aux remove` `DEPTH INDEX` | switch a leaf off, on, or take it out (cancelling a once leaf) |
-| `aux get HEIGHT [DEPTH INDEX]` | fetch a block's leaves, or one subtree's, once |
+| `aux get HEIGHT\|tip [DEPTH INDEX [files [max=SIZE]]]` | fetch a block's leaves, or one subtree's, once; with `files`, then the file the one leaf there names, unless it's held |
 | `aux HEIGHT` | the leaves held for a block, or that none are |
 | `aux proof HEIGHT DEPTH INDEX` | a held leaf's proof, up to the header's `aux` |
 | `aux follow DEPTH INDEX [files] [max=SIZE] [keep=BLOCKS]` / `aux unfollow DEPTH INDEX` | follow a subtree, or stop |
 | `aux drop HEIGHT` | let go of a block's leaves fetched by `aux get` |
+| `file at HEIGHT\|tip DEPTH INDEX` | where the file is, in full, that the block's leaf there names |
+| `file at DEPTH INDEX` | the same of every block whose leaves are held, the latest first |
 | `file add PATH` | hold and serve a file |
 | `file get HASH` | fetch a file by its hash, once |
 | `file remove HASH` | let go of a file held by `file add` or `file get` |
 
 `VALUE` is 64 hex digits, or else a path: the file's BLAKE3 hash is used
-**[agreed]**. A file whose name is 64 hex digits is written `./NAME`. Positions
+**[agreed]**. `aux keep` and `aux once` given a path hold and serve the file too,
+as `file add` does **[agreed]**: held first, so it's there to fetch by the time
+a block names it. It's a copy, by its hash: a file changed since is given again. Given its hash, a file isn't
+held. A file whose name is 64 hex digits is written `./NAME`. Positions
 that aren't prefix-free are refused.
 
 Follow rules can also be given at startup, repeatably:

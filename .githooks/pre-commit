@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Formats staged Rust files with rustfmt (which reads rustfmt.toml) and
-# re-stages them before each commit.
+# re-stages them before each commit. And refuses names Windows can't have.
 #
 # Enable once per clone:  git config core.hooksPath .githooks
 set -euo pipefail
@@ -26,5 +26,13 @@ while IFS= read -r -d '' f; do
 	rustfmt --edition "$EDITION" "$f"
 	git add -- "$f"
 done < <(git diff --cached --name-only -z --diff-filter=ACMR -- '*.rs')
+
+# Windows reserves these whatever the extension: it can't check out a commit
+# that has one.
+bad=$(git ls-files | grep -iE '(^|/)(aux|con|prn|nul|com[0-9]|lpt[0-9])(\.[^/]*)?(/|$)' || true)
+if [ -n "$bad" ]; then
+	echo "pre-commit: Windows can't have a file of this name: $bad" >&2
+	status=1
+fi
 
 exit "$status"
