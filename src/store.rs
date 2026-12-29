@@ -774,9 +774,10 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::name::Ops;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
+	use crate::slots;
 	use crate::state::StateChange;
 	use crate::state_tree::Output;
-	use crate::state_tree::tests::{Model, output, state_of};
+	use crate::state_tree::tests::{Model, output, state_after};
 	use crate::target::Target;
 	use crate::test_support::{FuzzRng, temp_dir};
 	use std::fs;
@@ -841,6 +842,17 @@ pub(crate) mod tests {
 		bare: std::ops::Range<u32>,
 	}
 
+	/// The first position of each block of a test chain whose outputs are
+	/// `model`: each made one.
+	fn firsts(model: &Model) -> Vec<u64> {
+		model.keys().copied().collect()
+	}
+
+	/// The hash of such a chain's state.
+	fn state_at(model: &Model) -> Hash {
+		state_after(model, &firsts(model))
+	}
+
 	impl Chain {
 		pub(crate) fn new() -> Self {
 			Self {
@@ -859,11 +871,12 @@ pub(crate) mod tests {
 			let output = output(u64::from(height) * 10 + u64::from(branch));
 			let mut model = self.models.last().unwrap().clone();
 			model.insert(model.len() as u64, output);
+			let state = state_at(&model);
 			let header = Header {
 				before: tip.id(),
 				height,
 				time: tip.time + 7,
-				state: state_of(&model),
+				state,
 				nonce: [branch; 32],
 				..Header::default()
 			};
@@ -886,6 +899,7 @@ pub(crate) mod tests {
 				hash: header.state,
 				tip: header.id(),
 				ops: Ops::default(),
+				secrets: &[],
 			};
 			store.extend(&header, &bytes, Verified::without_checking(change))?;
 			self.headers.push(header);
@@ -919,7 +933,7 @@ pub(crate) mod tests {
 			store.state().tip(),
 			if tip.height == 0 { [0; 32] } else { tip.id() }
 		);
-		assert_eq!(store.state().hash(), state_of(chain.models.last().unwrap()));
+		assert_eq!(store.state().hash(), state_at(chain.models.last().unwrap()));
 		let finals = (tip.height as usize + 1).saturating_sub(REORG);
 		assert!(store.headers.len() as usize >= finals);
 		assert_eq!(
@@ -1412,7 +1426,10 @@ pub(crate) mod tests {
 		let records: Vec<_> = model.iter().map(|(p, o)| (*p, *o)).collect();
 		let piece = crate::state_unit::Unit::new(Tree::Outputs, 11, 0).unwrap();
 		state.put_piece(piece, &records).unwrap();
-		assert_eq!(state.taking().unwrap().1, state_of(model));
+		let slots = slots::tests::records_of(&firsts(model));
+		let piece = [(crate::state_unit::Unit::top(Tree::Slots), 0..slots.len())];
+		state.put_pieces(&piece, (&[], &[], &slots)).unwrap();
+		assert_eq!(state.taking().unwrap().1, state_at(model));
 	}
 
 	/// `chain` to `height`, with no blocks at or below it: as a store that
@@ -1744,7 +1761,7 @@ pub(crate) mod tests {
 			before: first.id(),
 			height: 1,
 			time: 200,
-			state: state_of(&Model::from([(0, output(5))])),
+			state: state_at(&Model::from([(0, output(5))])),
 			..Header::default()
 		};
 		let outputs = [output(5)];
@@ -1754,6 +1771,7 @@ pub(crate) mod tests {
 			hash: next.state,
 			tip: next.id(),
 			ops: Ops::default(),
+			secrets: &[],
 		};
 		store
 			.extend(&next, b"one", Verified::without_checking(change))

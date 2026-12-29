@@ -308,6 +308,9 @@ pub trait Ctx {
 	/// a thing is held to be nothing where a mask says so, and left
 	/// free where it does not.
 	fn disjoint(&mut self, a: &Self::V, b: &Self::V);
+	/// That `a & b` is `c`: a constraint. It is how a word is held to be
+	/// one of two things, as a mask says.
+	fn anded(&mut self, a: &Self::V, b: &Self::V, c: &Self::V);
 	/// `a` moved up one bit, its highest bit lost: of a word of the
 	/// row as it is, and of nothing else. It costs nothing.
 	fn up(&mut self, a: &Self::V) -> Self::V;
@@ -449,10 +452,14 @@ impl Ctx for Symbolic {
 	}
 
 	fn disjoint(&mut self, a: &Expr, b: &Expr) {
+		self.anded(a, b, &Expr::constant(0));
+	}
+
+	fn anded(&mut self, a: &Expr, b: &Expr, c: &Expr) {
 		self.circuit.constraints.push(Constraint {
 			a: a.clone(),
 			b: b.clone(),
-			c: Expr::constant(0),
+			c: c.clone(),
 		});
 	}
 
@@ -568,6 +575,8 @@ impl Ctx for Concrete<'_> {
 	fn zero(&mut self, _: &u32) {}
 
 	fn disjoint(&mut self, _: &u32, _: &u32) {}
+
+	fn anded(&mut self, _: &u32, _: &u32, _: &u32) {}
 
 	fn up(&mut self, a: &u32) -> u32 {
 		a << 1

@@ -94,7 +94,14 @@ pub fn is_false_change(error: &crate::error::Error) -> bool {
 	use crate::error::Code;
 	matches!(
 		error.code(),
-		Code::SpentOutOfOrder | Code::OutputMissing(_) | Code::StateHashWrong
+		Code::SpentOutOfOrder
+			| Code::OutputMissing(_)
+			| Code::StateHashWrong
+			| Code::NameOpsTooMany
+			| Code::CommitmentMissing
+			| Code::NameTwice
+			| Code::NameTaken
+			| Code::NameNotRegistered
 	)
 }
 
@@ -105,6 +112,8 @@ pub struct Checked<'a> {
 	pub header: Header,
 	pub outputs: &'a [Output],
 	pub ops: Ops<'a>,
+	/// The secrets shown in it, in their order.
+	pub secrets: &'a [Hash],
 	pub change: Verified<'a>,
 }
 
@@ -151,11 +160,13 @@ pub fn check<'a>(
 		hash: header.state,
 		tip: header.id(),
 		ops: block.ops,
+		secrets: block.secrets,
 	};
 	Ok(Checked {
 		header,
 		outputs: block.outputs,
 		ops: block.ops,
+		secrets: block.secrets,
 		change: Verified::checked(change),
 	})
 }
@@ -163,11 +174,14 @@ pub fn check<'a>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::block_body::Changes;
 	use crate::block_bytes::{body_of, len, write};
 	use crate::chained::{Chained, Checking, MAIN, main_nodes};
+	use crate::error::Code;
 	use crate::header::{AHEAD, MEDIAN};
+	use crate::name::{Name, Op, Record};
 	use crate::state::{self, MAX_CHANGES};
-	use crate::state_tree::tests::{Model, output, state_of};
+	use crate::state_tree::tests::{Model, output, state_after};
 	use crate::target::Target;
 	use crate::test_support::{allocations_during, temp_dir};
 	use crate::work;
@@ -224,6 +238,16 @@ mod tests {
 		}
 	}
 
+	/// What a block does that spends `spent`, makes `outputs` and does `ops`.
+	fn changes<'a>(spent: &'a [u64], outputs: &'a [Output], ops: Ops<'a>) -> Changes<'a> {
+		Changes {
+			spent,
+			outputs,
+			ops,
+			secrets: &[],
+		}
+	}
+
 	/// The header's mix, as its work comes to.
 	fn worked(header: Header) -> Header {
 		let worked = work::work(&SMALL, header.height, &header.work(), &header.nonce);
@@ -242,11 +266,21 @@ mod tests {
 		state: Hash,
 		change: impl FnOnce(&mut Header),
 	) -> Vec<u8> {
+		block_of(tip, &changes(spent, outputs, Ops::default()), state, change)
+	}
+
+	/// The same, of a block that does `body`.
+	fn block_of(
+		tip: &Tip,
+		body: &Changes,
+		state: Hash,
+		change: impl FnOnce(&mut Header),
+	) -> Vec<u8> {
 		let mut header = Header {
 			before: tip.header.id(),
 			height: tip.header.height + 1,
 			time: NOW - 5,
-			body: body_of(spent, outputs, Ops::default()),
+			body: body_of(body),
 			state,
 			aux: [6; 32],
 			nonce: [7; 32],
@@ -254,7 +288,7 @@ mod tests {
 		};
 		let reach = Reach {
 			height: header.height,
-			next: tip.next + outputs.len() as u64,
+			next: tip.next + body.outputs.len() as u64,
 			state,
 			tip: header.before,
 		};
@@ -263,15 +297,8 @@ mod tests {
 		let header = worked(header);
 		let mut chained = Chained::of(&main_nodes());
 		chained.name = Some(MAIN[1]);
-		let mut bytes = Vec::with_capacity(len(spent, outputs, Ops::default(), &chained));
-		write(
-			&header,
-			spent,
-			outputs,
-			Ops::default(),
-			&chained,
-			&mut bytes,
-		);
+		let mut bytes = Vec::with_capacity(len(body, &chained));
+		write(&header, body, &chained, &mut bytes);
 		bytes
 	}
 
@@ -305,6 +332,7 @@ mod tests {
 		let mut state = state::open(&path).unwrap();
 		let mut model = Model::new();
 		let mut tip = tip(0);
+		let mut firsts = Vec::new();
 		let mut spent = Vec::with_capacity(MAX_CHANGES);
 		let blocks: [(&[u64], &[Output]); 2] = [
 			(&[], &[output(1), output(2), output(3)]),
@@ -318,7 +346,13 @@ mod tests {
 			for (at, made) in outputs.iter().enumerate() {
 				model.insert(tip.next + at as u64, *made);
 			}
-			let bytes = block(&tip, (spends, outputs), state_of(&model), |_| {});
+			firsts.push(tip.next);
+			let bytes = block(
+				&tip,
+				(spends, outputs),
+				state_after(&model, &firsts),
+				|_| {},
+			);
 			let header = Header::from_bytes(bytes[..236].try_into().unwrap());
 			let proof = proof_of(&bytes, header.statement);
 			let checked = check(&rules(), &tip, NOW, &bytes, &mut spent, proof).unwrap();
@@ -341,8 +375,9 @@ mod tests {
 	#[test]
 	fn a_block_the_state_refuses() {
 		// Its header and proof hold, of a state that isn't what the block
-		// leaves, or of an output that isn't there: the state, which is to
-		// be had, refuses it, and is as it was.
+		// leaves, or of an output that isn't there, or a name or a
+		// commitment: the state, which is to be had, refuses it, and is as
+		// it was. It's the block's doing, not the node's.
 		let dir = temp_dir("block_check_refused");
 		let path = dir.join("state.dat");
 		state::create(&path).unwrap();
@@ -350,13 +385,45 @@ mod tests {
 		let tip = tip(0);
 		let mut spent = Vec::with_capacity(MAX_CHANGES);
 		let before = state.hash();
-		for (spends, outputs) in [(&[][..], &[output(1)][..]), (&[0][..], &[][..])] {
-			let bytes = block(&tip, (spends, outputs), [9; 32], |_| {});
+		let record = Record {
+			name: Name::new("alice").unwrap(),
+			owner: [1; 32],
+			value: [2; 32],
+			data: [3; 32],
+		};
+		let (salt, height) = ([4; 32], 1);
+		let ops = [
+			Op::Update { record },
+			Op::Reveal {
+				record,
+				salt,
+				height,
+			},
+		];
+		let ops = ops.map(|op| {
+			let mut bytes = Vec::new();
+			op.write(&mut bytes);
+			bytes
+		});
+		let [update, reveal] = [0, 1].map(|at: usize| Ops::read(&ops[at], 1).unwrap().0);
+		let outputs = [output(1)];
+		let refused = [
+			(changes(&[], &outputs, Ops::default()), Code::StateHashWrong),
+			(changes(&[0], &[], Ops::default()), Code::OutputMissing(0)),
+			(changes(&[], &[], update), Code::NameNotRegistered),
+			(changes(&[], &[], reveal), Code::CommitmentMissing),
+		];
+		for (body, code) in refused {
+			let bytes = block_of(&tip, &body, [9; 32], |_| {});
 			let pass = |_: &[u8], _: &Hash, _: &Hash| true;
 			let checked = check(&rules(), &tip, NOW, &bytes, &mut spent, pass).unwrap();
-			assert!(state.apply(checked.change).is_err());
+			let error = state.apply(checked.change).unwrap_err();
+			assert_eq!(*error.code(), code);
+			assert!(is_false_change(&error), "{code:?}");
 			assert_eq!((state.hash(), state.next_position()), (before, 0));
 		}
+		let ours = crate::error::Error::new(Code::PastLastBlock(1));
+		assert!(!is_false_change(&ours));
 		drop(state);
 		fs::remove_dir_all(&dir).unwrap();
 	}

@@ -51,12 +51,6 @@ pub const REVEAL_UNTIL: u32 = 288;
 pub const COMMITS: usize = 1;
 pub const REVEALS: usize = 5;
 
-/// The commitments' slots: one for each height a commitment can still be
-/// revealed at, and the one the block writes. The block at height `h`
-/// writes slot `h % SLOTS`, which held the commitment of `h - SLOTS`, past
-/// its time.
-pub const SLOTS: u32 = REVEAL_UNTIL + 1;
-
 /// The kinds of operation.
 pub const COMMIT: u8 = 1;
 pub const REVEAL: u8 = 2;
@@ -352,12 +346,6 @@ pub fn in_time(committed: u32, height: u32) -> bool {
 	after.is_some_and(|after| (REVEAL_FROM..=REVEAL_UNTIL).contains(&after))
 }
 
-/// The slot the block at `height` writes, and a commitment of that height is
-/// kept in.
-pub fn slot(height: u32) -> u32 {
-	height % SLOTS
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -475,21 +463,12 @@ mod tests {
 	}
 
 	#[test]
-	fn a_commitment_is_revealed_in_its_time_from_its_slot() {
+	fn a_commitment_is_revealed_in_its_time() {
 		assert!(!in_time(10, 10 + REVEAL_FROM - 1));
 		assert!(in_time(10, 10 + REVEAL_FROM));
 		assert!(in_time(10, 10 + REVEAL_UNTIL));
 		assert!(!in_time(10, 10 + REVEAL_UNTIL + 1));
 		assert!(!in_time(10, 5));
 		assert!(!in_time(u32::MAX, 0));
-		// The block at h writes the slot of h - SLOTS: past its time, and of
-		// no other height that's still in time.
-		for h in [SLOTS, 1000, 52_927_920] {
-			assert_eq!(slot(h), slot(h - SLOTS));
-			assert!(!in_time(h - SLOTS, h));
-			for committed in h - REVEAL_UNTIL..h {
-				assert_ne!(slot(committed), slot(h));
-			}
-		}
 	}
 }

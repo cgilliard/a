@@ -12,18 +12,34 @@
 //!   40..44  memo
 //! transaction:
 //!   how many signers (4) | how many outputs (4) | how many operations on
-//!   names (4)
+//!   names (2) | how many policies (2)
 //!   for each signer, by key:   public key (32) | how many inputs (4) |
 //!                              how many names it updates (2)
-//!   for each input, by signer and then position:
+//!   for each policy, by address, but one that binds the outputs last:
+//!                              what's shown of it, as below
+//!   for each input, by signer, then policy, and then position:
 //!                              position (6) | value (8) | memo (4)
 //!   for each output:           the output (44)
 //!   for each operation:        as `name` has it: the commit, then the
 //!                              reveals by the name's place, and then the
-//!                              updates, by signer and then the name's
-//!                              place
+//!                              updates, by signer or policy and then the
+//!                              name's place
 //!   for each signer:           signature (6,208)
+//!   for each policy, for each of its keys that signs:
+//!                              signature (6,208)
 //!   if it has a stamp:         the stamp (32) | its salt (16)
+//! policy:
+//!   what its way has (1): 1 these outputs, or 2 a channel, and 4 a secret
+//!   which way it is (1) | how many keys have to sign (1) | how many it
+//!   lists (1) | after (4) | older (2) | how many names it updates (2) |
+//!   how many inputs (4) | which of the keys sign, a bit each (4)
+//!   the hashes beside the way's path (4 × 32)
+//!   for each key it lists:     public key (32)
+//!   if it has a secret:        the secret (32)
+//!   if it has a channel:       the channel (32) | above (4) | the state's
+//!                              number (4)
+//!   if it has either of the two that bind the outputs:
+//!                              how many of them, from the first (2)
 //! ```
 //!
 //! Signers, inputs and operations have one order they can be in, so none is
@@ -31,6 +47,16 @@
 //! be put in a block again: its fee comes from it. A signer has inputs, or
 //! names it updates as their owner, or both. (Two bytes for how many: a
 //! block has room for fewer than 2^16 updates, so it's no limit.)
+//!
+//! # Policies
+//!
+//! A policy spends as a signer does ([`crate::policy`]): it shows one of its
+//! ways, and all that way asks. Its address isn't said, but is what's shown
+//! hashed: so if the outputs it spends are paid to that, what a secret, some
+//! outputs or a channel's number have to be, they are. A policy has an input
+//! at the least, and can own the names it updates, as a signer can. One that
+//! binds the transaction's outputs has just one input and no names, and is
+//! the last.
 //!
 //! # Stamps
 //!
@@ -48,7 +74,9 @@
 //!
 //! The commitment: a hash that takes in one thing after another, starting from
 //! the network's nonce. For each signer it takes in the key, their inputs and
-//! the names they update; after all of them, the outputs, and then the
+//! the names they update; for each policy its address, its way with the number
+//! of a channel's state, and then likewise; after all of them, the outputs, and
+//! then the
 //! commit and the reveals. So a proof has a name's owner's key at hand as it
 //! takes in the update, as the signer's whose it is. A payment's is as it
 //! was before there were names: the counts aren't taken in.
@@ -56,11 +84,17 @@
 //! what's what is never in doubt, and no counts are needed. Each takes one
 //! compression of BLAKE3, as that's what a proof pays for (and an output, or
 //! an operation, more, for its own hash first).
+//!
+//! The keys of a policy's way sign the same, but a channel's, which sign its
+//! state ([`crate::policy::state_signed`]). So those signatures can be made
+//! long before there's a transaction ([`sign_state`]), and put in it
+//! ([`Draft::put`]).
 
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
 use crate::name::{self, Op, Ops};
 use crate::network::Network;
+use crate::policy::{self, CHANNEL, LEVELS, LOCKED, Outputs, Policy, Shown, THESE, Way};
 use crate::sphincs::{self, PUBLIC_KEY_SIZE, PublicKey, SIGNATURE_SIZE, SecretKey};
 use crate::state_tree::{OUTPUT, Output};
 
@@ -76,6 +110,10 @@ pub(crate) const COUNTS: usize = 12;
 pub(crate) const SIGNER: usize = PUBLIC_KEY_SIZE + 4 + 2;
 pub(crate) const POSITION: usize = 6;
 pub(crate) const INPUT: usize = POSITION + 8 + MEMO;
+/// A policy's bytes before the hashes beside its way's path: its numbers.
+const NUMBERS: usize = 20;
+/// The fewest bytes a policy is shown in.
+pub(crate) const POLICY: usize = NUMBERS + LEVELS * size_of::<Hash>();
 
 /// A stamp and its salt.
 pub const STAMP: usize = 32 + SALT;
@@ -161,6 +199,13 @@ fn position(input: &[u8; INPUT]) -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub struct Transaction<'a> {
 	signers: &'a [[u8; SIGNER]],
+	/// The policies, as many as they are, one after another: each of them
+	/// read, once the transaction is.
+	policies: &'a [u8],
+	/// The hash of the outputs that the last of them binds, if it does, and
+	/// how many they are.
+	cover: Hash,
+	covered: usize,
 	inputs: &'a [[u8; INPUT]],
 	outputs: &'a [Output],
 	/// The operations on names: all of them, and then the commit and
@@ -168,9 +213,131 @@ pub struct Transaction<'a> {
 	ops: Ops<'a>,
 	named: Ops<'a>,
 	updated: Ops<'a>,
+	/// The signers', and then the policies' keys'.
 	signatures: &'a [[u8; SIGNATURE_SIZE]],
 	/// Its stamp and the salt, if it has one.
 	stamp: Option<(&'a Hash, &'a [u8; SALT])>,
+}
+
+/// A policy in a transaction's bytes: what's shown of it, but for the hash of
+/// the outputs it binds; how many those are, how many inputs it has and how
+/// many names it updates.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+	shown: Shown<'a>,
+	covered: usize,
+	inputs: u64,
+	updates: usize,
+}
+
+impl<'a> Entry<'a> {
+	/// The first of `bytes`, and the rest.
+	fn read(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
+		let malformed = || Error::new(Code::PolicyMalformed);
+		let mut rest = bytes;
+		let numbers: &[u8; NUMBERS] = &records(&mut rest, 1)?[0];
+		let beside = records(&mut rest, LEVELS as u64)?.first_chunk();
+		let beside: &[Hash; LEVELS] = beside.expect("as many as were asked for");
+		let [kind, index, need, listed, ..] = *numbers;
+		let word = |at: usize| u32::from_le_bytes(numbers[at..at + 4].try_into().unwrap());
+		let half = |at: usize| u16::from_le_bytes(numbers[at..at + 2].try_into().unwrap());
+		let keys = records(&mut rest, listed.into())?;
+		let mut take = |has: u8| match kind & has {
+			0 => Ok(None),
+			_ => Ok(Some(&records::<32>(&mut rest, 1)?[0])),
+		};
+		let secret = take(LOCKED)?;
+		let channel = take(CHANNEL)?;
+		let mut number = || Ok(u32::from_le_bytes(records(&mut rest, 1)?[0]));
+		let (above, state) = match channel {
+			Some(_) => (number()?, number()?),
+			None => (0, 0),
+		};
+		let covered = match kind & (THESE | CHANNEL) {
+			0 => 0,
+			_ => u16::from_le_bytes(records(&mut rest, 1)?[0]).into(),
+		};
+		let outputs = match (kind & THESE > 0, channel) {
+			(false, None) => Outputs::Any,
+			(true, None) => Outputs::These(policy::NOTHING),
+			(false, Some(channel)) => Outputs::Channel {
+				channel: *channel,
+				above,
+			},
+			(true, Some(_)) => return Err(malformed()),
+		};
+		let way = Way {
+			need,
+			keys,
+			lock: secret.map(policy::lock),
+			after: word(4),
+			older: half(8),
+			outputs,
+		};
+		let entry = Self {
+			shown: Shown {
+				way,
+				index,
+				beside,
+				signing: word(16),
+				secret: secret.copied(),
+				state,
+				cover: policy::NOTHING,
+			},
+			covered,
+			inputs: word(12).into(),
+			updates: half(10).into(),
+		};
+		match entry.is_sound(kind) {
+			true => Ok((entry, rest)),
+			false => Err(malformed()),
+		}
+	}
+
+	/// Whether a policy may be shown so, as far as its own bytes say.
+	fn is_sound(&self, kind: u8) -> bool {
+		let Shown {
+			way, index, state, ..
+		} = self.shown;
+		let numbered = match way.outputs {
+			Outputs::Channel { above, .. } => state > above,
+			_ => true,
+		};
+		let inputs = match way.binds() {
+			true => self.inputs == 1 && self.updates == 0 && self.covered > 0,
+			false => self.inputs > 0,
+		};
+		kind <= (THESE | CHANNEL | LOCKED)
+			&& usize::from(index) < policy::WAYS
+			&& way.is_sound()
+			&& self.shown.signs_enough()
+			&& numbered
+			&& inputs
+	}
+
+	/// What's shown, the outputs it binds being those of the hash `cover`.
+	fn shown(&self, cover: &Hash) -> Shown<'a> {
+		let mut shown = self.shown;
+		if shown.way.binds() {
+			shown.cover = *cover;
+		}
+		if let Outputs::These(these) = &mut shown.way.outputs {
+			*these = *cover;
+		}
+		shown
+	}
+}
+
+/// The policies that `bytes` are, each read as it's come to.
+fn entries(mut bytes: &[u8]) -> impl Iterator<Item = Entry<'_>> + Clone {
+	std::iter::from_fn(move || {
+		if bytes.is_empty() {
+			return None;
+		}
+		let (entry, rest) = Entry::read(bytes).expect("read before");
+		bytes = rest;
+		Some(entry)
+	})
 }
 
 /// A transaction whose signers have all signed it.
@@ -283,17 +450,34 @@ impl<'a> Transaction<'a> {
 			return Err(Error::new(Code::TransactionLength));
 		};
 		let (signer_count, output_count) = (count(&counts[..4]), count(&counts[4..8]));
-		let op_count = count(&counts[8..]);
+		let half = |at: usize| u16::from_le_bytes([counts[at], counts[at + 1]]);
+		let (op_count, policy_count) = (u64::from(half(8)), half(10));
 		let signers: &[[u8; SIGNER]] = records(&mut rest, signer_count)?;
-		let input_count = signers.iter().map(inputs_of).sum();
+		let mut input_count: u64 = signers.iter().map(inputs_of).sum();
+		let mut updates: u64 = signers.iter().map(|s| updates_of(s) as u64).sum();
+		let mut signature_count = signer_count;
+		let mut covered = 0;
+		let from = rest;
+		for _ in 0..policy_count {
+			let (entry, after) = Entry::read(rest)?;
+			rest = after;
+			input_count += entry.inputs;
+			updates += entry.updates as u64;
+			signature_count += u64::from(entry.shown.way.need);
+			covered = entry.covered;
+		}
+		let policies = &from[..from.len() - rest.len()];
 		let inputs = records(&mut rest, input_count)?;
-		let outputs = records(&mut rest, output_count)?;
+		let outputs: &[Output] = records(&mut rest, output_count)?;
+		let Some(bound) = outputs.get(..covered) else {
+			return Err(Error::new(Code::PolicyMalformed));
+		};
+		let cover = policy::cover(bound);
 		let Some((ops, after)) = Ops::read(rest, op_count) else {
 			return Err(Error::new(Code::TransactionLength));
 		};
 		rest = after;
-		// The updates are the last, as many as the signers say.
-		let updates: u64 = signers.iter().map(|s| updates_of(s) as u64).sum();
+		// The updates are the last, as many as the signers and policies say.
 		let Some(first) = op_count.checked_sub(updates) else {
 			return Err(Error::new(Code::NameOpsOutOfOrder));
 		};
@@ -302,7 +486,7 @@ impl<'a> Transaction<'a> {
 		if updated.iter().any(|op| !matches!(op, Op::Update { .. })) {
 			return Err(Error::new(Code::NameOpsOutOfOrder));
 		}
-		let signatures = records(&mut rest, signer_count)?;
+		let signatures = records(&mut rest, signature_count)?;
 		let stamp = match rest.split_first_chunk() {
 			None if rest.is_empty() => None,
 			// (With no signature there's nothing to vouch for it.)
@@ -317,6 +501,9 @@ impl<'a> Transaction<'a> {
 		};
 		let transaction = Self {
 			signers,
+			policies,
+			cover,
+			covered,
 			inputs,
 			outputs,
 			ops,
@@ -330,7 +517,7 @@ impl<'a> Transaction<'a> {
 	}
 
 	fn check(&self) -> Result<(), Error> {
-		if self.signers.is_empty() && self.outputs.is_empty() {
+		if self.signers.is_empty() && !self.has_policies() && self.outputs.is_empty() {
 			return Err(Error::new(Code::TransactionEmpty));
 		}
 		if !self.signers.is_sorted_by(|a, b| key_of(a) < key_of(b)) {
@@ -349,8 +536,29 @@ impl<'a> Transaction<'a> {
 				return Err(Error::new(Code::InputsOutOfOrder));
 			}
 		}
+		self.check_policies()?;
 		if self.outputs.iter().any(|output| value(output) == 0) {
 			return Err(Error::new(Code::OutputWithoutValue));
+		}
+		Ok(())
+	}
+
+	/// Its policies: by address, none there twice, but one that binds the
+	/// outputs after the rest; and each one's inputs by position.
+	fn check_policies(&self) -> Result<(), Error> {
+		let mut last: Option<Address> = None;
+		let mut bound = false;
+		for (shown, inputs) in self.policies() {
+			let address = shown.address();
+			let after = last.is_none_or(|last| last < address);
+			if bound || !after && !shown.way.binds() {
+				return Err(Error::new(Code::PoliciesOutOfOrder));
+			}
+			bound = shown.way.binds();
+			last = Some(address);
+			if !inputs.is_sorted_by(|a, b| position(a) < position(b)) {
+				return Err(Error::new(Code::InputsOutOfOrder));
+			}
 		}
 		Ok(())
 	}
@@ -362,7 +570,7 @@ impl<'a> Transaction<'a> {
 		if self.named.iter().any(|op| matches!(op, Op::Update { .. })) {
 			return Err(Error::new(Code::NameOpsOutOfOrder));
 		}
-		let mut last: Option<(&Address, u128)> = None;
+		let mut last: Option<(Address, u128)> = None;
 		for (key, op) in self.updates() {
 			let Op::Update { record } = op else {
 				unreachable!("updates, as read")
@@ -387,19 +595,24 @@ impl<'a> Transaction<'a> {
 		self.named
 	}
 
-	/// Each name it updates, with its signer's key, which is to be the
-	/// owner's: by signer, and then by place.
-	pub fn updates(&self) -> impl Iterator<Item = (&'a Address, Op)> + use<'a> {
-		let mut signers = self.signers.iter();
+	/// Each name it updates, with its signer's key or its policy's address,
+	/// which is to be the owner's: by signer, then policy, and then by place.
+	pub fn updates(&self) -> impl Iterator<Item = (Address, Op)> + use<'a> {
+		let signers = self.signers.iter();
+		let signers = signers.map(|signer| (*key_of(signer), updates_of(signer)));
+		// (Of those that update none, the address isn't worked out.)
+		let policies = entries(self.policies).filter(|entry| entry.updates > 0);
+		let policies = policies.map(|entry| (entry.shown.address(), entry.updates));
+		let mut owners = signers.chain(policies);
 		let mut ops = self.updated.iter();
 		let (mut key, mut left) = (None, 0);
 		std::iter::from_fn(move || {
 			while left == 0 {
-				let signer = signers.next()?;
-				(key, left) = (Some(key_of(signer)), updates_of(signer));
+				let owner = owners.next()?;
+				(key, left) = (Some(owner.0), owner.1);
 			}
 			left -= 1;
-			Some((key.expect("a signer"), ops.next()?))
+			Some((key.expect("an owner"), ops.next()?))
 		})
 	}
 
@@ -413,12 +626,39 @@ impl<'a> Transaction<'a> {
 		})
 	}
 
+	/// Whether it spends from a policy.
+	pub fn has_policies(&self) -> bool {
+		!self.policies.is_empty()
+	}
+
+	/// What's shown of each policy it spends from, and the policy's inputs.
+	pub fn policies(&self) -> impl Iterator<Item = (Shown<'a>, &'a [[u8; INPUT]])> + use<'a> {
+		let mine = self.signers.iter().map(inputs_of).sum::<u64>();
+		let mut rest = &self.inputs[mine as usize..];
+		let cover = self.cover;
+		entries(self.policies).map(move |entry| {
+			let (inputs, after) = rest.split_at(entry.inputs as usize);
+			rest = after;
+			(entry.shown(&cover), inputs)
+		})
+	}
+
+	/// The outputs, from the first, that a policy binds it to: none, if none
+	/// does.
+	pub fn covered(&self) -> &'a [Output] {
+		&self.outputs[..self.covered]
+	}
+
 	/// What it spends: where, and the output that has to be there.
 	pub fn spends(&self) -> impl Iterator<Item = (u64, Output)> {
-		self.signers().flat_map(|(key, inputs)| {
+		let signers = self.signers().map(|(key, inputs)| (*key, inputs));
+		let policies = self
+			.policies()
+			.map(|(shown, inputs)| (shown.address(), inputs));
+		signers.chain(policies).flat_map(|(owner, inputs)| {
 			inputs.iter().map(move |input| {
 				let input = Input::from_bytes(input);
-				(input.position, output(key, input.value, &input.memo))
+				(input.position, output(&owner, input.value, &input.memo))
 			})
 		})
 	}
@@ -445,7 +685,24 @@ impl<'a> Transaction<'a> {
 
 	/// Its signatures, a signer's each, in its signers' order.
 	pub(crate) fn signatures(&self) -> &'a [[u8; SIGNATURE_SIZE]] {
-		self.signatures
+		&self.signatures[..self.signers.len()]
+	}
+
+	/// Its policies' signatures: whose each is, and of what, if its ID is
+	/// `id`.
+	pub(crate) fn policies_signatures(
+		&self,
+		network: &Network,
+		id: Hash,
+	) -> impl Iterator<Item = (&'a Address, Hash, &'a [u8; SIGNATURE_SIZE])> {
+		let signed = self.policies().flat_map(move |(shown, _)| {
+			let message = shown.message(network, &id);
+			shown.signers().map(move |key| (key, message))
+		});
+		let signatures = &self.signatures[self.signers.len()..];
+		signed
+			.zip(signatures)
+			.map(|((key, message), signature)| (key, message, signature))
 	}
 
 	/// What its inputs have over its outputs, for whoever makes the block.
@@ -469,6 +726,15 @@ impl<'a> Transaction<'a> {
 				hash = domain::hash(Domain::Input, &[&hash, input]);
 			}
 			for op in updates.by_ref().take(updates_of(signer)) {
+				hash = signed_op(&hash, op);
+			}
+		}
+		for (entry, (shown, inputs)) in entries(self.policies).zip(self.policies()) {
+			hash = shown.signed_after(&hash, &shown.address());
+			for input in inputs {
+				hash = domain::hash(Domain::Input, &[&hash, input]);
+			}
+			for op in updates.by_ref().take(entry.updates) {
 				hash = signed_op(&hash, op);
 			}
 		}
@@ -497,9 +763,12 @@ impl<'a> Transaction<'a> {
 			return Err(Error::new(Code::SignatureInvalid(0)));
 		}
 		let commitment = self.commitment(network);
-		for (i, (signer, signature)) in (0..).zip(self.signers.iter().zip(self.signatures)) {
-			let key = PublicKey::<H>::from_bytes(key_of(signer));
-			if !key.verify(&commitment, CONTEXT, signature) {
+		let signers = self.signers.iter().map(key_of).zip(self.signatures());
+		let signers = signers.map(|(key, signature)| (key, commitment, signature));
+		let policies = self.policies_signatures(network, commitment);
+		for (i, (key, message, signature)) in (0..).zip(signers.chain(policies)) {
+			let key = PublicKey::<H>::from_bytes(key);
+			if !key.verify(&message, CONTEXT, signature) {
 				return Err(Error::new(Code::SignatureInvalid(i)));
 			}
 		}
@@ -519,6 +788,102 @@ impl<'a> Signed<'a> {
 	}
 }
 
+/// How a transaction being made spends from a policy.
+#[derive(Clone, Copy, Debug)]
+pub struct Using<'a> {
+	pub policy: Policy<'a>,
+	/// Which of its ways.
+	pub way: u8,
+	/// What it spends, in any order: one alone, if the way binds the outputs.
+	pub inputs: &'a [Input],
+	/// The records that names it owns are to have.
+	pub updates: &'a [name::Record],
+	/// Which of the way's keys sign, a bit each.
+	pub signing: u32,
+	/// What the way's lock is of, if it has one.
+	pub secret: Option<Hash>,
+	/// The number of the state, if the way is a channel's.
+	pub state: u32,
+	/// How many of the outputs, from the first, the way binds, if it does.
+	pub covered: u16,
+}
+
+impl Using<'_> {
+	/// The way: if the policy has it, and is one.
+	fn way(&self) -> Result<Way<'_>, Error> {
+		let way = self.policy.0.get(usize::from(self.way));
+		way.filter(|_| self.policy.is_sound())
+			.copied()
+			.ok_or_else(|| Error::new(Code::PolicyMalformed))
+	}
+
+	/// Its bytes in a transaction.
+	fn write(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+		let way = self.way()?;
+		let kind = match way.outputs {
+			Outputs::Any => 0,
+			Outputs::These(_) => THESE,
+			Outputs::Channel { .. } => CHANNEL,
+		};
+		let locked = way.lock.map_or(0, |_| LOCKED);
+		bytes.extend([kind | locked, self.way, way.need, way.keys.len() as u8]);
+		bytes.extend(way.after.to_le_bytes());
+		bytes.extend(way.older.to_le_bytes());
+		bytes.extend((self.updates.len() as u16).to_le_bytes());
+		bytes.extend((self.inputs.len() as u32).to_le_bytes());
+		bytes.extend(self.signing.to_le_bytes());
+		bytes.extend(self.policy.beside(self.way).as_flattened());
+		bytes.extend(way.keys.as_flattened());
+		if way.lock.is_some() {
+			bytes.extend(self.secret.unwrap_or_default());
+		}
+		if let Outputs::Channel { channel, above } = way.outputs {
+			bytes.extend(channel);
+			bytes.extend(above.to_le_bytes());
+			bytes.extend(self.state.to_le_bytes());
+		}
+		if way.binds() {
+			bytes.extend(self.covered.to_le_bytes());
+		}
+		Ok(())
+	}
+}
+
+/// The signature by `key` of the state numbered `state` of a channel, whose
+/// outputs are of the hash `cover` ([`policy::cover`]): for any transaction
+/// that makes them, spending any output of the channel, on `network`.
+pub fn sign_state<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	key: &SecretKey<H>,
+	network: &Network,
+	channel: &Hash,
+	state: u32,
+	cover: &Hash,
+) -> [u8; SIGNATURE_SIZE] {
+	sign(key, &policy::state_signed(network, channel, state, cover))
+}
+
+/// Whether `signature` is `address`'s key's of that state ([`sign_state`]):
+/// for whoever is given one, before they rely on it.
+pub fn verify_state<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	address: &Address,
+	network: &Network,
+	channel: &Hash,
+	state: u32,
+	cover: &Hash,
+	signature: &[u8; SIGNATURE_SIZE],
+) -> bool {
+	let message = policy::state_signed(network, channel, state, cover);
+	PublicKey::<H>::from_bytes(address).verify(&message, CONTEXT, signature)
+}
+
+fn sign<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
+	key: &SecretKey<H>,
+	message: &Hash,
+) -> [u8; SIGNATURE_SIZE] {
+	key.sign(message, CONTEXT, None)
+		.expect("the context isn't too long")
+}
+
 /// A transaction being made. Everyone who signs it has to agree on the rest
 /// first; then they can sign in any order.
 #[derive(Clone, Debug)]
@@ -533,6 +898,17 @@ impl Draft {
 		Self::with_names(inputs, outputs, &[], &[])
 	}
 
+	/// The same, and spends from policies, as each of `using` says, in any
+	/// order. Fails if what's shown of one isn't of it: a secret that isn't
+	/// the lock's, or other outputs.
+	pub fn with_policies(
+		inputs: &[(Address, Input)],
+		using: &[Using],
+		outputs: &[Output],
+	) -> Result<Self, Error> {
+		Self::with_all(inputs, using, outputs, &[], &[])
+	}
+
 	/// The same, and does `ops` to names, in any order: commits and
 	/// reveals; and `updates`, each the name's owner's key and the record
 	/// it's to have, in any order. Each owner signs.
@@ -542,6 +918,23 @@ impl Draft {
 		ops: &[Op],
 		updates: &[(Address, name::Record)],
 	) -> Result<Self, Error> {
+		Self::with_all(inputs, &[], outputs, ops, updates)
+	}
+
+	/// All that one can do.
+	pub fn with_all(
+		inputs: &[(Address, Input)],
+		using: &[Using],
+		outputs: &[Output],
+		ops: &[Op],
+		updates: &[(Address, name::Record)],
+	) -> Result<Self, Error> {
+		let mut using = using.to_vec();
+		for used in &using {
+			used.way()?;
+		}
+		let binds = |used: &Using| used.way().is_ok_and(|way| way.binds());
+		using.sort_by_key(|used| (binds(used), used.policy.address()));
 		let mut inputs = inputs.to_vec();
 		inputs.sort_by_key(|(key, input)| (*key, input.position));
 		let mut updates = updates.to_vec();
@@ -556,15 +949,25 @@ impl Draft {
 		let mut bytes = Vec::new();
 		bytes.extend(count(keys.len()));
 		bytes.extend(count(outputs.len()));
-		bytes.extend(count(ops.len() + updates.len()));
+		let owned: usize = using.iter().map(|used| used.updates.len()).sum();
+		bytes.extend(&count(ops.len() + updates.len() + owned)[..2]);
+		bytes.extend(&count(using.len())[..2]);
 		for key in &keys {
 			bytes.extend(key);
 			bytes.extend(count(inputs.iter().filter(|(k, _)| k == key).count()));
 			let theirs = updates.iter().filter(|(k, _)| k == key).count();
 			bytes.extend(&count(theirs)[..2]);
 		}
+		for used in &using {
+			used.write(&mut bytes)?;
+		}
 		for (_, input) in &inputs {
 			bytes.extend(input.to_bytes());
+		}
+		for used in &using {
+			let mut inputs = used.inputs.to_vec();
+			inputs.sort_by_key(|input| input.position);
+			bytes.extend(inputs.iter().flat_map(|input| input.to_bytes()));
 		}
 		bytes.extend(outputs.as_flattened());
 		for op in &ops {
@@ -573,8 +976,23 @@ impl Draft {
 		for (_, record) in &updates {
 			Op::Update { record: *record }.write(&mut bytes);
 		}
-		bytes.resize(bytes.len() + keys.len() * SIGNATURE_SIZE, 0);
-		Transaction::read(&bytes)?;
+		for used in &using {
+			let mut updates = used.updates.to_vec();
+			updates.sort_by_key(|record| record.name.place());
+			for record in updates {
+				Op::Update { record }.write(&mut bytes);
+			}
+		}
+		let ways = using.iter().map(|used| used.way().expect("seen above"));
+		let signatures = keys.len() + ways.map(|way| usize::from(way.need)).sum::<usize>();
+		bytes.resize(bytes.len() + signatures * SIGNATURE_SIZE, 0);
+		let transaction = Transaction::read(&bytes)?;
+		// What's shown comes to each policy: or the state has no output it
+		// could spend.
+		let addresses = transaction.policies().map(|(shown, _)| shown.address());
+		if !addresses.eq(using.iter().map(|used| used.policy.address())) {
+			return Err(Error::new(Code::PolicyMalformed));
+		}
 		Ok(Self { bytes })
 	}
 
@@ -609,7 +1027,14 @@ impl Draft {
 		self
 	}
 
-	/// Signs it with `key`. Whether that's one of its signers.
+	/// Where the signatures begin.
+	fn signatures_at(&self, transaction: &Transaction) -> usize {
+		let stamp = transaction.stamp.map_or(0, |_| STAMP);
+		self.bytes.len() - stamp - transaction.signatures.len() * SIGNATURE_SIZE
+	}
+
+	/// Signs it with `key`, everywhere it's to: as a signer, and as a key of
+	/// a policy's way that signs. Whether it's to anywhere.
 	pub fn sign<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 		&mut self,
 		network: &Network,
@@ -617,29 +1042,62 @@ impl Draft {
 	) -> bool {
 		let transaction = Transaction::read(&self.bytes).expect("read when made");
 		let address = key.public_key().to_bytes();
-		let signers = transaction.signers;
-		let Some(at) = signers.iter().position(|signer| *key_of(signer) == address) else {
-			return false;
-		};
-		let stamp = transaction.stamp().copied();
-		let end = self.bytes.len() - stamp.map_or(0, |_| STAMP);
-		let start = end - (signers.len() - at) * SIGNATURE_SIZE;
 		let commitment = transaction.commitment(network);
-		let signature = match stamp {
-			Some(stamp) if at == 0 => {
-				let made = key.sign_to(&commitment, CONTEXT, &stamp, |salt| {
-					randomizer(&stamp, salt)
-				});
-				let (signature, salt) = made.expect("the context isn't too long");
-				self.bytes[end + stamp.len()..].copy_from_slice(&salt);
-				signature
+		let stamp = transaction.stamp().copied();
+		let start = self.signatures_at(&transaction);
+		let signers = transaction.signers;
+		let mut salted = None;
+		let mut made: Vec<(usize, [u8; SIGNATURE_SIZE])> = Vec::new();
+		if let Some(at) = signers.iter().position(|signer| *key_of(signer) == address) {
+			let signature = match stamp {
+				Some(stamp) if at == 0 => {
+					let made = key.sign_to(&commitment, CONTEXT, &stamp, |salt| {
+						randomizer(&stamp, salt)
+					});
+					let (signature, salt) = made.expect("the context isn't too long");
+					salted = Some(salt);
+					signature
+				}
+				_ => sign(key, &commitment),
+			};
+			made.push((at, signature));
+		}
+		let policies = transaction.policies_signatures(network, commitment);
+		for (at, (signer, message, _)) in (signers.len()..).zip(policies) {
+			if *signer == address {
+				made.push((at, sign(key, &message)));
 			}
-			_ => key
-				.sign(&commitment, CONTEXT, None)
-				.expect("the context isn't too long"),
-		};
-		self.bytes[start..start + SIGNATURE_SIZE].copy_from_slice(&signature);
-		true
+		}
+		if let Some(salt) = salted {
+			let end = self.bytes.len();
+			self.bytes[end - SALT..].copy_from_slice(&salt);
+		}
+		for (at, signature) in &made {
+			let start = start + at * SIGNATURE_SIZE;
+			self.bytes[start..start + SIGNATURE_SIZE].copy_from_slice(signature);
+		}
+		!made.is_empty()
+	}
+
+	/// Puts `signature`, made by the key `key` before the transaction was
+	/// ([`sign_state`]), where that key signs the state of the channel it
+	/// spends from. Whether it does.
+	pub fn put(&mut self, key: &Address, signature: &[u8; SIGNATURE_SIZE]) -> bool {
+		let transaction = Transaction::read(&self.bytes).expect("read when made");
+		let start = self.signatures_at(&transaction);
+		let signing = transaction.policies().flat_map(|(shown, _)| {
+			let channel = matches!(shown.way.outputs, Outputs::Channel { .. });
+			shown.signers().map(move |signer| channel && signer == key)
+		});
+		let places: Vec<usize> = (transaction.signers.len()..)
+			.zip(signing)
+			.filter_map(|(at, theirs)| theirs.then_some(at))
+			.collect();
+		for at in &places {
+			let start = start + at * SIGNATURE_SIZE;
+			self.bytes[start..start + SIGNATURE_SIZE].copy_from_slice(signature);
+		}
+		!places.is_empty()
 	}
 
 	/// The transaction, with zeros where it isn't signed.
@@ -831,11 +1289,16 @@ mod tests {
 		assert_eq!(error(Transaction::read(&longer)), Code::TransactionLength);
 		// Counts as high as they go: how many signers, outputs, operations,
 		// inputs; and how many updates, which are more than the operations.
-		for at in [0, 4, 8, 44] {
+		for (at, len) in [(0, 4), (4, 4), (8, 2), (44, 4)] {
 			let mut bytes = bytes.to_vec();
-			bytes[at..at + 4].fill(0xFF);
+			bytes[at..at + len].fill(0xFF);
 			assert_eq!(error(Transaction::read(&bytes)), Code::TransactionLength);
 		}
+		// Policies, where there are none: what's there isn't one.
+		let mut policies = bytes.to_vec();
+		policies[10] = 1;
+		let e = error(Transaction::read(&policies));
+		assert_eq!(e, Code::PolicyMalformed);
 		let mut many = bytes.to_vec();
 		many[48..50].fill(0xFF);
 		assert_eq!(error(Transaction::read(&many)), Code::NameOpsOutOfOrder);
@@ -918,7 +1381,7 @@ mod tests {
 		assert!(transaction.named().iter().eq(sorted.iter().copied()));
 		sorted.push(Op::Update { record: bob });
 		assert!(transaction.ops().iter().eq(sorted.iter().copied()));
-		assert!(transaction.updates().eq([(&A, Op::Update { record: bob })]));
+		assert!(transaction.updates().eq([(A, Op::Update { record: bob })]));
 		assert_eq!(sorted[0], commit(1));
 		assert_eq!(transaction.ops().bytes().len(), all);
 		assert_eq!(transaction.fee(), Some(1000));
@@ -949,7 +1412,7 @@ mod tests {
 			.map(|(key, inputs)| (*key, inputs.len()))
 			.collect();
 		assert_eq!(signers, [(A, 1), (B, 0)]);
-		assert!(owned.updates().eq([(&B, Op::Update { record: bob })]));
+		assert!(owned.updates().eq([(B, Op::Update { record: bob })]));
 		let with_b = [(A, input(4, 3000, 5)), (B, input(5, 1, 0))];
 		let ours = Draft::with_names(&with_b, &change, &[], &[(A, bob)]).unwrap();
 		let ours = Transaction::read(ours.as_bytes()).unwrap();
@@ -1034,7 +1497,7 @@ mod tests {
 		bytes[12 + 38 + 36] = 1;
 		assert!(Transaction::read(&bytes).is_ok());
 		let both = Transaction::read(&bytes).unwrap();
-		let owners: Vec<_> = both.updates().map(|(key, _)| *key).collect();
+		let owners: Vec<_> = both.updates().map(|(key, _)| key).collect();
 		assert_eq!(owners, [A, B]);
 		// An operation cut short, or of no kind, is no transaction.
 		let mut bytes = named(paid, &[out], &[commit(1)]);
@@ -1203,6 +1666,454 @@ mod tests {
 		assert_eq!(allocations_during(|| check(good).unwrap()), 0);
 	}
 
+	const C: Address = [3; 32];
+
+	fn using<'a>(policy: Policy<'a>, way: u8, inputs: &'a [Input]) -> Using<'a> {
+		let need = policy.0[usize::from(way)].need;
+		Using {
+			policy,
+			way,
+			inputs,
+			updates: &[],
+			signing: (1 << need) - 1,
+			secret: None,
+			state: 0,
+			covered: 0,
+		}
+	}
+
+	/// A signer, and a policy in two of its ways: by a key and a secret, of
+	/// two inputs; and as a channel, with two outputs bound and one that's
+	/// not.
+	fn with_policies() -> Draft {
+		let ways = policy::tests::example();
+		let policy = Policy(&ways);
+		let locked = [input(9, 3000, 5), input(4, 2000, 4)];
+		let channel = [input(6, 700, 6)];
+		let using = [
+			Using {
+				state: 8,
+				covered: 2,
+				..using(policy, 3, &channel)
+			},
+			Using {
+				secret: Some([9; 32]),
+				..using(policy, 1, &locked)
+			},
+		];
+		let [one, two] = policy::tests::bound();
+		let outputs = [one, two, output(&C, 50, &[8; MEMO])];
+		Draft::with_policies(&[(A, input(3, 1000, 3))], &using, &outputs).unwrap()
+	}
+
+	/// Where the policies of [`with_policies`] begin, and the inputs.
+	const FIRST: usize = COUNTS + SIGNER;
+	const SECOND: usize = FIRST + NUMBERS + 4 * 32 + 32 + 32;
+	const AFTER: usize = SECOND + NUMBERS + 4 * 32 + 2 * 32 + 32 + 4 + 4 + 2;
+
+	#[test]
+	fn policies_are_read_as_written() {
+		let draft = with_policies();
+		let bytes = draft.as_bytes();
+		assert_eq!(bytes.len(), AFTER + 4 * 18 + 3 * 44 + 4 * 6208);
+		let transaction = Transaction::read(bytes).unwrap();
+		let address = Policy(&policy::tests::example()).address();
+		let spends: Vec<_> = transaction.spends().collect();
+		assert_eq!(
+			spends,
+			[
+				(3, output(&A, 1000, &[3; MEMO])),
+				(4, output(&address, 2000, &[4; MEMO])),
+				(9, output(&address, 3000, &[5; MEMO])),
+				(6, output(&address, 700, &[6; MEMO])),
+			]
+		);
+		assert!(transaction.positions().eq([3, 4, 9, 6]));
+		assert_eq!(transaction.fee(), Some(750));
+		assert_eq!(transaction.covered(), policy::tests::bound());
+		assert!(transaction.has_policies());
+		let ways = policy::tests::example();
+		let [(locked, _), (channel, inputs)]: [_; 2] = transaction
+			.policies()
+			.collect::<Vec<_>>()
+			.try_into()
+			.unwrap();
+		assert_eq!((locked.way, locked.index), (ways[1], 1));
+		assert_eq!((locked.secret, locked.state), (Some([9; 32]), 0));
+		assert_eq!(locked.cover, policy::NOTHING);
+		assert_eq!((channel.way, channel.index), (ways[3], 3));
+		assert_eq!((channel.secret, channel.state), (None, 8));
+		assert_eq!(channel.cover, policy::cover(&policy::tests::bound()));
+		assert_eq!(inputs, [input(6, 700, 6).to_bytes()]);
+		// This is part of the protocol, so it mustn't change. It comes from a
+		// separate implementation.
+		assert_eq!(
+			hex(&transaction.commitment(&DEV)),
+			"575b68450f8076c6187668acae36bf8bc6dff88c51b545e9e7889dc225aea7ea"
+		);
+		// Whose signatures it has, and of what.
+		let id = [1; 32];
+		let signed: Vec<_> = transaction
+			.policies_signatures(&DEV, id)
+			.map(|(key, message, _)| (*key, message))
+			.collect();
+		let cover = policy::cover(transaction.covered());
+		let state = policy::state_signed(&DEV, &[5; 32], 8, &cover);
+		assert_eq!(signed, [(C, id), (A, state), (B, state)]);
+		assert_eq!(transaction.signatures().len(), 1);
+	}
+
+	/// What's shown of a policy that can't be of one, a byte at a time.
+	#[test]
+	fn each_rule_of_the_policies_format() {
+		let draft = with_policies();
+		let with = |changes: &[(usize, u8)]| {
+			let mut bytes = draft.as_bytes().to_vec();
+			for (at, value) in changes {
+				bytes[*at] = *value;
+			}
+			bytes
+		};
+		assert!(Transaction::read(&with(&[])).is_ok());
+		let state = AFTER - 6;
+		for (at, value) in [
+			// What the way has: nothing else, and not two that bind.
+			(FIRST, 8 | LOCKED),
+			(SECOND, CHANNEL | THESE),
+			// Which way, how many keys it needs and lists, which sign.
+			(FIRST + 1, 16),
+			(FIRST + 2, 0),
+			(FIRST + 2, 2),
+			(FIRST + 3, 0),
+			(FIRST + 16, 0),
+			(FIRST + 16, 2),
+			(FIRST + 16, 3),
+			(FIRST + 19, 128),
+			// An input at the least; and one that binds, one input alone, no
+			// names, and an output, of those there are.
+			(FIRST + 12, 0),
+			(SECOND + 12, 2),
+			(SECOND + 12, 0),
+			(SECOND + 10, 1),
+			(state + 4, 0),
+			(state + 4, 4),
+			(state + 5, 1),
+			// A state above the way's.
+			(state, 7),
+			(state, 0),
+		] {
+			let e = error(Transaction::read(&with(&[(at, value)])));
+			assert_eq!(e, Code::PolicyMalformed, "{value} at {at}");
+		}
+		assert!(Transaction::read(&with(&[(state + 4, 3)])).is_ok());
+		assert!(Transaction::read(&with(&[(state + 3, 1)])).is_ok());
+		// Two inputs of a policy the other way round, or one twice.
+		let inputs = AFTER + INPUT;
+		for positions in [[9, 4], [4, 4]] {
+			let bytes = with(&[(inputs, positions[0]), (inputs + INPUT, positions[1])]);
+			assert_eq!(error(Transaction::read(&bytes)), Code::InputsOutOfOrder);
+		}
+		// Cut in each of its parts.
+		for len in (FIRST..AFTER).step_by(7) {
+			let e = error(Transaction::read(&draft.as_bytes()[..len]));
+			assert_eq!(e, Code::TransactionLength, "{len}");
+		}
+	}
+
+	/// The policies' order: by address, none twice, and one that binds last.
+	#[test]
+	fn policies_have_one_order() {
+		let ways = [[Way::signed(1, &[A])], [Way::signed(1, &[B])]];
+		let bound = [output(&A, 5, &[0; MEMO])];
+		let binding = [Way {
+			outputs: Outputs::These(policy::cover(&bound)),
+			..Way::OPEN
+		}];
+		let inputs = [[input(1, 10, 0)], [input(2, 10, 0)], [input(3, 10, 0)]];
+		let using = [
+			using(Policy(&ways[0]), 0, &inputs[0]),
+			using(Policy(&ways[1]), 0, &inputs[1]),
+			Using {
+				covered: 1,
+				..using(Policy(&binding), 0, &inputs[2])
+			},
+		];
+		let draft = Draft::with_policies(&[], &using, &bound).unwrap();
+		let again = Draft::with_policies(&[], &[using[2], using[1], using[0]], &bound).unwrap();
+		assert_eq!(draft.as_bytes(), again.as_bytes());
+		// What's shown of each: of the first two as long.
+		let bytes = draft.as_bytes();
+		let (signed, open) = (NUMBERS + 4 * 32 + 32, NUMBERS + 4 * 32 + 2);
+		let (head, rest) = bytes.split_at(COUNTS);
+		let (first, rest) = rest.split_at(signed);
+		let (second, rest) = rest.split_at(signed);
+		let (last, rest) = rest.split_at(open);
+		for (shown, code) in [
+			([first, second, last], None),
+			([second, first, last], Some(Code::PoliciesOutOfOrder)),
+			([first, first, last], Some(Code::PoliciesOutOfOrder)),
+			([first, last, second], Some(Code::PoliciesOutOfOrder)),
+			([last, first, second], Some(Code::PoliciesOutOfOrder)),
+		] {
+			let bytes = [head, shown[0], shown[1], shown[2], rest].concat();
+			assert_eq!(
+				Transaction::read(&bytes).err().map(|e| e.code().clone()),
+				code
+			);
+		}
+		// Two that bind.
+		let twice = [head, first, last, last, rest].concat();
+		let mut twice = twice;
+		let signatures = twice.len() - SIGNATURE_SIZE;
+		twice.truncate(signatures);
+		assert_eq!(error(Transaction::read(&twice)), Code::PoliciesOutOfOrder);
+		// Its outputs and names are held to the same rules as any's.
+		let free = [output(&A, 0, &[0; MEMO])];
+		let e = error(Draft::with_policies(&[], &using[..1], &free));
+		assert_eq!(e, Code::OutputWithoutValue);
+		// Nothing made: it's all for whoever makes the block.
+		assert!(Draft::with_policies(&[], &using[..1], &[]).is_ok());
+	}
+
+	/// What's said to be shown has to be the policy's.
+	#[test]
+	fn a_draft_shows_what_the_policy_asks() {
+		let ways = policy::tests::example();
+		let bound = policy::tests::bound();
+		let one = [input(4, 2000, 4)];
+		let try_with = |using: Using, outputs: &[Output]| {
+			let draft = Draft::with_policies(&[], &[using], outputs);
+			draft.map(|_| ()).map_err(|e| e.code().clone())
+		};
+		let of = |way| using(Policy(&ways), way, &one);
+		let bad = Err(Code::PolicyMalformed);
+		let secret = |secret| Using { secret, ..of(1) };
+		assert_eq!(try_with(secret(Some([9; 32])), &bound), Ok(()));
+		assert_eq!(try_with(secret(Some([8; 32])), &bound), bad);
+		assert_eq!(try_with(secret(None), &bound), bad);
+		let covers = |covered| Using { covered, ..of(2) };
+		assert_eq!(try_with(covers(2), &bound), Ok(()));
+		assert_eq!(try_with(covers(1), &bound), bad);
+		let [first, second] = bound;
+		assert_eq!(try_with(covers(2), &[second, first]), bad);
+		assert_eq!(try_with(covers(2), &[first, second, first]), Ok(()));
+		// A way it doesn't have, or a policy that isn't one.
+		let none = Using { way: 4, ..of(0) };
+		assert_eq!(try_with(none, &bound), bad);
+		let unsound = [Way::signed(2, &[A])];
+		assert_eq!(try_with(using(Policy(&unsound), 0, &one), &bound), bad);
+		let many = [Way::OPEN; policy::WAYS + 1];
+		assert_eq!(try_with(using(Policy(&many), 0, &one), &bound), bad);
+	}
+
+	/// Every byte that isn't a signature is in the ID, but how many outputs a
+	/// channel's keys signed: another number, and it's not what they signed.
+	#[test]
+	fn the_commitment_covers_policies() {
+		let draft = with_policies();
+		let bytes = draft.as_bytes();
+		let read = Transaction::read(bytes).unwrap();
+		let id = read.commitment(&DEV);
+		let signed = bytes.len() - 4 * SIGNATURE_SIZE;
+		let messages = |transaction: &Transaction| -> Vec<_> {
+			let signed = transaction.policies_signatures(&DEV, id);
+			signed.map(|(key, message, _)| (*key, message)).collect()
+		};
+		let (mut others, mut same) = (0, Vec::new());
+		for at in FIRST..signed {
+			for bit in [0, 1, 7] {
+				let mut bytes = bytes.to_vec();
+				bytes[at] ^= 1 << bit;
+				let Ok(transaction) = Transaction::read(&bytes) else {
+					continue;
+				};
+				match transaction.commitment(&DEV) == id {
+					true => {
+						assert_ne!(messages(&transaction), messages(&read));
+						same.push(at);
+					}
+					false => others += 1,
+				}
+			}
+		}
+		assert_eq!(same, [AFTER - 2], "3 of them, where 2 were signed");
+		assert!(others > 3 * (signed - FIRST) / 2, "{others}");
+	}
+
+	/// Whoever signs for a policy: the ID, or a channel's state, which can be
+	/// signed long before.
+	#[test]
+	fn a_policys_keys_sign() {
+		let mut rng = Rng::new().unwrap();
+		let keys: [SecretKey<Quick>; 3] = [(); 3].map(|_| SecretKey::generate(&mut rng));
+		let addresses = keys.each_ref().map(|key| key.public_key().to_bytes());
+		let ways = [
+			Way::signed(2, &addresses),
+			Way {
+				outputs: Outputs::Channel {
+					channel: [5; 32],
+					above: 0,
+				},
+				..Way::signed(2, &addresses[..2])
+			},
+		];
+		let bound = [output(&A, 15, &[0; MEMO])];
+		let inputs = [[input(1, 10, 0)], [input(2, 10, 0)]];
+		let using = [
+			// The first key and the third.
+			Using {
+				signing: 0b101,
+				..using(Policy(&ways), 0, &inputs[0])
+			},
+			Using {
+				state: 3,
+				covered: 1,
+				..using(Policy(&ways), 1, &inputs[1])
+			},
+		];
+		let signer = [(addresses[0], input(3, 10, 0))];
+		let mut draft = Draft::with_policies(&signer, &using, &bound).unwrap();
+		draft = draft.stamped(&[7; 32]);
+		let check = |bytes: &[u8]| {
+			let transaction = Transaction::read(bytes).unwrap();
+			transaction.verify_with::<Quick>(&DEV).map(|_| ())
+		};
+		let bad = |i| Code::SignatureInvalid(i);
+		assert_eq!(error(check(draft.as_bytes())), bad(0));
+		// The first is the signer, and signs for both ways too.
+		assert!(draft.sign(&DEV, &keys[0]));
+		assert_eq!(error(check(draft.as_bytes())), bad(2));
+		assert!(draft.sign(&DEV, &keys[2]));
+		assert_eq!(error(check(draft.as_bytes())), bad(4));
+		// The second only the state: made with no transaction at hand.
+		let cover = policy::cover(&bound);
+		let state = |key, network, state| sign_state(key, network, &[5; 32], state, &cover);
+		let theirs = state(&keys[1], &DEV, 3);
+		type Made = [u8; SIGNATURE_SIZE];
+		let holds = |channel: &Hash, cover: &Hash, signature: &Made| {
+			verify_state::<Quick>(&addresses[1], &DEV, channel, 3, cover, signature)
+		};
+		assert!(holds(&[5; 32], &cover, &theirs));
+		assert!(!holds(&[4; 32], &cover, &theirs) && !holds(&[5; 32], &[6; 32], &theirs));
+		for wrong in [
+			state(&keys[0], &DEV, 3),
+			state(&keys[1], &DEV, 2),
+			state(&keys[1], &MAIN, 3),
+		] {
+			assert!(!holds(&[5; 32], &cover, &wrong));
+			let mut draft = draft.clone();
+			assert!(draft.put(&addresses[1], &wrong));
+			assert_eq!(error(check(draft.as_bytes())), bad(4));
+		}
+		let mut by_itself = draft.clone();
+		assert!(draft.put(&addresses[1], &theirs));
+		check(draft.as_bytes()).unwrap();
+		assert!(by_itself.sign(&DEV, &keys[1]));
+		assert_eq!(by_itself.as_bytes(), draft.as_bytes());
+		assert!(!draft.put(&A, &theirs), "no key of it");
+		// The third signs for the other policy alone; and the first for both,
+		// so its state goes where the channel is.
+		assert!(!draft.put(&addresses[2], &theirs));
+		let whole = draft.as_bytes().to_vec();
+		let first = whole.len() - STAMP - 2 * SIGNATURE_SIZE;
+		draft.bytes[first..first + SIGNATURE_SIZE].fill(0);
+		assert_eq!(error(check(draft.as_bytes())), bad(3));
+		assert!(draft.put(&addresses[0], &state(&keys[0], &DEV, 3)));
+		assert_eq!(draft.as_bytes(), whole);
+		let stranger = SecretKey::<Quick>::from_bytes(&[1; 64]);
+		assert!(!draft.clone().sign(&DEV, &stranger));
+		// Each of the five is needed.
+		let good = draft.as_bytes();
+		let start = good.len() - STAMP - 5 * SIGNATURE_SIZE;
+		for i in 0..5 {
+			let mut bytes = good.to_vec();
+			bytes[start + i * SIGNATURE_SIZE + 100] ^= 1;
+			assert_eq!(error(check(&bytes)), bad(i as u32));
+		}
+		// The state's signatures do for another transaction with its outputs,
+		// and the ID's don't.
+		let other = [Using {
+			inputs: &inputs[0],
+			..using[1]
+		}];
+		let more = [bound[0], output(&B, 1, &[0; MEMO])];
+		let mut other = Draft::with_policies(&[], &other, &more).unwrap();
+		assert!(other.put(&addresses[1], &theirs));
+		assert!(other.put(&addresses[0], &state(&keys[0], &DEV, 3)));
+		check(other.as_bytes()).unwrap();
+		assert_eq!(allocations_during(|| check(good).unwrap()), 0);
+	}
+
+	/// A key listed twice counts twice, and signs twice: whether by itself or
+	/// with what it signed before.
+	#[test]
+	fn a_key_listed_twice_signs_twice() {
+		let key = SecretKey::<Quick>::generate(&mut Rng::new().unwrap());
+		let mine = key.public_key().to_bytes();
+		let keys = [mine, B, mine];
+		let ways = [Way {
+			outputs: Outputs::Channel {
+				channel: [5; 32],
+				above: 0,
+			},
+			..Way::signed(2, &keys)
+		}];
+		let bound = [output(&A, 15, &[0; MEMO])];
+		let one = [input(1, 20, 0)];
+		let using = Using {
+			signing: 0b101,
+			state: 1,
+			covered: 1,
+			..using(Policy(&ways), 0, &one)
+		};
+		let mut signed = Draft::with_policies(&[], &[using], &bound).unwrap();
+		let mut put = signed.clone();
+		assert!(signed.sign(&DEV, &key));
+		let state = sign_state(&key, &DEV, &[5; 32], 1, &policy::cover(&bound));
+		assert!(put.put(&mine, &state));
+		assert_eq!(put.as_bytes(), signed.as_bytes());
+		let transaction = Transaction::read(put.as_bytes()).unwrap();
+		transaction.verify_with::<Quick>(&DEV).unwrap();
+	}
+
+	/// A transaction that nobody signs, spent by a secret alone: with no
+	/// signature, it has no stamp.
+	#[test]
+	fn a_secret_alone_opens_a_policy() {
+		let ways = [Way {
+			lock: Some(policy::lock(&[9; 32])),
+			..Way::OPEN
+		}];
+		let one = [input(4, 20, 4)];
+		let using = Using {
+			secret: Some([9; 32]),
+			..using(Policy(&ways), 0, &one)
+		};
+		let draft = Draft::with_policies(&[], &[using], &[output(&A, 15, &[0; MEMO])]).unwrap();
+		let transaction = Transaction::read(draft.as_bytes()).unwrap();
+		transaction.verify(&MAIN).unwrap();
+		let stamped = [draft.as_bytes(), &[7; STAMP]].concat();
+		assert_eq!(error(Transaction::read(&stamped)), Code::TransactionLength);
+		// Its names are its own to update.
+		let theirs = [record("bob", B)];
+		let using = Using {
+			updates: &theirs,
+			..using
+		};
+		let draft = Draft::with_policies(&[(C, input(5, 1, 0))], &[using], &[]).unwrap();
+		let transaction = Transaction::read(draft.as_bytes()).unwrap();
+		let owner = Policy(&ways).address();
+		let update = Op::Update { record: theirs[0] };
+		assert!(transaction.updates().eq([(owner, update)]));
+		assert!(transaction.ops().iter().eq([update]));
+		let mut other = draft.as_bytes().to_vec();
+		let last = other.len() - SIGNATURE_SIZE - 1;
+		other[last] ^= 1;
+		let other = Transaction::read(&other).unwrap();
+		assert_ne!(other.ops(), transaction.ops());
+		assert_ne!(other.commitment(&DEV), transaction.commitment(&DEV));
+	}
+
 	#[test]
 	#[ignore = "slow: has its own CI job"]
 	#[cfg(not(coverage))]
@@ -1264,10 +2175,50 @@ mod tests {
 		let _ = transaction.fee();
 	}
 
+	/// The same of policies: read or refused, and what's read holds
+	/// together.
+	fn policies_round(seed: u64) {
+		let mut rng = FuzzRng::new(seed);
+		let mut bytes = with_policies().as_bytes().to_vec();
+		for _ in 0..1 + rng.below(4) {
+			let at = match rng.one_in(3) {
+				true => rng.below(COUNTS),
+				false => FIRST + rng.below(AFTER + 80 - FIRST),
+			};
+			bytes[at] = match rng.one_in(2) {
+				true => rng.below(5) as u8,
+				false => rng.next() as u8,
+			};
+		}
+		if rng.one_in(4) {
+			let at = FIRST + rng.below(AFTER - FIRST);
+			bytes.drain(at..at + 1 + rng.below(40));
+		}
+		let Ok(transaction) = Transaction::read(&bytes) else {
+			return;
+		};
+		let id = transaction.commitment(&DEV);
+		let positions = transaction.spends().map(|s| s.0);
+		assert!(positions.eq(transaction.positions()));
+		let signing = transaction.policies_signatures(&DEV, id).count();
+		let signatures = transaction.signatures().len() + signing;
+		assert_eq!(signatures, transaction.signatures.len());
+		let binding = transaction
+			.policies()
+			.filter(|(shown, _)| shown.way.binds());
+		assert_eq!(
+			binding.count(),
+			usize::from(!transaction.covered().is_empty())
+		);
+		assert_eq!(transaction.updates().count(), transaction.updated.count());
+		let _ = transaction.fee();
+	}
+
 	#[test]
 	fn any_bytes_are_read_or_refused() {
 		for seed in 0..2000 {
 			round(seed);
+			policies_round(seed);
 		}
 	}
 
@@ -1275,6 +2226,9 @@ mod tests {
 	#[ignore = "fuzz: slow, has its own CI job"]
 	#[cfg(not(coverage))]
 	fn fuzz_transactions() {
-		fuzz("transactions", round);
+		fuzz("transactions", |seed| {
+			round(seed);
+			policies_round(seed);
+		});
 	}
 }

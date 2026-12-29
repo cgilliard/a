@@ -574,20 +574,20 @@ fn record_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-/// The height of the block of the commitment `commitment`, if a slot of the
-/// state keeps it.
+/// The height of the block of the commitment `commitment`, if its slot keeps
+/// it: of the blocks whose commitments may still be revealed.
 fn committed_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<D, P>,
 	commitment: &Hash,
 ) -> Result<Option<u32>, String> {
 	let state = keeper.store().state();
-	for slot in 0..name::SLOTS {
-		let kept = state
-			.slot(slot)
+	let tip = u32::try_from(state.blocks()).unwrap_or(u32::MAX);
+	for height in tip.saturating_sub(name::REVEAL_UNTIL - 1)..=tip {
+		let slot = state
+			.slot_of(height)
 			.map_err(|e| format!("The state couldn't be read: {e}"))?;
-		match kept.map(|kept| crate::names::of_kept(&kept)) {
-			Some((hash, height)) if hash == *commitment => return Ok(Some(height)),
-			_ => {}
+		if slot.is_some_and(|slot| slot.commitment == *commitment) {
+			return Ok(Some(height));
 		}
 	}
 	Ok(None)

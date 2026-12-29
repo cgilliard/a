@@ -1,11 +1,9 @@
 //! Taking the state at a sync point, beside the live one (see "State
 //! download" in `docs/protocol.md`).
 //!
-//! The state being taken is a second set of trees in the same file. Its
-//! outputs and names begin as the live ones, with the same roots, so every
-//! page is shared and nothing is copied; its slots, a few kilobytes, are
-//! taken whole each time, so they share nothing. Checked pieces are put in
-//! it a batch a commit, and the live chain goes on meanwhile: neither tree
+//! The state being taken is a second set of trees in the same file. They
+//! begin as the live ones, with the same roots, so every page is shared and
+//! nothing is copied. Checked pieces are put in it a batch a commit, and the live chain goes on meanwhile: neither tree
 //! frees a page the other has (see `state_tree::Beside`). What's left to
 //! take is where its hashes differ from the lists'.
 //!
@@ -33,14 +31,17 @@
 use super::{MAX_CHANGES, MAX_NAMED, Naming, Now, State, read_undo, to_page, write_named};
 use crate::domain::Hash;
 use crate::error::Error;
-use crate::names::{Names, NamesRoot, SlotsRoot};
+use crate::names::{Names, NamesRoot};
 use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction};
 use crate::past::{NameHashesRoot, PASTS, Past};
+use crate::slots::{SLOT, SLOTS_HEIGHT, Slots, SlotsRoot};
 use crate::state_tree::{
 	Beside, BesideOf, Change, EditOf, FREE_MOST, OUTPUT, Output, Pages, Record, RecordOf, Root,
 	RootOf, StateTree, TreeOf, free_most,
 };
-use crate::state_unit::{self, PIECE_NAMES, PIECE_OUTPUTS, Sent, Tree, Unit, UnitRoom};
+use crate::state_unit::{
+	self, PIECE_NAMES, PIECE_OUTPUTS, PIECE_SLOTS, Sent, Tree, Unit, UnitRoom,
+};
 use crate::touch;
 use std::ops::Range;
 
@@ -284,6 +285,27 @@ pub(super) fn names_beside(aside: &Aside) -> Option<BesideOf<'_, Names>> {
 	}
 }
 
+/// The same of the slots.
+pub(super) fn slots_beside(aside: &Aside) -> Option<BesideOf<'_, Slots>> {
+	if let Some(taken) = &aside.taking {
+		return Some(BesideOf {
+			root: &taken.slots,
+			from: 0,
+		});
+	}
+	match aside.shared(Tree::Slots)? {
+		Going {
+			root: Gone::Slots(root),
+			from,
+			..
+		} => Some(BesideOf {
+			root,
+			from: *from as u64,
+		}),
+		_ => unreachable!("of the slots"),
+	}
+}
+
 /// The live tree `root`, beside the one taken.
 fn live<S: Sent>(root: &RootOf<S>) -> BesideOf<'_, S> {
 	BesideOf {
@@ -304,13 +326,15 @@ fn put<D: Disk>(txn: &mut Transaction<'_, D>, now: &mut Now, aside: &Aside) -> R
 }
 
 /// Room for taking a state: what the tree taken has in a piece, of the
-/// outputs and of the names; and the outputs a piece puts. (The edits are
-/// in the state's room, and the names' in its `Naming`.)
+/// outputs, the names and the slots; and the outputs a piece puts. (The edits
+/// are in the state's room, and the names' in its `Naming`, as what a piece
+/// puts of the names and the slots is.)
 pub(super) struct Room {
 	unit: UnitRoom,
 	held: Vec<Record>,
 	outputs: Vec<Output>,
 	held_names: Vec<RecordOf<Names>>,
+	held_slots: Vec<RecordOf<Slots>>,
 }
 
 impl Room {
@@ -320,10 +344,12 @@ impl Room {
 			held: Vec::with_capacity(PIECE_OUTPUTS + 1),
 			outputs: Vec::with_capacity(PIECE_OUTPUTS),
 			held_names: Vec::with_capacity(PIECE_NAMES + 1),
+			held_slots: Vec::with_capacity(PIECE_SLOTS + 1),
 		};
 		touch::vec(&mut room.held, (1, [1; OUTPUT]));
 		touch::vec(&mut room.outputs, [1; OUTPUT]);
 		touch::vec(&mut room.held_names, (1, [1; crate::name::RECORD]));
+		touch::vec(&mut room.held_slots, (1, [1; SLOT]));
 		room
 	}
 }
@@ -484,7 +510,7 @@ impl<D: Disk> State<D> {
 			point,
 			outputs: self.now.tree,
 			names: self.now.names,
-			slots: SlotsRoot::default(),
+			slots: self.now.slots,
 		});
 		let mut aside = self.aside;
 		aside.taking = Some(Taken { point, ..taken });
@@ -519,7 +545,10 @@ impl<D: Disk> State<D> {
 				let tree = (&self.naming.names_tree, file, &taken.names);
 				differs_in(tree, unit, hashes, (name_bases, ours), out)
 			}
-			Tree::Slots => unreachable!("the slots are never a list"),
+			Tree::Slots => {
+				let tree = (&self.naming.slots_tree, file, &taken.slots);
+				differs_in(tree, unit, hashes, (bases, ours), out)
+			}
 		}
 	}
 
@@ -532,8 +561,7 @@ impl<D: Disk> State<D> {
 		match unit.tree() {
 			Tree::Outputs => crowded_in((&self.tree, file, &taken.outputs), unit),
 			Tree::Names => crowded_in((&self.naming.names_tree, file, &taken.names), unit),
-			// Taken whole.
-			Tree::Slots => Ok(false),
+			Tree::Slots => crowded_in((&self.naming.slots_tree, file, &taken.slots), unit),
 		}
 	}
 
@@ -541,21 +569,19 @@ impl<D: Disk> State<D> {
 	/// checked them), in the state taken, in place of what it has there. In a
 	/// commit of its own. Allocates nothing.
 	pub fn put_piece(&mut self, unit: Unit, records: &[Record]) -> Result<(), Error> {
-		self.put_pieces(&[(unit, 0..records.len())], records, &[])
+		self.put_pieces(&[(unit, 0..records.len())], (records, &[], &[]))
 	}
 
 	/// Puts each piece of `pieces`, its records the range it gives of
-	/// `records` if it's of the outputs, of `names` if it's of the names (as
-	/// `state_unit::take_piece` checked them), in the state taken, in place
-	/// of what it has there: all in one commit, so a disk's syncs are a
-	/// batch's, not a piece's. No piece twice, none of the slots
-	/// (`put_slots`), and none where the state taken is `crowded`. Allocates
-	/// nothing.
+	/// `records` if it's of the outputs, of `names` if it's of the names, of
+	/// `slots` if of the slots (as `state_unit::take_piece` checked them), in
+	/// the state taken, in place of what it has there: all in one commit, so a
+	/// disk's syncs are a batch's, not a piece's. No piece twice, and none
+	/// where the state taken is `crowded`. Allocates nothing.
 	pub fn put_pieces(
 		&mut self,
 		pieces: &[(Unit, Range<usize>)],
-		records: &[Record],
-		names: &[RecordOf<Names>],
+		(records, names, slots): (&[Record], &[RecordOf<Names>], &[RecordOf<Slots>]),
 	) -> Result<(), Error> {
 		let mut taken = self.aside.taking.expect("a state being taken");
 		let mut now = self.now;
@@ -581,41 +607,16 @@ impl<D: Disk> State<D> {
 						(&mut room.held_names, &mut naming.edits, &mut naming.records),
 					)?;
 				}
-				Tree::Slots => unreachable!("the slots are put with put_slots"),
+				Tree::Slots => {
+					taken.slots = put_in(
+						(&naming.slots_tree, &mut txn),
+						(taken.slots, live(&now.slots)),
+						(*unit, &slots[range.clone()]),
+						(&mut room.held_slots, &mut self.edits, &mut naming.kept),
+					)?;
+				}
 			}
 		}
-		let mut aside = self.aside;
-		aside.taking = Some(taken);
-		put(&mut txn, &mut now, &aside)?;
-		txn.commit(&now.to_bytes())?;
-		self.now = now;
-		self.aside = aside;
-		Ok(())
-	}
-
-	/// Puts the slots `records` (as `state_unit::take_piece` checked them,
-	/// the piece of the slots' whole tree) in the state taken, in place of
-	/// what it has of them. In a commit of its own. Allocates nothing.
-	pub fn put_slots(&mut self, records: &[RecordOf<crate::names::Slots>]) -> Result<(), Error> {
-		let mut taken = self.aside.taking.expect("a state being taken");
-		let mut now = self.now;
-		let mut txn = self.file.begin()?;
-		let naming = &mut self.naming;
-		// They share no pages: taken whole.
-		naming.slots_tree.free(&mut txn, &taken.slots)?;
-		naming.slotted.clear();
-		naming.kept.clear();
-		for (slot, kept) in records {
-			naming.slotted.push(EditOf {
-				position: *slot,
-				change: Change::Add(naming.kept.len() as u32),
-			});
-			naming.kept.push(*kept);
-		}
-		let mut ignore = |_: &mut Transaction<D>, _, _: &crate::names::Kept| Ok(());
-		let empty = SlotsRoot::default();
-		let slots = &naming.slots_tree;
-		taken.slots = slots.update(&mut txn, &empty, &naming.slotted, &naming.kept, &mut ignore)?;
 		let mut aside = self.aside;
 		aside.taking = Some(taken);
 		put(&mut txn, &mut now, &aside)?;
@@ -630,12 +631,6 @@ impl<D: Disk> State<D> {
 	/// Allocates nothing.
 	pub fn clear(&mut self, unit: Unit) -> Result<bool, Error> {
 		let mut taken = self.aside.taking.expect("a state being taken");
-		if unit.tree() == Tree::Slots {
-			if taken.slots != SlotsRoot::default() {
-				self.put_slots(&[])?;
-			}
-			return Ok(true);
-		}
 		let mut now = self.now;
 		let mut txn = self.file.begin()?;
 		let cleared = match unit.tree() {
@@ -648,7 +643,15 @@ impl<D: Disk> State<D> {
 				taken.outputs = root;
 				(cleared, changed)
 			}
-			_ => {
+			Tree::Slots => {
+				let tree = (&self.naming.slots_tree, &mut txn);
+				let edits = (&mut self.edits, CLEAR);
+				let (root, cleared) = clear_in(tree, (taken.slots, live(&now.slots)), unit, edits)?;
+				let changed = root != taken.slots;
+				taken.slots = root;
+				(cleared, changed)
+			}
+			Tree::Names => {
 				let naming = &mut self.naming;
 				let tree = (&naming.names_tree, &mut txn);
 				let edits = (&mut naming.edits, CLEAR.min(MAX_NAMED));
@@ -697,7 +700,7 @@ impl<D: Disk> State<D> {
 		let live = [
 			going(Gone::Outputs(now.tree), true),
 			going(Gone::Names(now.names), true),
-			going(Gone::Slots(now.slots), false),
+			going(Gone::Slots(now.slots), true),
 		];
 		let mut txn = self.file.begin()?;
 		let pasts = now.pasts.iter().flatten();
@@ -718,7 +721,7 @@ impl<D: Disk> State<D> {
 			*slots.next().expect("room for each") = Some(going);
 		}
 		for past in now.pasts.iter().flatten() {
-			if let Some(page) = past.named.slots {
+			for page in past.named.slot_pages() {
 				txn.free(page)?;
 			}
 		}
@@ -752,7 +755,7 @@ impl<D: Disk> State<D> {
 		let gone = [
 			(Gone::Outputs(taken.outputs), true),
 			(Gone::Names(taken.names), true),
-			(Gone::Slots(taken.slots), false),
+			(Gone::Slots(taken.slots), true),
 		];
 		let mut slots = aside.going.iter_mut();
 		for (root, shared) in gone.into_iter().filter(|(root, _)| !root.is_empty()) {
@@ -802,7 +805,7 @@ impl<D: Disk> State<D> {
 			let going = slot.as_mut().unwrap();
 			let height = match going.root {
 				Gone::Outputs(_) => crate::state_tree::HEIGHT,
-				Gone::Slots(_) => crate::names::SLOTS_HEIGHT,
+				Gone::Slots(_) => SLOTS_HEIGHT,
 				Gone::Names(_) | Gone::NameHashes(_) => crate::name::HEIGHT,
 			};
 			let mut budget = TIDY.max(free_most(height));
@@ -874,7 +877,7 @@ pub(super) fn check<D: Disk>(
 	if let Some(taken) = &aside.taking {
 		tree.check_beside(file, (&taken.outputs, live(&now.tree)), check, all)?;
 		names.check_beside(file, (&taken.names, live(&now.names)), check, all)?;
-		slots.check(file, &taken.slots, check, all)?;
+		slots.check_beside(file, (&taken.slots, live(&now.slots)), check, all)?;
 	}
 	for going in aside.going.iter().flatten() {
 		match going.root {
@@ -924,8 +927,9 @@ mod tests {
 	use super::*;
 	use crate::error::Code;
 	use crate::page_file::tests::{Fault, SimDisk};
+	use crate::slots::SlotsTree;
 	use crate::state_tree::Outputs;
-	use crate::state_tree::tests::{Model, empty_hashes, output, simple_hash, state_of};
+	use crate::state_tree::tests::{Model, empty_hashes, output, simple_hash};
 	use crate::state_unit::LIST;
 	use crate::test_support::{FuzzRng, allocations_during, temp_dir};
 	use std::fs;
@@ -935,9 +939,25 @@ mod tests {
 	fn point_of(expected: &Expected, height: u64) -> Point {
 		Point {
 			height,
-			tip: state_of(&expected.model),
+			tip: expected.hash(),
 			next: expected.next,
 		}
+	}
+
+	/// Puts the slots `at` the point in the state being taken: few enough for
+	/// one piece.
+	fn take_slots<D: Disk>(
+		state: &mut State<D>,
+		at: &Expected,
+		between: &mut dyn FnMut(&mut State<D>),
+		allocated: &mut usize,
+	) {
+		let slots = crate::slots::tests::records_of(&at.firsts);
+		let piece = [(Unit::top(Tree::Slots), 0..slots.len())];
+		*allocated += allocations_during(|| {
+			state.put_pieces(&piece, (&[], &[], &slots)).unwrap();
+		});
+		between(state);
 	}
 
 	/// Takes the state `at` the point being taken, from the top down, as a
@@ -953,6 +973,7 @@ mod tests {
 		between: &mut dyn FnMut(&mut State<D>),
 		allocated: &mut usize,
 	) -> usize {
+		take_slots(state, at, between, allocated);
 		let empty = empty_hashes();
 		let top = simple_hash(0, Unit::TOP.height(), &at.model, &empty);
 		let mut units = vec![(Unit::TOP, top)];
@@ -1064,15 +1085,15 @@ mod tests {
 			};
 			let pieces = take_from(&mut state, &at, &mut between, &mut 0);
 			assert!(pieces > 0);
-			assert_eq!(state.taking().unwrap().1, state_of(&at.model));
+			assert_eq!(state.taking().unwrap().1, at.hash());
 			// Taken: nothing more differs, but the top, if a piece, is put
 			// again as it is.
 			let small = at.model.len() <= PIECE_OUTPUTS;
 			let again = take_from(&mut state, &at, &mut |_| {}, &mut 0);
 			assert_eq!(again, usize::from(small));
-			assert_eq!(state.taking().unwrap().1, state_of(&at.model));
+			assert_eq!(state.taking().unwrap().1, at.hash());
 			assert!(!state.swap(&[3; 32]).unwrap());
-			assert!(state.swap(&state_of(&at.model)).unwrap());
+			assert!(state.swap(&at.hash()).unwrap());
 			assert!(state.taking().is_none());
 			assert_is(&mut state, &at, 6);
 			assert_eq!(state.undoable(), 0);
@@ -1097,7 +1118,7 @@ mod tests {
 			}
 			assert!(tidied >= 2, "{tidied}");
 			assert!(state.can_take());
-			assert_eq!(state.hash(), state_of(&after.model));
+			assert_eq!(state.hash(), after.hash());
 			state.check(true).unwrap();
 		}
 	}
@@ -1116,18 +1137,15 @@ mod tests {
 		let first = theirs[2].1.clone();
 		state.take(point_of(&first, 4)).unwrap();
 		take_from(&mut state, &first, &mut |_| {}, &mut 0);
-		assert_eq!(state.taking().unwrap().1, state_of(&first.model));
+		assert_eq!(state.taking().unwrap().1, first.hash());
 		let mut state = load(state.into_disk(), 4);
-		assert_eq!(
-			state.taking().unwrap(),
-			(point_of(&first, 4), state_of(&first.model))
-		);
+		assert_eq!(state.taking().unwrap(), (point_of(&first, 4), first.hash()));
 		// The next point, further on.
 		let later = theirs[5].1.clone();
 		state.take(point_of(&later, 7)).unwrap();
 		take_from(&mut state, &later, &mut |_| {}, &mut 0);
-		assert_eq!(state.taking().unwrap().1, state_of(&later.model));
-		assert!(state.swap(&state_of(&later.model)).unwrap());
+		assert_eq!(state.taking().unwrap().1, later.hash());
+		assert!(state.swap(&later.hash()).unwrap());
 		assert_is(&mut state, &later, 7);
 		while state.tidy().unwrap() {}
 		state.check(true).unwrap();
@@ -1157,7 +1175,7 @@ mod tests {
 		// And can be taken again.
 		state.take(point_of(&at, 6)).unwrap();
 		take_from(&mut state, &at, &mut |_| {}, &mut 0);
-		assert!(state.swap(&state_of(&at.model)).unwrap());
+		assert!(state.swap(&at.hash()).unwrap());
 		assert_is(&mut state, &at, 6);
 	}
 
@@ -1170,6 +1188,7 @@ mod tests {
 		Expected {
 			next: count,
 			model: (0..count).map(|i| (i, output(i))).collect(),
+			firsts: vec![],
 		}
 	}
 
@@ -1188,7 +1207,7 @@ mod tests {
 		}
 		state.take(point_of(&at, 1)).unwrap();
 		take_from(&mut state, &at, &mut |_| {}, &mut 0);
-		assert!(state.swap(&state_of(&at.model)).unwrap());
+		assert!(state.swap(&at.hash()).unwrap());
 		assert_is(&mut state, &at, 1);
 		while state.tidy().unwrap() {}
 		state.check(true).unwrap();
@@ -1209,6 +1228,7 @@ mod tests {
 		let live = Expected {
 			next: count,
 			model: (0..count).map(|i| (i, output(i))).collect(),
+			firsts: vec![],
 		};
 		let mut at = live.clone();
 		at.model.pop_last();
@@ -1233,8 +1253,8 @@ mod tests {
 		let mut allocated = 0;
 		assert_eq!(take_from(&mut state, &at, &mut |_| {}, &mut allocated), 1);
 		assert_eq!(allocated, 0);
-		assert!(state.swap(&state_of(&at.model)).unwrap());
-		assert_eq!(state.hash(), state_of(&at.model));
+		assert!(state.swap(&at.hash()).unwrap());
+		assert_eq!(state.hash(), at.hash());
 		assert_eq!(state.check(true).unwrap(), PIECE_OUTPUTS as u64);
 		while state.tidy().unwrap() {}
 		state.take(point_of(&at, 1)).unwrap();
@@ -1300,7 +1320,7 @@ mod tests {
 		assert!((1..25).contains(&pieces), "{pieces}");
 		assert_is(&mut state, &ours[blocks - 1].1, blocks as u64);
 		state.check(true).unwrap();
-		assert!(state.swap(&state_of(&at.model)).unwrap());
+		assert!(state.swap(&at.hash()).unwrap());
 		let mut after = at.clone();
 		let mut tidied = 0;
 		while state.tidy().unwrap() {
@@ -1331,12 +1351,13 @@ mod tests {
 		let at = Expected {
 			next: position(9999) + 1,
 			model,
+			firsts: vec![],
 		};
 		state.take(point_of(&at, 300)).unwrap();
 		let pieces = take_from(&mut state, &at, &mut |_| {}, &mut 0);
 		// 3 of the lowest, 24 of 128 outputs of 29, and one of 35.
 		assert_eq!(pieces, 3 + 24 + 1);
-		assert!(state.swap(&state_of(&at.model)).unwrap());
+		assert!(state.swap(&at.hash()).unwrap());
 		assert_is(&mut state, &at, 300);
 		// It has nothing to free but the empty tree it had.
 		assert!(!state.tidy().unwrap());
@@ -1358,7 +1379,7 @@ mod tests {
 		let theirs = chain(&ours[0].1, 5, &mut rng);
 		let at = theirs[4].1.clone();
 		let mut allocated = 0;
-		let (point, want) = (point_of(&at, 6), state_of(&at.model));
+		let (point, want) = (point_of(&at, 6), at.hash());
 		allocated += allocations_during(|| state.take(point).unwrap());
 		// A batch of the first pieces, in one commit, as a node puts them.
 		let (mut records, mut batch) = (Vec::new(), Vec::new());
@@ -1370,7 +1391,7 @@ mod tests {
 			batch.push((unit, from..records.len()));
 		}
 		assert!(!records.is_empty());
-		allocated += allocations_during(|| state.put_pieces(&batch, &records, &[]).unwrap());
+		allocated += allocations_during(|| state.put_pieces(&batch, (&records, &[], &[])).unwrap());
 		take_from(&mut state, &at, &mut |_| {}, &mut allocated);
 		allocated += allocations_during(|| assert!(state.swap(&want).unwrap()));
 		allocated += allocations_during(|| while state.tidy().unwrap() {});
@@ -1394,7 +1415,7 @@ mod tests {
 		let at = theirs[4].1.clone();
 		let point = point_of(&at, 6);
 		state.take(point).unwrap();
-		let want = state_of(&at.model);
+		let want = at.hash();
 		let live = ours[3].1.clone();
 		// Each step of taking, one at a time, with a cut at each moment of it.
 		let mut steps = 0;
@@ -1464,12 +1485,12 @@ mod tests {
 		let after = alone.taking().unwrap().1;
 		assert_ne!(before, after);
 		let mut together = load(disk.clone(), 4);
-		together.put_pieces(&batch, &records, &[]).unwrap();
+		together.put_pieces(&batch, (&records, &[], &[])).unwrap();
 		assert_eq!(together.taking().unwrap().1, after);
 		together.check(true).unwrap();
 		for cut in 0.. {
 			let mut cut_state = load(disk.clone().with(Fault::PowerCut(cut)), 4);
-			if cut_state.put_pieces(&batch, &records, &[]).is_ok() {
+			if cut_state.put_pieces(&batch, (&records, &[], &[])).is_ok() {
 				assert!(cut > 2, "{cut}");
 				break;
 			}
@@ -1493,7 +1514,7 @@ mod tests {
 		let unit = Unit::new(Tree::Outputs, 11, 1).unwrap();
 		let records = [(unit.base() as u64, [1; OUTPUT])];
 		state
-			.put_pieces(&[(unit, 0..1), (unit, 0..1)], &records, &[])
+			.put_pieces(&[(unit, 0..1), (unit, 0..1)], (&records, &[], &[]))
 			.unwrap();
 	}
 
@@ -1506,7 +1527,15 @@ mod tests {
 			state.swap(want)?;
 			return Ok(false);
 		}
-		// The first piece that differs, or part to empty.
+		// The slots, if they differ; or the first piece that does, or part to
+		// empty.
+		let slots = crate::slots::tests::records_of(&at.firsts);
+		let taken = state.aside.taking.unwrap().slots;
+		if state.naming.slots_tree.hash(&taken) != crate::slots::tests::root_of(&at.firsts) {
+			let piece = [(Unit::top(Tree::Slots), 0..slots.len())];
+			state.put_pieces(&piece, (&[], &[], &slots))?;
+			return Ok(false);
+		}
 		let empty = empty_hashes();
 		let mut unit = Unit::TOP;
 		let mut differ = Vec::with_capacity(LIST);
@@ -1542,25 +1571,22 @@ mod tests {
 		match unit.tree() {
 			Tree::Outputs => StateTree::new().empty(unit.height()),
 			Tree::Names => crate::names::NamesTree::new().empty(unit.height()),
-			Tree::Slots => crate::names::SlotsTree::new().empty(unit.height()),
+			Tree::Slots => SlotsTree::new().empty(unit.height()),
 		}
 	}
 
 	/// Takes into `state` the state at `past`'s point as `from` serves it,
 	/// unit by unit, as a node does, the point's state `point`: the outputs'
 	/// top first, then each part that differs, a list or a piece, of the
-	/// outputs and the names; and the slots whole. `between` is called after
-	/// each commit. How many bytes its calls allocated.
+	/// outputs, the names and the slots. `between` is called after each
+	/// commit. How many bytes its calls allocated.
 	fn take_served<D: Disk>(
 		state: &mut State<D>,
 		(from, past, point): (&State<SimDisk>, &Past, Hash),
 		between: &mut dyn FnMut(&mut State<D>),
 	) -> usize {
 		use crate::state_unit::{self, Form, unit_room};
-		let (names_tree, slots_tree) = (
-			crate::names::NamesTree::new(),
-			crate::names::SlotsTree::new(),
-		);
+		let (names_tree, slots_tree) = (crate::names::NamesTree::new(), SlotsTree::new());
 		let tree = StateTree::new();
 		let (mut room, mut out) = (UnitRoom::new(), unit_room());
 		let (mut hashes, mut records) = (Vec::with_capacity(LIST), Vec::new());
@@ -1624,20 +1650,15 @@ mod tests {
 							&mut hashes,
 							&mut names,
 						),
-						Tree::Slots => {
-							let unit = (&slots_tree, unit, next, &hash);
-							let piece = state_unit::take_piece(
-								unit.0, unit.1, unit.2, unit.3, &out, &mut slots,
-							);
-							assert!(piece && !slots.is_empty());
-							// Taken again, as at a point gone on: what was
-							// taken goes.
-							let half = &slots[..slots.len() / 2];
-							allocated += allocations_during(|| state.put_slots(half).unwrap());
-							allocated += allocations_during(|| state.put_slots(&slots).unwrap());
-							between(state);
-							continue;
-						}
+						Tree::Slots => state_unit::read_unit(
+							&slots_tree,
+							unit,
+							next,
+							&hash,
+							&out,
+							&mut hashes,
+							&mut slots,
+						),
 					};
 					read.unwrap()
 				}
@@ -1665,12 +1686,17 @@ mod tests {
 					assert!(state_unit::piece_holds(&tree, unit, &hash, &records));
 					[(unit, 0..records.len())]
 				}
-				_ => {
+				Tree::Names => {
 					assert!(state_unit::piece_holds(&names_tree, unit, &hash, &names));
 					[(unit, 0..names.len())]
 				}
+				Tree::Slots => {
+					assert!(state_unit::piece_holds(&slots_tree, unit, &hash, &slots));
+					[(unit, 0..slots.len())]
+				}
 			};
-			allocated += allocations_during(|| state.put_pieces(&put, &records, &names).unwrap());
+			let all = (&records[..], &names[..], &slots[..]);
+			allocated += allocations_during(|| state.put_pieces(&put, all).unwrap());
 			between(state);
 		}
 		allocated
@@ -1683,13 +1709,29 @@ mod tests {
 	/// chain goes on from it as it did there.
 	#[test]
 	fn names_and_slots_are_taken_beside_the_live_ones() {
-		use super::super::tests::{NameChain, fill_names, named, some_names};
+		names_taken_beside("state_take_names", 0);
+	}
+
+	/// And with as many slots as a week and more of blocks, which are a list
+	/// and its pieces; and with all there can be, which go round.
+	#[test]
+	fn many_slots_are_taken_beside_the_live_ones() {
+		names_taken_beside("state_take_slots", 1500);
+		names_taken_beside("state_take_all_slots", crate::slots::SLOTS - 4);
+	}
+
+	/// With names, of blocks from after the height `from`, a sync point; in
+	/// a directory by `name`.
+	fn names_taken_beside(name: &str, from: u32) {
+		use super::super::tests::{NameChain, fill_names, fill_slots, some_names};
+		let begin = |state: &mut State<_>| fill_slots(state, from);
 		let mut rng = FuzzRng::new(12);
 		// The server's chain: from names of its own, a past every 4 blocks.
 		let mut server = load(SimDisk::new(), 64).with_sync_points(4);
 		let records = some_names(900, 600);
 		fill_names(&mut server, &records);
 		let mut chain = NameChain::of(&records);
+		chain.slots = begin(&mut server);
 		let (mut blocks, mut forked) = (Vec::new(), None);
 		for _ in 0..10 {
 			// Past where ours forks, few names change a block: so most
@@ -1698,39 +1740,41 @@ mod tests {
 				chain.updates = 3;
 				forked = Some(chain.clone());
 			}
-			let ops = chain.block(server.blocks() as u32 + 1, &mut rng);
-			named(&mut server, &ops).unwrap();
-			blocks.push(ops);
+			let block = chain.block(server.blocks() as u32 + 1, &mut rng);
+			block.apply(&mut server).unwrap();
+			blocks.push(block);
 		}
 		let past = *server.pasts().max_by_key(|past| past.height).unwrap();
-		assert_eq!(past.height, 8);
-		let point = server.pasts().map(|p| p.height).max().unwrap();
+		assert_eq!(past.height, u64::from(from) + 8);
+		let point = 8;
 		// Its state at the point: undone to it, and on again.
 		let mut at = load(SimDisk::new(), 64).with_sync_points(4);
 		fill_names(&mut at, &records);
-		for ops in &blocks[..point as usize] {
-			named(&mut at, ops).unwrap();
+		begin(&mut at);
+		for block in &blocks[..point] {
+			block.apply(&mut at).unwrap();
 		}
 		let want = at.hash();
 		// Ours: the server's chain to just below the point, so most pages
 		// are the point's too, and shared; then a fork of its own, going on
 		// as it takes the point's. In a file, so what it allocates is its
 		// own.
-		let dir = temp_dir("state_take_names");
+		let dir = temp_dir(name);
 		let path = dir.join("state.dat");
 		super::super::create(&path).unwrap();
 		let mut state = super::super::open(&path).unwrap().with_sync_points(4);
 		fill_names(&mut state, &records);
-		for ops in &blocks[..7] {
-			named(&mut state, ops).unwrap();
+		fill_slots(&mut state, from);
+		for block in &blocks[..7] {
+			block.apply(&mut state).unwrap();
 		}
 		let mut live = forked.unwrap();
 		let mut commits = 0;
 		let mut between = |state: &mut State<std::fs::File>| {
 			commits += 1;
 			if commits % 3 == 0 {
-				let ops = live.block(state.blocks() as u32 + 1, &mut FuzzRng::new(commits));
-				named(state, &ops).unwrap();
+				let block = live.block(state.blocks() as u32 + 1, &mut FuzzRng::new(commits));
+				block.apply(state).unwrap();
 			}
 			if commits % 7 == 0 {
 				state.check(true).unwrap();
@@ -1755,6 +1799,9 @@ mod tests {
 			Unit::new(Tree::Names, 121, 0).unwrap(),
 			Unit::new(Tree::Names, 121, 63).unwrap(),
 			Unit::top(Tree::Slots),
+			Unit::new(Tree::Slots, 10, 0).unwrap(),
+			Unit::new(Tree::Slots, 10, 1).unwrap(),
+			Unit::new(Tree::Slots, 10, 63).unwrap(),
 		] {
 			assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
 			assert!(
@@ -1774,8 +1821,8 @@ mod tests {
 		}
 		state.check(true).unwrap();
 		// And the chain goes on from the point as it did there.
-		for ops in &blocks[point as usize..] {
-			named(&mut state, ops).unwrap();
+		for block in &blocks[point..] {
+			block.apply(&mut state).unwrap();
 		}
 		assert_eq!(state.hash(), server.hash());
 		state.check(true).unwrap();

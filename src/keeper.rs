@@ -895,15 +895,33 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// Into `job`, the transactions of the pool for the block: the best
 	/// paying a byte first, each passed over that the block hasn't room
 	/// for: its bytes (`state::MAX_BODY`), its leaves (`mine_leaves`), with
-	/// the reward, and the job's room. Allocates nothing, but to build an
-	/// error.
+	/// the reward, and the job's room; or that isn't for the next block, as
+	/// one whose height was undone. Allocates nothing, but to build an error.
+	///
+	/// Policies are proven in parts of their own. One in the middle of the
+	/// rest would close a leaf that has room to spare, and so would what comes
+	/// after it: so they go last, and with them, where their parts have room
+	/// left, what the leaves before them haven't room for.
 	fn fill(&mut self, job: &mut Job) -> Result<(), Error> {
 		use crate::block_proof::{Leaves, PART_ROOMS, ROOT_ROOM};
 		use crate::state::MAX_BODY;
 		use crate::state_tree::OUTPUT;
 		let mut best = std::mem::take(&mut self.best);
 		self.pool.best(&mut best);
-		let mut leaves = Leaves::new(ROOT_ROOM, &PART_ROOMS);
+		// The leaves of the first, and of those after them.
+		let mut leaves = [
+			Leaves::new(ROOT_ROOM, &PART_ROOMS),
+			Leaves::after_others(&PART_ROOMS),
+		];
+		let most = self.mine_leaves;
+		let with = |leaves: &[Leaves; 2], transaction: &Transaction, after: bool| {
+			let mut leaves = *leaves;
+			leaves[usize::from(after)].add(transaction);
+			let mut rewarded = leaves;
+			rewarded[usize::from(leaves[1].count() > 0)].add_reward();
+			let count = rewarded[0].count() + rewarded[1].count();
+			(count <= most).then_some((leaves, after))
+		};
 		// The reward is always there.
 		let mut body = OUTPUT;
 		for id in &best {
@@ -911,18 +929,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			let transaction = Transaction::read(bytes).expect("held");
 			let (spends, outputs) = (transaction.positions().len(), transaction.outputs().len());
 			let more = block_body::body_bytes(&transaction);
-			let mut after = leaves;
-			after.add(&transaction);
-			let mut with_reward = after;
-			with_reward.add_reward();
-			if with_reward.count() > self.mine_leaves
-				|| body + more > MAX_BODY
-				|| !job.has_room(bytes.len(), spends, outputs)
-			{
+			if body + more > MAX_BODY || !job.has_room(bytes.len(), spends, outputs) {
 				continue;
 			}
-			match job.add(bytes, self.store.state()) {
-				Ok(true) => (leaves, body) = (after, body + more),
+			let bound = transaction.has_policies();
+			let room = with(&leaves, &transaction, bound);
+			let spare = || (leaves[1].count() > 0).then(|| with(&leaves, &transaction, true));
+			let Some((counted, after)) = room.or_else(|| spare().flatten()) else {
+				continue;
+			};
+			match job.add_in(after, bytes, self.store.state()) {
+				Ok(true) => (leaves, body) = (counted, body + more),
 				Ok(false) => {}
 				Err(e) => {
 					self.best = best;
@@ -1893,6 +1910,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		}
 		self.pool.named(ops);
 		self.pool.taken(self.spent.iter().copied());
+		// What came before this block, of what follows from it: it's for the
+		// next, and for peers to be told of.
+		let (state, next) = (self.store.state(), header.height + 1);
+		let relay = &mut self.relay;
+		(self.pool).ready(self.secs, &mut AtTip { state, next }, |id, len| {
+			relay.taken(id, len);
+		})?;
 		if let Some(wallet) = &mut self.wallet {
 			// (Read again for its outputs: what was checked held `spent`.)
 			let block = block_bytes::read(bytes, &mut self.spent).expect("read as it was checked");
@@ -2406,6 +2430,7 @@ mod tests {
 	use crate::mining::tests::{Quick, begins};
 	use crate::mining::{Proves, mine_on, now};
 	use crate::network::{DEV, MAIN};
+	use crate::policy::{Policy, Way};
 	use crate::pool::Refusal;
 	use crate::rand::Rng;
 	use crate::sphincs::SecretKey;
@@ -2413,7 +2438,7 @@ mod tests {
 	use crate::store;
 	use crate::sync_file;
 	use crate::test_support::{allocations_during, temp_dir};
-	use crate::transaction::{Address, Draft, Input, output};
+	use crate::transaction::{Address, Draft, Input, Using, output};
 	use crate::wallet::{self, Amount, Keys, Kind, Stage};
 	use std::cell::Cell;
 	use std::fs::{self, File};
@@ -2929,7 +2954,7 @@ mod tests {
 		draft.as_bytes().to_vec()
 	}
 
-	/// The names and the commitments' slots are taken with the outputs: a
+	/// The names and the blocks' slots are taken with the outputs: a
 	/// name revealed before the point, and a commitment kept at it, are the
 	/// taker's.
 	#[test]
@@ -2975,6 +3000,33 @@ mod tests {
 		let state = (b.keeper.store().state(), a.keeper.store().state());
 		assert_eq!(state.0.hash(), state.1.hash());
 		assert_eq!(state.0.name(place).unwrap(), Some(alice.to_bytes()));
+		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
+	}
+
+	/// After more blocks than a piece has slots, they come as a list and its
+	/// pieces.
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_a_node_takes_many_slots_at_a_point() {
+		use crate::state_unit::PIECE_SLOTS;
+		let mut a = Node::spaced("keeper-slots-a", 4);
+		let point = PIECE_SLOTS as u32 + 4;
+		a.mine(point + 5);
+		let b = Node::spaced("keeper-slots-b", 4);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		let took = format!("Took the state at {point} ");
+		assert!(b.logged(&took), "{:?}", b.sent.lines);
+		let (ours, theirs) = (b.keeper.store().state(), a.keeper.store().state());
+		assert_eq!(ours.hash(), theirs.hash());
+		for height in [1, 1023, 1024, 1025, point, point + 1] {
+			let slot = ours.slot_of(height).unwrap();
+			assert!(slot.is_some(), "{height}");
+			assert_eq!(slot, theirs.slot_of(height).unwrap());
+		}
 		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
 	}
 
@@ -3521,6 +3573,34 @@ mod tests {
 			Reply::Text(text) => format!("{ask}\n{text}"),
 			_ => panic!("not text"),
 		}
+	}
+
+	/// A commitment can be revealed for 288 blocks after its own, and the
+	/// prompt says so to the last of them; then the name can be committed to
+	/// again, though the state keeps the commitment for long after.
+	#[test]
+	fn a_commitment_out_of_its_time_is_none() {
+		let mut a = Node::new("keeper-names-late");
+		let keys = with_wallet(&mut a, 1);
+		a.mine_to(3, keys.addresses()[0]);
+		said_signed(&mut a, &keys, "commit alice");
+		a.mine(1);
+		let until = 4 + crate::name::REVEAL_UNTIL;
+		a.mine(until - 1 - 4);
+		assert_eq!(
+			said_text(&mut a, "names"),
+			format!("alice  committed to in block 4: it can be revealed now, until block {until}")
+		);
+		a.mine(1);
+		let slot = a.keeper.store().state().slot_of(4).unwrap().unwrap();
+		assert_ne!(slot.commitment, crate::slots::NOTHING);
+		assert_eq!(
+			said_text(&mut a, "names"),
+			"alice  committed to: not in a block"
+		);
+		assert!(said_text(&mut a, "reveal alice").starts_with("The state has no commitment"));
+		let sent = said_signed(&mut a, &keys, "commit alice");
+		assert!(sent.contains("\nSent, as row "), "{sent}");
 	}
 
 	/// A wallet commits to a name, reveals it in its time, makes it stand for
@@ -5819,6 +5899,135 @@ mod tests {
 		node.keeper.world.mine_leaves = 2;
 		assert!(node.keeper.job(&mut job).unwrap());
 		assert_eq!(job.transactions().count(), 1);
+	}
+
+	/// Spends `coin`, at `at`, by the first way of `policy`, which no key signs:
+	/// all but `fee` to `to`.
+	fn from_policy(
+		policy: Policy,
+		(at, coin): (u64, &crate::state_tree::Output),
+		to: Address,
+		fee: u64,
+	) -> Vec<u8> {
+		let using = Using {
+			policy,
+			way: 0,
+			inputs: &[Input::of(at, coin)],
+			updates: &[],
+			signing: 0,
+			secret: None,
+			state: 0,
+			covered: 0,
+		};
+		let value = crate::transaction::value(coin) - fee;
+		let draft = Draft::with_policies(&[], &[using], &[output(&to, value, &[0; 4])]);
+		draft.unwrap().as_bytes().to_vec()
+	}
+
+	/// What spends from policies goes in blocks as anything does: after what
+	/// fills the leaves before, whatever it pays, and with more of the rest
+	/// where its own part has room.
+	#[test]
+	fn policies_go_after_the_rest_in_a_block() {
+		let ways = [Way::OPEN];
+		let policy = Policy(&ways);
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let me = key.public_key().to_bytes();
+		let mut node = Node::new("keeper-policies");
+		node.mine_to(1, me);
+		let coin = node.keeper.store().state().get(0).unwrap().unwrap();
+		// 24 coins of ours, and two of the policy's.
+		let each = crate::transaction::value(&coin) / 27;
+		let paid: Vec<_> = (0..26)
+			.map(|at| output([&me, &policy.address()][at / 24], each, &[0; 4]))
+			.collect();
+		let mut draft = Draft::new(&[(me, Input::of(0, &coin))], &paid).unwrap();
+		assert!(draft.sign(&MAIN, &key));
+		node.keeper.offer(draft.as_bytes(), now()).unwrap().unwrap();
+		node.mine(1);
+		assert!(node.keeper.pool().is_empty());
+		// One of the policy's pays the most.
+		let coin = node.keeper.store().state().get(25).unwrap().unwrap();
+		let best = from_policy(policy, (25, &coin), [9; 32], 9_000_000);
+		node.keeper.offer(&best, now()).unwrap().unwrap();
+		for at in 1..25 {
+			let paying = payment(&node, &key, at, [9; 32], 1_000_000 + at);
+			node.keeper.offer(&paying, now()).unwrap().unwrap();
+		}
+		let mut job = Job::new();
+		let mut order = |node: &mut Node, leaves: usize| {
+			node.keeper.world.mine_leaves = leaves;
+			assert!(node.keeper.job(&mut job).unwrap());
+			let mut counted = crate::block_proof::Leaves::new(
+				crate::block_proof::ROOT_ROOM,
+				&crate::block_proof::PART_ROOMS,
+			);
+			let policies: Vec<bool> = (job.transactions())
+				.map(|signed| {
+					counted.add(&signed.transaction());
+					signed.transaction().has_policies()
+				})
+				.collect();
+			counted.add_reward();
+			assert_eq!(counted.count(), leaves);
+			policies
+		};
+		// The root's leaf alone has no room for a policy; with a part, it's
+		// after the 8 that the root's leaf takes, and 10 more go with it.
+		assert_eq!(order(&mut node, 1), [false; 8]);
+		let mut expected = vec![false; 19];
+		expected[8] = true;
+		assert_eq!(order(&mut node, 2), expected);
+		// Mined, and gone from the pool.
+		node.mine(1);
+		assert_eq!(node.keeper.pool().len(), 6);
+		assert_eq!(node.keeper.store().state().get(25).unwrap(), None);
+	}
+
+	/// A transaction is quicker to pass on than the block it follows: a node
+	/// that has it first keeps it for that block, and then passes it on.
+	#[test]
+	fn what_comes_before_its_block_is_kept_for_it() {
+		// Of block 4, which a has and the others haven't: it's for block 5 at
+		// the soonest.
+		let ways = [Way {
+			after: 5,
+			..Way::OPEN
+		}];
+		let policy = Policy(&ways);
+		let mut a = Node::new("keeper-early-a");
+		a.mine_to(3, policy.address());
+		let (b, c) = (Node::new("keeper-early-b"), Node::new("keeper-early-c"));
+		let mut net = Net::new(vec![a, b, c]);
+		net.connect(0, 1);
+		net.connect(1, 2);
+		net.run(|net| net.synced(1, 0) && net.synced(2, 0));
+		let a = &mut net.nodes[0];
+		let coin = a.keeper.store().state().get(0).unwrap().unwrap();
+		let locked = from_policy(policy, (0, &coin), [9; 32], 1_000_000);
+		let early = a.keeper.offer(&locked, now()).unwrap();
+		assert_eq!(early, Err(Refusal::TooEarly));
+		a.mine(1);
+		let id = a.keeper.offer(&locked, now()).unwrap().unwrap();
+		// b has it before it's told of the block.
+		for _ in 0..10_000 {
+			if net.nodes[1].keeper.pool().knows(&id) {
+				break;
+			}
+			(net.nodes[0].sent.packets)
+				.retain(|(_, _, bytes)| packet::Header::parse(bytes).unwrap().kind != Type::Tip);
+			net.step();
+		}
+		let b = &net.nodes[1].keeper;
+		assert!(b.pool().knows(&id));
+		assert_eq!((b.tip().height, b.pool().len()), (3, 0));
+		net.run(|net| net.nodes[1].keeper.pool().get(&id).is_some());
+		assert_eq!(net.nodes[1].keeper.tip().height, 4);
+		net.run(|net| net.nodes[2].keeper.pool().get(&id).is_some());
+		assert_eq!(net.nodes[2].keeper.tip().height, 4);
+		net.nodes[2].mine(1);
+		net.run(|net| net.synced(0, 2) && net.synced(1, 2));
+		assert!(net.nodes.iter().all(|node| node.keeper.pool().is_empty()));
 	}
 
 	#[test]

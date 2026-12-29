@@ -35,8 +35,11 @@
 //! - **Name hashes:** as the outputs' hashes, of the names' parts of the
 //!   heights in `NAME_LEVELS`, in a tree of their own shape
 //!   ([`NameHashes`]), at places of their own (`name_key`).
-//! - **Slots:** the piece of the slots' whole tree at the point, as it's
-//!   sent (see `state_unit`), in a page of its own: none if they're empty.
+//! - **Slots** ([`crate::slots`]), as they're sent (see `state_unit`), each
+//!   unit in a page of its own: their whole tree's at the point; and of the
+//!   parts a block after the point changed, what they were there. A block
+//!   changes few, its own slot and those of the names it reveals: over a
+//!   past's life they're of one or two parts. The rest are now as they were.
 //!
 //! ```text
 //! a past in the root record (zeros if there's none):
@@ -51,8 +54,9 @@ use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
 use crate::name::{self, RECORD};
 use crate::names::{Held, NamesRoot};
-use crate::page_file::PageRef;
-use crate::state_tree::{HEIGHT, OUTPUT, Output, Root, RootOf, Shape, TreeOf};
+use crate::page_file::{Disk, MAX_PAGE, PageRef, Transaction};
+use crate::state_tree::{HEIGHT, OUTPUT, Output, Pages, Root, RootOf, Shape, TreeOf};
+use crate::state_unit::{LIST, Tree};
 
 /// How far apart sync points are, in blocks: a day. Part of the protocol, so
 /// that every node serves the same ones.
@@ -169,18 +173,105 @@ pub type NameHashesTree = TreeOf<NameHashes>;
 pub type NameHashesRoot = RootOf<NameHashes>;
 
 /// What a past keeps of the names and the slots (see the module's doc).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Named {
 	/// The names' root at the point, and the slots'.
 	pub names_at: Hash,
 	pub slots_at: Hash,
 	pub names: NamesRoot,
 	pub hashes: NameHashesRoot,
-	pub slots: Option<PageRef>,
+	/// The slots' whole tree at the point; and the pieces of its parts that
+	/// have changed since, if they have.
+	pub slots: KeptUnit,
+	pub slot_pieces: [KeptUnit; LIST],
+}
+
+/// How many pages a unit of the slots is kept in: one. (The unit tests'
+/// pages are small, so a few there.)
+const KEPT_PAGES: usize = Tree::Slots.piece_most().div_ceil(MAX_PAGE);
+
+/// A unit of the slots, as it's sent, kept in the state's file; or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptUnit([Option<PageRef>; KEPT_PAGES]);
+
+impl KeptUnit {
+	const SIZE: usize = KEPT_PAGES * PageRef::SIZE;
+
+	/// Writes `unit`, a unit's bytes.
+	pub fn write<D: Disk>(txn: &mut Transaction<'_, D>, unit: &[u8]) -> Result<Self, Error> {
+		let mut kept = Self::default();
+		for (page, bytes) in kept.0.iter_mut().zip(unit.chunks(MAX_PAGE)) {
+			*page = Some(txn.write(bytes)?);
+		}
+		Ok(kept)
+	}
+
+	/// Whether there's one.
+	pub fn is_some(&self) -> bool {
+		self.0[0].is_some()
+	}
+
+	/// Its bytes into `out`: which allocates nothing if it has room for the
+	/// most a unit has.
+	pub(crate) fn read(&self, pages: &impl Pages, out: &mut Vec<u8>) -> Result<(), Error> {
+		out.clear();
+		for page in self.pages() {
+			let from = out.len();
+			if from + page.len() > Tree::Slots.piece_most() {
+				return Err(pages.bad_page(page));
+			}
+			out.resize(from + page.len(), 0);
+			pages.read(page, &mut out[from..])?;
+		}
+		Ok(())
+	}
+
+	/// The pages it's in.
+	pub fn pages(&self) -> impl Iterator<Item = PageRef> {
+		self.0.iter().flatten().copied()
+	}
+
+	fn to_bytes(self) -> [u8; Self::SIZE] {
+		let mut bytes = [0; Self::SIZE];
+		let (pages, _) = bytes.as_chunks_mut::<{ PageRef::SIZE }>();
+		for (bytes, page) in pages.iter_mut().zip(self.pages()) {
+			*bytes = page.to_bytes();
+		}
+		bytes
+	}
+
+	fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+		let (pages, _) = bytes.as_chunks::<{ PageRef::SIZE }>();
+		Self(std::array::from_fn(|at| {
+			let page = PageRef::from_bytes(&pages[at]);
+			(page.len() > 0).then_some(page)
+		}))
+	}
+}
+
+impl Default for Named {
+	fn default() -> Self {
+		Self {
+			names_at: [0; 32],
+			slots_at: [0; 32],
+			names: NamesRoot::default(),
+			hashes: NameHashesRoot::default(),
+			slots: KeptUnit::default(),
+			slot_pieces: [KeptUnit::default(); LIST],
+		}
+	}
 }
 
 impl Named {
-	pub const SIZE: usize = 2 * 32 + 2 * NamesRoot::SIZE + PageRef::SIZE;
+	/// Before the pages of the slots.
+	const ROOTS: usize = 2 * 32 + 2 * NamesRoot::SIZE;
+	pub const SIZE: usize = Self::ROOTS + (1 + LIST) * KeptUnit::SIZE;
+
+	/// The pages of the slots.
+	pub fn slot_pages(&self) -> impl Iterator<Item = PageRef> {
+		let units = std::iter::once(&self.slots).chain(&self.slot_pieces);
+		units.flat_map(KeptUnit::pages)
+	}
 
 	pub fn to_bytes(&self) -> [u8; Self::SIZE] {
 		let mut bytes = [0; Self::SIZE];
@@ -188,22 +279,25 @@ impl Named {
 		bytes[..32].copy_from_slice(&self.names_at);
 		bytes[32..64].copy_from_slice(&self.slots_at);
 		bytes[64..64 + r].copy_from_slice(&self.names.to_bytes());
-		bytes[64 + r..64 + 2 * r].copy_from_slice(&self.hashes.to_bytes());
-		if let Some(page) = self.slots {
-			bytes[64 + 2 * r..].copy_from_slice(&page.to_bytes());
+		bytes[64 + r..Self::ROOTS].copy_from_slice(&self.hashes.to_bytes());
+		let (units, _) = bytes[Self::ROOTS..].as_chunks_mut::<{ KeptUnit::SIZE }>();
+		let all = std::iter::once(&self.slots).chain(&self.slot_pieces);
+		for (bytes, unit) in units.iter_mut().zip(all) {
+			*bytes = unit.to_bytes();
 		}
 		bytes
 	}
 
 	pub fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
 		let r = NamesRoot::SIZE;
-		let page = PageRef::from_bytes(bytes[64 + 2 * r..].try_into().unwrap());
+		let (units, _) = bytes[Self::ROOTS..].as_chunks::<{ KeptUnit::SIZE }>();
 		Self {
 			names_at: bytes[..32].try_into().unwrap(),
 			slots_at: bytes[32..64].try_into().unwrap(),
 			names: NamesRoot::from_bytes(bytes[64..64 + r].try_into().unwrap()),
-			hashes: NameHashesRoot::from_bytes(bytes[64 + r..64 + 2 * r].try_into().unwrap()),
-			slots: (page.len() > 0).then_some(page),
+			hashes: NameHashesRoot::from_bytes(bytes[64 + r..Self::ROOTS].try_into().unwrap()),
+			slots: KeptUnit::from_bytes(&units[0]),
+			slot_pieces: std::array::from_fn(|at| KeptUnit::from_bytes(&units[1 + at])),
 		}
 	}
 }
@@ -272,9 +366,21 @@ mod tests {
 			slots_at: [2; 32],
 			names: NamesRoot::from_bytes(&[3; NamesRoot::SIZE]),
 			hashes: NameHashesRoot::from_bytes(&[4; NamesRoot::SIZE]),
-			slots: Some(PageRef::from_bytes(&[5; PageRef::SIZE])),
+			slots: KeptUnit::from_bytes(&[5; KeptUnit::SIZE]),
+			..none
 		};
 		assert_eq!(Named::from_bytes(&named.to_bytes()), named);
+		// The pieces of the slots, each its own: and their pages, all of them.
+		let mut pieces = named;
+		for (at, piece) in [(0, 6), (7, 7), (LIST - 1, 8)] {
+			pieces.slot_pieces[at] = KeptUnit::from_bytes(&[piece; KeptUnit::SIZE]);
+			assert_eq!(Named::from_bytes(&pieces.to_bytes()), pieces);
+		}
+		let pages: Vec<PageRef> = pieces.slot_pages().collect();
+		let of = |byte: u8| PageRef::from_bytes(&[byte; PageRef::SIZE]);
+		assert_eq!(pages, [5, 6, 7, 8].map(|at| [of(at); KEPT_PAGES]).concat());
+		assert!(pieces.slot_pieces[7].is_some() && !pieces.slot_pieces[8].is_some());
+		assert_eq!(none.slot_pages().count(), 0);
 	}
 
 	/// Each level's name hashes have places of their own, all in the tree.

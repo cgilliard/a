@@ -25,7 +25,7 @@
 use crate::ask::{COMPRESSION, LOGIC, REACH};
 use crate::block::{
 	self, ALONE_64, FIRST_64, HEADS, LAST_12, LAST_64, Laid, MIDDLE_64, PUBLIC, THREADS, compress,
-	fix, mask, reg, registers, said, same, same_if, state_of, trees_hashed, within, within_hashed,
+	fix, mask, reg, registers, said, same, state_of, trees_hashed, whole, within, within_hashed,
 	words_of,
 };
 use crate::bus::{Bus, Gathered, Part, Silent};
@@ -166,18 +166,7 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	// spent and given.
 	let closes = &w[at::CLOSES];
 	mask(c, closes);
-	same_if(
-		c,
-		closes,
-		words(at::LAST + reg::BODY, 8),
-		words(at::LAST + reg::ID, 8),
-	);
-	same_if(
-		c,
-		closes,
-		words(at::LAST + reg::MADE, 4),
-		words(at::LAST + reg::SPENT, 4),
-	);
+	whole(c, &w, at::LAST, closes);
 	// How far the chain has come then: the height the block is of, the
 	// position the logic left, the state, the tip.
 	same(
@@ -554,7 +543,7 @@ mod tests {
 	#[test]
 	fn the_circuit() {
 		let circuit = &circuits()[0];
-		assert_eq!((circuit.log_cols, circuit.constraints.len()), (9, 85));
+		assert_eq!((circuit.log_cols, circuit.constraints.len()), (9, 87));
 		assert_eq!(
 			(
 				circuit.sends.len(),
@@ -645,9 +634,12 @@ mod tests {
 		for (at, closes) in [
 			(at::LAST + reg::BODY + 3, true),
 			(at::LAST + reg::MADE, true),
+			// Its last a policy's, with outputs to come that it binds.
+			(at::LAST + reg::LAST, true),
 		] {
-			assert!(!forced(&of, closes, |w| w[at] ^= 1), "word {at}");
-			assert!(forced(&of, !closes, |w| w[at] ^= 1), "word {at}");
+			let bit = if at == at::LAST + reg::LAST { 8 } else { 1 };
+			assert!(!forced(&of, closes, |w| w[at] ^= bit), "word {at}");
+			assert!(forced(&of, !closes, |w| w[at] ^= bit), "word {at}");
 		}
 		// A tree's thread begun after other than the changes before, or
 		// ended after other than it counts; the chain after of another

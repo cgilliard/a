@@ -18,11 +18,11 @@
 //! ([`crate::network::MAIN`]), so nothing signed for another network is
 //! good on this one.
 
+use crate::block_body::Changes;
 use crate::block_bytes::body_of;
 use crate::block_check::Rules;
 use crate::domain::Hash;
 use crate::header::Header;
-use crate::name::Ops;
 use crate::reach::Reach;
 use crate::state_tree::empty_hash;
 use crate::target::{Schedule, Target};
@@ -72,8 +72,8 @@ pub const WORK: Params = Params::MAIN;
 /// network there is, and the work would be done. (A test does the work and
 /// holds this to it, and says what this is to be where it isn't.)
 pub const FIRST_WORKED: (Hash, Hash) = (
-	hex("0ac62c83dea665618595f1dc7948947bf1d9f61a251ab06acf4d4fa76f68a46f"),
-	hex("2a8888657023bf61ca9e744105b7c36719f21261d911ed848b3d95103fc108e9"),
+	hex("e63837b91f54ef8a7ead13ad6cbf7f1f951a940c56bc18bcf7d5a15ef0a4e685"),
+	hex("b2c30af2dbce49166ed46c2c95a61cff6117174290575c2a23f170f33f5ddf72"),
 );
 
 /// A network's beginning, and the rules of its chain.
@@ -130,7 +130,7 @@ impl Genesis {
 			before: [0; 32],
 			height: 0,
 			time: self.began,
-			body: body_of(&[], &[], Ops::default()),
+			body: body_of(&Changes::default()),
 			state: self.state,
 			statement: self.reach().hash(),
 			aux: self.named,

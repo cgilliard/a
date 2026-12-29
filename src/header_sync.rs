@@ -676,9 +676,9 @@ fn times_below(
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
+	use crate::block_body::Changes;
 	use crate::block_bytes::body_of;
 	use crate::fetch::Sizes;
-	use crate::name::Ops;
 	use crate::target::{Schedule, Target};
 	use crate::test_support::allocations_during;
 	use crate::work::{self, Params};
@@ -712,7 +712,7 @@ pub(crate) mod tests {
 	pub(crate) fn genesis() -> Header {
 		Header {
 			time: 1_000,
-			body: body_of(&[], &[], Ops::default()),
+			body: body_of(&Changes::default()),
 			..Header::default()
 		}
 	}
@@ -734,7 +734,7 @@ pub(crate) mod tests {
 				before: before.id(),
 				height: chain.len() as u32,
 				time: before.time + 600,
-				body: body_of(&[], &[], Ops::default()),
+				body: body_of(&Changes::default()),
 				state: [seed; 32],
 				..Header::default()
 			};
@@ -788,7 +788,7 @@ pub(crate) mod tests {
 	/// The block of `header`, with the proof `proof`.
 	pub(crate) fn block_of(header: &Header, proof: &[u8]) -> Vec<u8> {
 		let mut bytes = header.to_bytes().to_vec();
-		bytes.extend([0; 7]);
+		bytes.extend([0; 9]);
 		bytes.extend_from_slice(proof);
 		bytes
 	}

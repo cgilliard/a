@@ -284,6 +284,9 @@ hold.
 
 ## Order of work
 
+**[agreed, 2026-12-28]** The features come first ([policies](policies.md) are the
+last), then this, so that it's measured with all of them in.
+
 **[proposed]** Tests first, and the node works after every step.
 
 1. **[Load testing](load-test.md),** first of blocks and transactions, run against
@@ -298,7 +301,7 @@ hold.
 6. **The wallet and files threads,** and the miner reading its own job.
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**
-9. **The public test network.** Policies come before it, as they change consensus.
+9. **The public test network.**
 
 ## To decide
 

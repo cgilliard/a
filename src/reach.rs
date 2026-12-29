@@ -65,7 +65,7 @@ impl Reach {
 }
 
 /// The state a header names: of the root of the tree of outputs, and the
-/// names' part, of the roots of the names and of the commitments' slots
+/// names' part, of the roots of the names and of the blocks' slots
 /// ([`crate::names::digest`]).
 pub fn state_of(outputs: &Hash, names: &Hash, slots: &Hash) -> Hash {
 	let named = crate::names::digest(names, slots);

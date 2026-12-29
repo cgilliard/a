@@ -619,7 +619,7 @@ impl Wallet {
 		}
 		// Its block, if any, is in this many of the one it followed, and
 		// its reveal in this many more.
-		let most = 2 * u64::from(name::SLOTS);
+		let most = 2 * u64::from(name::REVEAL_UNTIL);
 		let len = self.committed.len();
 		self.committed
 			.retain(|c| height <= c.since.saturating_add(most));
@@ -1358,7 +1358,7 @@ impl Wallet {
 		let ops: Vec<Op> = transaction.named().iter().collect();
 		let updates: Vec<(u32, name::Record)> = (transaction.updates())
 			.filter_map(|(key, op)| match op {
-				Op::Update { record } => Some((self.number(key).expect("its own"), record)),
+				Op::Update { record } => Some((self.number(&key).expect("its own"), record)),
 				_ => None,
 			})
 			.collect();
@@ -2617,7 +2617,7 @@ mod tests {
 		let plan = world.wallet.plan_names(update, 30, &RULES).unwrap();
 		assert_eq!(plan.signers, [0, 3]);
 		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
-		let updates: Vec<_> = transaction.updates().map(|(key, op)| (*key, op)).collect();
+		let updates: Vec<_> = transaction.updates().collect();
 		assert_eq!(updates, [(world.address(3), Op::Update { record: given })]);
 		let (_, row) = kept(&mut world, &plan);
 		assert_eq!(world.wallet.row(row).unwrap().memo[0], GIVE);
@@ -2701,7 +2701,7 @@ mod tests {
 		);
 		assert_eq!(read.salt(&bob.name), world.wallet.salt(&bob.name));
 		// Too old to be revealed, bob's is let go.
-		let most = 1 + 2 * u64::from(name::SLOTS);
+		let most = 1 + 2 * u64::from(name::REVEAL_UNTIL);
 		world.wallet.named(most, std::iter::empty());
 		assert_eq!(world.wallet.committed().len(), 1);
 		world.wallet.named(most + 1, std::iter::empty());

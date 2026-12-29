@@ -21,6 +21,10 @@
 //!   One of those isn't fetched or taken again while it's there.
 //! - A shelf ([`SHELF_PART`]) of what blocks took out of the pool, the
 //!   oldest going first: when a block is undone, what it took can come back.
+//! - Another ([`EARLY_PART`]) of what peers sent that the state isn't ready
+//!   for: it's held to it again after each block ([`Pool::ready`]). A
+//!   transaction can come sooner than the block it follows, as it's quicker to
+//!   pass on, and no peer tells of it twice.
 //!
 //! # Taking one
 //!
@@ -31,23 +35,30 @@
 //! (replacement by fee), and the names it changes that theirs do too;
 //! room, made by letting go of those paying less a byte; the state, which
 //! must have each output it spends as it says, the commitment each reveal
-//! is of in its time and its name free, and each name it updates
-//! registered to one of its signers; and last its signatures. A refusal says whether a peer that sent it is to be
-//! banned ([`Refusal::bans`]): only for what no honest node sends.
+//! is of in its time and its name free, each name it updates registered to one
+//! of its signers or policies, and what its policies ask of the next block's
+//! height and of how old its outputs are; and last its signatures. A refusal
+//! says whether a peer that sent it is to be banned ([`Refusal::bans`]): only
+//! for what no honest node sends.
+//!
+//! What's held stays when a block is undone, unless it spends what the block
+//! made. So for a while there may be some here that the next block can't have,
+//! as its height went back: whoever makes the block passes them over, and
+//! they hold again once the chain is as high as it was.
 
-use crate::block_body::{View, changes, names_hold};
+use crate::block_body::{View, changes, names_hold, policies_hold};
 use crate::domain::Hash;
 use crate::error::Code;
 use crate::error::Error;
 use crate::name::{self, Ops};
-use crate::names;
 use crate::network::Network;
 use crate::page_file::Disk;
+use crate::slots::Slot;
 use crate::sphincs::{self, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
 use crate::state::State;
 use crate::state_tree::{OUTPUT, Output};
 use crate::table::Table;
-use crate::transaction::{self, Address, COUNTS, INPUT, SIGNER, Transaction};
+use crate::transaction::{self, Address, COUNTS, INPUT, POLICY, SIGNER, Transaction};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 
@@ -56,7 +67,8 @@ use std::marker::PhantomData;
 pub struct Rules {
 	/// The most bytes a transaction may be.
 	pub max_tx: usize,
-	/// The least fee, in units a byte of the whole transaction.
+	/// The least fee, in units a byte of the whole transaction
+	/// ([`counted`]).
 	pub min_fee: u64,
 	/// The least value of an output.
 	pub dust: u64,
@@ -72,10 +84,22 @@ impl Rules {
 
 /// The default room for transactions' bytes.
 pub const DEFAULT_SIZE: usize = 128 << 20;
-/// The smallest transaction a node relays: one signer, an input and an
-/// output.
-pub const SMALLEST: usize = COUNTS + SIGNER + INPUT + OUTPUT + SIGNATURE_SIZE;
-const _: () = assert!(SMALLEST == 6_320 && SIGNER == PUBLIC_KEY_SIZE + 6);
+/// The smallest payment that a key signs: one signer, an input and an output.
+pub const PAYMENT: usize = COUNTS + SIGNER + INPUT + OUTPUT + SIGNATURE_SIZE;
+const _: () = assert!(PAYMENT == 6_320 && SIGNER == PUBLIC_KEY_SIZE + 6);
+/// The smallest transaction there is that spends anything: from a policy, by a
+/// way that no key signs, and all of it the fee.
+pub const SMALLEST: usize = COUNTS + POLICY + INPUT;
+const _: () = assert!(SMALLEST == 178);
+
+/// The bytes that a transaction of `len` pays for: a payment's at the least.
+/// One that no key signs is a small part of that, but takes a transaction's
+/// place in the pool and in a block's proof as any does. So there's no filling
+/// the pool with thousands of them for the price of a few.
+pub fn counted(len: usize) -> usize {
+	len.max(PAYMENT)
+}
+
 /// Room for an input spent for this many bytes of the pool's.
 pub const BYTES_AN_INPUT: usize = 256;
 /// Room for a name revealed or updated for this many bytes of the pool's:
@@ -89,6 +113,9 @@ pub const EXPIRY: u64 = 14 * 24 * 60 * 60;
 pub const BYTES_AN_ID_SEEN: usize = 2048;
 /// The shelf has this part of the pool's bytes: 8 MiB for the default.
 pub const SHELF_PART: usize = 16;
+/// What came early has this part of them, and room for one at the least: 1 MiB
+/// for the default.
+pub const EARLY_PART: usize = 128;
 
 /// Why a transaction isn't taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +154,10 @@ pub enum Refusal {
 	NotRegistered,
 	/// A name it updates isn't any signer's.
 	NotOwner,
+	/// A policy it spends from asks for a later block than the next.
+	TooEarly,
+	/// An output it spends isn't as old yet as its policy asks.
+	TooYoung,
 }
 
 impl Refusal {
@@ -135,6 +166,22 @@ impl Refusal {
 	/// may have rules of its own.
 	pub fn bans(self) -> bool {
 		matches!(self, Self::Unreadable | Self::NotAsked | Self::Unsigned)
+	}
+
+	/// Whether it's for what the state is, which a block may change: so it's
+	/// not to be refused again for that.
+	pub fn is_for_the_state(self) -> bool {
+		matches!(
+			self,
+			Self::Missing
+				| Self::Mismatch
+				| Self::NameTaken
+				| Self::NoCommitment
+				| Self::NotRegistered
+				| Self::NotOwner
+				| Self::TooEarly
+				| Self::TooYoung
+		)
 	}
 
 	/// Whether another peer's copy of the transaction may do: its ID covers
@@ -186,8 +233,8 @@ impl Entry {
 	/// later: the first to go.
 	fn below(&self, other: &Self) -> bool {
 		let (mine, theirs) = (
-			u128::from(self.fee) * other.len as u128,
-			u128::from(other.fee) * self.len as u128,
+			u128::from(self.fee) * counted(other.len) as u128,
+			u128::from(other.fee) * counted(self.len) as u128,
 		);
 		mine < theirs || (mine == theirs && self.arrived > other.arrived)
 	}
@@ -227,15 +274,23 @@ impl Seen {
 	}
 }
 
-/// What blocks took out of the pool: their bytes one after another, round
-/// a buffer, the oldest going to make room.
+/// Transactions to be held to the state again: their bytes one after another,
+/// round a buffer, the oldest going to make room.
+#[derive(Default)]
 struct Shelf {
 	bytes: Vec<u8>,
 	size: usize,
-	/// Where each is and how long, the oldest first; a length of 0 for one
-	/// taken back.
-	kept: VecDeque<(usize, usize)>,
+	/// The oldest first.
+	kept: VecDeque<Shelved>,
 	end: usize,
+}
+
+/// One of a shelf's: where its bytes are, and how many; 0 for one that's gone.
+#[derive(Clone, Copy, Debug)]
+struct Shelved {
+	id: Hash,
+	at: usize,
+	len: usize,
 }
 
 impl Shelf {
@@ -243,19 +298,23 @@ impl Shelf {
 		Self {
 			bytes: vec![0; size],
 			size,
-			kept: VecDeque::with_capacity(size / SMALLEST + 1),
+			kept: VecDeque::with_capacity(size / PAYMENT + 1),
 			end: 0,
 		}
 	}
 
-	fn put(&mut self, bytes: &[u8]) {
+	fn has(&self, id: &Hash) -> bool {
+		self.kept.iter().any(|kept| kept.len > 0 && kept.id == *id)
+	}
+
+	fn put(&mut self, id: Hash, bytes: &[u8]) {
 		if bytes.len() > self.size {
 			return;
 		}
 		// The oldest is always the first after the end, round the buffer:
 		// what's past the end goes if it's passed over to start again.
 		if self.end + bytes.len() > self.size {
-			while let Some(&(at, _)) = self.kept.front()
+			while let Some(&Shelved { at, .. }) = self.kept.front()
 				&& at >= self.end
 			{
 				self.kept.pop_front();
@@ -263,13 +322,17 @@ impl Shelf {
 			self.end = 0;
 		}
 		let (start, end) = (self.end, self.end + bytes.len());
-		while let Some(&(at, _)) = self.kept.front()
+		while let Some(&Shelved { at, .. }) = self.kept.front()
 			&& (self.kept.len() == self.kept.capacity() || (start..end).contains(&at))
 		{
 			self.kept.pop_front();
 		}
 		self.bytes[start..end].copy_from_slice(bytes);
-		self.kept.push_back((start, bytes.len()));
+		self.kept.push_back(Shelved {
+			id,
+			at: start,
+			len: bytes.len(),
+		});
 		self.end = end;
 	}
 }
@@ -297,15 +360,15 @@ pub struct Pool<H = sphincs::Blake3> {
 	names_most: usize,
 	heap: Vec<u32>,
 	seen: Seen,
+	/// What blocks took, and what came early.
 	shelf: Shelf,
+	early: Shelf,
 	/// For a transaction being taken: those it would take the place of, and
 	/// those that would go to make room.
 	replaced: Vec<u32>,
 	evicted: Vec<u32>,
 	/// Entries in the order of their bytes, while they're moved up.
 	order: Vec<u32>,
-	/// A transaction off the shelf, while it's taken again.
-	again: Vec<u8>,
 	signatures: PhantomData<H>,
 }
 
@@ -343,8 +406,8 @@ impl<D: Disk> View for AtTip<'_, D> {
 			.map(|r| r.owner))
 	}
 
-	fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
-		Ok(self.state.slot(slot)?.map(|kept| names::of_kept(&kept)))
+	fn slot(&mut self, slot: u32) -> Result<Option<Slot>, Error> {
+		self.state.slot(slot)
 	}
 
 	fn height(&self) -> u32 {
@@ -362,7 +425,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			rules.max_tx <= crate::packet::TX_MOST,
 			"transactions sent whole"
 		);
-		let most = (size / SMALLEST).max(1);
+		let most = (size / PAYMENT).max(1);
 		let inputs_most = (size / BYTES_AN_INPUT).max(1);
 		let names_most = (size / BYTES_A_NAME).max(1);
 		let spent_most = inputs_most.max(rules.max_tx / INPUT);
@@ -384,12 +447,12 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			heap: Vec::with_capacity(most),
 			seen: Seen::new((size / BYTES_AN_ID_SEEN).max(1024)),
 			shelf: Shelf::new(size / SHELF_PART),
+			early: Shelf::new((size / EARLY_PART).max(rules.max_tx)),
 			replaced: Vec::with_capacity(
 				(spent_most + rules.max_tx / name::UPDATE_BYTES).min(most),
 			),
 			evicted: Vec::with_capacity(most),
 			order: Vec::with_capacity(most),
-			again: Vec::with_capacity(rules.max_tx),
 			signatures: PhantomData,
 		}
 	}
@@ -417,9 +480,10 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		self.entries.len()
 	}
 
-	/// Whether it's held, or was seen lately: not to be fetched.
+	/// Whether it's held, or was seen lately, or waits for a block: not to be
+	/// fetched.
 	pub fn knows(&self, id: &Hash) -> bool {
-		self.ids.contains(id) || self.seen.has(id)
+		self.ids.contains(id) || self.seen.has(id) || self.early.has(id)
 	}
 
 	/// The bytes of a transaction held.
@@ -437,8 +501,9 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 
 	/// Takes the transaction `bytes` are, if it's `asked` for (when that's
 	/// given) and holds to the rules, at `now`, against the state as
-	/// `unspent` has it: its ID, or why not. An `Err` only if the state
-	/// can't be read.
+	/// `unspent` has it: its ID, or why not. One that was asked for, and that
+	/// only the state is against, waits for the next block
+	/// ([`Pool::ready`]). An `Err` only if the state can't be read.
 	pub fn offer(
 		&mut self,
 		bytes: &[u8],
@@ -480,25 +545,24 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			}
 			Err(refused) => refused,
 		};
+		// What's refused for the state isn't kept as seen, as the state may
+		// change: what's missing may come in a block, and a reorg may move
+		// what's there. A peer's waits here for that, if its signatures hold:
+		// so whoever sends a false copy doesn't keep a true one out.
+		if refused.is_for_the_state() {
+			if asked.is_some() {
+				if transaction.verify_with::<H>(&self.network).is_err() {
+					return Ok(Err(Refusal::Unsigned));
+				}
+				self.early.put(id, bytes);
+			}
+			return Ok(Err(refused));
+		}
 		// What another copy might pass is forgotten, as the ID doesn't
 		// cover the signatures, nor a stamp: so one that pays too little for
 		// its bytes may be somebody's payment with a stamp put on it, and
-		// that payment is still to be had. And what's refused for the state, as the
-		// state may change: what's missing may come in a block, and a reorg
-		// may move what's there.
-		if !matches!(
-			refused,
-			Refusal::Unreadable
-				| Refusal::NotAsked
-				| Refusal::Unsigned
-				| Refusal::Missing
-				| Refusal::Mismatch
-				| Refusal::NameTaken
-				| Refusal::NoCommitment
-				| Refusal::NotRegistered
-				| Refusal::NotOwner
-		) && !refused.is_of_this_copy(transaction.stamp().is_some())
-		{
+		// that payment is still to be had.
+		if !refused.is_of_this_copy(transaction.stamp().is_some()) {
 			self.seen.add(id);
 		}
 		Ok(Err(refused))
@@ -526,7 +590,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		let Some(fee) = transaction.fee() else {
 			return Ok(Err(Refusal::Overspends));
 		};
-		let floor = rules.min_fee.saturating_mul(len as u64);
+		let floor = rules.min_fee.saturating_mul(counted(len) as u64);
 		if fee < floor {
 			return Ok(Err(Refusal::FeeTooLow));
 		}
@@ -597,11 +661,17 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			}
 		}
 		// The state, and the signatures.
-		let refused = match names_hold(transaction, unspent) {
+		let holds = match names_hold(transaction, unspent) {
+			Ok(Ok(())) => policies_hold(transaction, unspent),
+			refused => refused,
+		};
+		let refused = match holds {
 			Ok(Ok(())) => None,
 			Ok(Err(Code::NameTaken)) => Some(Refusal::NameTaken),
 			Ok(Err(Code::CommitmentMissing)) => Some(Refusal::NoCommitment),
 			Ok(Err(Code::NameNotRegistered)) => Some(Refusal::NotRegistered),
+			Ok(Err(Code::PolicyTooEarly(_))) => Some(Refusal::TooEarly),
+			Ok(Err(Code::OutputTooYoung(_))) => Some(Refusal::TooYoung),
 			Ok(Err(_)) => Some(Refusal::NotOwner),
 			Err(e) => {
 				self.restore();
@@ -722,7 +792,8 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		self.unheap(at);
 		self.seen.add(entry.id);
 		if shelve {
-			self.shelf.put(&self.bytes[entry.at..entry.at + entry.len]);
+			self.shelf
+				.put(entry.id, &self.bytes[entry.at..entry.at + entry.len]);
 		}
 		self.drop_entry(at);
 	}
@@ -778,30 +849,55 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 				self.remove(at, false);
 			}
 		}
-		let mut again = std::mem::take(&mut self.again);
-		for i in 0..self.shelf.kept.len() {
-			let (at, len) = self.shelf.kept[i];
-			if len == 0 {
-				continue;
+		// (Nothing's put on a shelf while its own are taken again.)
+		let mut shelf = std::mem::take(&mut self.shelf);
+		let again = self.again(&mut shelf, now, unspent, |_| true, |_, _| ());
+		self.shelf = shelf;
+		again
+	}
+
+	/// A block was taken: what came early is held to the state again. `taken`
+	/// is told of each that's in the pool with it, and how long it is. What's
+	/// refused for anything but the state goes. Allocates nothing, but to build
+	/// an error.
+	pub fn ready(
+		&mut self,
+		now: u64,
+		unspent: Unspent<'_>,
+		taken: impl FnMut(&Hash, u32),
+	) -> Result<(), Error> {
+		let mut early = std::mem::take(&mut self.early);
+		let waits = Refusal::is_for_the_state;
+		let again = self.again(&mut early, now, unspent, waits, taken);
+		self.early = early;
+		again
+	}
+
+	/// Holds each of `shelf` to the state again: those that are taken go from
+	/// it, and `taken` is told; and those refused, unless they `stay` for that.
+	fn again(
+		&mut self,
+		shelf: &mut Shelf,
+		now: u64,
+		unspent: Unspent<'_>,
+		stay: impl Fn(Refusal) -> bool,
+		mut taken: impl FnMut(&Hash, u32),
+	) -> Result<(), Error> {
+		for kept in shelf.kept.iter_mut().filter(|kept| kept.len > 0) {
+			let bytes = &shelf.bytes[kept.at..kept.at + kept.len];
+			match self.take(bytes, None, now, &mut *unspent, true)? {
+				Ok(id) => taken(&id, kept.len as u32),
+				Err(refused) if stay(refused) => continue,
+				Err(_) => {}
 			}
-			again.clear();
-			again.extend_from_slice(&self.shelf.bytes[at..at + len]);
-			let taken = self.take(&again, None, now, &mut *unspent, true);
-			match taken {
-				Ok(Ok(_)) => self.shelf.kept[i].1 = 0,
-				Ok(Err(_)) => {}
-				Err(e) => {
-					self.again = again;
-					return Err(e);
-				}
-			}
+			kept.len = 0;
 		}
-		self.again = again;
 		Ok(())
 	}
 
-	/// Lets go of all that's held, and what's on the shelf: for a state
-	/// taken in place of the one they were held to.
+	/// Lets go of all that's held, and what blocks took: for a state taken in
+	/// place of the one they were held to. What came early may be for that one,
+	/// and stays.
 	pub fn clear(&mut self) {
 		self.ids.clear();
 		self.spent.clear();
@@ -914,11 +1010,13 @@ mod tests {
 	use super::*;
 	use crate::name::Op;
 	use crate::network::DEV;
+	use crate::policy::{Policy, Way};
 	use crate::rand::Rng;
+	use crate::slots;
 	use crate::sphincs::SecretKey;
 	use crate::sphincs::tests::Quick;
 	use crate::test_support::{FuzzRng, allocations_during, fuzz};
-	use crate::transaction::{Address, Draft, Input, MEMO, output};
+	use crate::transaction::{Address, Draft, Input, MEMO, Using, output};
 	use std::collections::BTreeMap;
 
 	const COIN: u64 = 10_000_000;
@@ -929,7 +1027,7 @@ mod tests {
 		state: BTreeMap<u64, Output>,
 		/// The names' owners, by place; the slots; the next block's height.
 		owners: BTreeMap<u128, Address>,
-		slots: BTreeMap<u32, (Hash, u32)>,
+		slots: BTreeMap<u32, Slot>,
 		height: u32,
 		keys: Vec<SecretKey<Quick>>,
 		next: u64,
@@ -947,7 +1045,7 @@ mod tests {
 			Ok(self.0.owners.get(&place).copied())
 		}
 
-		fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+		fn slot(&mut self, slot: u32) -> Result<Option<Slot>, Error> {
 			Ok(self.0.slots.get(&slot).copied())
 		}
 
@@ -1055,6 +1153,52 @@ mod tests {
 			offered
 		}
 
+		/// The same, as a peer sends it that it was asked of.
+		fn sent(&mut self, bytes: &[u8]) -> Result<Hash, Refusal> {
+			let id = Transaction::read(bytes).unwrap().commitment(&DEV);
+			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
+			let offered = pool.offer(bytes, Some(&id), 1000, &mut Ahead(self));
+			self.pool = pool;
+			offered.unwrap()
+		}
+
+		/// Once a block was taken: what's in the pool with it, that came early.
+		fn ready(&mut self) -> Vec<(Hash, u32)> {
+			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
+			let mut taken = Vec::new();
+			let told = |id: &Hash, len| taken.push((*id, len));
+			pool.ready(2000, &mut Ahead(self), told).unwrap();
+			self.pool = pool;
+			taken
+		}
+
+		/// Spends a new coin paid to `policy` by its first way, paying `fee`,
+		/// the rest to key 1: with `secret`, and signed by all its keys.
+		fn using(&mut self, policy: Policy, secret: Option<Hash>, fee: u64) -> Vec<u8> {
+			let at = self.next;
+			self.next += 1;
+			let coin = output(&policy.address(), COIN, &[0; MEMO]);
+			self.state.insert(at, coin);
+			let inputs = [Input::of(at, &coin)];
+			let using = Using {
+				policy,
+				way: 0,
+				inputs: &inputs,
+				updates: &[],
+				signing: (1 << policy.0[0].need) - 1,
+				secret,
+				state: 0,
+				covered: 0,
+			};
+			let rest = [output(&self.address(1), COIN - fee, &[0; MEMO])];
+			let rest = &rest[..usize::from(fee < COIN)];
+			let mut draft = Draft::with_policies(&[], &[using], rest).unwrap();
+			for key in &self.keys {
+				draft.sign(&DEV, key);
+			}
+			draft.as_bytes().to_vec()
+		}
+
 		fn undone(&mut self, next: u64) {
 			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
 			pool.undone(next, 2000, &mut Ahead(self)).unwrap();
@@ -1094,6 +1238,11 @@ mod tests {
 			for place in 1..pool.heap.len() {
 				assert!(!pool.less(place, (place - 1) / 2), "a heap");
 			}
+			// What waits is whole, and none of it is what's held.
+			for &Shelved { id, at, len } in pool.early.kept.iter().filter(|kept| kept.len > 0) {
+				let transaction = Transaction::read(&pool.early.bytes[at..at + len]).unwrap();
+				assert_eq!(transaction.commitment(&DEV), id);
+			}
 		}
 	}
 
@@ -1121,9 +1270,8 @@ mod tests {
 		world.owners.insert(place("taken"), world.address(1));
 		let record = record("free", world.address(0));
 		let salt = [9; 32];
-		world
-			.slots
-			.insert(name::slot(10), (record.commit(&salt), 10));
+		let slot = Slot::begun(5, 10).committed(&record.commit(&salt));
+		world.slots.insert(slots::of(10), slot);
 		world.height = 16;
 		let reveal = Op::Reveal {
 			record,
@@ -1203,6 +1351,181 @@ mod tests {
 		world.pool.clear();
 		let again = world.naming(&[update("taken", b)], &[], fee);
 		world.offer(&again).unwrap();
+		world.check();
+	}
+
+	/// What a policy asks of the block is held to the next one: its height, and
+	/// how old it is then what's spent. What's shown has to be the policy's,
+	/// and signed. None of it but the signatures is the sender's fault.
+	#[test]
+	fn a_policy_is_held_to_the_next_block() {
+		let mut world = world();
+		let fee = COIN / 10;
+		let keys = [world.address(0), world.address(2)];
+		let after = [Way {
+			after: 20,
+			..Way::signed(2, &keys)
+		}];
+		let bytes = world.using(Policy(&after), None, fee);
+		for (height, came) in [(19, Err(Refusal::TooEarly)), (20, Ok(()))] {
+			world.height = height;
+			assert_eq!(world.offer(&bytes).map(|_| ()), came, "{height}");
+		}
+		// Ten blocks old, in block 30: made before block 21, whose first
+		// output the slot has.
+		let older = [Way {
+			older: 10,
+			..Way::signed(1, &keys)
+		}];
+		world.height = 30;
+		let bytes = world.using(Policy(&older), None, fee);
+		let at = world.next - 1;
+		assert_eq!(world.offer(&bytes), Err(Refusal::TooYoung), "no such slot");
+		for (first, height, came) in [
+			(at + 1, 20, Err(Refusal::TooYoung)),
+			(at, 21, Err(Refusal::TooYoung)),
+			(at + 1, 21, Ok(())),
+		] {
+			let slot = Slot::begun(first, height);
+			world.slots.insert(slots::of(21), slot);
+			assert_eq!(world.offer(&bytes).map(|_| ()), came, "{first} {height}");
+		}
+		// Another policy's way: nothing there is paid to it.
+		let bytes = world.using(Policy(&after), None, fee);
+		let spent = world.state.get_mut(&(world.next - 1)).unwrap();
+		*spent = output(&Policy(&older).address(), COIN, &[0; MEMO]);
+		assert_eq!(world.offer(&bytes), Err(Refusal::Mismatch));
+		// A signature of its keys' that doesn't hold.
+		let mut bytes = world.using(Policy(&after), None, fee);
+		*bytes.last_mut().unwrap() ^= 1;
+		assert_eq!(world.offer(&bytes), Err(Refusal::Unsigned));
+		for refused in [Refusal::TooEarly, Refusal::TooYoung] {
+			assert!(refused.is_for_the_state() && !refused.bans());
+			assert!(!refused.is_of_this_copy(true));
+		}
+		assert_eq!(world.pool.len(), 2);
+		world.check();
+	}
+
+	/// One that no key signs is a few bytes: it pays as a payment does, and
+	/// takes a payment's place. So the pool can't be filled for less.
+	#[test]
+	fn one_that_no_key_signs_pays_as_a_payment() {
+		let mut world = World::new(Rules::DEFAULT, 3 * 6_320);
+		let open = [Way::OPEN];
+		let floor = 25 * 6_320;
+		let bytes = world.using(Policy(&open), None, floor - 1);
+		assert_eq!(bytes.len(), SMALLEST + OUTPUT);
+		assert_eq!(world.offer(&bytes), Err(Refusal::FeeTooLow));
+		let mut offered = Vec::new();
+		for fee in [floor, 3 * floor, COIN] {
+			let bytes = world.using(Policy(&open), None, fee);
+			offered.push(world.offer(&bytes).unwrap());
+		}
+		// The last has no output: it's the smallest there is.
+		let smallest = world.pool.get(&offered[2]).unwrap();
+		assert_eq!(smallest.len(), SMALLEST);
+		// Few bytes are held, and yet it's full: of three.
+		assert!(world.pool.held() < 1_000);
+		assert_eq!(world.pays(floor), Err(Refusal::Full));
+		let more = world.pays(2 * floor).unwrap();
+		assert!(world.pool.get(&offered[0]).is_none());
+		// A payment that pays less than one of them goes before it.
+		let mut best = Vec::with_capacity(world.pool.most());
+		world.pool.best(&mut best);
+		assert_eq!(best, [offered[2], offered[1], more]);
+		world.check();
+	}
+
+	/// A peer's that the state isn't ready for waits for the block it follows,
+	/// and is then taken, and told of. Nobody else's does, nor a false copy.
+	#[test]
+	fn what_comes_early_waits_for_its_block() {
+		let mut world = world();
+		let fee = COIN / 10;
+		let keys = [world.address(0)];
+		let after = [Way {
+			after: 20,
+			..Way::signed(1, &keys)
+		}];
+		world.height = 18;
+		let locked = world.using(Policy(&after), None, fee);
+		let made = world.paying(fee);
+		let at = world.next - 1;
+		let coin = world.state.remove(&at).unwrap();
+		// Ours is refused, and that's that: whoever offered it is told.
+		assert_eq!(world.offer(&locked), Err(Refusal::TooEarly));
+		let id = Transaction::read(&locked).unwrap().commitment(&DEV);
+		assert!(!world.pool.knows(&id));
+		// A false copy is its sender's fault, and doesn't keep a true one out.
+		let mut wrong = locked.clone();
+		*wrong.last_mut().unwrap() ^= 1;
+		assert_eq!(world.sent(&wrong), Err(Refusal::Unsigned));
+		assert!(!world.pool.knows(&id));
+		assert_eq!(world.sent(&locked), Err(Refusal::TooEarly));
+		assert_eq!(world.sent(&made), Err(Refusal::Missing));
+		assert!(world.pool.knows(&id) && world.pool.is_empty());
+		assert_eq!(
+			world.sent(&locked),
+			Err(Refusal::Known),
+			"not fetched twice"
+		);
+		// Each once a block has what it follows; and a state that's taken
+		// instead of ours may be the one it follows.
+		world.pool.clear();
+		world.height = 19;
+		assert_eq!(world.ready(), []);
+		world.state.insert(at, coin);
+		let made = Transaction::read(&made).unwrap().commitment(&DEV);
+		assert_eq!(world.ready(), [(made, 6_320)]);
+		world.height = 20;
+		assert_eq!(world.ready(), [(id, locked.len() as u32)]);
+		assert_eq!(world.pool.get(&id), Some(&locked[..]));
+		assert_eq!(world.ready(), []);
+		assert_eq!(world.pool.len(), 2);
+		// One that's refused then for what it is goes: here, as another that
+		// spends the same is held, and it pays no more.
+		let at = world.coin(0, COIN);
+		let late = world.pay(&[(0, at)], &[(1, COIN - fee)]);
+		let first = world.pay(&[(0, at)], &[(2, COIN - fee)]);
+		let coin = world.state.remove(&at).unwrap();
+		assert_eq!(world.sent(&late), Err(Refusal::Missing));
+		world.state.insert(at, coin);
+		world.offer(&first).unwrap();
+		assert_eq!(world.ready(), []);
+		assert!(!world.pool.early.kept.iter().any(|kept| kept.len > 0));
+		let late = Transaction::read(&late).unwrap().commitment(&DEV);
+		assert!(world.pool.knows(&late), "seen, as any that's refused");
+		world.check();
+	}
+
+	/// Undoing a block takes its height back, and it comes again: so what waits
+	/// for a height that's gone for now stays, and so does what the block took.
+	#[test]
+	fn whats_held_stays_as_its_height_goes_and_comes() {
+		let mut world = world();
+		let keys = [world.address(0)];
+		let after = [Way {
+			after: 20,
+			..Way::signed(1, &keys)
+		}];
+		world.height = 20;
+		let bytes = world.using(Policy(&after), None, COIN / 10);
+		let id = world.offer(&bytes).unwrap();
+		world.height = 19;
+		world.undone(world.next);
+		assert!(world.pool.get(&id).is_some());
+		world.height = 20;
+		// Taken by block 20: it's for block 20 again, once the chain, undone
+		// further, is as high.
+		world.pool.taken([world.next - 1]);
+		assert!(world.pool.get(&id).is_none());
+		world.height = 19;
+		world.undone(world.next);
+		assert!(world.pool.get(&id).is_none());
+		world.height = 20;
+		world.undone(world.next);
+		assert!(world.pool.get(&id).is_some());
 		world.check();
 	}
 
@@ -1667,22 +1990,56 @@ mod tests {
 		let mut shelf = Shelf::new(SIZE);
 		let third = SIZE / 3 + 1;
 		for n in 0..10u8 {
-			shelf.put(&vec![n; third]);
+			shelf.put([n; 32], &vec![n; third]);
+			assert!(shelf.has(&[n; 32]) && !shelf.has(&[n + 1; 32]));
 			let mut before = None;
-			for &(at, len) in &shelf.kept {
+			for &Shelved { at, len, .. } in &shelf.kept {
 				assert!(
 					before.is_none_or(|(b, blen): (usize, usize)| b + blen <= at || at + len <= b)
 				);
 				before = Some((at, len));
 			}
-			let (at, len) = *shelf.kept.back().unwrap();
+			let &Shelved { at, len, .. } = shelf.kept.back().unwrap();
 			assert!(shelf.bytes[at..at + len].iter().all(|b| *b == n));
-			for &(at, len) in &shelf.kept {
+			for &Shelved { at, len, .. } in &shelf.kept {
 				assert_eq!(len, third);
 				assert!(shelf.bytes[at] + 2 >= n, "only the last two are kept");
 			}
 		}
 		assert_eq!(shelf.kept.len(), 2);
+		shelf.kept.back_mut().unwrap().len = 0;
+		assert!(!shelf.has(&[9; 32]), "one that's gone");
+	}
+
+	/// Nor for policies, or what comes early.
+	#[test]
+	fn nothing_allocates_for_policies() {
+		let mut world = World::new(Rules::DEFAULT, 4 * 6_320);
+		let keys = [world.address(0)];
+		let older = [Way {
+			older: 10,
+			..Way::signed(1, &keys)
+		}];
+		let held: Vec<_> = (0..6)
+			.map(|at| world.using(Policy(&older), None, COIN / 10 + at))
+			.collect();
+		let slot = Slot::begun(world.next, 21);
+		world.slots.insert(slots::of(21), slot);
+		let id = |bytes: &Vec<u8>| Transaction::read(bytes).unwrap().commitment(&DEV);
+		let ids: Vec<Hash> = held.iter().map(id).collect();
+		let mut pool = Pool::<Quick>::new(DEV, Rules::DEFAULT, 4 * 6_320);
+		let mut told = 0;
+		let allocated = allocations_during(|| {
+			world.height = 29;
+			for (bytes, id) in held.iter().zip(&ids) {
+				let offered = pool.offer(bytes, Some(id), 0, &mut Ahead(&world));
+				assert_eq!(offered.unwrap(), Err(Refusal::TooYoung));
+			}
+			world.height = 30;
+			(pool.ready(0, &mut Ahead(&world), |_, _| told += 1)).unwrap();
+		});
+		// (With a key and its signature, there's room for three.)
+		assert_eq!((allocated, told, pool.len()), (0, 6, 3));
 	}
 
 	#[test]
@@ -1714,8 +2071,9 @@ mod tests {
 		let size = 6_320 * (1 + rng.below(10)) + rng.below(6_320);
 		let mut world = World::new(Rules::DEFAULT, size);
 		let coins: Vec<_> = (0..16).map(|i| world.coin(i % 2, COIN)).collect();
+		let keys = [world.address(3)];
 		for step in 0..40u64 {
-			match rng.below(8) {
+			match rng.below(12) {
 				0 => {
 					let at = coins[rng.below(coins.len())];
 					world.state.remove(&at);
@@ -1730,6 +2088,20 @@ mod tests {
 					world.undone(world.next);
 				}
 				2 => world.pool.expire(1000 + step * EXPIRY / 8),
+				3 => {
+					// The next block, or one undone.
+					world.height = (world.height + 2).saturating_sub(rng.below(3) as u32 / 2 * 3);
+					world.ready();
+				}
+				4..=6 => {
+					let way = Way {
+						after: rng.below(20) as u32,
+						..[Way::OPEN, Way::signed(1, &keys)][rng.below(2)]
+					};
+					let fee = 160_000 + rng.below(COIN as usize / 2) as u64;
+					let bytes = world.using(Policy(&[way]), None, fee);
+					let _ = world.sent(&bytes);
+				}
 				_ => {
 					let spends: Vec<_> = (0..1 + rng.below(3))
 						.map(|_| coins[rng.below(coins.len())])

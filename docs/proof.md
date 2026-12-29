@@ -159,8 +159,8 @@ And what's different for us **[proposed]**:
 - **"Made in an earlier block"** is a comparison: the input's position is below the
   first new position of this block. The reference keeps a height in each output for
   this, and ours have none.
-- **No names or policies.** That leaves out eight of the reference's tables in its
-  parts.
+- **Names and policies have tables of our own,** in parts that a block has only if it
+  needs them. They were left out at first, and built after the rest (step 7).
 - **The state's tree stays as it is [agreed].** It's what the store has. It's also
   what the reference proves, but for what is hashed at the bottom.
 
@@ -671,15 +671,26 @@ error type, our tests.
    and the changes of the names); a part has all but the work's five. Each
    tree's changes are a thread of their own, numbered, begun at the roots
    the block had come to and ended at the ones its leaf leaves. The root
-   also works out the block's slot (its height, less 289 as often as it
-   goes) and asks it emptied of what it kept, the first change of the
-   slots. How far a block has come within it (`reach::Within`, 80 words)
-   has the three roots and their counts. The root is 187 constraints and
-   twenty compressions; a part's row 85 and fourteen. *Tested: each rule
+   also works out the block's slot (the lowest 16 bits of its height) and
+   asks it written with the block's first position and height, over what it
+   kept, the first change of the slots. How far a block has come within it
+   (`reach::Within`, 80 words) has the three roots and their counts. The
+   root is 197 constraints and twenty-one compressions; a part's row 87 and
+   fourteen. *Tested: each rule
    of the operations broken in a row, and any word of one changed; a block
    of a commit, a reveal and an update proven in parts, each leaf holding
    and chaining, to the state its changes leave; and made by the miner
    from a state on disk, proven, then checked and applied by a node.*
+
+   **Policies [built, 2026-12-28]** (`items::policies`, `locks`). Four more
+   tables, twenty-four in all: a way that's shown, with the policy's first
+   input; an output that a way binds; a key of a way; and SHA-256 of a
+   secret, a round a row. They're in a part of their own, in place of the
+   names' four, so a part is still of fifteen. A way's row is 634
+   constraints, a bound output's 151, a key's 84 and a round's 131. The keys
+   of a way are a thread through their table, from none to all that it
+   lists, which counts those that sign. What they cost, and how much a part
+   holds, is in [policies.md](policies.md#what-it-costs).
 8. **The step:** proofs that check proofs, the wrap and the join, the list of names.
 
    *Begun, in the reference's order. So far:*
@@ -732,11 +743,11 @@ error type, our tests.
    node ends. A node proven and taken against its name and what it states,
    and against nothing else. At the main network's level, a wrap of a
    small block (two inputs, three outputs and the reward, its tables at
-   its room's most) takes 314,213 rows of the machine and 19,679 of
-   hashing; a step from a node of 2^19 and 2^16 by such a block, 505,741
+   its room's most) takes 314,964 rows of the machine and 19,679 of
+   hashing; a step from a node of 2^19 and 2^16 by such a block, 506,492
    and 37,519; a join of two such nodes, 383,062 and 35,682: each in a node
-   of those sizes, the step with 18,547 rows of the machine to spare.
-   (With names in every leaf, from 2026-12-27: 303,460 and 494,988 before.)
+   of those sizes, the step with 17,796 rows of the machine to spare.
+   (With names and the slots in every leaf, from 2026-12-28.)
    A block's tables are now of its room's most rows, the rows it doesn't
    use idle, so every block of a room is one kind of leaf. Measured on 12
    threads, a block of the reward alone: in a room for it, proven in 3.7
@@ -772,10 +783,11 @@ error type, our tests.
      given the part of outputs; rows that say the block ends where it
      doesn't, or state other than they say, refused; and nothing allocated.
      A step by each kind of leaf, at the main network's level and rooms:
-     the root's, 514,536 rows of the machine and 38,140 of hashing (9,752
-     of the machine to spare); the general part's, 494,216 and 33,715; the
-     part of outputs, 475,659 and 32,588; the part of inputs, 481,241 and
-     32,896 (with names, from 2026-12-27). Each fits a node of 2^19 and 2^16 rows. Mutation checks of
+     the root's, 515,287 rows of the machine and 38,140 of hashing (9,001
+     of the machine to spare); the general part's, 498,665 and 33,756; the
+     part of outputs, 479,780 and 32,604; the part of inputs, 485,363 and
+     32,912 (with the slots, from 2026-12-28). Each fits a node of 2^19 and
+     2^16 rows. Mutation checks of
      the part's row, the root's mark, the hash of how far a block has come
      and the cutting: 20, every one caught.*
    - *The chain (`chained`): a chain's proof, a leaf at a time. Its first
@@ -851,10 +863,12 @@ error type, our tests.
 
    *The block's bytes (`block_bytes`): the header, how many positions it
    spends in three bytes and each in six, how many outputs it makes in
-   two and each in 44, and the chain's proof, all the rest. Nothing else
-   says where a part begins, and a count is in as few bytes as hold the
-   most a block may have (262,500 positions, 35,795 outputs): five bytes,
-   so a block is at most 2,015,987. The header's body is the hash of what
+   two and each in 44, its operations on names likewise, how many secrets
+   it shows in two and each in 32, and the chain's proof, all the rest.
+   Nothing else says where a part begins, and a count is in as few bytes as
+   hold the most a block may have (262,500 positions, 35,795 outputs, 12,210
+   operations, 49,218 secrets): nine bytes, so a block is at most 2,015,991.
+   The header's body is the hash of what
    it spends and makes, each a hash of one thing after another, as the
    reference has it; a block's bytes are held to it as they're read, and
    are no block if it isn't theirs, if the positions don't rise, or if

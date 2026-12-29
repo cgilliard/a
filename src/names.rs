@@ -8,21 +8,14 @@
 //! bits have one place, and the second can't be had: that's as likely as two
 //! keys being one. The root of this tree is in the state a header names.
 //!
-//! # The commitments
-//!
-//! A block has one commitment at the most, so they're kept by the height of
-//! their block, in [`name::SLOTS`] slots: a tree of its own, of 9 levels
-//! ([`Slots`]), the slot of a commitment of height `h` being `h % SLOTS`.
-//! Each holds the commitment and its height ([`Kept`]). The block at `h`
-//! writes its slot, with its commitment or with nothing: what was there,
-//! of `h - SLOTS`, is past its time, so it goes with nobody doing anything.
-//! A reveal takes its commitment out.
-//!
-//! The names' part of the state is the hash of the two roots ([`digest`]).
+//! The commitments to names are in their blocks' slots ([`crate::slots`]), a
+//! tree of its own. The names' part of the state is the hash of the two
+//! roots ([`digest`]).
 
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
-use crate::name::{self, RECORD, SLOTS};
+use crate::name::{self, RECORD};
+use crate::slots::SLOTS_HEIGHT;
 use crate::state_tree::{RootOf, Shape, TreeOf};
 
 /// A record as the tree holds it: its bytes ([`name::Record::to_bytes`]).
@@ -59,63 +52,6 @@ impl Shape for Names {
 pub type NamesTree = TreeOf<Names>;
 /// The root of a tree of names.
 pub type NamesRoot = RootOf<Names>;
-
-/// A commitment as its slot keeps it: the hash, and the height of its block
-/// (four bytes, the lowest first).
-pub type Kept = [u8; 36];
-
-/// What a slot keeps of the commitment `commitment`, of the block at `height`.
-pub fn kept(commitment: &Hash, height: u32) -> Kept {
-	let mut kept = [0; 36];
-	kept[..32].copy_from_slice(commitment);
-	kept[32..].copy_from_slice(&height.to_le_bytes());
-	kept
-}
-
-/// The commitment `kept` is, and the height of its block.
-pub fn of_kept(kept: &Kept) -> (Hash, u32) {
-	let (hash, height) = kept.split_at(32);
-	(
-		hash.try_into().unwrap(),
-		u32::from_le_bytes(height.try_into().unwrap()),
-	)
-}
-
-/// The shape of the tree of the commitments' slots.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Slots;
-
-/// Levels of the tree of slots: enough for `SLOTS` of them.
-pub const SLOTS_HEIGHT: u32 = u32::BITS - (SLOTS - 1).leading_zeros();
-const _: () = assert!(SLOTS <= 1 << SLOTS_HEIGHT && SLOTS > 1 << (SLOTS_HEIGHT - 1));
-
-impl Shape for Slots {
-	type Key = u64;
-	type Value = Kept;
-	const HEIGHT: u32 = SLOTS_HEIGHT;
-	const ZERO: Kept = [0; 36];
-
-	fn leaf(value: &Kept) -> Hash {
-		domain::hash(Domain::Slot, &[value])
-	}
-
-	fn node(left: &Hash, right: &Hash) -> Hash {
-		domain::hash(Domain::SlotsNode, &[left, right])
-	}
-
-	fn missing(_: u64) -> Error {
-		Error::new(Code::CommitmentMissing)
-	}
-
-	fn exists(_: u64) -> Error {
-		Error::new(Code::CommitmentMissing)
-	}
-}
-
-/// What it takes to work with trees of slots.
-pub type SlotsTree = TreeOf<Slots>;
-/// The root of a tree of slots.
-pub type SlotsRoot = RootOf<Slots>;
 
 /// The roots of an empty tree of names, and of slots.
 pub fn empty_roots() -> [Hash; 2] {

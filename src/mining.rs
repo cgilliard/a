@@ -33,7 +33,8 @@ use crate::genesis::Genesis;
 use crate::header::{Header, MEDIAN};
 use crate::logger::Logger;
 use crate::mine::{
-	AtTip, Making, Miner, NAMES_MOST, NamePath, Path, Provers, Reads, SlotPath, search,
+	AtTip, Making, Miner, NAMES_MOST, NamePath, POLICIES_MOST, Path, Provers, Reads, SlotPath,
+	search,
 };
 use crate::name::{self, Op, Record};
 use crate::network::MAIN;
@@ -41,6 +42,7 @@ use crate::node::Said;
 use crate::page_file::Disk;
 use crate::par;
 use crate::rand::Rng;
+use crate::slots::{self, Slot};
 use crate::state_tree::Output;
 use crate::store::Store;
 use crate::touch;
@@ -73,27 +75,31 @@ pub struct Job {
 	/// What the block's header commits to as its miner's own: the root of
 	/// our aux leaves (`aux_own`), zero for none.
 	pub aux: Hash,
-	/// The transactions for the block, one after another, and each one's
-	/// length.
+	/// The transactions for the block, one after another; and each one's
+	/// length, and whether it goes after those that don't.
 	transactions: Vec<u8>,
-	lens: Vec<usize>,
+	lens: Vec<(usize, bool)>,
 	/// What they spend, by position: the output there, and its path.
 	spent: Vec<(u64, Output, Path)>,
 	/// The paths of the positions from `at.next` on that the block's
 	/// outputs take, the reward's last; none if it's the reward alone.
 	made: Vec<Path>,
 	/// The names its operations change, by place, with their records and
-	/// paths; the slots its reveals' commitments are in, with what they keep
-	/// and their paths; and how many commits. (Its body's bytes are its
-	/// filler's to see to.) The miner proves no more than [`NAMES_MOST`]
-	/// names a block: its prover is for small blocks.
+	/// paths; the slots its reveals' commitments are in, and those that say
+	/// how old an output is that a policy asks it of, with what they keep and
+	/// their paths; and how many commits, reveals and policies there are. (Its
+	/// body's bytes are its filler's to see to.) The miner proves no more than
+	/// [`NAMES_MOST`] names a block, and [`POLICIES_MOST`] policies: its prover
+	/// is for small blocks.
 	owners: Vec<(u128, Option<Record>, NamePath)>,
 	slots: Vec<SlotRead>,
 	commits: usize,
+	reveals: usize,
+	policies: usize,
 }
 
 /// A slot a job read: what it keeps, and the path there.
-type SlotRead = (u32, Option<(Hash, u32)>, SlotPath);
+type SlotRead = (u32, Option<Slot>, SlotPath);
 
 /// What the transactions of a job read of the state at the tip, for the
 /// block after it: what's in the state, if it's the job's.
@@ -108,7 +114,7 @@ impl<R: Reads> View for Reading<'_, R> {
 		self.0.owner(place)
 	}
 
-	fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+	fn slot(&mut self, slot: u32) -> Result<Option<Slot>, Error> {
 		self.0.slot(slot)
 	}
 
@@ -125,7 +131,7 @@ impl Job {
 		let mut transactions = Vec::with_capacity(JOB_BYTES);
 		touch::vec(&mut transactions, 0);
 		let mut lens = Vec::with_capacity(CHANGES);
-		touch::vec(&mut lens, 0);
+		touch::vec(&mut lens, (0, false));
 		let mut spent = Vec::with_capacity(CHANGES);
 		touch::vec(
 			&mut spent,
@@ -135,8 +141,8 @@ impl Job {
 		touch::vec(&mut made, AtTip::NONE.path);
 		let mut owners = Vec::with_capacity(NAMES_MOST);
 		touch::vec(&mut owners, (1, None, [[1; 32]; name::HEIGHT as usize]));
-		let mut slots = Vec::with_capacity(name::REVEALS);
-		touch::vec(&mut slots, (1, Some(([1; 32], 1)), AtTip::NONE.own.2));
+		let mut slots = Vec::with_capacity(name::REVEALS + POLICIES_MOST);
+		touch::vec(&mut slots, (1, Some(Slot::default()), AtTip::NONE.own.2));
 		Self {
 			header: Header::default(),
 			times: [0; MEDIAN],
@@ -151,6 +157,8 @@ impl Job {
 			owners,
 			slots,
 			commits: 0,
+			reveals: 0,
+			policies: 0,
 		}
 	}
 
@@ -166,29 +174,43 @@ impl Job {
 	/// Adds the transaction `bytes`, whose signatures were checked, to the
 	/// block, reading from `state` (at the tip) what it spends and the
 	/// paths of what it changes: unless what it spends isn't there as it
-	/// says. Whether it was. It has to have room ([`Job::has_room`]).
+	/// says, or what it asks of the block doesn't hold. Whether it was added.
+	/// It has to have room ([`Job::has_room`]).
 	/// Allocates nothing, but to build an error.
 	pub fn add(&mut self, bytes: &[u8], state: &impl Reads) -> Result<bool, Error> {
+		self.add_in(false, bytes, state)
+	}
+
+	/// The same, `after` all those that aren't: for the block's order.
+	pub fn add_in(&mut self, after: bool, bytes: &[u8], state: &impl Reads) -> Result<bool, Error> {
 		let transaction = Transaction::read(bytes)?;
 		for (position, output) in transaction.spends() {
 			if state.get(position)? != Some(output) {
 				return Ok(false);
 			}
 		}
-		if !self.names_fit(&transaction) {
+		if !self.fits(&transaction) {
 			return Ok(false);
 		}
 		let height = self.header.height + 1;
-		if block_body::names_hold(&transaction, &mut Reading(state, height))?.is_err() {
+		let mut view = Reading(state, height);
+		if block_body::names_hold(&transaction, &mut view)?.is_err()
+			|| block_body::policies_hold(&transaction, &mut view)?.is_err()
+		{
 			return Ok(false);
+		}
+		for (shown, _) in transaction.policies() {
+			self.policies += 1;
+			if let Some(before) = shown.way.aged(height) {
+				self.read_slot(slots::of(before), state)?;
+			}
 		}
 		for op in transaction.ops().iter() {
 			match op {
 				Op::Commit { .. } => self.commits += 1,
 				Op::Reveal { height: at, .. } => {
-					let slot = name::slot(at);
-					self.slots
-						.push((slot, state.slot(slot)?, state.slot_path(slot)?));
+					self.reveals += 1;
+					self.read_slot(slots::of(at), state)?;
 				}
 				Op::Update { .. } => {}
 			}
@@ -209,19 +231,32 @@ impl Job {
 			self.made.push(state.path(position)?);
 		}
 		self.transactions.extend_from_slice(bytes);
-		self.lens.push(bytes.len());
+		self.lens.push((bytes.len(), after));
 		self.spent
 			.sort_unstable_by_key(|(position, _, _)| *position);
 		Ok(true)
 	}
 
-	/// Whether `transaction`'s operations on names fit in the block with
-	/// those of the job's: no more commits or reveals than a block may
-	/// have, no name twice, and room for their bytes.
-	fn names_fit(&self, transaction: &Transaction) -> bool {
+	/// Reads what the slot `slot` keeps, and its path, if it wasn't read yet.
+	fn read_slot(&mut self, slot: u32, state: &impl Reads) -> Result<(), Error> {
+		if self.slots.iter().all(|(read, _, _)| *read != slot) {
+			let kept = state.slot(slot)?;
+			self.slots.push((slot, kept, state.slot_path(slot)?));
+		}
+		Ok(())
+	}
+
+	/// Whether `transaction`'s operations on names, and its policies, fit in
+	/// the block with those of the job's: no more commits or reveals than a
+	/// block may have, no name twice, and no more names or policies than the
+	/// miner proves.
+	fn fits(&self, transaction: &Transaction) -> bool {
+		if self.policies + transaction.policies().count() > POLICIES_MOST {
+			return false;
+		}
 		let ops = transaction.ops();
 		let mut commits = self.commits;
-		let mut reveals = self.slots.len();
+		let mut reveals = self.reveals;
 		let mut names = self.owners.len();
 		for op in ops.iter() {
 			match op {
@@ -245,12 +280,19 @@ impl Job {
 
 	/// The transactions for the block, in its order.
 	pub fn transactions(&self) -> impl Iterator<Item = Signed<'_>> {
+		self.run(false).chain(self.run(true))
+	}
+
+	/// Those that go after the rest, or the rest: as they were added.
+	fn run(&self, last: bool) -> impl Iterator<Item = Signed<'_>> {
 		let mut rest = &self.transactions[..];
-		self.lens.iter().map(move |len| {
-			let (bytes, after) = rest.split_at(*len);
-			rest = after;
-			let transaction = Transaction::read(bytes).expect("read when added");
-			Signed::without_checking(transaction)
+		self.lens.iter().filter_map(move |&(len, after)| {
+			let (bytes, others) = rest.split_at(len);
+			rest = others;
+			(after == last).then(|| {
+				let transaction = Transaction::read(bytes).expect("read when added");
+				Signed::without_checking(transaction)
+			})
 		})
 	}
 
@@ -273,7 +315,7 @@ impl Job {
 		self.made.clear();
 		self.owners.clear();
 		self.slots.clear();
-		self.commits = 0;
+		(self.commits, self.reveals, self.policies) = (0, 0, 0);
 		if self.header.height > 0
 			&& let Some(block) = store.block(self.header.height, buf)?
 			&& let Some(block) = block_bytes::read(block, spent)
@@ -313,10 +355,13 @@ impl Job {
 			owners,
 			slots,
 			commits,
+			reveals,
+			policies,
 		} = other;
 		(self.header, self.times) = (*header, *times);
 		(self.known, self.at) = (*known, *at);
-		(self.aux, self.commits) = (*aux, *commits);
+		self.aux = *aux;
+		(self.commits, self.reveals, self.policies) = (*commits, *reveals, *policies);
 		copy(&mut self.proof, proof);
 		copy(&mut self.transactions, transactions);
 		copy(&mut self.lens, lens);
@@ -372,7 +417,7 @@ impl Reads for Job {
 		Ok(self.owners[at.expect("a name the job read")].2)
 	}
 
-	fn slot(&self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+	fn slot(&self, slot: u32) -> Result<Option<Slot>, Error> {
 		if slot == self.at.own.0 {
 			return Ok(self.at.own.1);
 		}
@@ -1074,10 +1119,20 @@ pub(crate) mod tests {
 	/// Mines one block of `transactions` (unsigned, as the proof's not
 	/// checked) on the tip of the store in `dir`, and takes it.
 	fn mine_with(dir: &Path, begins: &Genesis, transactions: &[Vec<u8>]) {
+		mine_these(dir, begins, &mut Quick::new(false), [7; 32], transactions);
+	}
+
+	/// The same, with `provers`, for `to`.
+	fn mine_these(
+		dir: &Path,
+		begins: &Genesis,
+		provers: &mut impl Proves,
+		to: Address,
+		transactions: &[Vec<u8>],
+	) {
 		let rules = begins.rules();
-		let mut quick = Quick::new(false);
 		let mut store = store::open(dir, &begins.first(), &rules).unwrap();
-		let (mut chained, mut received) = (quick.chained(), quick.chained());
+		let (mut chained, mut received) = (provers.chained(), provers.chained());
 		let mut job = Job::new();
 		let mut buf = vec![0; block_bytes::MOST];
 		let mut spent = Vec::with_capacity(MAX_CHANGES);
@@ -1087,20 +1142,12 @@ pub(crate) mod tests {
 			assert!(job.add(transaction, store.state()).unwrap());
 		}
 		let mut miner = Miner::new(DEV, CHANGES);
-		let to = ([7; 32], &mut Rng::new().unwrap());
+		let to = (to, &mut Rng::new().unwrap());
 		let rules = (&rules, &mut miner);
-		let mined = mine_on(
-			&job,
-			rules,
-			&mut quick,
-			&mut chained,
-			to,
-			&mut bytes,
-			|| false,
-		);
+		let mined = mine_on(&job, rules, provers, &mut chained, to, &mut bytes, || false);
 		mined.unwrap().unwrap();
 		let proof =
-			|proof: &[u8], begin: &_, end: &_| quick.received(proof, begin, end, &mut received);
+			|proof: &[u8], begin: &_, end: &_| provers.received(proof, begin, end, &mut received);
 		let checked = check(
 			&begins.rules(),
 			&job.tip(),
@@ -1151,8 +1198,8 @@ pub(crate) mod tests {
 		let place = Name::new("alice").unwrap().place();
 		{
 			let store = store::open(&dir, &begins.first(), &rules).unwrap();
-			let kept = store.state().slot(name::slot(4)).unwrap().unwrap();
-			assert_eq!(crate::names::of_kept(&kept), (record(me).commit(&salt), 4));
+			let kept = store.state().slot_of(4).unwrap().unwrap();
+			assert_eq!(kept.commitment, record(me).commit(&salt));
 		}
 		// Revealed in its time: six blocks on.
 		mine_to(&dir, &begins, &mut Quick::new(false), 9).unwrap();
@@ -1165,7 +1212,8 @@ pub(crate) mod tests {
 		let store = store::open(&dir, &begins.first(), &rules).unwrap();
 		let held = store.state().name(place).unwrap().unwrap();
 		assert_eq!(Record::from_bytes(&held), Some(record(me)));
-		assert_eq!(store.state().slot(name::slot(4)).unwrap(), None);
+		let kept = store.state().slot_of(4).unwrap().unwrap();
+		assert_eq!(kept.commitment, slots::NOTHING);
 		// A job takes one change of a name, and only its owner's.
 		let mut job = Job::new();
 		let (mut buf, mut spent) = (vec![0; block_bytes::MOST], Vec::with_capacity(MAX_CHANGES));
@@ -1196,6 +1244,172 @@ pub(crate) mod tests {
 		assert!(!job.add(&ours, store.state()).unwrap());
 		drop(store);
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// What spends from policies, in blocks mined as any are: a job takes only
+	/// what the next block may have, with all that its proof reads of the state.
+	#[test]
+	fn policies_are_mined_into_blocks() {
+		use crate::block_proof::tests::{PARTS_WITH_POLICIES, leafed};
+		use crate::policy::{Outputs, Policy, Way, cover, lock};
+		use crate::test_support::allocations_during;
+		use crate::transaction::{Draft, Input, Using, output};
+		let dir = temp_dir("mining-policies");
+		let begins = begins();
+		mine_to(&dir, &begins, &mut Quick::new(false), 3).unwrap();
+		let rules = begins.rules();
+		let me = [7; 32];
+		let secret = [3; 32];
+		let bound = [output(&[9; 32], 1_000, &[0; 4])];
+		let shown = [Way {
+			lock: Some(lock(&secret)),
+			older: 4,
+			..Way::OPEN
+		}];
+		let binding = [Way {
+			older: 3,
+			outputs: Outputs::These(cover(&bound)),
+			..Way::OPEN
+		}];
+		let later = [Way {
+			after: 9,
+			..Way::OPEN
+		}];
+		let policies = [&shown, &shown, &shown, &binding, &later].map(|ways| Policy(ways));
+		// Block 4 pays them, at the positions from 3 on.
+		let open = || store::open(&dir, &begins.first(), &rules).unwrap();
+		let paying = |at: u64, outputs: &[Output]| {
+			let coin = open().state().get(at).unwrap().unwrap();
+			let input = [(me, Input::of(at, &coin))];
+			let draft = Draft::new(&input, outputs).unwrap();
+			draft.as_bytes().to_vec()
+		};
+		let coins = policies.map(|policy| output(&policy.address(), 1_000, &[0; 4]));
+		mine_with(&dir, &begins, &[paying(0, &coins)]);
+		let using = |at: usize| {
+			let spent = Using {
+				policy: policies[at],
+				way: 0,
+				inputs: &[Input::of(3 + at as u64, &coins[at])],
+				updates: &[],
+				signing: 0,
+				secret: (at < 3).then_some(secret),
+				state: 0,
+				covered: u16::from(at == 3),
+			};
+			// The first has a signer too, whose input comes before the policy's
+			// and is after it in the state.
+			let coin = open().state().get(8).unwrap().unwrap();
+			let fee = [(me, Input::of(8, &coin))];
+			let fee = &fee[..usize::from(at == 0)];
+			let draft = Draft::with_policies(fee, &[spent], &bound).unwrap();
+			draft.as_bytes().to_vec()
+		};
+		let spends: [Vec<u8>; 5] = std::array::from_fn(using);
+		let (mut job, mut given) = (Job::new(), Job::new());
+		let (mut buf, mut spent) = (vec![0; block_bytes::MOST], Vec::with_capacity(MAX_CHANGES));
+		// In block 7 the first three are three blocks old, not four.
+		mine_to(&dir, &begins, &mut Quick::new(false), 6).unwrap();
+		let mut store = open();
+		job.of(&mut store, &mut buf, &mut spent).unwrap();
+		assert!(!job.add(&spends[0], store.state()).unwrap());
+		assert!(job.add(&spends[3], store.state()).unwrap());
+		drop(store);
+		// In block 8 they're old enough. The last is for block 9.
+		mine_to(&dir, &begins, &mut Quick::new(false), 7).unwrap();
+		let payments = [1, 2].map(|at| paying(at, &bound));
+		let mut store = open();
+		let exchange = Exchange::new();
+		let allocated = allocations_during(|| {
+			job.of(&mut store, &mut buf, &mut spent).unwrap();
+			let state = store.state();
+			assert!(!job.add_in(true, &spends[4], state).unwrap());
+			assert!(job.add(&payments[0], state).unwrap());
+			for spend in &spends[..4] {
+				assert!(job.add_in(true, spend, state).unwrap());
+			}
+			assert!(job.add(&payments[1], state).unwrap());
+			exchange.post(&job);
+			exchange.take(&mut given);
+		});
+		assert_eq!(allocated, 0);
+		// Three of an age read one slot; and those after the rest are.
+		assert_eq!((given.slots.len(), given.policies), (2, 4));
+		let order: Vec<bool> = (given.transactions())
+			.map(|signed| signed.transaction().has_policies())
+			.collect();
+		assert_eq!(order, [false, false, true, true, true, true]);
+		// Made and proven from the job alone, it's the block the state makes.
+		let mut miner = Miner::new(DEV, CHANGES);
+		let making = Making {
+			to: me,
+			memo: [0; 4],
+			time: now(),
+			aux: [0; 32],
+		};
+		let transactions: Vec<Signed> = given.transactions().collect();
+		let tip = given.tip();
+		let header = miner
+			.header(&tip, store.state(), &transactions, &making)
+			.unwrap();
+		assert_eq!(
+			miner.header(&tip, &given, &transactions, &making).unwrap(),
+			header
+		);
+		let mut proving = Proving::with_rooms(&DEV, circuits(), LITTLE, &PARTS_WITH_POLICIES);
+		let mut leaves = 0;
+		let mut take = |proving: &mut Proving| {
+			leafed(proving);
+			leaves += 1;
+		};
+		let after = miner
+			.gather((&tip, &given), &transactions, &mut proving, &mut take)
+			.unwrap();
+		assert!(leaves > 1);
+		assert_eq!(after.hash(), header.statement);
+		// A job takes no more policies than the miner has room for; and what's
+		// read for ages is no reveal's place.
+		given.policies = POLICIES_MOST;
+		assert!(!given.add(&spends[0], store.state()).unwrap());
+		drop(store);
+		// Taken by a node, the block's slot has the secrets.
+		let all: Vec<Vec<u8>> = payments.into_iter().chain(spends[..4].to_vec()).collect();
+		mine_with(&dir, &begins, &all);
+		let store = open();
+		let slot = store.state().slot_of(8).unwrap().unwrap();
+		assert_eq!(slot.secrets, slots::all_shown(&[secret; 3]));
+		assert!((3..7).all(|at| store.state().get(at).unwrap().is_none()));
+		drop(store);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// The slots read for policies' ages take no reveal's place.
+	#[test]
+	fn a_job_has_room_for_reveals_whatever_the_ages() {
+		use crate::name::{Name, Record};
+		use crate::transaction::{Draft, Input, output};
+		let me = [7; 32];
+		let coin = output(&me, 10, &[0; 4]);
+		let reveal = Op::Reveal {
+			record: Record {
+				name: Name::new("alice").unwrap(),
+				owner: me,
+				value: [1; 32],
+				data: [2; 32],
+			},
+			salt: [3; 32],
+			height: 4,
+		};
+		let draft = Draft::owned(&[(me, Input::of(0, &coin))], &[coin], &[reveal], me).unwrap();
+		let transaction = Transaction::read(draft.as_bytes()).unwrap();
+		let mut job = Job::new();
+		for slot in 0..2 * name::REVEALS as u32 {
+			job.slots.push((slot, None, AtTip::NONE.own.2));
+		}
+		job.reveals = name::REVEALS - 1;
+		assert!(job.fits(&transaction));
+		job.reveals = name::REVEALS;
+		assert!(!job.fits(&transaction));
 	}
 
 	#[test]
@@ -1471,6 +1685,85 @@ pub(crate) mod tests {
 				(u64::from(last), u64::from(last))
 			);
 		}
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_policies_mined_and_proven() {
+		// Coins paid to a policy that two sign and that asks for a secret, and
+		// spent from it with a fee of another's: each block mined as the node
+		// mines, and its proof checked as any node checks it.
+		use crate::block_proof::tests::PARTS_WITH_POLICIES;
+		use crate::policy::{Policy, Way, lock};
+		use crate::sphincs::SecretKey;
+		use crate::transaction::{Draft, Input, Using, output, value};
+		crate::par::tests::started();
+		let circuits = circuits();
+		let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS_WITH_POLICIES);
+		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
+		let names = chain.names();
+		let mut chaining = Chaining::new(&chain, &names);
+		let mut provers = Provers {
+			circuits,
+			proving: &mut proving,
+			chaining: &mut chaining,
+		};
+		let begins = begins();
+		let dir = temp_dir("mining-proven");
+		let keys = [1, 2, 3].map(|of| SecretKey::from_seeds([of; 16], [3; 16], [5; 16]));
+		let [me, a, b] = (keys.each_ref()).map(|key: &SecretKey| key.public_key().to_bytes());
+		let secret = [8; 32];
+		let listed = [a, b];
+		let ways = [Way {
+			lock: Some(lock(&secret)),
+			after: 3,
+			..Way::signed(2, &listed)
+		}];
+		let policy = Policy(&ways);
+		let signed = |mut draft: Draft| {
+			keys.iter().for_each(|key| {
+				draft.sign(&DEV, key);
+			});
+			let transaction = Transaction::read(draft.as_bytes()).unwrap();
+			transaction.verify(&DEV).unwrap();
+			draft.as_bytes().to_vec()
+		};
+		let open = || store::open(&dir, &begins.first(), &begins.rules()).unwrap();
+		mine_these(&dir, &begins, &mut provers, me, &[]);
+		let coin = open().state().get(0).unwrap().unwrap();
+		let paid = [
+			output(&policy.address(), 500, &[0; 4]),
+			output(&me, value(&coin) - 500, &[0; 4]),
+		];
+		let paying = Draft::new(&[(me, Input::of(0, &coin))], &paid).unwrap();
+		mine_these(&dir, &begins, &mut provers, me, &[signed(paying)]);
+		assert_eq!(open().state().get(1).unwrap(), Some(paid[0]));
+		let using = Using {
+			policy,
+			way: 0,
+			inputs: &[Input::of(1, &paid[0])],
+			updates: &[],
+			signing: 0b11,
+			secret: Some(secret),
+			state: 0,
+			covered: 0,
+		};
+		let fee = [(me, Input::of(2, &paid[1]))];
+		let got = [
+			output(&b, 500, &[0; 4]),
+			output(&me, value(&coin) - 600, &[0; 4]),
+		];
+		let spending = Draft::with_policies(&fee, &[using], &got).unwrap();
+		mine_these(&dir, &begins, &mut provers, me, &[signed(spending)]);
+		let store = open();
+		assert_eq!(store.tip().height, 3);
+		assert_eq!(store.state().get(1).unwrap(), None);
+		assert_eq!(store.state().get(4).unwrap(), Some(got[0]));
+		let slot = store.state().slot_of(3).unwrap().unwrap();
+		assert_eq!(slot.secrets, slots::all_shown(&[secret]));
+		drop(store);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -101,7 +101,8 @@ pub enum Domain {
 	NameCommit = 34,
 	/// A node of the tree of names: the hashes of the two halves below it.
 	NamesNode = 35,
-	/// A slot of a commitment: what it keeps ([`crate::names::Kept`]).
+	/// A block's slot ([`crate::slots`]): what it did, its first position and
+	/// its height.
 	Slot = 36,
 	/// A node of the tree of slots.
 	SlotsNode = 37,
@@ -138,6 +139,34 @@ pub enum Domain {
 	/// signature of a transaction with a stamp, of the stamp and its salt
 	/// ([`crate::transaction::Transaction::stamp`]).
 	Stamped = 49,
+	/// A way to spend from a policy, a leaf of its tree
+	/// ([`crate::policy::Way::hash`]): and a node of the tree, of the two
+	/// under it.
+	Way = 50,
+	WayNode = 51,
+	/// The keys a way lists: the hash so far, and the next.
+	WayKeys = 52,
+	/// Outputs a way holds a transaction to: an output's leaf in the state,
+	/// and the hash of those after it ([`crate::policy::cover`]).
+	Covered = 53,
+	/// What a transaction's signers sign of a policy it spends from: the
+	/// hash so far, and the policy's address. Then that, and the way's hash,
+	/// with the number of a channel's state in the key after the domain.
+	Policy = 54,
+	WayShown = 55,
+	/// What a channel's keys sign ([`crate::policy::state_signed`]): what a
+	/// transaction's signers sign starts from, and the channel. Then that,
+	/// and the hash of the outputs, with the state's number in the key.
+	Channel = 56,
+	ChannelState = 57,
+	/// What a block did that its slot keeps ([`crate::slots::did`]): its
+	/// commitment to a name, and the secrets shown in it.
+	Did = 58,
+	/// The secrets shown in a block: the hash so far, and the next.
+	SecretShown = 59,
+	/// What a block makes, after its operations on names: the hash so far,
+	/// and a secret shown in it ([`crate::block_bytes::body_of`]).
+	MakesShown = 60,
 }
 
 impl Domain {
@@ -147,6 +176,14 @@ impl Domain {
 		key[..4].copy_from_slice(&(self as u32).to_le_bytes());
 		key
 	}
+}
+
+/// The hash of `parts`, as [`hash`], with `number` in the key after the
+/// domain's.
+pub fn hash_numbered(domain: Domain, number: u32, parts: &[&[u8]]) -> Hash {
+	let mut key = domain.key();
+	key[4..8].copy_from_slice(&number.to_le_bytes());
+	blake3::keyed_hash_parts(&key, parts)
 }
 
 /// The hash of `parts`, one after the other: at most 1,024 bytes.
@@ -165,5 +202,14 @@ mod tests {
 		let expected = blake3::keyed_hash(&key, b"leftright");
 		assert_eq!(hash(Domain::StateNode, &[b"left", b"right"]), expected);
 		assert_ne!(hash(Domain::Output, &[b"leftright"]), expected);
+		// A number is the key's next four bytes: none is no number.
+		assert_eq!(
+			hash_numbered(Domain::StateNode, 0, &[b"leftright"]),
+			expected
+		);
+		key[4..8].copy_from_slice(&[4, 3, 2, 1]);
+		let expected = blake3::keyed_hash(&key, b"leftright");
+		let numbered = hash_numbered(Domain::StateNode, 0x0102_0304, &[b"left", b"right"]);
+		assert_eq!(numbered, expected);
 	}
 }

@@ -276,6 +276,16 @@ pub enum Code {
 	SignerWithoutInputs,
 	/// A signer's inputs aren't by position, or one is there twice.
 	InputsOutOfOrder,
+	/// What's shown of a policy isn't of one: a way that isn't, keys that
+	/// aren't as many as it needs, or outputs that aren't there.
+	PolicyMalformed,
+	/// A transaction's policies aren't by address, one is there twice, or one
+	/// that binds the outputs isn't the last.
+	PoliciesOutOfOrder,
+	/// A policy's way can't be used before this height.
+	PolicyTooEarly(u32),
+	/// The output at this position isn't as old as its policy's way asks.
+	OutputTooYoung(u64),
 	/// A transaction makes an output worth nothing.
 	OutputWithoutValue,
 	/// This signer (counting from 0) didn't sign the transaction.
@@ -518,6 +528,10 @@ impl fmt::Display for Code {
 			Code::SignersOutOfOrder => f.write_str("a transaction's signers are out of order"),
 			Code::SignerWithoutInputs => f.write_str("a transaction's signer has no inputs"),
 			Code::InputsOutOfOrder => f.write_str("a transaction's inputs are out of order"),
+			Code::PolicyMalformed => f.write_str("a transaction's policy isn't one"),
+			Code::PoliciesOutOfOrder => f.write_str("a transaction's policies are out of order"),
+			Code::PolicyTooEarly(n) => write!(f, "a policy can't be spent this way before {n}"),
+			Code::OutputTooYoung(n) => write!(f, "the output at {n} can't be spent this way yet"),
 			Code::OutputWithoutValue => f.write_str("a transaction's output has no value"),
 			Code::SignatureInvalid(n) => write!(f, "signature {n} of a transaction is invalid"),
 			Code::OutputDiffers(n) => write!(f, "the output at {n} isn't the one the input spends"),
@@ -926,6 +940,19 @@ mod tests {
 				Code::InputsOutOfOrder,
 				"a transaction's inputs are out of order",
 			),
+			(Code::PolicyMalformed, "a transaction's policy isn't one"),
+			(
+				Code::PoliciesOutOfOrder,
+				"a transaction's policies are out of order",
+			),
+			(
+				Code::PolicyTooEarly(7),
+				"a policy can't be spent this way before 7",
+			),
+			(
+				Code::OutputTooYoung(7),
+				"the output at 7 can't be spent this way yet",
+			),
 			(
 				Code::OutputWithoutValue,
 				"a transaction's output has no value",
@@ -1196,6 +1223,10 @@ mod tests {
 				| Code::SignersOutOfOrder
 				| Code::SignerWithoutInputs
 				| Code::InputsOutOfOrder
+				| Code::PolicyMalformed
+				| Code::PoliciesOutOfOrder
+				| Code::PolicyTooEarly(_)
+				| Code::OutputTooYoung(_)
 				| Code::OutputWithoutValue
 				| Code::SignatureInvalid(_)
 				| Code::OutputDiffers(_)

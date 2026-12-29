@@ -1779,10 +1779,19 @@ pub(crate) mod tests {
 		simple_hash(0, HEIGHT, model, &empty_hashes())
 	}
 
-	/// The hash of a state of `model`'s outputs, and no names: as a header
-	/// names it.
+	/// The hash of a state of `model`'s outputs, and no names or slots: as the
+	/// first header names it.
 	pub(crate) fn state_of(model: &Model) -> Hash {
 		crate::state::of_outputs(&hash_of(model))
+	}
+
+	/// The hash of the state of a chain whose blocks did nothing but spend and
+	/// make outputs: `model`'s are left, and `firsts` has the first position of
+	/// each block, from the one at height 1.
+	pub(crate) fn state_after(model: &Model, firsts: &[u64]) -> Hash {
+		let names = crate::names::NamesTree::new().empty(crate::name::HEIGHT);
+		let slots = crate::slots::tests::root_of(firsts);
+		crate::reach::state_of(&hash_of(model), &names, &slots)
 	}
 
 	pub(crate) fn empty_hashes() -> Vec<Hash> {

@@ -1185,7 +1185,7 @@ mod tests {
 			state(Tree::Outputs, 11, 0),
 			state(Tree::Names, 127, 0),
 			state(Tree::Names, 7, 5),
-			state(Tree::Slots, 9, 0),
+			state(Tree::Slots, 16, 0),
 			state(Tree::Outputs, 35, 1),
 			What {
 				id: [7; 32],

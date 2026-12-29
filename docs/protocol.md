@@ -149,7 +149,7 @@ any state:
 
 | Type | Maximum size | Maximum `count` |
 |---|---|---|
-| Block | 2,015,987 B (`block_bytes::MOST`): the header 236, the counts of inputs (3) and outputs (2), inputs and outputs 1,575,000, the proof 440,746 | ⌈max / 1,378⌉: **1,463** for 2,015,987 |
+| Block | 2,015,991 B (`block_bytes::MOST`): the header 236, the counts of inputs (3), outputs, operations on names and secrets shown (2 each), all of those 1,575,000, the proof 440,746 | ⌈max / 1,378⌉: **1,463** for 2,015,991 |
 | Transaction | 65,536 B (the relay rule; **Proposed**) | ⌈max / 1,378⌉: **48** |
 | Single-packet messages | 1,378 B | 1 |
 
@@ -1459,7 +1459,7 @@ its own.
 | Rule | Default | |
 |---|---|---|
 | Size | at most 64 KiB (`--max-tx`, which may lower it, not raise it: 64 KiB is what `GET_TX` carries, 48 parts) | one signer and about 1,480 outputs, or about 3,600 inputs, or 10 signers. Bitcoin's is 100 kvB, about 500 typical payments; ours is about ten. |
-| Floor | 25 units a byte of the transaction (`--min-fee`) | a payment of one input and two outputs, 6,364 bytes, pays about 159,000 units (0.000016 coin) |
+| Floor | 25 units a byte of the transaction (`--min-fee`), counted as 6,320 bytes at the least | a payment of one input and two outputs, 6,364 bytes, pays about 159,000 units (0.000016 coin) |
 | Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 12 + 6,246 + 18 bytes |
 | Inputs | at least one, and they come to at least the outputs | |
 
@@ -1467,6 +1467,13 @@ its own.
 they're nearly all of its bytes, and what a prover pays for. (Bitcoin
 counts signatures at a quarter, as blocks keep them and the outputs don't;
 ours aren't kept at all, but they're what proving costs.)
+
+**One that no key signs pays as the smallest payment does [built, 2026-12-28].**
+What spends from a [policy](policies.md) may need no signature, and be as short as 178
+bytes. But it takes a transaction's place in the pool, and in a block's proof, as any
+does. If it paid for its bytes alone, whoever wanted to could fill the pool's 21,236
+places for a 28th of the price. So wherever a fee is set against bytes (the floor, what
+goes when the pool is full, what's mined first), it counts as 6,320.
 
 **How they compare,** at the same market cap as Bitcoin's (say $1T), with
 half our supply out (367.92 million coins, in 7 years: $2,718 a coin): a
@@ -1483,7 +1490,7 @@ to; all its memory made at startup.
 
 - **Size:** `--pool-size`, by default 128 MiB of transactions' bytes: about
   20,000 payments, more than a full block. **Proposed:** besides it, room
-  for as many transactions as the smallest relayable one leaves (6,320
+  for as many transactions as the smallest payment leaves (6,320
   bytes: 21,236 by default), and for a pool's inputs, at most one for every
   256 bytes of it (524,288 by default), indexed by the position they spend.
   **[agreed 2026-12-27]** And for the names its transactions reveal or
@@ -1510,8 +1517,10 @@ to; all its memory made at startup.
      each input there, unspent, of its signer's key, of the value and memo
      it says; each reveal's commitment kept in its slot, in its time, and
      its name not registered; each name it updates registered, its owner
-     one of the signers. What's refused for the state isn't kept as seen,
-     as a block may change it;
+     one of the signers or policies; and what its policies ask of the next
+     block's height, and of how old its outputs are in it. What's refused
+     for the state isn't kept as seen, as a block may change it: see what
+     comes early, below;
   6. its signatures: 0.06 ms each, so checked on the chain thread.
 - **No chains of unconfirmed transactions:** a block can't spend what it
   makes, so the pool doesn't keep what spends what's in it.
@@ -1521,6 +1530,18 @@ to; all its memory made at startup.
   spent its outputs goes; then what's on the shelf is held to the state
   again, and what holds comes back. Our miner's transactions undone with a
   block can come back only that way, or by their sender sending them again.
+  What's held for a height that an undone block takes back stays, and our
+  miner passes it over until the chain is as high again.
+- **What comes early waits [proposed, built 2026-12-28].** A transaction is
+  quicker to pass on than a block, so one sent as soon as a block allows it
+  gets to other nodes before the block does. Each would refuse it, and as no
+  peer tells of one twice, it would stay with its sender. So one that a peer
+  was asked for, and that only the state is against, is kept, once its
+  signatures are seen to hold: on a shelf of its own (a 128th of the pool,
+  1 MiB by default, the oldest going first). After each block it's held to
+  the state again; if it's taken then, peers are told of it. It matters most
+  for what waits for a height or an age, as a wallet sends that the moment
+  it's due.
 - **Expiry:** 14 days in the pool, as in Bitcoin and the reference
   (looked for once a second, on the chain thread); then
   the id is refused for 14 days more (**Proposed:** kept with the others
@@ -1573,7 +1594,7 @@ new to it. **Proposed:**
   transactions are being fetched at once, 4 from any one peer: rooms of
   48 parts, 2.1 MB in all. At most 4,096 ids wait to be asked for, 64
   first told of by any one peer. Of a length below the smallest
-  transaction, or above `--max-tx`, an id isn't asked for.
+  transaction (178 bytes), or above `--max-tx`, an id isn't asked for.
 - **The chain thread's queue:** transactions' messages (`HAVE`, `GET_TX`,
   `TX_FRAGMENT`) come by a queue of their own (1,024 packets), so they
   never crowd out blocks': the chain thread is woken for them once until
@@ -1601,11 +1622,17 @@ outputs) and up to three parts ([the proof](proof.md)). A transaction that
 doesn't fit is passed over for the next, and the reward takes the fees.
 The leaves are counted as the prover cuts them, the reward's last.
 
+**What spends from policies goes last in the block [built, 2026-12-28],** as it's proven
+in parts of its own: in the middle of the rest, each would end a leaf that has room to
+spare. If the leaves before have no more room, what's left in the policies' parts goes
+to ordinary payments. A miner with `--mine-leaves 1` mines none that spend from
+policies.
+
 The miner has no store: the chain thread puts in its job, with the tip,
 the transactions chosen, the outputs they spend and the paths of every
 change of the block, read from the state at the tip. A job has room for
-1,024 changes and 4 MiB of transactions, made at startup: our prover is
-for small blocks, and a block of more is any other miner's to make.
+1,024 changes, 192 policies and 4 MiB of transactions, made at startup: our
+prover is for small blocks, and a block of more is any other miner's to make.
 
 ### The order of the work
 
@@ -2054,6 +2081,10 @@ each node's disk, and the most memory each had (`platform::memory_of`). CI
 runs it at 2 million outputs for every push, and every night on every
 platform at 180 million (`scale.yml`).
 
+**The channels test** (`tests/channels.rs`) runs three nodes, and payment channels
+between wallets that are peers of them: see
+[Channels between real nodes](policies.md#channels-between-real-nodes).
+
 ### State download
 
 **Implemented** (the chain thread's part: `src/keeper/take.rs`, with the
@@ -2156,15 +2187,16 @@ has at the point (**Decided** 2026-12-27):
   and the pasts, allocating nothing). Served (`GET_STATE`, below), and
   asked for by the chain thread.
 
-**The names and the slots** (**Decided** and **Implemented** 2026-12-27:
-`src/state_unit.rs`, `src/past.rs`, `src/state.rs`, `src/state/take.rs`).
-The state is three trees: the outputs, the names, and the commitments'
-slots (see [Names](transactions.md#names)); a header's `state` is of their three roots.
+**The names and the slots** (**Decided** and **Implemented** 2026-12-27, the
+slots as they are now 2026-12-28: `src/state_unit.rs`, `src/past.rs`,
+`src/state.rs`, `src/state/take.rs`). The state is three trees: the outputs,
+the names, and the blocks' slots (see [Policies](policies.md#the-slots)); a
+header's `state` is of their three roots.
 So the names and the slots are sent too, as units of their own trees:
 
 - **The roots come with the outputs' top,** held to the header's `state`
   with the outputs' root that top comes to. Then the names' top and the
-  slots are asked against the roots it gave.
+  slots' are asked against the roots it gave.
 - **The names** go as the outputs do: units of heights 127 (the whole
   tree), 121, … down to 7, six apart; a piece if the part has at most 512
   names (a name's place, as many bytes as its height takes, 16 at the top,
@@ -2173,30 +2205,38 @@ So the names and the slots are sent too, as units of their own trees:
   empty). A part of height 7 has 128 places, so it's always a piece. Which
   form follows from the state, so every server sends the same bytes.
   Grinding names to crowd a part costs units, not bytes.
-- **The slots** are one unit: the whole tree of 289 slots, always a piece
-  (each slot's place, 2 bytes, and what it keeps, 36: at most 10,985
-  bytes). It's taken whole, in a commit of its own.
+- **The slots** go the same way: units of heights 16 (the whole tree of
+  65,536 slots) and 10; a piece if the part has at most 1,024 (each slot's
+  place, 2 bytes, and what it keeps, 76: at most 79,875 bytes), else a list
+  of the hashes of its 64 parts. A part of height 10 has 1,024, so it's
+  always a piece. So a chain of up to 1,024 blocks has its slots in one
+  piece; a longer one a list and as many pieces as it has begun, 64 at the
+  most.
 - **Taking them:** the names taken begin as the live names, sharing every
   page, as the outputs do, and the same rule holds: a change to either
-  never frees a page the other has. The slots taken share nothing: they're
-  put whole each time. The swap is when the three trees' hash is the
-  header's `state`; what goes then is the live names and slots and the
-  pasts' trees, freed a batch at a time with the rest.
+  never frees a page the other has. The slots taken likewise. The swap is
+  when the three trees' hash is the header's `state`; what goes then is the
+  live names and slots and the pasts' trees, freed a batch at a time with
+  the rest.
 - **Serving them at a point:** a past also keeps (in the names page, not
   the root record) the names' and the slots' roots at its point; each
   name changed since, with its record there (zeros for one revealed since:
   no record is zeros), only in the latest past before the block, from what
   it had before the first block that changed it; the hash at the point of
   each part of the names (heights 7 to 121) a block after it changed, in a
-  tree of its own of 32-byte hashes; and the slots' piece at the point, in
-  a page of its own (about 11 KB). A name's record at a point is the first
+  tree of its own of 32-byte hashes; and the slots' top at the point as it's
+  sent, with each piece of them as it was there, once a block after it
+  changes one, each in a page of its own (at most 80 KB). (A block writes its
+  own slot and takes the commitments out of at most five, so few pieces
+  change: one or two between points.) A name's record at a point is the first
   past's from its on, by height, that has the name, else the record now:
   names are only ever taken out by undoing the block that revealed them,
   so every name at the point is there now. A piece of the names is read
   from the live names, skipping those revealed since (at most 5 a block),
   so it reads no more than a piece's worth and those.
 - **Sizes:** at most about 264 million names in 1,007 years (5 reveals a
-  block), about 38 GB to send at the very most; the slots, 11 KB. A past's
+  block), about 38 GB to send at the very most; the slots, 5.1 MB, which is
+  all there ever is of them. A past's
   names are bounded by the blocks since its point: under full blocks of
   updates (about 12,200 a block), a past of 288 blocks keeps about 500 MB
   of records and about 3 GB of hashes, as the outputs' would under full
@@ -2215,7 +2255,7 @@ block id, the unit's tree, height and index, and runs of parts, as
 | 22 | 16 | the responder's challenge |
 | 38 | 32 | the sync point's block id |
 | 70 | 1 | the unit's tree: 0 the outputs, 1 the names, 2 the slots |
-| 71 | 1 | the unit's height: of the outputs 41 (the top), 35, 29, 23, 17 or 11; of the names 127, 121, … 7; of the slots 9 |
+| 71 | 1 | the unit's height: of the outputs 41 (the top), 35, 29, 23, 17 or 11; of the names 127, 121, … 7; of the slots 16 or 10 |
 | 72 | 16 | the unit's index among those of its height, little-endian: below 2^(the tree's height − height) |
 | 88 | 4 | the rate to send at, in bytes a second |
 | 92 | 2 | the most packets to send back to back |
@@ -3173,6 +3213,7 @@ and correctness comes from always being able to recover from that.
 | Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; the real state, with its hashes and undo records; every night on all platforms at 100 million | done |
 | Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
 | The dev network (`dev`, the `dev` feature): a first header of many outputs, written or only their root, sync points closer, mining to a height, blocks without proofs (`--no-proofs`); and the full sync test (`tests/scale.rs`), a new node taking a state from another by the real proof, in CI at 2 million outputs and every night at 180 million on every platform | done |
+| Payment channels between three nodes of the dev network, made of policies as other wallets would (`tests/channels.rs`), with blocks proven and not, in a CI job of their own: see [Policies](policies.md) | done |
 | Reading pages ahead (`read_ahead`) | done, used by `state` |
 | Transactions (`transaction`), what a block's do together (`block_body`), new coins (`coins`), and the networks' nonces (`network`): see [Transactions](transactions.md) | done, not used yet |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
@@ -3203,17 +3244,18 @@ and correctness comes from always being able to recover from that.
 | `reach`, `block` and `block_proof` modules: how far the chain has come, the root of a block's proof that states it before and after the block, and every table of a block's proof gathered from its transactions, the paths of its changes and the header before; a block proven in about 5 s and 2.4 GB on 12 threads | done, not used yet |
 | `machine`, `hashes` and `recursion` modules: a proof checked by two tables, the machine's operations and the hash table's compressions, laid out once from the proof's shape and then made of each proof with no allocation | done, not used yet |
 | `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | done: wrap, step and join fit nodes of 2^19 and 2^16 rows; tested |
-| `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and three rooms of parts; tested |
-| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
+| `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and four rooms of parts, the last for policies; tested |
+| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB, or 4.8 GB with policies; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (7 zero bits, where the difficulty starts) and, apart from it, the floor (6 zero bits, the easiest it may go), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
 | mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
 | `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the chain thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
 | `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |
-| `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][proof]`, with a count of the inputs in 3 bytes and of the outputs in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,987 bytes; tested |
+| `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][operations on names][secrets shown][proof]`, with a count of the inputs in 3 bytes and of each of the others in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,991 bytes; tested |
 | `worked` module: a header's work as the proof's tables (the text and the cache read as memories, the items, their steps, the mixing), the reference's | done, not used yet |
 | `header`, `target` and `work` modules: a block's header (the reference's, 236 bytes) and the checks of one that follows another; targets by `aserti3-2d`; the memory-hard work, from the text in `resources/` and a 16 MB cache, items of 256 steps | done, not used yet |
 | `items` module: the proof's tables of a block's items, heads, signers, inputs and outputs, a row an item: the logic's registers a thread through them, each row held to its rule; each hash asked of the compression table, each signer of the signature table, each input's and output's change of the change table | done, not used yet |
+| `items::policies` and `locks` modules: the proof's tables of policies, a row a way that's shown, an output it binds and a key it lists, and SHA-256 of a secret at a round a row | done: held to the plain code, and proven; the pool and the miner to come (see [policies](policies.md#order-of-work)) |
 | `change` module: the proof's table of changes of the state, a row a level of the tree: from the leaf before and the leaf after, beside the same nodes, to the root before and after; each change asked for by an input or output, and the roots a thread from one change to the next, in any order | done, not used yet |
 | `logic` module: a block's rules item by item, as the proof's tables are to hold them: the registers one item leaves for the next, what each signer asks to be signed, and what each input and output changes in the state | done, not used yet |
 | `signed` module: the proof's table of signatures of transactions, a row each, which checks a signature as `sphincs` does and asks the compression, WOTS+ and climb tables for its parts; says the key and the message on the bus. One signature proven in 0.18 s on 12 threads, checked in 2.9 ms | done, not used yet |

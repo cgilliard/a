@@ -2,9 +2,9 @@
 //! have to keep (see `docs/transactions.md`).
 //!
 //! A block doesn't hold its transactions, only the positions they spend,
-//! the outputs they make and their operations on names. That they kept the
-//! rules is for its proof to show; this is for whoever makes the block, and
-//! says what the proof has to prove.
+//! the outputs they make, their operations on names and the secrets they
+//! show. That they kept the rules is for its proof to show; this is for
+//! whoever makes the block, and says what the proof has to prove.
 //!
 //! All memory is taken by `BlockBody::new`, for the largest block.
 
@@ -12,14 +12,21 @@ use crate::coins::new_coins;
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::name::{self, Op, Ops};
+use crate::slots::{self, Slot};
 use crate::state::{MAX_BODY, MAX_CHANGES};
 use crate::state_tree::{OUTPUT, Output};
 use crate::table::Table;
 use crate::touch;
-use crate::transaction::{self, Address, Signed, Transaction, value};
+use crate::transaction::{self, Address, Input, Signed, Transaction, value};
 
 /// The bytes a block has for each output it spends: its position.
-const SPEND: usize = 6;
+pub const SPEND: usize = 6;
+
+/// The bytes it has for each secret shown in it.
+pub const SECRET: usize = size_of::<Hash>();
+
+/// The most secrets that may be shown in a block.
+pub const MAX_SECRETS: usize = MAX_BODY / SECRET;
 
 /// The most operations on names a block may have: a commit, and the rest
 /// of 129 bytes or more.
@@ -36,9 +43,15 @@ pub trait View {
 		Ok(None)
 	}
 
-	/// The commitment slot `slot` keeps, and the height of its block.
-	fn slot(&mut self, _slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+	/// What the slot `slot` keeps ([`crate::slots`]).
+	fn slot(&mut self, _slot: u32) -> Result<Option<Slot>, Error> {
 		Ok(None)
+	}
+
+	/// The slot of the block at `height`, if it's kept still.
+	fn slot_of(&mut self, height: u32) -> Result<Option<Slot>, Error> {
+		let kept = self.slot(slots::of(height))?;
+		Ok(kept.filter(|slot| slot.height == height))
 	}
 
 	/// The height of the block.
@@ -72,8 +85,8 @@ pub fn names_hold(
 		else {
 			continue;
 		};
-		let kept = view.slot(name::slot(at))?;
-		if kept != Some((record.commit(&salt), at)) || !name::in_time(at, height) {
+		let kept = view.slot_of(at)?.map(|slot| slot.commitment);
+		if kept != Some(record.commit(&salt)) || !name::in_time(at, height) {
 			return Ok(Err(Code::CommitmentMissing));
 		}
 		if view.owner(record.name.place())?.is_some() {
@@ -86,19 +99,55 @@ pub fn names_hold(
 		};
 		match view.owner(place)? {
 			None => return Ok(Err(Code::NameNotRegistered)),
-			Some(owner) if owner == *signer => {}
+			Some(owner) if owner == signer => {}
 			Some(_) => return Ok(Err(Code::NameNotOwned)),
 		}
 	}
 	Ok(Ok(()))
 }
 
+/// Whether what `transaction`'s policies ask of the block holds, for the
+/// state `view` has: its height, and how old the outputs are that they spend.
+/// (The rest is seen from the transaction alone: that all they show comes to
+/// the address those outputs are paid to is for [`View::unspent`].) Why not,
+/// if not; an `Err` only if the state can't be read.
+pub fn policies_hold(
+	transaction: &Transaction,
+	view: &mut (impl View + ?Sized),
+) -> Result<Result<(), Code>, Error> {
+	let height = view.height();
+	for (shown, inputs) in transaction.policies() {
+		let way = shown.way;
+		if height < way.after {
+			return Ok(Err(Code::PolicyTooEarly(way.after)));
+		}
+		if way.older <= 1 {
+			continue;
+		}
+		let below = match way.aged(height) {
+			Some(before) => view.slot_of(before)?.map_or(0, |slot| slot.first),
+			None => 0,
+		};
+		let mut positions = inputs.iter().map(|input| Input::from_bytes(input).position);
+		if let Some(young) = positions.find(|position| *position >= below) {
+			return Ok(Err(Code::OutputTooYoung(young)));
+		}
+	}
+	Ok(Ok(()))
+}
+
+/// The secrets `transaction` shows, in the order of its policies.
+pub fn secrets<'a>(transaction: &Transaction<'a>) -> impl Iterator<Item = Hash> + use<'a> {
+	(transaction.policies()).filter_map(|(shown, _)| shown.secret)
+}
+
 /// The bytes of a block's body `transaction` takes: what it spends, what it
-/// makes and what it does to names.
+/// makes, what it does to names and the secrets it shows.
 pub fn body_bytes(transaction: &Transaction) -> usize {
 	transaction.positions().len() * SPEND
 		+ transaction.outputs().len() * OUTPUT
 		+ transaction.ops().bytes().len()
+		+ secrets(transaction).count() * SECRET
 }
 
 /// The name an operation reveals or updates, by place: none for a commit.
@@ -121,19 +170,33 @@ pub struct BlockBody {
 	named: Table<u128, ()>,
 	commits: usize,
 	reveals: usize,
+	/// The secrets shown, in the order they are.
+	secrets: Vec<Hash>,
 	/// What all that it spends is worth, and all that it makes.
 	value_in: u128,
 	value_out: u128,
 }
 
 /// What a whole block does: see `StateChange`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes<'a> {
 	/// By position.
 	pub spent: &'a [u64],
 	pub outputs: &'a [Output],
 	/// In their order.
 	pub ops: Ops<'a>,
+	/// In the order they were shown.
+	pub secrets: &'a [Hash],
+}
+
+impl Changes<'_> {
+	/// The bytes a block has for it: at most `MAX_BODY`.
+	pub fn bytes(&self) -> usize {
+		SPEND * self.spent.len()
+			+ OUTPUT * self.outputs.len()
+			+ self.ops.bytes().len()
+			+ SECRET * self.secrets.len()
+	}
 }
 
 impl BlockBody {
@@ -150,6 +213,8 @@ impl BlockBody {
 		};
 		let mut order = Vec::with_capacity(MAX_OPS);
 		touch::vec(&mut order, ((1, 1), 1, 1));
+		let mut secrets = Vec::with_capacity(MAX_SECRETS);
+		touch::vec(&mut secrets, [1; SECRET]);
 		Self {
 			spent,
 			outputs,
@@ -159,6 +224,7 @@ impl BlockBody {
 			named: Table::new(MAX_OPS),
 			commits: 0,
 			reveals: 0,
+			secrets,
 			value_in: 0,
 			value_out: 0,
 		}
@@ -173,6 +239,7 @@ impl BlockBody {
 		self.order.clear();
 		self.named.clear();
 		(self.commits, self.reveals) = (0, 0);
+		self.secrets.clear();
 		(self.value_in, self.value_out) = (0, 0);
 	}
 
@@ -187,6 +254,7 @@ impl BlockBody {
 		let length = self.spent.len() * SPEND
 			+ self.outputs.len() * OUTPUT
 			+ self.ops.len()
+			+ self.secrets.len() * SECRET
 			+ body_bytes(&transaction);
 		if length > MAX_BODY {
 			return Err(Error::new(Code::BlockTooLong));
@@ -207,6 +275,9 @@ impl BlockBody {
 			return Err(Error::new(Code::NameTwice));
 		}
 		if let Err(code) = names_hold(&transaction, &mut view)? {
+			return Err(Error::new(code));
+		}
+		if let Err(code) = policies_hold(&transaction, &mut view)? {
 			return Err(Error::new(code));
 		}
 		let mut value_in = 0;
@@ -231,6 +302,7 @@ impl BlockBody {
 			self.ops.extend_from_slice(bytes);
 		}
 		(self.commits, self.reveals) = (commits, reveals);
+		self.secrets.extend(secrets(&transaction));
 		self.value_in += value_in;
 		self.value_out += outputs.iter().map(|o| u128::from(value(o))).sum::<u128>();
 		Ok(())
@@ -257,6 +329,7 @@ impl BlockBody {
 			ops: Ops::read(&self.sorted, self.order.len() as u64)
 				.expect("sorted")
 				.0,
+			secrets: &self.secrets,
 		}
 	}
 
@@ -288,7 +361,7 @@ mod tests {
 	use crate::page_file::tests::SimDisk;
 	use crate::state::tests::load;
 	use crate::state::{StateChange, Verified};
-	use crate::state_tree::tests::state_of;
+	use crate::state_tree::tests::state_after;
 	use crate::test_support::{FuzzRng, allocations_during};
 	use crate::transaction::{Draft, Input, address, output};
 	use std::collections::BTreeMap;
@@ -341,12 +414,14 @@ mod tests {
 			Ok((place == name::Name::new("bob").unwrap().place()).then_some(A))
 		}
 
-		fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
-			let bob = record("bob", A).commit(&[9; 32]);
+		fn slot(&mut self, slot: u32) -> Result<Option<Slot>, Error> {
+			let of = |record: name::Record, height| {
+				Some(Slot::begun(7, height).committed(&record.commit(&[9; 32])))
+			};
 			Ok(match slot {
-				10 => Some((alice().commit(&[9; 32]), 10)),
-				11 => Some((bob, 11)),
-				12..=16 => Some((record(&format!("n{slot}"), A).commit(&[9; 32]), slot)),
+				10 => of(alice(), 10),
+				11 => of(record("bob", A), 11),
+				12..=16 => of(record(&format!("n{slot}"), A), slot),
 				_ => None,
 			})
 		}
@@ -505,6 +580,7 @@ mod tests {
 				spent: &[5, 8],
 				outputs: &[paid(&A, 290), paid(&B, 205), paid(&A, new + 5)],
 				ops: Ops::default(),
+				secrets: &[],
 			}
 		);
 		// Too much for a block with fewer new coins.
@@ -632,6 +708,61 @@ mod tests {
 		assert_eq!(error(add(&mut body, &there, &one)), Code::BlockTooLong);
 	}
 
+	/// The secrets shown are listed as they came, one shown twice twice, and
+	/// each takes its bytes of the most a block may have.
+	#[test]
+	fn secrets_in_a_block() {
+		use crate::policy::{Policy, Way, lock};
+		use crate::transaction::Using;
+		// Three outputs, each anyone's who shows its secret.
+		let secrets = [[7; 32], [6; 32], [7; 32]];
+		let ways = secrets.map(|secret| {
+			let lock = Some(lock(&secret));
+			[Way { lock, ..Way::OPEN }]
+		});
+		let there: Unspent = (0..)
+			.zip(&ways)
+			.map(|(at, ways)| (at, paid(&Policy(ways).address(), 100)))
+			.collect();
+		let showing = |which: &[usize]| {
+			let inputs = [0, 1, 2].map(|at| [Input::of(at, &there[&at])]);
+			let using = which.iter().map(|&at| Using {
+				policy: Policy(&ways[at]),
+				way: 0,
+				inputs: &inputs[at],
+				updates: &[],
+				signing: 0,
+				secret: Some(secrets[at]),
+				state: 0,
+				covered: 0,
+			});
+			Draft::with_policies(&[], &using.collect::<Vec<_>>(), &[paid(&A, 1)]).unwrap()
+		};
+		let mut body = BlockBody::new();
+		let (two, one) = (showing(&[0, 1]), showing(&[2]));
+		add(&mut body, &there, &two).unwrap();
+		let read = Transaction::read(two.as_bytes()).unwrap();
+		let shown: Vec<Hash> = super::secrets(&read).collect();
+		assert_eq!(body_bytes(&read), 2 * SPEND + OUTPUT + 2 * SECRET);
+		assert!(shown == secrets[..2] || shown == [secrets[1], secrets[0]]);
+		add(&mut body, &there, &one).unwrap();
+		let changes = body.changes();
+		assert_eq!(changes.secrets, [shown[0], shown[1], secrets[2]]);
+		assert_eq!(changes.bytes(), 3 * SPEND + 2 * OUTPUT + 3 * SECRET);
+		// As many as there's room for.
+		body.clear();
+		assert_eq!(body.changes(), Changes::default());
+		let before = (MAX_BODY - (SPEND + OUTPUT + SECRET)) / SECRET;
+		body.secrets.resize(before, [1; 32]);
+		add(&mut body, &there, &one).unwrap();
+		assert_eq!(body.secrets.len(), before + 1);
+		assert!(MAX_BODY - body.changes().bytes() < SECRET);
+		body.clear();
+		body.secrets.resize(before + 1, [1; 32]);
+		assert_eq!(error(add(&mut body, &there, &one)), Code::BlockTooLong);
+		assert_eq!(body.secrets.len(), before + 1);
+	}
+
 	/// Blocks of random payments on the real state, some undone again. The
 	/// unspent outputs are always worth all the coins there have been.
 	#[test]
@@ -640,11 +771,13 @@ mod tests {
 		let mut state = load(SimDisk::new(), 10);
 		let mut body = BlockBody::new();
 		let mut history = vec![Unspent::new()];
+		let mut firsts = Vec::new();
 		for _ in 0..60 {
 			if rng.one_in(4) && state.undoable() > 0 {
 				state.undo().unwrap();
 				history.pop();
-				assert_eq!(state.hash(), state_of(history.last().unwrap()));
+				firsts.pop();
+				assert_eq!(state.hash(), state_after(history.last().unwrap(), &firsts));
 				continue;
 			}
 			let height = history.len() as u32;
@@ -671,12 +804,14 @@ mod tests {
 			let changes = body.finish(height).unwrap();
 			unspent.retain(|position, _| !changes.spent.contains(position));
 			unspent.extend((state.next_position()..).zip(changes.outputs.iter().copied()));
+			firsts.push(state.next_position());
 			let change = StateChange {
 				spent: changes.spent,
 				outputs: changes.outputs,
-				hash: state_of(&unspent),
+				hash: state_after(&unspent, &firsts),
 				tip: [0; 32],
 				ops: Ops::default(),
+				secrets: &[],
 			};
 			state.apply(Verified::without_checking(change)).unwrap();
 			let all: u64 = unspent.values().map(value).sum();

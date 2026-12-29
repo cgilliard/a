@@ -11,7 +11,7 @@
 //! BLAKE3's ([`crate::blake3`]). (As the reference has it.)
 
 /// The words that SHA-256 begins from, and the constants of its rounds.
-const BEGUN: [u32; 8] = [
+pub(crate) const BEGUN: [u32; 8] = [
 	0x6a09_e667,
 	0xbb67_ae85,
 	0x3c6e_f372,
@@ -21,7 +21,7 @@ const BEGUN: [u32; 8] = [
 	0x1f83_d9ab,
 	0x5be0_cd19,
 ];
-const ROUNDS: [u32; 64] = [
+pub(crate) const ROUNDS: [u32; 64] = [
 	0x428a_2f98,
 	0x7137_4491,
 	0xb5c0_fbcf,

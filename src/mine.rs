@@ -28,13 +28,13 @@ use crate::change::LEVELS;
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
 use crate::header::Header;
-use crate::logic::{Change, EMPTY, Named, Of, slot_leaf};
+use crate::logic::{Change, EMPTY, Named, Of};
 use crate::name::{self, Op, Record};
-use crate::names::{self, SLOTS_HEIGHT};
 use crate::network::Network;
 use crate::page_file::Disk;
 use crate::reach::Reach;
 use crate::reach::Trees;
+use crate::slots::{self, SLOTS_HEIGHT, Slot};
 use crate::state::State;
 use crate::state_tree::{OUTPUT, Output};
 use crate::target::Target;
@@ -73,18 +73,12 @@ pub trait Reads {
 	fn name_path(&self, _place: u128) -> Result<NamePath, Error> {
 		unreachable!("no operations on names")
 	}
-	/// The commitment slot `slot` keeps, and its block's height.
-	fn slot(&self, _slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+	/// What the slot `slot` keeps, if anything.
+	fn slot(&self, _slot: u32) -> Result<Option<Slot>, Error> {
 		Ok(None)
 	}
 	/// The hashes beside the way up from slot `slot`.
 	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error>;
-}
-
-/// The leaf slot `slot` of `state` keeps.
-fn kept_leaf(state: &(impl Reads + ?Sized), slot: u32) -> Result<Hash, Error> {
-	let kept = state.slot(slot)?;
-	Ok(kept.map_or(EMPTY, |(commitment, height)| slot_leaf(&commitment, height)))
 }
 
 /// What a block at `.1` reads of the state `.0`, as the block's rules have
@@ -100,7 +94,7 @@ impl<R: Reads + ?Sized> View for Before<'_, R> {
 		self.0.owner(place)
 	}
 
-	fn slot(&mut self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+	fn slot(&mut self, slot: u32) -> Result<Option<Slot>, Error> {
 		self.0.slot(slot)
 	}
 
@@ -139,8 +133,8 @@ impl<D: Disk> Reads for State<D> {
 		State::name_path(self, place)
 	}
 
-	fn slot(&self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
-		Ok(State::slot(self, slot)?.map(|kept| names::of_kept(&kept)))
+	fn slot(&self, slot: u32) -> Result<Option<Slot>, Error> {
+		State::slot(self, slot)
 	}
 
 	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error> {
@@ -159,7 +153,7 @@ pub struct AtTip {
 	pub roots: [Hash; 3],
 	pub next: u64,
 	pub path: Path,
-	pub own: (u32, Option<(Hash, u32)>, SlotPath),
+	pub own: (u32, Option<Slot>, SlotPath),
 }
 
 impl AtTip {
@@ -175,7 +169,7 @@ impl AtTip {
 	/// Of `state`, as it is, for the block at `height` after it.
 	pub fn of(state: &impl Reads, height: u32) -> Result<Self, Error> {
 		let next = state.next_position();
-		let slot = name::slot(height);
+		let slot = slots::of(height);
 		Ok(Self {
 			hash: state.hash(),
 			roots: state.roots(),
@@ -195,7 +189,7 @@ impl Reads for AtTip {
 		self.roots
 	}
 
-	fn slot(&self, slot: u32) -> Result<Option<(Hash, u32)>, Error> {
+	fn slot(&self, slot: u32) -> Result<Option<Slot>, Error> {
 		assert_eq!(slot, self.own.0, "the block's own slot");
 		Ok(self.own.1)
 	}
@@ -248,8 +242,9 @@ impl Paths {
 	}
 
 	/// The same, of the changes `transactions` make, in the order a block's
-	/// proof makes them: of each transaction, each signer's inputs, and
-	/// then its outputs, which take the positions from `next` on.
+	/// proof makes them: of each transaction, each signer's inputs, then each
+	/// policy's, and then its outputs, which take the positions from `next`
+	/// on.
 	fn read_made<'a>(
 		&mut self,
 		state: &impl Reads,
@@ -260,10 +255,10 @@ impl Paths {
 		self.given = 0;
 		for signed in transactions {
 			let transaction = signed.transaction();
-			for (_, inputs) in transaction.signers() {
-				for input in inputs {
-					self.push(state, Input::from_bytes(input).position)?;
-				}
+			let signers = transaction.signers().map(|(_, inputs)| inputs);
+			let policies = transaction.policies().map(|(_, inputs)| inputs);
+			for input in signers.chain(policies).flatten() {
+				self.push(state, Input::from_bytes(input).position)?;
 			}
 			for _ in transaction.outputs() {
 				self.push(state, next)?;
@@ -315,6 +310,8 @@ impl Paths {
 /// The most names a block this node makes changes: its prover is for small
 /// blocks.
 pub const NAMES_MOST: usize = 64;
+/// The most policies it spends from: more than 15 parts of a proof take.
+pub const POLICIES_MOST: usize = 192;
 
 /// The paths of the changes of the names, or of the slots, as [`Paths`] has
 /// the outputs': in the order they're to be made, each made right by those
@@ -397,8 +394,8 @@ impl<R: Reads + ?Sized> Ways for Given<'_, R> {
 		self.state.record(place).ok().flatten()
 	}
 
-	fn kept(&mut self, slot: u32) -> Hash {
-		kept_leaf(self.state, slot).unwrap_or(EMPTY)
+	fn slot(&mut self, slot: u32) -> Option<Slot> {
+		self.state.slot(slot).ok().flatten()
 	}
 }
 
@@ -478,7 +475,9 @@ impl Miner {
 			body: BlockBody::new(),
 			paths: Paths::new(changes),
 			names: TreePaths::new(Domain::NamesNode, NAMES_MOST),
-			slots: TreePaths::new(Domain::SlotsNode, 2 + name::REVEALS),
+			// The block's own, a commit, the reveals, and of each policy an
+			// age and a secret.
+			slots: TreePaths::new(Domain::SlotsNode, 2 + name::REVEALS + 2 * POLICIES_MOST),
 			reward: [0; REWARD],
 			rewards: false,
 			list: Vec::with_capacity(changes),
@@ -537,18 +536,22 @@ impl Miner {
 			after = self.paths.made(position, &made).1;
 		}
 		// The names after it, and the slots: likewise, in any order, each
-		// place once. The block's own slot keeps its commit, or nothing.
+		// place once. The block's own slot keeps its commitment and the
+		// secrets shown in it.
 		let [_, mut names, _] = state.roots();
 		self.names.clear();
 		self.slots.clear();
-		let own = name::slot(height);
+		let own = slots::of(height);
 		self.slots.push(own.into(), state.slot_path(own)?);
-		let mut committed = EMPTY;
+		let mut slot = Slot {
+			secrets: slots::all_shown(changes.secrets),
+			..Slot::begun(tip.next, height)
+		};
 		for op in changes.ops.iter() {
 			match op {
-				Op::Commit { commitment } => committed = slot_leaf(&commitment, height),
+				Op::Commit { commitment } => slot.commitment = commitment,
 				Op::Reveal { record, height, .. } => {
-					let slot = name::slot(height);
+					let slot = slots::of(height);
 					self.slots.push(slot.into(), state.slot_path(slot)?);
 					let place = record.name.place();
 					self.names.push(place, state.name_path(place)?);
@@ -559,19 +562,21 @@ impl Miner {
 				}
 			}
 		}
-		let mut slots = self.slots.made(own.into(), &committed).1;
+		let mut slotted = self.slots.made(own.into(), &slot.leaf()).1;
 		for op in changes.ops.iter() {
 			let record = match op {
 				Op::Commit { .. } => continue,
 				Op::Reveal { record, height, .. } => {
-					slots = self.slots.made(name::slot(height).into(), &EMPTY).1;
+					let at = slots::of(height);
+					let kept = state.slot(at)?.expect("one the body found");
+					slotted = self.slots.made(at.into(), &kept.revealed().leaf()).1;
 					record
 				}
 				Op::Update { record } => record,
 			};
 			names = self.names.made(record.name.place(), &record.hash()).1;
 		}
-		let after = crate::reach::state_of(&after, &names, &slots);
+		let after = crate::reach::state_of(&after, &names, &slotted);
 		let came = Reach {
 			height,
 			next: tip.next + changes.outputs.len() as u64,
@@ -582,7 +587,7 @@ impl Miner {
 			before: tip.header.id(),
 			height,
 			time: making.time,
-			body: body_of(changes.spent, changes.outputs, changes.ops),
+			body: body_of(&changes),
 			state: after,
 			statement: came.hash(),
 			aux: making.aux,
@@ -622,7 +627,7 @@ impl Miner {
 
 	/// The same block gathered by `proving`, each leaf given to `take`: how
 	/// far the chain comes with it.
-	fn gather(
+	pub(crate) fn gather(
 		&mut self,
 		(tip, state): (&Tip, &impl Reads),
 		transactions: &[Signed],
@@ -634,10 +639,10 @@ impl Miner {
 		let all = || transactions.iter().chain(reward.as_ref());
 		self.paths.read_made(state, all(), tip.next)?;
 		// The names' and the slots', in the order the proof makes them: the
-		// block's own slot emptied first, and then each transaction's
-		// updates, commit and reveals.
+		// block's own slot written first, and then each transaction's
+		// updates, ages and secrets, commit and reveals.
 		let height = tip.header.height + 1;
-		let own = name::slot(height);
+		let own = slots::of(height);
 		self.names.clear();
 		self.slots.clear();
 		self.slots.push(own.into(), state.slot_path(own)?);
@@ -650,11 +655,20 @@ impl Miner {
 				let place = record.name.place();
 				self.names.push(place, state.name_path(place)?);
 			}
+			for (shown, _) in transaction.policies() {
+				if let Some(before) = shown.way.aged(height) {
+					let slot = slots::of(before);
+					self.slots.push(slot.into(), state.slot_path(slot)?);
+				}
+				if shown.secret.is_some() {
+					self.slots.push(own.into(), state.slot_path(own)?);
+				}
+			}
 			for op in transaction.named().iter() {
 				match op {
 					Op::Commit { .. } => self.slots.push(own.into(), state.slot_path(own)?),
 					Op::Reveal { record, height, .. } => {
-						let slot = name::slot(height);
+						let slot = slots::of(height);
 						self.slots.push(slot.into(), state.slot_path(slot)?);
 						let place = record.name.place();
 						self.names.push(place, state.name_path(place)?);
@@ -693,15 +707,7 @@ impl Miner {
 	/// [`Miner::header`] last gave, with its work done, and whose proof is
 	/// `chained` ([`block_bytes::write`]). Allocates nothing.
 	pub fn write(&self, header: &Header, chained: &Chained, out: &mut Vec<u8>) {
-		let changes = self.body.changes();
-		block_bytes::write(
-			header,
-			changes.spent,
-			changes.outputs,
-			changes.ops,
-			chained,
-			out,
-		);
+		block_bytes::write(header, &self.body.changes(), chained, out);
 	}
 }
 
@@ -732,6 +738,7 @@ pub fn search(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::block_body::Changes;
 	use crate::block_bytes::{MOST, read};
 	use crate::block_check::{Rules, check};
 	use crate::block_proof::tests::{A, B, State as Leaves, paid, spend};
@@ -742,7 +749,7 @@ mod tests {
 	use crate::network::DEV;
 	use crate::state::{self, MAX_CHANGES, StateChange, Verified};
 	use crate::state_tree::Output;
-	use crate::state_tree::tests::{Model, output as junk, state_of};
+	use crate::state_tree::tests::{Model, hash_of, output as junk, state_after};
 	use crate::target::Schedule;
 	use crate::test_support::{FuzzRng, allocations_during, temp_dir};
 	use crate::transaction::Draft;
@@ -761,7 +768,8 @@ mod tests {
 
 	/// A state on disk, of `model`, which has outputs no further than
 	/// `next`: made by a block of every output to `next`, and one that
-	/// spends those not in it. Its directory goes when it does.
+	/// spends those not in it, so at height 2. Its directory goes when it
+	/// does.
 	struct Stored {
 		dir: PathBuf,
 		state: state::State<std::fs::File>,
@@ -786,18 +794,20 @@ mod tests {
 		let change = StateChange {
 			spent: &[],
 			outputs: &all,
-			hash: state_of(&whole),
+			hash: state_after(&whole, &[0]),
 			tip: [0; 32],
 			ops: Ops::default(),
+			secrets: &[],
 		};
 		state.apply(Verified::without_checking(change)).unwrap();
 		let gone: Vec<u64> = (0..next).filter(|at| !model.contains_key(at)).collect();
 		let change = StateChange {
 			spent: &gone,
 			outputs: &[],
-			hash: state_of(model),
+			hash: state_after(model, &[0, next]),
 			tip: [0; 32],
 			ops: Ops::default(),
+			secrets: &[],
 		};
 		state.apply(Verified::without_checking(change)).unwrap();
 		Stored { dir, state }
@@ -860,7 +870,7 @@ mod tests {
 			hashes.push(after);
 		}
 		assert_eq!(hashes.last(), Some(&leaves.outputs()));
-		assert_eq!(leaves.root(), state_of(&there));
+		assert_eq!(leaves.outputs(), hash_of(&there));
 		// Nothing allocates, read or given.
 		let n = allocations_during(|| {
 			paths
@@ -920,10 +930,10 @@ mod tests {
 
 	const NOW: u64 = 1_000_000;
 
-	/// The tip of a chain whose state is `stored`'s, at height 5.
+	/// The tip of a chain whose state is `stored`'s.
 	fn tip<'a>(stored: &Stored, times: &'a [u64]) -> Tip<'a> {
 		let header = Header {
-			height: 5,
+			height: stored.state.blocks() as u32,
 			time: NOW - 100,
 			state: stored.state.hash(),
 			..Header::default()
@@ -960,18 +970,23 @@ mod tests {
 		let mut header = miner
 			.header(&tip, &stored.state, &[payment], &making())
 			.unwrap();
-		let reward = paid(&A, new_coins(6).unwrap() + 5);
+		let reward = paid(&A, new_coins(3).unwrap() + 5);
 		let reward = output(&A, crate::transaction::value(&reward), &[4; 4]);
 		let made = [paid(&A, 250), paid(&A, 45), reward];
 		let mut after = model.clone();
 		after.clear();
 		after.extend((9..).zip(made));
 		assert_eq!(header.before, tip.header.id());
-		assert_eq!((header.height, header.time, header.aux), (6, NOW, [6; 32]));
-		assert_eq!(header.body, body_of(&[3, 5], &made, Ops::default()));
-		assert_eq!(header.state, state_of(&after));
+		assert_eq!((header.height, header.time, header.aux), (3, NOW, [6; 32]));
+		let changes = Changes {
+			spent: &[3, 5],
+			outputs: &made,
+			..Changes::default()
+		};
+		assert_eq!(header.body, body_of(&changes));
+		assert_eq!(header.state, state_after(&after, &[0, 9, 9]));
 		let reach = Reach {
-			height: 6,
+			height: 3,
 			next: 12,
 			state: header.state,
 			tip: tip.header.id(),
@@ -1005,6 +1020,65 @@ mod tests {
 		assert_eq!((block.header, &spent[..]), (header, &[3, 5][..]));
 	}
 
+	#[test]
+	fn a_block_that_shows_a_secret_is_one_a_node_takes() {
+		// Two outputs, each anyone's who shows its secret, spent in one
+		// payment: the block lists both, and the state its header says has
+		// their hash in the block's slot, as the node that takes it finds.
+		use crate::policy::{Policy, Way, lock};
+		use crate::transaction::{Input, Using};
+		let secrets = [[7; 32], [8; 32]];
+		let ways = secrets.map(|secret| {
+			let lock = Some(lock(&secret));
+			[Way { lock, ..Way::OPEN }]
+		});
+		let outputs = [0, 1].map(|at: usize| paid(&Policy(&ways[at]).address(), 100));
+		let model: Model = [(3, outputs[0]), (5, outputs[1])].into();
+		let mut stored = stored("mine_secrets", &model, 9);
+		let times = [NOW - 100; MEDIAN];
+		let tip = tip(&stored, &times);
+		let inputs = [[Input::of(3, &outputs[0])], [Input::of(5, &outputs[1])]];
+		let using = [0, 1].map(|at| Using {
+			policy: Policy(&ways[at]),
+			way: 0,
+			inputs: &inputs[at],
+			updates: &[],
+			signing: 0,
+			secret: Some(secrets[at]),
+			state: 0,
+			covered: 0,
+		});
+		let draft = Draft::with_policies(&[], &using, &[paid(&A, 190)]).unwrap();
+		let read_draft = Transaction::read(draft.as_bytes()).unwrap();
+		let shown: Vec<Hash> = crate::block_body::secrets(&read_draft).collect();
+		assert_eq!(shown.len(), 2);
+		let payment = Signed::without_checking(read_draft);
+		let mut miner = Miner::new(DEV, 64);
+		let mut header = miner
+			.header(&tip, &stored.state, &[payment], &making())
+			.unwrap();
+		assert!(search(&QUICK, &Target::MOST, &mut header, 0, 1));
+		let mut chained = Chained::of(&main_nodes());
+		chained.name = Some(MAIN[1]);
+		let mut bytes = Vec::with_capacity(MOST);
+		miner.write(&header, &chained, &mut bytes);
+		let rules = Rules {
+			begin: [8; 32],
+			began: 0,
+			schedule: Schedule::main(Target::MOST, Target::MOST),
+			work: QUICK,
+		};
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		let checked = check(&rules, &tip, NOW, &bytes, &mut spent, |_, _, _| true).unwrap();
+		assert_eq!(checked.secrets, shown);
+		stored.state.apply(checked.change).unwrap();
+		assert_eq!(stored.state.hash(), header.state);
+		let slot = stored.state.slot_of(header.height).unwrap().unwrap();
+		let own = Slot::begun(tip.next, header.height);
+		let own = shown.iter().fold(own, |own, secret| own.showing(secret));
+		assert_eq!(slot, own);
+	}
+
 	/// Applies a block of no outputs and `ops` to `state`, as the next.
 	fn named(state: &mut state::State<std::fs::File>, ops: &[Op]) {
 		let mut bytes = Vec::new();
@@ -1017,6 +1091,7 @@ mod tests {
 			hash: [0; 32],
 			tip: [0; 32],
 			ops: Ops::read(&bytes, ops.len() as u64).unwrap().0,
+			secrets: &[],
 		};
 		state.apply(Verified::without_a_hash(change)).unwrap();
 	}
@@ -1140,15 +1215,13 @@ mod tests {
 			made.unwrap_err().code().clone()
 		};
 		assert_eq!(code(&[2], 100), Code::OutputMissing(2));
-		let coins = new_coins(6).unwrap();
+		let coins = new_coins(3).unwrap();
 		assert_eq!(code(&[3], 101 + coins), Code::BlockUnbalanced);
 		// Of nothing but the reward, it's a block.
 		let header = miner.header(&tip, &stored.state, &[], &making()).unwrap();
-		assert_eq!(miner.body.changes().outputs.len(), 1);
-		assert_eq!(
-			header.body,
-			body_of(&[], miner.body.changes().outputs, Ops::default())
-		);
+		let changes = miner.body.changes();
+		assert_eq!((changes.spent.len(), changes.outputs.len()), (0, 1));
+		assert_eq!(header.body, body_of(&changes));
 	}
 
 	#[test]
@@ -1251,7 +1324,7 @@ mod tests {
 		use crate::node::Nodes;
 		use crate::sphincs::SecretKey;
 		use crate::state::{self, MAX_CHANGES};
-		use crate::state_tree::tests::{Model, state_of};
+		use crate::state_tree::tests::{Model, state_after};
 		use crate::test_support::temp_dir;
 		use std::fs;
 
@@ -1281,7 +1354,7 @@ mod tests {
 			let began = Reach {
 				height: 0,
 				next: 0,
-				state: state_of(&Model::new()),
+				state: state_after(&Model::new(), &[]),
 				tip: [0; 32],
 			};
 			let first = worked_at(&began, &SMALL);
@@ -1299,7 +1372,7 @@ mod tests {
 			};
 			let mut miner = Miner::new(DEV, 64);
 			let mut spent = Vec::with_capacity(MAX_CHANGES);
-			let mut model = Model::new();
+			let (mut model, mut firsts) = (Model::new(), Vec::new());
 			for at in 0..2 {
 				let made;
 				let signed: Vec<Signed> = match at {
@@ -1340,13 +1413,14 @@ mod tests {
 				assert_eq!(checked.header, header);
 				let outputs = checked.outputs;
 				state.apply(checked.change).unwrap();
+				firsts.push(tip.next);
 				for (position, output) in (tip.next..).zip(outputs) {
 					model.insert(position, *output);
 				}
 				for position in &spent {
 					model.remove(position);
 				}
-				assert_eq!(state.hash(), state_of(&model));
+				assert_eq!(state.hash(), state_after(&model, &firsts));
 				assert!(received.proof == chained.proof);
 				times.push(header.time);
 				tip = Tip {

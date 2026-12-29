@@ -1450,9 +1450,8 @@ pub(crate) mod tests {
 			signers: 1,
 			inputs: 2,
 			outputs: 4,
-			commits: 0,
-			reveals: 0,
-			updates: 0,
+			signatures: 1,
+			..Room::NONE
 		};
 		let most = block_proof::Proving::with_room(&network, &circuits, room).most();
 		let nothing = [0; 2 * WORDS];
@@ -1501,7 +1500,7 @@ pub(crate) mod tests {
 	/// How many rows of the machine and of the hash table a wrap, a step and
 	/// a join take at full size: of `2^19` and `2^16`.
 	#[cfg(not(coverage))]
-	const FULL: [(usize, usize); 3] = [(314_213, 19_679), (505_741, 37_519), (383_062, 35_682)];
+	const FULL: [(usize, usize); 3] = [(314_964, 19_679), (506_492, 37_519), (383_062, 35_682)];
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
@@ -1517,7 +1516,13 @@ pub(crate) mod tests {
 		let template = Params::proven(0, 2, 124);
 		let nodes = Nodes::new(template, 19, 16, 5);
 		let nothing = [0; 2 * WORDS];
-		let leaves = [Of::Root, Of::Part(0), Of::Part(1), Of::Part(2)];
+		let leaves = [
+			Of::Root,
+			Of::Part(0),
+			Of::Part(1),
+			Of::Part(2),
+			Of::Policies(3),
+		];
 		let used = leaves.map(|of| {
 			let most = proving.most_of(of);
 			let stated: Vec<Stated> = (circuits.of(of).zip(most).enumerate())
@@ -1545,11 +1550,12 @@ pub(crate) mod tests {
 	/// How many rows of the machine and of the hash table a step by each
 	/// kind of leaf takes: the root's, and each part's.
 	#[cfg(not(coverage))]
-	const STEPS: [(usize, usize); 4] = [
-		(514_536, 38_140),
-		(494_216, 33_715),
-		(475_659, 32_588),
-		(481_241, 32_896),
+	const STEPS: [(usize, usize); 5] = [
+		(515_287, 38_140),
+		(498_665, 33_756),
+		(479_780, 32_604),
+		(485_363, 32_912),
+		(511_082, 33_932),
 	];
 
 	/// How many rows of the machine and of the hash table a join of two of

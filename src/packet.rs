@@ -1967,7 +1967,8 @@ mod tests {
 			state(Tree::Outputs, 11, (1 << 30) - 1, &[(0, 44)]),
 			state(Tree::Names, 127, 0, &[(74, 1)]),
 			state(Tree::Names, 7, (1 << 120) - 1, &[(0, 1)]),
-			state(Tree::Slots, 9, 0, &[(0, 9)]),
+			state(Tree::Slots, 16, 0, &[(0, 59)]),
+			state(Tree::Slots, 10, 63, &[(0, 59)]),
 		];
 		for ask in good {
 			assert!(ask.holds(), "{ask:?}");

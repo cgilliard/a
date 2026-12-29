@@ -15,6 +15,11 @@ dev = []
 name = "scale"
 required-features = ["dev"]
 
+# Payment channels between nodes (tests/channels.rs): of the dev network too.
+[[test]]
+name = "channels"
+required-features = ["dev"]
+
 [profile.dev]
 panic = "abort"
 

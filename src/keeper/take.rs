@@ -37,12 +37,15 @@ use crate::error::Error;
 use crate::fetch::{Batch, Fetch, MILLI, Micros, Who};
 use crate::header::Header;
 use crate::mining::Hex;
-use crate::names::{Names, NamesTree, Slots, SlotsTree};
+use crate::names::{Names, NamesTree};
 use crate::page_file::Disk;
 use crate::par;
+use crate::slots::{SLOT, Slots, SlotsTree};
 use crate::state::Point;
 use crate::state_tree::{Record, RecordOf, StateTree};
-use crate::state_unit::{self, Form, LIST, MOST_HEIGHTS, PIECE_NAMES, PIECE_OUTPUTS, Tree, Unit};
+use crate::state_unit::{
+	self, Form, LIST, MOST_HEIGHTS, PIECE_NAMES, PIECE_OUTPUTS, PIECE_SLOTS, Tree, Unit,
+};
 use crate::touch;
 
 /// What's yet to fetch has room, before another unit that may be a list is
@@ -116,12 +119,14 @@ pub(super) struct Taking {
 	/// How many pieces have been put in.
 	pieces: u64,
 	/// Pieces read, to check and put in the next commit: each its unit and
-	/// its records' range in `batched` (of the outputs) or `batched_names`;
-	/// and in `checks`, the hash they must have, and who sent it if one did.
+	/// its records' range in `batched` (of the outputs), `batched_names` or
+	/// `batched_slots`; and in `checks`, the hash they must have, and who
+	/// sent it if one did.
 	batch: Vec<(Unit, std::ops::Range<usize>)>,
 	checks: Vec<(Hash, Option<Who>)>,
 	batched: Vec<Record>,
 	batched_names: Vec<RecordOf<Names>>,
+	batched_slots: Vec<RecordOf<Slots>>,
 	/// When the batch's first came.
 	batch_since: Option<Micros>,
 	tree: StateTree,
@@ -148,6 +153,7 @@ impl Taking {
 			checks: Vec::with_capacity(BATCH),
 			batched: Vec::with_capacity(BATCH * PIECE_OUTPUTS),
 			batched_names: Vec::with_capacity(BATCH * PIECE_NAMES),
+			batched_slots: Vec::with_capacity(BATCH * PIECE_SLOTS),
 			batch_since: None,
 			tree: StateTree::new(),
 			names_tree: NamesTree::new(),
@@ -156,7 +162,7 @@ impl Taking {
 			differ: Vec::with_capacity(LIST),
 			records: Vec::with_capacity(PIECE_OUTPUTS),
 			names: Vec::with_capacity(PIECE_NAMES),
-			slots: Vec::with_capacity(Tree::Slots.piece()),
+			slots: Vec::with_capacity(PIECE_SLOTS),
 		};
 		touch::vec(&mut taking.todo, (Unit::TOP, [1; 32]));
 		touch::vec(&mut taking.asked, (Unit::TOP, [1; 32]));
@@ -166,8 +172,9 @@ impl Taking {
 		touch::vec(&mut taking.batch, (Unit::TOP, 1..1));
 		touch::vec(&mut taking.batched, (1, [1; crate::state_tree::OUTPUT]));
 		touch::vec(&mut taking.batched_names, (1, [1; crate::name::RECORD]));
+		touch::vec(&mut taking.batched_slots, (1, [1; SLOT]));
 		touch::vec(&mut taking.names, (1, [1; crate::name::RECORD]));
-		touch::vec(&mut taking.slots, (1, [1; 36]));
+		touch::vec(&mut taking.slots, (1, [1; SLOT]));
 		taking
 	}
 
@@ -491,11 +498,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 							names,
 						)
 					}
-					// Taken whole, at once: so held to its hash here.
 					Tree::Slots => {
-						let (tree, slots) = (&t.slots_tree, &mut t.slots);
-						let piece = state_unit::take_piece(tree, unit, next, &hash, bytes, slots);
-						piece.then_some(Form::Piece)
+						let slots = &mut t.slots;
+						state_unit::read_unit(
+							&t.slots_tree,
+							unit,
+							next,
+							&hash,
+							bytes,
+							hashes,
+							slots,
+						)
 					}
 				};
 				read.map(|form| self.took(unit, hash, form, next, from))
@@ -526,10 +539,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		if form == Form::List {
 			return self.parts_of(unit, next);
 		}
-		if unit.tree() == Tree::Slots {
-			self.taking.pieces += 1;
-			return self.store.state_mut().put_slots(&self.taking.slots);
-		}
 		if unit.below().is_some() && self.store.state().crowded(unit)? {
 			// The last pushed is first: emptied, then asked again. (Room: it
 			// was asked as one that may be a list.)
@@ -559,7 +568,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				t.batched_names.extend_from_slice(&t.names);
 				start..t.batched_names.len()
 			}
-			Tree::Slots => unreachable!("the slots aren't batched"),
+			Tree::Slots => {
+				let start = t.batched_slots.len();
+				t.batched_slots.extend_from_slice(&t.slots);
+				start..t.batched_slots.len()
+			}
 		};
 		t.batch.push((unit, range));
 		t.checks.push((hash, from));
@@ -584,8 +597,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let t = &mut self.taking;
 		let mut holds = [false; BATCH];
 		let (batch, checks) = (&t.batch, &t.checks);
-		let (tree, names_tree) = (&t.tree, &t.names_tree);
+		let (tree, names_tree, slots_tree) = (&t.tree, &t.names_tree, &t.slots_tree);
 		let (batched, batched_names) = (&t.batched, &t.batched_names);
+		let batched_slots = &t.batched_slots;
 		par::fill(&mut holds[..batch.len()], 1, |k| {
 			let ((unit, records), (hash, _)) = (&batch[k], &checks[k]);
 			match unit.tree() {
@@ -596,7 +610,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 					let names = &batched_names[records.clone()];
 					state_unit::piece_holds(names_tree, *unit, hash, names)
 				}
-				Tree::Slots => unreachable!("the slots aren't batched"),
+				Tree::Slots => {
+					let slots = &batched_slots[records.clone()];
+					state_unit::piece_holds(slots_tree, *unit, hash, slots)
+				}
 			}
 		});
 		// Those that don't hold: fetched again, their senders banned.
@@ -617,12 +634,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			}
 		}
 		let state = self.store.state_mut();
-		state.put_pieces(&t.batch, &t.batched, &t.batched_names)?;
+		state.put_pieces(&t.batch, (&t.batched, &t.batched_names, &t.batched_slots))?;
 		t.pieces += t.batch.len() as u64;
 		t.batch.clear();
 		t.checks.clear();
 		t.batched.clear();
 		t.batched_names.clear();
+		t.batched_slots.clear();
 		t.batch_since = None;
 		for &peer in &banned[..bans] {
 			self.ban(peer, out);

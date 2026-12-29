@@ -22,9 +22,11 @@
 //! take the state at the point, or the chain after it, or the new node going
 //! over its memory.
 
+mod nodes;
+
+use nodes::{Node, TestDir, setting};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -38,111 +40,33 @@ const EVERY: u32 = 2;
 const BLOCKS: u32 = 3 * EVERY;
 const POINT: u32 = BLOCKS - EVERY;
 
-/// A number from the environment.
-fn setting(name: &str, default: u64) -> u64 {
-	std::env::var(name).map_or(default, |n| {
-		n.parse().unwrap_or_else(|_| panic!("{name} is a number"))
-	})
-}
-
 fn report(what: &str, value: impl std::fmt::Display) {
 	println!("SCALE {what}: {value}");
 }
 
-/// A node, run as its own process, of a data directory of its own.
-struct Node {
-	name: &'static str,
-	child: Child,
-	dir: PathBuf,
-	/// The most memory it had, in bytes, as it was looked at now and then,
-	/// or as the OS kept it.
-	most: Arc<AtomicU64>,
-}
+/// The most memory a node had, in bytes, as it was looked at now and then,
+/// or as the OS kept it.
+#[derive(Clone, Default)]
+struct Most(Arc<AtomicU64>);
 
-impl Node {
-	fn start(name: &'static str, dir: PathBuf, args: &[String]) -> Self {
-		fs::create_dir_all(&dir).unwrap();
-		let child = Command::new(env!("CARGO_BIN_EXE_tabminer"))
-			.args(args)
-			.arg("--data-dir")
-			.arg(&dir)
-			.args(["--seed", "none", "--disable-request-log"])
-			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.spawn()
-			.unwrap();
-		Self {
-			name,
-			child,
-			dir,
-			most: Arc::default(),
-		}
-	}
-
-	/// Its main log's lines so far.
-	fn log(&self) -> Vec<String> {
-		let log = fs::read_to_string(self.dir.join("main.log")).unwrap_or_default();
-		log.lines().map(String::from).collect()
-	}
-
-	/// The first of its lines with `what`, from it on.
-	fn line(&self, what: &str) -> Option<String> {
-		let log = self.log();
-		let line = log.iter().find_map(|line| Some(&line[line.find(what)?..]));
-		line.map(String::from)
-	}
-
-	/// The first line with `what`, waited for till `deadline`: when it came.
-	fn wait(&mut self, what: &str, deadline: Instant) -> (String, Instant) {
-		loop {
-			if let Some(line) = self.line(what) {
-				return (line, Instant::now());
-			}
-			if let Ok(Some(status)) = self.child.try_wait() {
-				self.fail(&format!("it stopped ({status}), waiting for {what:?}"));
-			}
-			if Instant::now() > deadline {
-				self.fail(&format!("too long waiting for {what:?}"));
-			}
-			thread::sleep(Duration::from_millis(200));
-		}
-	}
-
-	fn fail(&self, why: &str) -> ! {
-		let log = self.log();
-		let tail = &log[log.len().saturating_sub(40)..];
-		panic!("{}: {why}; its log ends:\n{}", self.name, tail.join("\n"));
-	}
-
-	fn pid(&self) -> u32 {
-		self.child.id()
-	}
-
-	/// The most memory it had, in MB.
-	fn most_mb(&self) -> u64 {
-		self.most.load(Ordering::Relaxed) >> 20
-	}
-}
-
-impl Drop for Node {
-	fn drop(&mut self) {
-		let _ = self.child.kill();
-		let _ = self.child.wait();
+impl Most {
+	fn mb(&self) -> u64 {
+		self.0.load(Ordering::Relaxed) >> 20
 	}
 }
 
 /// Looks at the memory of `nodes` every second till `stop`.
-fn watch(nodes: &[&Node], stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+fn watch(nodes: &[(&Node, &Most)], stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
 	let watched: Vec<_> = nodes
 		.iter()
-		.map(|n| (n.pid(), Arc::clone(&n.most)))
+		.map(|(node, most)| (node.child.id(), Most::clone(most)))
 		.collect();
 	thread::spawn(move || {
 		while !stop.load(Ordering::Relaxed) {
 			for (pid, most) in &watched {
 				if let Some((now, peak)) = memory_of(*pid) {
-					most.fetch_max(now.max(peak.unwrap_or(0)), Ordering::Relaxed);
+					most.0
+						.fetch_max(now.max(peak.unwrap_or(0)), Ordering::Relaxed);
 				}
 			}
 			thread::sleep(Duration::from_secs(1));
@@ -177,15 +101,6 @@ fn after<'a>(line: &'a str, before: &str) -> &'a str {
 	rest.split([' ', ':']).next().unwrap()
 }
 
-/// The directory the nodes' data goes in, removed after.
-struct TestDir(PathBuf);
-
-impl Drop for TestDir {
-	fn drop(&mut self) {
-		let _ = fs::remove_dir_all(&self.0);
-	}
-}
-
 #[test]
 #[ignore = "slow, and needs a lot of disk and memory"]
 fn a_fresh_node_takes_a_large_state() {
@@ -195,8 +110,7 @@ fn a_fresh_node_takes_a_large_state() {
 	let minutes = setting("TABMINER_SCALE_MINUTES", 300);
 	let began = Instant::now();
 	let deadline = began + Duration::from_secs(60 * minutes);
-	let pid = std::process::id();
-	let dir = TestDir(std::env::temp_dir().join(format!("tabminer-{pid}-scale")));
+	let dir = TestDir::new("scale");
 	report("outputs", outputs);
 	report("sync points every", EVERY);
 	report("blocks", BLOCKS);
@@ -220,9 +134,10 @@ fn a_fresh_node_takes_a_large_state() {
 	args.extend(["--listener".into(), listen(0)]);
 	// (Mining pays its wallet, made as it starts.)
 	args.extend(["--blocks".into(), BLOCKS.to_string()]);
-	let mut server = Node::start("server", dir.0.join("server"), &args);
+	let mut server = Node::start("server", dir.path().join("server"), &args);
 	let stop = Arc::new(AtomicBool::new(false));
-	let watching = watch(&[&server], Arc::clone(&stop));
+	let (server_most, new_most) = (Most::default(), Most::default());
+	let watching = watch(&[(&server, &server_most)], Arc::clone(&stop));
 	let (wrote, _) = server.wait("Dev network: wrote its ", deadline);
 	report("server's state written in s", after(&wrote, "(in "));
 	let (ready, ready_at) = server.wait("Mining: ready in ", deadline);
@@ -248,9 +163,10 @@ fn a_fresh_node_takes_a_large_state() {
 	// Neither mining nor a wallet: what it measures is the sync alone.
 	args.extend(["--no-mine".into(), "--no-wallet".into()]);
 	let started = Instant::now();
-	let mut new = Node::start("new", dir.0.join("new"), &args);
+	let mut new = Node::start("new", dir.path().join("new"), &args);
 	let stop = Arc::new(AtomicBool::new(false));
-	let watching = watch(&[&server, &new], Arc::clone(&stop));
+	let both = [(&server, &server_most), (&new, &new_most)];
+	let watching = watch(&both, Arc::clone(&stop));
 	let (root, _) = new.wait("Dev network: ", deadline);
 	if !root.contains(&format!("{outputs} first outputs")) {
 		new.fail(&format!(
@@ -280,8 +196,8 @@ fn a_fresh_node_takes_a_large_state() {
 	stop.store(true, Ordering::Relaxed);
 	watching.join().unwrap();
 	report("new node's disk in MB", size_of_dir(&new.dir) >> 20);
-	report("server's most memory in MB", server.most_mb());
-	report("new node's most memory in MB", new.most_mb());
+	report("server's most memory in MB", server_most.mb());
+	report("new node's most memory in MB", new_most.mb());
 	report("in all, in s", secs(began.elapsed()));
 
 	// Only the blocks after the point were taken: the rest is the state's.
@@ -291,7 +207,7 @@ fn a_fresh_node_takes_a_large_state() {
 		}
 	}
 	assert!(new.line(&format!("Took block {} ", POINT + 1)).is_some());
-	if new.most_mb() > most {
-		new.fail(&format!("it had {} MB, more than {most}", new.most_mb()));
+	if new_most.mb() > most {
+		new.fail(&format!("it had {} MB, more than {most}", new_most.mb()));
 	}
 }

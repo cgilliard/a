@@ -9,19 +9,22 @@
 //! - the signatures' climbs, their WOTS+ keys and the signatures
 //!   themselves ([`crate::climb`], [`crate::wots`], [`crate::signed`]);
 //! - the items, a table of each kind ([`crate::items`]);
-//! - the changes of the state's outputs, and of its commitments' slots
+//! - the changes of the state's outputs, and of its blocks' slots
 //!   ([`crate::change`]);
 //! - the work of the header before: the text, the cache, the items, the
 //!   steps and the mixing ([`crate::worked`]);
 //! - the operations on names, a table of each kind, and the changes of the
-//!   names.
+//!   names;
+//! - the policies that are spent from, the outputs they bind, and their
+//!   ways' keys ([`crate::items::policies`]); and the locks of the secrets
+//!   they show ([`crate::locks`]).
 //!
 //! A leaf has sixteen at the most, as a proof can be of
-//! ([`crate::argument`]): the root's has all but the names' four, and a
-//! part all but the work's five. So the operations on names are in parts,
-//! as the reference has them: a block with any is of two leaves at the
-//! least. The root's empties the block's own slot, for which it has the
-//! slots' changes.
+//! ([`crate::argument`]): the root's has all but the names' four and the
+//! policies'; and a part has neither the work's five, nor both of those. So
+//! the operations on names are in parts, and policies in others: a block
+//! with any is of two leaves at the least. The root's writes the block's own
+//! slot, for which it has the slots' changes.
 //!
 //! # Gathering
 //!
@@ -39,8 +42,8 @@
 //! block of more is proven in parts ([`crate::part`]), cut wherever a leaf
 //! is full, within a transaction too ([`Proving::transaction_in_parts`]).
 //! The first leaf is the root's, of [`ROOT_ROOM`], with the work; each part
-//! after is of one of [`PART_ROOMS`], with the first ten tables, its own row
-//! in place of the root. Each leaf begins where the one before ends: how far
+//! after is of one of [`PART_ROOMS`], with the first eleven tables, its own
+//! row in place of the root. Each leaf begins where the one before ends: how far
 //! the block has come ([`crate::reach::Within`]). Which part's room each
 //! is, is the prover's to choose: every leaf of every room is held to the
 //! same rules, and a chain's proof names each shape ([`crate::node`]).
@@ -63,21 +66,25 @@ use crate::climb::{self, Climbs};
 use crate::compression::{self, Compressions};
 use crate::domain::Hash;
 use crate::header::Header;
+use crate::items::policies::{self, Keys};
 use crate::items::{self, Items, KINDS, Kind};
-use crate::logic::{Broken, Change, EMPTY, Named, Of as Tree, Registers};
+use crate::locks::{self, Locks};
+use crate::logic::{Broken, Change, EMPTY, Named, Of as Tree, Registers, Slotted};
 use crate::name::{self, Op, Record};
-use crate::names::SLOTS_HEIGHT;
 use crate::network::Network;
 use crate::part;
+use crate::policy::{self, Shown};
 use crate::reach::{Reach, Trees, Within};
 use crate::signed::{self, Asked, Signatures};
-use crate::transaction::{Signed, Transaction};
+use crate::slots::{self, During, SLOTS_HEIGHT, Slot};
+use crate::sphincs::SIGNATURE_SIZE;
+use crate::transaction::{INPUT, Signed, Transaction};
 use crate::work::{self, MIX, Params, WINDOWS};
 use crate::worked::{self, Of, TEXT_ROW, Work};
 use crate::wots::{self, Wots};
 
 /// How many tables a block's proofs are of, and which each is.
-pub const TABLES: usize = 20;
+pub const TABLES: usize = 24;
 pub mod table {
 	pub const ROOT: usize = 0;
 	pub const COMPRESSION: usize = 1;
@@ -97,18 +104,27 @@ pub mod table {
 	/// [`crate::items::NAMED_KINDS`]'s order; the changes of the names.
 	pub const NAMED: usize = 16;
 	pub const NAMES: usize = 19;
+	/// The items' of policies, in [`crate::items::POLICY_KINDS`]'s order; the
+	/// keys of their ways; and the locks of the secrets they show.
+	pub const POLICIES: usize = 20;
+	pub const WAY_KEYS: usize = 22;
+	pub const LOCKS: usize = 23;
 }
 
-/// Which tables a leaf is of, in its order: the root's, and a part's.
+/// Which tables a leaf is of, in its order: the root's; a part's; and a part's
+/// that has policies in place of operations on names.
 pub const ROOT_TABLES: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 pub const PART_TABLES: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 18, 19];
-const _: () = assert!(ROOT_TABLES.len() <= TABLES_MOST && PART_TABLES.len() <= TABLES_MOST);
+pub const POLICY_TABLES: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21, 22, 23];
+const _: () = assert!(ROOT_TABLES.len() <= TABLES_MOST);
+const _: () = assert!(PART_TABLES.len() <= TABLES_MOST && POLICY_TABLES.len() <= TABLES_MOST);
 
 /// The tables of `leaf`.
 pub fn tables_of(leaf: Leaf) -> &'static [usize] {
 	match leaf {
 		Leaf::Root => &ROOT_TABLES,
 		Leaf::Part(_) => &PART_TABLES,
+		Leaf::Policies(_) => &POLICY_TABLES,
 	}
 }
 
@@ -122,8 +138,8 @@ pub trait Ways {
 	fn named(&mut self, named: &Named, path: &mut [Hash]);
 	/// The record of the name at `place`, if one is registered.
 	fn record(&mut self, place: u128) -> Option<Record>;
-	/// The leaf the commitments' slot `slot` keeps.
-	fn kept(&mut self, slot: u32) -> Hash;
+	/// What the slot `slot` kept before the block, if anything.
+	fn slot(&mut self, slot: u32) -> Option<Slot>;
 }
 
 /// The nodes of an empty tree of `levels`, from the lowest.
@@ -154,19 +170,23 @@ impl<F: FnMut(&Change) -> [Hash; LEVELS]> Ways for F {
 		None
 	}
 
-	fn kept(&mut self, _: u32) -> Hash {
-		EMPTY
+	fn slot(&mut self, _: u32) -> Option<Slot> {
+		None
 	}
 }
 
 /// The hashes each thing asks for: a signer, an input, an output, a commit,
-/// a reveal, an update, a change of each tree, and the root.
+/// a reveal, an update, a policy, an output that one binds, a key of one's
+/// way, a change of each tree, and the root.
 const SIGNER_ASKS: usize = 1;
 const INPUT_ASKS: usize = 2;
 const OUTPUT_ASKS: usize = 2;
-const COMMIT_ASKS: usize = 2;
-const REVEAL_ASKS: usize = 7;
+const COMMIT_ASKS: usize = 5;
+const REVEAL_ASKS: usize = 10;
 const UPDATE_ASKS: usize = 6;
+const POLICY_ASKS: usize = 18;
+const COVERED_ASKS: usize = OUTPUT_ASKS + 1;
+const WAY_KEY_ASKS: usize = 1;
 const CHANGE_ASKS: usize = 2 * LEVELS;
 const NAME_ASKS: usize = 2 * name::HEIGHT as usize;
 const SLOT_ASKS: usize = 2 * SLOTS_HEIGHT as usize;
@@ -208,6 +228,10 @@ impl Circuits {
 			item(Kind::Reveal),
 			item(Kind::Update),
 			change::circuit(&change::NAMES),
+			item(Kind::Policy),
+			item(Kind::Covered),
+			policies::keys_circuit(),
+			locks::circuit(),
 		];
 		Self {
 			params,
@@ -222,7 +246,7 @@ impl Circuits {
 	pub fn of(&self, leaf: Leaf) -> impl Iterator<Item = &Circuit> + Clone {
 		let first = match leaf {
 			Leaf::Root => &self.circuits[table::ROOT],
-			Leaf::Part(_) => &self.part,
+			Leaf::Part(_) | Leaf::Policies(_) => &self.part,
 		};
 		let rest = tables_of(leaf)[1..].iter().map(|at| &self.circuits[*at]);
 		std::iter::once(first).chain(rest)
@@ -247,47 +271,131 @@ pub struct Room {
 	pub signers: usize,
 	pub inputs: usize,
 	pub outputs: usize,
+	/// Its signatures: its signers', and those of its policies' keys.
+	pub signatures: usize,
 	/// Its operations on names: none in the root's leaf.
 	pub commits: usize,
 	pub reveals: usize,
 	pub updates: usize,
+	/// Its policies, the outputs they bind, and the keys their ways list: none
+	/// in the root's leaf, nor in one with operations on names.
+	pub policies: usize,
+	pub covered: usize,
+	pub keys: usize,
 }
 
+/// What a room is of: the items, by their kind, and then the keys of
+/// policies' ways and the signatures.
+const COUNTS: usize = items::ALL + 2;
+const WAY_KEYS: usize = items::ALL;
+const SIGNATURES: usize = items::ALL + 1;
+
 impl Room {
+	/// Room for nothing: for rooms to say what they have.
+	pub const NONE: Self = Self {
+		transactions: 0,
+		signers: 0,
+		inputs: 0,
+		outputs: 0,
+		signatures: 0,
+		commits: 0,
+		reveals: 0,
+		updates: 0,
+		policies: 0,
+		covered: 0,
+		keys: 0,
+	};
+
 	/// The most hashes the items of a block of it ask for.
 	fn asks(&self) -> usize {
-		let signers = self.signers * (SIGNER_ASKS + signed::MOST);
+		let signed = self.signers * SIGNER_ASKS + self.signatures * signed::MOST;
 		let items = self.inputs * INPUT_ASKS + self.outputs * OUTPUT_ASKS;
 		let named =
 			self.commits * COMMIT_ASKS + self.reveals * REVEAL_ASKS + self.updates * UPDATE_ASKS;
-		let changes = (self.inputs + self.outputs) * CHANGE_ASKS
-			+ self.names() * NAME_ASKS
-			+ self.slotted() * SLOT_ASKS;
-		signers + items + named + changes
+		let policies =
+			self.policies * POLICY_ASKS + self.covered * COVERED_ASKS + self.keys * WAY_KEY_ASKS;
+		let changes =
+			self.changes() * CHANGE_ASKS + self.names() * NAME_ASKS + self.slotted() * SLOT_ASKS;
+		signed + items + named + policies + changes
+	}
+
+	/// How many changes of the outputs it has room for: a policy spends its
+	/// first input itself.
+	fn changes(&self) -> usize {
+		self.inputs + self.outputs + self.policies + self.covered
 	}
 
 	/// How many changes of the names it has room for, and of the slots: of
-	/// those, the root's emptying of the block's own.
+	/// those, the root's writing of the block's own; and a policy's two, of
+	/// the block that what it spends was made before and of the one it's in.
 	fn names(&self) -> usize {
 		self.reveals + self.updates
 	}
 
 	fn slotted(&self) -> usize {
-		(self.commits + self.reveals).max(1)
+		(self.commits + self.reveals + 2 * self.policies).max(1)
 	}
 
 	/// How many it has room for of `kind`.
 	fn of(&self, kind: Kind) -> usize {
-		match kind {
-			Kind::Head => self.transactions,
-			Kind::Signer => self.signers,
-			Kind::Input => self.inputs,
-			Kind::Output => self.outputs,
-			Kind::Commit => self.commits,
-			Kind::Reveal => self.reveals,
-			Kind::Update => self.updates,
+		self.counts()[kind as usize]
+	}
+
+	/// How many it has room for of each thing.
+	const fn counts(&self) -> [usize; COUNTS] {
+		[
+			self.transactions,
+			self.signers,
+			self.inputs,
+			self.outputs,
+			self.commits,
+			self.reveals,
+			self.updates,
+			self.policies,
+			self.covered,
+			self.keys,
+			self.signatures,
+		]
+	}
+
+	/// The leaf that the part numbered `at` is, of this room.
+	const fn part(&self, at: usize) -> Leaf {
+		match self.policies {
+			0 => Leaf::Part(at),
+			_ => Leaf::Policies(at),
 		}
 	}
+
+	/// Whether the item of `kind` that takes `takes` goes in it, with `has` in
+	/// it: if there's room; and a transaction that has policies, `to_come`,
+	/// begins only where they have some, as they'd close any other leaf.
+	fn fits(
+		&self,
+		has: &[usize; COUNTS],
+		(kind, takes): (Kind, &[usize; COUNTS]),
+		to_come: usize,
+	) -> bool {
+		if kind == Kind::Head && to_come > 0 && self.policies == 0 {
+			return false;
+		}
+		let mut each = self.counts().into_iter().zip(has.iter().zip(takes));
+		each.all(|(most, (has, takes))| *takes == 0 || has + takes <= most)
+	}
+}
+
+/// What an item of `kind` takes of a room: a signer has a signature, and a
+/// policy so many, of the keys its way lists.
+fn takes(kind: Kind, keys: usize, signatures: usize) -> [usize; COUNTS] {
+	let mut takes = [0; COUNTS];
+	takes[kind as usize] = 1;
+	(takes[WAY_KEYS], takes[SIGNATURES]) = (keys, signatures);
+	takes
+}
+
+/// What a policy that shows `shown` does.
+fn policy_takes(shown: &Shown) -> [usize; COUNTS] {
+	let way = &shown.way;
+	takes(Kind::Policy, way.keys.len(), way.need.into())
 }
 
 /// The room of a block's first leaf, the root's: a block that fits it is
@@ -297,57 +405,91 @@ pub const ROOT_ROOM: Room = Room {
 	signers: 8,
 	inputs: 16,
 	outputs: 32,
-	commits: 0,
-	reveals: 0,
-	updates: 0,
+	signatures: 8,
+	..Room::NONE
 };
 
 /// The rooms of the parts after it, for a block that doesn't: of some of
-/// every kind of item; of outputs, for payouts; and of one signer's inputs,
-/// for gathering coins together. Each is of a little under 2^25 words, as
+/// every kind of item but policies'; of outputs, for payouts; of one signer's
+/// inputs, for gathering coins together; and of policies, with the most keys
+/// and signatures one may have. Each is of a little under 2^25 words, as
 /// the root's leaf is, so a prover needs no more memory for a part than for
 /// the root's.
-pub const PART_ROOMS: [Room; 3] = [
+pub const PART_ROOMS: [Room; 4] = [
 	Room {
 		transactions: 32,
 		signers: 16,
 		inputs: 32,
 		outputs: 64,
+		signatures: 16,
 		commits: name::COMMITS,
 		reveals: name::REVEALS,
 		updates: 8,
+		..Room::NONE
 	},
 	Room {
 		transactions: 1,
-		signers: 0,
-		inputs: 0,
 		outputs: 256,
-		commits: 0,
-		reveals: 0,
-		updates: 0,
+		..Room::NONE
 	},
 	Room {
 		transactions: 1,
 		signers: 1,
 		inputs: 256,
 		outputs: 1,
-		commits: 0,
-		reveals: 0,
-		updates: 0,
+		signatures: 1,
+		..Room::NONE
+	},
+	Room {
+		transactions: 16,
+		signers: 12,
+		inputs: 12,
+		outputs: 12,
+		signatures: policy::KEYS,
+		policies: 12,
+		covered: 16,
+		keys: 2 * policy::KEYS,
+		..Room::NONE
 	},
 ];
+// Any policy goes in one part: a way's keys are a thread within it.
+const _: () = {
+	let mut policies = false;
+	let mut at = 0;
+	while at < PART_ROOMS.len() {
+		let room = &PART_ROOMS[at];
+		if room.policies > 0 {
+			policies = true;
+			assert!(room.keys >= policy::KEYS && room.signatures >= policy::KEYS);
+			assert!(room.transactions > 0 && room.signers > 0 && room.covered > 0);
+		}
+		at += 1;
+	}
+	assert!(policies);
+};
 
 /// The leaf of a block's proof being gathered: its first, of the root, or
-/// a part after it, of the room of that number.
+/// a part after it, of the room of that number: one that may have operations
+/// on names, or one that may have policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leaf {
 	Root,
 	Part(usize),
+	Policies(usize),
 }
 
 /// Which of `parts` to go on in, for `left` items of `kind` to come: the
 /// first, unless they're more than it has room for, and another has more.
-fn choose(parts: &[Room], kind: Kind, left: usize) -> usize {
+/// (Any is held to the same rules: which is the prover's to say.)
+///
+/// If the transaction has policies to come, `to_come`, it goes on in a part
+/// that has them, if the run fits one: a policy's signers come before it, and
+/// a part of anything else would end where it begins.
+fn choose(parts: &[Room], kind: Kind, left: usize, to_come: usize) -> usize {
+	let fits = |room: &Room| room.policies > 0 && left <= room.of(kind);
+	if let Some(at) = parts.iter().position(fits).filter(|_| to_come > 0) {
+		return at;
+	}
 	let most = (0..parts.len()).max_by_key(|at| (parts[*at].of(kind), usize::MAX - at));
 	match most {
 		Some(most) if left > parts[0].of(kind) => most,
@@ -365,8 +507,10 @@ pub struct Leaves {
 	/// The room of the leaf being filled: 0 the root's, else the part's
 	/// before it; and how many of each kind it has.
 	room: usize,
-	counts: [usize; items::ALL],
+	counts: [usize; COUNTS],
 	leaves: usize,
+	/// How many policies the transaction has still to come.
+	to_come: usize,
 }
 
 impl Leaves {
@@ -376,8 +520,18 @@ impl Leaves {
 			root,
 			parts,
 			room: 0,
-			counts: [0; items::ALL],
+			counts: [0; COUNTS],
 			leaves: 1,
+			to_come: 0,
+		}
+	}
+
+	/// Of transactions that come after others in the block, and begin with one
+	/// that has policies: so it begins a leaf, whatever's before it.
+	pub const fn after_others(parts: &'static [Room]) -> Self {
+		Self {
+			leaves: 0,
+			..Self::new(Room::NONE, parts)
 		}
 	}
 
@@ -386,20 +540,35 @@ impl Leaves {
 	}
 
 	pub fn add(&mut self, transaction: &Transaction) {
+		self.to_come = transaction.policies().count();
 		self.fit(Kind::Head, 1);
 		let mut updates = transaction.updates().peekable();
 		for (key, inputs) in transaction.signers() {
-			self.fit(Kind::Signer, 1);
+			self.fits(Kind::Signer, 1, &takes(Kind::Signer, 0, 1));
 			for at in 0..inputs.len() {
 				self.fit(Kind::Input, inputs.len() - at);
 			}
-			while updates.next_if(|(owner, _)| *owner == key).is_some() {
+			while updates.next_if(|(owner, _)| owner == key).is_some() {
 				self.fit(Kind::Update, 1);
 			}
 		}
-		let outputs = transaction.outputs().len();
-		for at in 0..outputs {
-			self.fit(Kind::Output, outputs - at);
+		for (shown, inputs) in transaction.policies() {
+			self.fits(Kind::Policy, 1, &policy_takes(&shown));
+			self.to_come -= 1;
+			for at in 1..inputs.len() {
+				self.fit(Kind::Input, inputs.len() - at);
+			}
+			let address = shown.address();
+			while updates.next_if(|(owner, _)| *owner == address).is_some() {
+				self.fit(Kind::Update, 1);
+			}
+		}
+		let covered = transaction.covered().len();
+		let outputs = transaction.outputs().len() - covered;
+		for (kind, count) in [(Kind::Covered, covered), (Kind::Output, outputs)] {
+			for at in 0..count {
+				self.fit(kind, count - at);
+			}
 		}
 		for op in transaction.named().iter() {
 			match op {
@@ -415,18 +584,24 @@ impl Leaves {
 		self.fit(Kind::Output, 1);
 	}
 
+	/// An item of `kind`, that takes nothing else.
 	fn fit(&mut self, kind: Kind, left: usize) {
+		self.fits(kind, left, &takes(kind, 0, 0));
+	}
+
+	fn fits(&mut self, kind: Kind, left: usize, takes: &[usize; COUNTS]) {
 		let room = match self.room {
 			0 => self.root,
 			part => self.parts[part - 1],
 		};
-		let at = kind as usize;
-		if self.counts[at] >= room.of(kind) {
+		if !room.fits(&self.counts, (kind, takes), self.to_come) {
 			self.leaves += 1;
-			self.room = 1 + choose(self.parts, kind, left);
-			self.counts = [0; items::ALL];
+			self.room = 1 + choose(self.parts, kind, left, self.to_come);
+			self.counts = [0; COUNTS];
 		}
-		self.counts[at] += 1;
+		for (count, takes) in self.counts.iter_mut().zip(takes) {
+			*count += takes;
+		}
 	}
 }
 
@@ -453,10 +628,12 @@ pub struct Proving {
 	mixed: (u32, [u32; MIX]),
 	registers: Registers,
 	/// The state's trees as the chain had them, and the leaf the block's
-	/// slot kept; and as the changes so far leave them.
+	/// slot kept; and the trees, and the slots the block writes, as the
+	/// changes so far leave them.
 	began: Trees,
 	kept: Hash,
 	trees: Trees,
+	during: During,
 	asked: Compressions,
 	climbs: Climbs,
 	keys: Wots,
@@ -465,10 +642,16 @@ pub struct Proving {
 	changes: Changes,
 	slots: Changes,
 	names: Changes,
+	way_keys: Keys,
+	locks: Locks,
 	work: Work,
-	/// The leaf, its room, and its row: the root's or a part's.
+	/// The leaf, its room and what's in it, and its row: the root's or a
+	/// part's.
 	leaf: Leaf,
 	room: Room,
+	counts: [usize; COUNTS],
+	/// How many policies the transaction has still to come.
+	to_come: usize,
 	root: Root,
 	part: part::Row,
 	/// How far the block had come where the part began; and after the leaf
@@ -489,10 +672,9 @@ fn room(circuit: &Circuit, rows: usize) -> usize {
 	rows.next_power_of_two() << circuit.log_cols
 }
 
-/// The most words of each table of a leaf of `room`, the root's if `root`,
-/// of `circuits`, with `items` items of the work: none for a part's tables
-/// of the work.
-fn sizes(circuits: &Circuits, room: Room, root: bool, items: usize) -> [usize; TABLES] {
+/// The most words of each table of `leaf`, of `room`, of `circuits`, with
+/// `items` items of the work: none for a table it isn't of.
+fn sizes(circuits: &Circuits, room: Room, leaf: Leaf, items: usize) -> [usize; TABLES] {
 	let params = circuits.params;
 	let all = &circuits.circuits;
 	let of = |table: usize, rows: usize| self::room(&all[table], rows);
@@ -501,23 +683,24 @@ fn sizes(circuits: &Circuits, room: Room, root: bool, items: usize) -> [usize; T
 		signers,
 		inputs,
 		outputs,
+		signatures,
 		..
 	} = room;
-	let (first, asks) = match root {
-		true => (of(table::ROOT, 1), ROOT_ASKS + 3 * items),
-		false => (self::room(&circuits.part, 1), part::ASKS),
+	let (first, asks) = match leaf {
+		Leaf::Root => (of(table::ROOT, 1), ROOT_ASKS + 3 * items),
+		_ => (self::room(&circuits.part, 1), part::ASKS),
 	};
 	let mut sizes = [
 		first,
 		of(table::COMPRESSION, room.asks() + asks),
-		of(table::CLIMB, signers * signed::LEVELS),
-		of(table::WOTS, signers * signed::KEYS * wots::ROWS),
-		of(table::SIGNED, signers),
+		of(table::CLIMB, signatures * signed::LEVELS),
+		of(table::WOTS, signatures * signed::KEYS * wots::ROWS),
+		of(table::SIGNED, signatures),
 		of(table::ITEMS, transactions),
 		of(table::ITEMS + 1, signers),
 		of(table::ITEMS + 2, inputs),
 		of(table::ITEMS + 3, outputs),
-		of(table::CHANGE, (inputs + outputs) * LEVELS),
+		of(table::CHANGE, room.changes() * LEVELS),
 		of(table::SLOTS, room.slotted() * SLOTS_HEIGHT as usize),
 		TEXT_ROW * WINDOWS,
 		TEXT_ROW << params.log_cache,
@@ -531,8 +714,11 @@ fn sizes(circuits: &Circuits, room: Room, root: bool, items: usize) -> [usize; T
 		of(table::NAMED + 1, room.reveals),
 		of(table::NAMED + 2, room.updates),
 		of(table::NAMES, room.names() * name::HEIGHT as usize),
+		of(table::POLICIES, room.policies),
+		of(table::POLICIES + 1, room.covered),
+		of(table::WAY_KEYS, room.keys),
+		of(table::LOCKS, room.policies * locks::ROWS),
 	];
-	let leaf = if root { Leaf::Root } else { Leaf::Part(0) };
 	for (at, size) in sizes.iter_mut().enumerate() {
 		if !tables_of(leaf).contains(&at) {
 			*size = 0;
@@ -553,8 +739,8 @@ impl Proving {
 	/// some of every kind of item. Allocates: made once.
 	pub fn with_rooms(network: &Network, circuits: &Circuits, root: Room, parts: &[Room]) -> Self {
 		if let Some(first) = parts.first() {
-			let kinds = KINDS.iter().chain(&items::NAMED_KINDS);
-			let every = kinds.clone().all(|kind| first.of(*kind) > 0);
+			let mut kinds = KINDS.iter().chain(&items::NAMED_KINDS);
+			let every = kinds.all(|kind| first.of(*kind) > 0);
 			assert!(every, "a first part without room for every kind");
 		}
 		let params = circuits.params;
@@ -564,7 +750,13 @@ impl Proving {
 		let all: Vec<[usize; TABLES]> = rooms
 			.iter()
 			.enumerate()
-			.map(|(at, room)| sizes(circuits, *room, at == 0, items))
+			.map(|(at, room)| {
+				let leaf = match at {
+					0 => Leaf::Root,
+					_ => room.part(at - 1),
+				};
+				sizes(circuits, *room, leaf, items)
+			})
 			.collect();
 		let circuit = |at: usize, of: usize| match (at, of) {
 			(table::ROOT, 1..) => &circuits.part,
@@ -590,10 +782,12 @@ impl Proving {
 			Kind::Commit,
 			Kind::Reveal,
 			Kind::Update,
+			Kind::Policy,
+			Kind::Covered,
 		];
 		let counts = kinds.map(|kind| rooms.iter().map(|room| room.of(kind)).max().unwrap_or(0));
-		let signers = biggest(|room| room.signers);
-		let changes = biggest(|room| room.inputs + room.outputs);
+		let signatures = biggest(|room| room.signatures);
+		let changes = biggest(Room::changes);
 		let names = biggest(Room::names);
 		let slotted = biggest(Room::slotted);
 		let first = Registers::begin(1, 0).expect("the first block has coins");
@@ -610,17 +804,22 @@ impl Proving {
 			began: Trees::default(),
 			kept: EMPTY,
 			trees: Trees::default(),
+			during: During::begin(0, 1),
 			asked: Compressions::with_room(asks),
-			climbs: Climbs::with_room(signers * signed::LEVELS),
-			keys: Wots::with_room(signers * signed::KEYS),
-			signatures: Signatures::with_room(signers),
+			climbs: Climbs::with_room(signatures * signed::LEVELS),
+			keys: Wots::with_room(signatures * signed::KEYS),
+			signatures: Signatures::with_room(signatures),
 			items: Items::with_room(network, counts),
 			changes: Changes::with_room(change::OUTPUTS, changes),
 			slots: Changes::with_room(change::SLOTS, slotted),
 			names: Changes::with_room(change::NAMES, names),
+			way_keys: Keys::with_room(biggest(|room| room.keys)),
+			locks: Locks::with_room(biggest(|room| room.policies)),
 			work: Work::with_room(params, 1),
 			leaf: Leaf::Root,
 			room: root,
+			counts: [0; COUNTS],
+			to_come: 0,
 			root: Root::default(),
 			part: part::Row::default(),
 			within: Within {
@@ -650,7 +849,8 @@ impl Proving {
 
 	/// Every leaf it has room for: the root's, and a part of each room.
 	pub fn leaves(&self) -> impl Iterator<Item = Leaf> + use<> {
-		let parts = (0..self.rooms.len() - 1).map(Leaf::Part);
+		let parts = self.rooms[1..].iter().enumerate();
+		let parts: Vec<Leaf> = parts.map(|(at, room)| room.part(at)).collect();
 		std::iter::once(Leaf::Root).chain(parts)
 	}
 
@@ -658,7 +858,7 @@ impl Proving {
 	pub fn most_of(&self, leaf: Leaf) -> [usize; TABLES_MOST] {
 		let most = match leaf {
 			Leaf::Root => &self.mosts[0],
-			Leaf::Part(at) => &self.mosts[at + 1],
+			Leaf::Part(at) | Leaf::Policies(at) => &self.mosts[at + 1],
 		};
 		in_order(leaf, most)
 	}
@@ -666,9 +866,9 @@ impl Proving {
 	/// Begins a block after `came`, with `header` the header before the
 	/// block's: the chain's, at the height it had come to; and `trees` the
 	/// roots of the state's trees then, of which `came`'s state is. The
-	/// block's own slot is emptied, as `ways` has it. What's gathered before
-	/// is let go, and the room kept. A block past the last is refused: it
-	/// has no coins to begin with.
+	/// block's own slot is written, over what `ways` has there. What's
+	/// gathered before is let go, and the room kept. A block past the last
+	/// is refused: it has no coins to begin with.
 	pub fn begin(
 		&mut self,
 		came: &Reach,
@@ -683,9 +883,11 @@ impl Proving {
 		self.began = Trees::of(&trees.outputs, &trees.names, &trees.slots);
 		self.trees = self.began;
 		self.open(Leaf::Root, 0);
-		self.kept = ways.kept(self.registers.slot);
-		let emptied = self.registers.emptied(&self.kept);
-		self.named(&emptied, ways);
+		self.during = During::begin(came.next, height);
+		let kept = ways.slot(slots::of(height));
+		self.kept = kept.map_or(EMPTY, |slot| slot.leaf());
+		let begun = self.registers.begun(&self.kept);
+		self.named(&begun, ways);
 		let mask = self.params.mask_at(came.height);
 		let seed = work::seed(&header.work(), &header.nonce);
 		self.mixed = (mask, self.work.push(mask, &seed));
@@ -699,6 +901,7 @@ impl Proving {
 	fn open(&mut self, leaf: Leaf, room: usize) {
 		self.leaf = leaf;
 		self.room = self.rooms[room];
+		self.counts = [0; COUNTS];
 		self.most = self.mosts[room];
 		self.asked.clear();
 		self.climbs.clear();
@@ -706,12 +909,14 @@ impl Proving {
 		self.signatures.clear();
 		let number = match leaf {
 			Leaf::Root => 0,
-			Leaf::Part(_) => self.within.number,
+			Leaf::Part(_) | Leaf::Policies(_) => self.within.number,
 		};
 		self.items.clear_from(number);
 		self.changes.clear();
 		self.slots.clear();
 		self.names.clear();
+		self.way_keys.clear();
+		self.locks.clear();
 		self.work.clear();
 	}
 
@@ -744,47 +949,67 @@ impl Proving {
 	) -> Result<(), Broken> {
 		let transaction = signed.transaction();
 		let id = transaction.commitment(&self.network);
+		self.to_come = transaction.policies().count();
 		self.fit(Kind::Head, 1, &mut full);
 		self.items.head(&mut self.registers, &id)?;
 		let signers = transaction.signers().zip(transaction.signatures());
 		let mut updates = transaction.updates().peekable();
 		for ((key, inputs), signature) in signers {
-			self.fit(Kind::Signer, 1, &mut full);
+			let signer = takes(Kind::Signer, 0, 1);
+			self.fits(Kind::Signer, 1, &signer, &mut full);
 			let (key, message) = self
 				.items
 				.signer(&mut self.registers, key, &mut self.asked)
 				.expect("a signer after a head or an input");
-			let asked = Asked {
-				compressions: &mut self.asked,
-				keys: &mut self.keys,
-				climbs: &mut self.climbs,
-			};
-			// A signature that isn't makes a row that doesn't hold: as a
-			// transaction is signed, it's of no matter here.
-			self.signatures.push(&key, &message, signature, asked);
-			let count = inputs.len();
-			for (at, input) in inputs.iter().enumerate() {
-				self.fit(Kind::Input, count - at, &mut full);
-				let input = crate::transaction::Input::from_bytes(input);
-				let change = self
-					.items
-					.input(&mut self.registers, &input, &mut self.asked)?;
-				self.change(&change, ways);
-			}
-			while let Some((_, op)) = updates.next_if(|(owner, _)| **owner == key) {
-				let Op::Update { record } = op else {
-					unreachable!("an update")
-				};
-				self.fit(Kind::Update, 1, &mut full);
-				let was = ways.record(record.name.place()).ok_or(Broken::NotOwned)?;
-				let named =
-					(self.items).update(&mut self.registers, &record, &was, &mut self.asked)?;
-				self.named(&named, ways);
+			self.sign(&key, &message, signature);
+			self.inputs(inputs, ways, &mut full)?;
+			while let Some((_, op)) = updates.next_if(|(owner, _)| *owner == key) {
+				self.update(op, ways, &mut full)?;
 			}
 		}
-		let count = transaction.outputs().len();
-		for (at, output) in transaction.outputs().iter().enumerate() {
-			self.fit(Kind::Output, count - at, &mut full);
+		let network = self.network;
+		let mut signatures = transaction.policies_signatures(&network, id);
+		for (shown, inputs) in transaction.policies() {
+			self.fits(Kind::Policy, 1, &policy_takes(&shown), &mut full);
+			self.to_come -= 1;
+			let (first, inputs) = inputs.split_first().expect("a policy has an input");
+			let input = crate::transaction::Input::from_bytes(first);
+			let during = &self.during;
+			let spending = self.items.policy(
+				&mut self.registers,
+				(&shown, &input),
+				|height| during.at(height, |slot| ways.slot(slot)),
+				&mut self.asked,
+				(&mut self.way_keys, &mut self.locks),
+			)?;
+			let signing = usize::from(shown.way.need);
+			for (key, message, signature) in signatures.by_ref().take(signing) {
+				self.sign(key, &message, signature);
+			}
+			self.change(&spending.change, ways);
+			if let Some(aged) = spending.aged {
+				self.named(&aged.named(), ways);
+			}
+			if let Some(shows) = spending.shows {
+				self.slotted(&shows, ways);
+			}
+			self.inputs(inputs, ways, &mut full)?;
+			// (One that binds the outputs has none, and no key in hand.)
+			let address = self.registers.key;
+			while let Some((_, op)) = updates.next_if(|(owner, _)| *owner == address) {
+				self.update(op, ways, &mut full)?;
+			}
+		}
+		let (covered, outputs) = transaction.outputs().split_at(transaction.covered().len());
+		for (at, output) in covered.iter().enumerate() {
+			self.fit(Kind::Covered, covered.len() - at, &mut full);
+			let rest = policy::cover(&covered[at + 1..]);
+			let output = (output, &rest);
+			let change = (self.items).covered(&mut self.registers, output, &mut self.asked)?;
+			self.change(&change, ways);
+		}
+		for (at, output) in outputs.iter().enumerate() {
+			self.fit(Kind::Output, outputs.len() - at, &mut full);
 			let change = self
 				.items
 				.output(&mut self.registers, output, &mut self.asked)
@@ -795,9 +1020,14 @@ impl Proving {
 			match op {
 				Op::Commit { commitment } => {
 					self.fit(Kind::Commit, 1, &mut full);
-					let named =
-						(self.items).commit(&mut self.registers, &commitment, &mut self.asked)?;
-					self.named(&named, ways);
+					let own = self.during.own();
+					let slotted = (self.items).commit(
+						&mut self.registers,
+						&commitment,
+						own,
+						&mut self.asked,
+					)?;
+					self.slotted(&slotted, ways);
 				}
 				Op::Reveal {
 					record,
@@ -805,11 +1035,13 @@ impl Proving {
 					height,
 				} => {
 					self.fit(Kind::Reveal, 1, &mut full);
-					let shown = (&record, &salt, height);
-					let named = (self.items).reveal(&mut self.registers, shown, &mut self.asked)?;
-					for named in named {
-						self.named(&named, ways);
-					}
+					let slot = self.during.at(height, |slot| ways.slot(slot));
+					let slot = slot.ok_or(Broken::NotCommitted)?;
+					let shown = (&record, &salt, &slot);
+					let (slotted, named) =
+						(self.items).reveal(&mut self.registers, shown, &mut self.asked)?;
+					self.slotted(&slotted, ways);
+					self.named(&named, ways);
 				}
 				Op::Update { .. } => unreachable!("the updates are the signers'"),
 			}
@@ -817,27 +1049,77 @@ impl Proving {
 		Ok(())
 	}
 
-	/// Makes room for an item of `kind`, `left` of them to come in a run:
-	/// if the leaf hasn't room, it's closed and given to `full`, and the
-	/// next part opened.
+	/// The signature of `message` by `key`. One that isn't makes a row that
+	/// doesn't hold: as a transaction is signed, it's of no matter here.
+	fn sign(&mut self, key: &Hash, message: &Hash, signature: &[u8; SIGNATURE_SIZE]) {
+		let asked = Asked {
+			compressions: &mut self.asked,
+			keys: &mut self.keys,
+			climbs: &mut self.climbs,
+		};
+		self.signatures.push(key, message, signature, asked);
+	}
+
+	/// The inputs `inputs` of the signer in hand, or the policy.
+	fn inputs(
+		&mut self,
+		inputs: &[[u8; INPUT]],
+		ways: &mut impl Ways,
+		full: &mut Option<Full>,
+	) -> Result<(), Broken> {
+		for (at, input) in inputs.iter().enumerate() {
+			self.fit(Kind::Input, inputs.len() - at, full);
+			let input = crate::transaction::Input::from_bytes(input);
+			let change = (self.items).input(&mut self.registers, &input, &mut self.asked)?;
+			self.change(&change, ways);
+		}
+		Ok(())
+	}
+
+	/// The update `op` of the signer in hand, or the policy.
+	fn update(
+		&mut self,
+		op: Op,
+		ways: &mut impl Ways,
+		full: &mut Option<Full>,
+	) -> Result<(), Broken> {
+		let Op::Update { record } = op else {
+			unreachable!("an update")
+		};
+		self.fit(Kind::Update, 1, full);
+		let was = ways.record(record.name.place()).ok_or(Broken::NotOwned)?;
+		let named = (self.items).update(&mut self.registers, &record, &was, &mut self.asked)?;
+		self.named(&named, ways);
+		Ok(())
+	}
+
+	/// Makes room for an item of `kind` that takes nothing else, `left` of
+	/// them to come in a run.
 	fn fit(&mut self, kind: Kind, left: usize, full: &mut Option<Full>) {
-		if self.items.len(kind) < self.room.of(kind) {
-			return;
+		self.fits(kind, left, &takes(kind, 0, 0), full);
+	}
+
+	/// Makes room for an item of `kind` that takes `takes`, `left` of them to
+	/// come in a run: if the leaf hasn't room, it's closed and given to
+	/// `full`, and the next part opened.
+	fn fits(&mut self, kind: Kind, left: usize, takes: &[usize; COUNTS], full: &mut Option<Full>) {
+		if self.room.fits(&self.counts, (kind, takes), self.to_come) {
+			return self.count(takes);
 		}
 		let full = full
 			.as_mut()
 			.expect("more items of a kind than there's room for");
 		self.close(false);
 		full(self);
-		let part = self.choose(kind, left);
-		self.open(Leaf::Part(part), part + 1);
+		let part = choose(&self.rooms[1..], kind, left, self.to_come);
+		self.open(self.rooms[part + 1].part(part), part + 1);
+		self.count(takes);
 	}
 
-	/// Which part's room to go on in, for `left` items of `kind` to come:
-	/// the first part's, unless they're more than it has room for, and
-	/// another has more. Any is held to: which is the prover's to say.
-	fn choose(&self, kind: Kind, left: usize) -> usize {
-		choose(&self.rooms[1..], kind, left)
+	fn count(&mut self, takes: &[usize; COUNTS]) {
+		for (count, takes) in self.counts.iter_mut().zip(takes) {
+			*count += takes;
+		}
 	}
 
 	fn change(&mut self, change: &Change, ways: &mut impl Ways) {
@@ -846,6 +1128,12 @@ impl Proving {
 		let [before, after] = (self.changes).push(change, trees.changes, &path, &mut self.asked);
 		assert!(before == trees.outputs, "a path that isn't of the state");
 		(trees.changes, trees.outputs) = (trees.changes + 1, after);
+	}
+
+	/// What an item did to a slot.
+	fn slotted(&mut self, slotted: &Slotted, ways: &mut impl Ways) {
+		self.during.put(&slotted.after);
+		self.named(&slotted.named(), ways);
 	}
 
 	/// A change of the names or of the slots.
@@ -889,7 +1177,7 @@ impl Proving {
 					tip: std::array::from_fn(|at| tip[at / 4].to_le_bytes()[at % 4]),
 				};
 			}
-			Leaf::Part(_) => {
+			Leaf::Part(_) | Leaf::Policies(_) => {
 				let given = part::Given {
 					came: &self.within,
 					last,
@@ -938,6 +1226,11 @@ impl Proving {
 		self.changes.at_least(most[table::CHANGE]);
 		self.slots.at_least(most[table::SLOTS]);
 		self.names.at_least(most[table::NAMES]);
+		for (at, kind) in items::POLICY_KINDS.into_iter().enumerate() {
+			self.items.at_least(kind, most[table::POLICIES + at]);
+		}
+		self.way_keys.at_least(most[table::WAY_KEYS]);
+		self.locks.at_least(most[table::LOCKS]);
 		let all = &circuits.circuits;
 		let first = match root {
 			true => &all[table::ROOT],
@@ -970,6 +1263,10 @@ impl Proving {
 			rows(|it| it.items.log_rows(Kind::Reveal), table::NAMED + 1),
 			rows(|it| it.items.log_rows(Kind::Update), table::NAMED + 2),
 			rows(|it| it.names.log_rows(), table::NAMES),
+			rows(|it| it.items.log_rows(Kind::Policy), table::POLICIES),
+			rows(|it| it.items.log_rows(Kind::Covered), table::POLICIES + 1),
+			rows(|it| it.way_keys.log_rows(), table::WAY_KEYS),
+			rows(|it| it.locks.log_rows(), table::LOCKS),
 		];
 		for (at, (words, size)) in self.words.iter_mut().zip(&mut sizes).enumerate() {
 			let cols = match at {
@@ -1005,6 +1302,10 @@ impl Proving {
 			reveal,
 			update,
 			names,
+			policies,
+			covered,
+			way_keys,
+			locks,
 		] = &mut self.words;
 		match root {
 			true => block::rows(&self.root, &self.params, first, row),
@@ -1023,22 +1324,30 @@ impl Proving {
 		}
 		self.changes.rows(&all[table::CHANGE], changes);
 		self.slots.rows(&all[table::SLOTS], slots);
-		if root {
-			self.work.text(text);
-			self.work.cache(cache);
-			self.work
-				.rows(Of::Items, &all[table::WORK_ITEMS], work_items);
-			self.work.rows(Of::Steps, &all[table::STEPS], steps);
-			self.work.rows(Of::Mixing, &all[table::MIXING], mixing);
-		} else {
-			for (at, (kind, words)) in items::NAMED_KINDS
-				.into_iter()
-				.zip([commit, reveal, update])
-				.enumerate()
-			{
-				self.items.rows(kind, &all[table::NAMED + at], words);
+		match leaf {
+			Leaf::Root => {
+				self.work.text(text);
+				self.work.cache(cache);
+				self.work
+					.rows(Of::Items, &all[table::WORK_ITEMS], work_items);
+				self.work.rows(Of::Steps, &all[table::STEPS], steps);
+				self.work.rows(Of::Mixing, &all[table::MIXING], mixing);
 			}
-			self.names.rows(&all[table::NAMES], names);
+			Leaf::Part(_) => {
+				let own = items::NAMED_KINDS.into_iter();
+				for (at, (kind, words)) in own.zip([commit, reveal, update]).enumerate() {
+					self.items.rows(kind, &all[table::NAMED + at], words);
+				}
+				self.names.rows(&all[table::NAMES], names);
+			}
+			Leaf::Policies(_) => {
+				let own = items::POLICY_KINDS.into_iter();
+				for (at, (kind, words)) in own.zip([policies, covered]).enumerate() {
+					self.items.rows(kind, &all[table::POLICIES + at], words);
+				}
+				self.way_keys.rows(&all[table::WAY_KEYS], way_keys);
+				self.locks.rows(&all[table::LOCKS], locks);
+			}
 		}
 		let words = &self.words;
 		let public = match root {
@@ -1174,12 +1483,13 @@ pub(crate) mod tests {
 	}
 
 	/// The state: its trees as their leaves' hashes; the records of the
-	/// names; and what each slot keeps.
+	/// names; and what each slot keeps, as it was before the block.
 	pub(crate) struct State {
 		outputs: Sparse,
 		names: Sparse,
 		slots: Sparse,
 		records: BTreeMap<u128, Record>,
+		kept: BTreeMap<u32, Slot>,
 	}
 
 	impl State {
@@ -1194,6 +1504,7 @@ pub(crate) mod tests {
 				names: Sparse::new(name::HEIGHT as usize, Domain::NamesNode),
 				slots: Sparse::new(SLOTS_HEIGHT as usize, Domain::SlotsNode),
 				records: BTreeMap::new(),
+				kept: BTreeMap::new(),
 			}
 		}
 
@@ -1220,10 +1531,11 @@ pub(crate) mod tests {
 			self.records.insert(place, *record);
 		}
 
-		/// With slot `slot` keeping `commitment`, of `height`.
-		pub(crate) fn keep(&mut self, commitment: &Hash, height: u32) {
-			let leaf = crate::logic::slot_leaf(commitment, height);
-			self.slots.leaves.insert(name::slot(height).into(), leaf);
+		/// With `slot` where its block writes it.
+		pub(crate) fn keep(&mut self, slot: &Slot) {
+			let at = slots::of(slot.height);
+			self.slots.leaves.insert(at.into(), slot.leaf());
+			self.kept.insert(at, *slot);
 		}
 
 		/// What gives each change its path, and makes it.
@@ -1257,9 +1569,8 @@ pub(crate) mod tests {
 			self.records.get(&place).copied()
 		}
 
-		fn kept(&mut self, slot: u32) -> Hash {
-			let kept = self.slots.leaves.get(&u128::from(slot));
-			kept.copied().unwrap_or(EMPTY)
+		fn slot(&mut self, slot: u32) -> Option<Slot> {
+			self.kept.get(&slot).copied()
 		}
 	}
 
@@ -1329,14 +1640,13 @@ pub(crate) mod tests {
 		}
 	}
 
-	const ROOM: Room = Room {
+	pub(crate) const ROOM: Room = Room {
 		transactions: 3,
 		signers: 3,
 		inputs: 3,
 		outputs: 4,
-		commits: 0,
-		reveals: 0,
-		updates: 0,
+		signatures: 3,
+		..Room::NONE
 	};
 
 	/// The block of `drafts` after `came`, gathered: how far it comes, and
@@ -1422,12 +1732,8 @@ pub(crate) mod tests {
 			circuits(),
 			Room {
 				transactions: 1,
-				signers: 0,
-				inputs: 0,
 				outputs: 1,
-				commits: 0,
-				reveals: 0,
-				updates: 0,
+				..Room::NONE
 			},
 		);
 		let (after, _) = gathered(&mut proving, &came, std::slice::from_ref(&reward), &header);
@@ -1624,9 +1930,8 @@ pub(crate) mod tests {
 		signers: 1,
 		inputs: 1,
 		outputs: 1,
-		commits: 0,
-		reveals: 0,
-		updates: 0,
+		signatures: 1,
+		..Room::NONE
 	};
 	pub(crate) const PARTS: [Room; 2] = [
 		Room {
@@ -1638,12 +1943,8 @@ pub(crate) mod tests {
 		},
 		Room {
 			transactions: 1,
-			signers: 0,
-			inputs: 0,
 			outputs: 4,
-			commits: 0,
-			reveals: 0,
-			updates: 0,
+			..Room::NONE
 		},
 	];
 
@@ -1716,13 +2017,18 @@ pub(crate) mod tests {
 
 	/// A block whose payment commits to a name, reveals another and hands
 	/// a third to another owner; with the state before it, in which the
-	/// third is its owner's and the second's commitment is kept.
+	/// third is its owner's and the second's commitment is kept, in the slot
+	/// of a block that showed a secret too. The slot the block writes has
+	/// what one long before left there.
 	pub(crate) fn naming(came: &Reach) -> (Vec<Draft>, State) {
 		let unspent = unspent();
 		let mut state = State::of(&unspent);
 		let salt = [8; 32];
 		let alice = record("alice", A);
-		state.keep(&alice.commit(&salt), came.height - 5);
+		let slot = Slot::begun(2, came.height - 5).showing(&[3; 32]);
+		state.keep(&slot.committed(&alice.commit(&salt)));
+		let old = Slot::begun(1, came.height + 1).committed(&[9; 32]);
+		state.keep(&old);
 		state.register(&record("bob", B));
 		let ops = [
 			Op::Commit {
@@ -1788,6 +2094,552 @@ pub(crate) mod tests {
 		assert_eq!(counted.count(), leaves.len());
 	}
 
+	/// The rooms of parts with one for policies, of few keys.
+	pub(crate) const PARTS_WITH_POLICIES: [Room; 3] = [
+		PARTS[0],
+		PARTS[1],
+		Room {
+			transactions: 2,
+			outputs: 2,
+			signatures: 3,
+			policies: 2,
+			covered: 2,
+			keys: 5,
+			..LITTLE
+		},
+	];
+
+	/// The keys of the tests' policies.
+	const KEYS: [Address; 3] = [A, B, [3; 32]];
+
+	/// What a block of policies spends, and what they are: one of a name's
+	/// owner, two of three keys and of an age; a channel's, with a lock; one
+	/// that binds its outputs, signed by none; and one of three keys, twice.
+	pub(crate) struct Policies {
+		pub drafts: Vec<Draft>,
+		pub state: State,
+	}
+
+	/// A block of policies of `keys` after `came`, with nothing of their conditions
+	/// broken: or if `young`, the first's outputs too young.
+	pub(crate) fn policies(came: &Reach, keys: [Address; 3], young: bool) -> Policies {
+		use crate::policy::{Outputs, Policy, Way, cover, lock};
+		use crate::transaction::Using;
+		let [a, b, _] = keys;
+		let (secret, channel) = ([8; 32], [0xc4; 32]);
+		let bound = [paid(&a, 30), paid(&b, 31)];
+		let owner = [
+			Way::OPEN,
+			Way {
+				older: 5,
+				..Way::signed(2, &keys)
+			},
+		];
+		let state_of = [
+			Way::signed(2, &keys[..2]),
+			Way {
+				lock: Some(lock(&secret)),
+				after: came.height + 1,
+				outputs: Outputs::Channel { channel, above: 8 },
+				..Way::signed(2, &keys[..2])
+			},
+		];
+		let these = [Way {
+			outputs: Outputs::These(cover(&bound)),
+			..Way::OPEN
+		}];
+		let three = [Way::signed(3, &keys)];
+		let [owner, state_of, these, three] =
+			[&owner[..], &state_of[..], &these[..], &three[..]].map(Policy);
+		let unspent: Model = [
+			(1, paid(&owner.address(), 100)),
+			(2, paid(&owner.address(), 50)),
+			(4, paid(&state_of.address(), 1000)),
+			(6, paid(&these.address(), 70)),
+			(7, paid(&a, 500)),
+			(9, paid(&three.address(), 10)),
+			(10, paid(&three.address(), 11)),
+		]
+		.into();
+		let input = |at: u64| Input::of(at, &unspent[&at]);
+		let using = |policy, way, inputs| Using {
+			policy,
+			way,
+			inputs,
+			updates: &[],
+			signing: 0b11,
+			secret: None,
+			state: 0,
+			covered: 0,
+		};
+		let spent = [vec![1, 2], vec![4], vec![6], vec![9], vec![10]];
+		let spent = spent.map(|spent| spent.into_iter().map(input).collect::<Vec<_>>());
+		let mut state = State::of(&unspent);
+		state.register(&record("carol", owner.address()));
+		// The slot of the block that the first's outputs are to be before.
+		let first = if young { 2 } else { 3 };
+		state.keep(&Slot::begun(first, came.height + 1 - 4).showing(&[1; 32]));
+		let handed = [record("carol", b)];
+		let first = Using {
+			updates: &handed,
+			signing: 0b101,
+			..using(owner, 1, &spent[0])
+		};
+		let second = Using {
+			secret: Some(secret),
+			state: 9,
+			covered: 2,
+			..using(state_of, 1, &spent[1])
+		};
+		let third = Using {
+			signing: 0,
+			covered: 2,
+			..using(these, 0, &spent[2])
+		};
+		let outputs = [paid(&a, 600), paid(&b, 400), paid(&a, 500)];
+		let left = [bound[0], bound[1], paid(&b, 9)];
+		let made = |inputs: &[(Address, Input)], used, outputs: &[Output]| {
+			Draft::with_policies(inputs, &[used], outputs).unwrap()
+		};
+		let mut drafts = vec![
+			made(&[], first, &[paid(&a, 150)]),
+			made(&[(a, input(7))], second, &outputs),
+			made(&[], third, &left),
+		];
+		for inputs in &spent[3..] {
+			let used = Using {
+				signing: 0b111,
+				..using(three, 0, inputs)
+			};
+			drafts.push(made(&[], used, &[paid(&a, inputs[0].value)]));
+		}
+		let coins = new_coins(came.height + 1).unwrap();
+		drafts.push(Draft::new(&[], &[paid(&a, coins)]).unwrap());
+		Policies { drafts, state }
+	}
+
+	/// How far the chain came before a block that begins with `state`.
+	fn came_with(state: &State) -> Reach {
+		Reach {
+			state: state.root(),
+			..came()
+		}
+	}
+
+	#[test]
+	fn no_part_is_bigger_than_the_roots_leaf() {
+		// What a prover has in memory of a leaf goes by its tables' words,
+		// each at its most rows. A part of any kind takes no more than the
+		// root's leaf, which every prover has room for: and the hashes that
+		// the items of a room may ask are no more than its hashing has rows.
+		let circuits = Circuits::new(&crate::network::MAIN, crate::work::Params::MAIN);
+		let rooms = Proving::with_rooms(&crate::network::MAIN, &circuits, ROOT_ROOM, &PART_ROOMS);
+		let words = |leaf: Leaf| -> usize {
+			let most = rooms.most_of(leaf);
+			let tables = circuits.of(leaf).zip(most);
+			tables
+				.map(|(circuit, rows)| 1 << (circuit.log_cols + rows))
+				.sum()
+		};
+		let all: Vec<usize> = rooms.leaves().map(words).collect();
+		assert!(
+			all.iter().all(|words| *words <= all[0] && *words < 1 << 25),
+			"{all:?}"
+		);
+		for room in &PART_ROOMS {
+			assert!(room.asks() + part::ASKS <= 1 << 15, "{room:?}");
+		}
+	}
+
+	#[test]
+	fn a_block_of_policies() {
+		// Each leaf holds, all that its policies ask of the others with it,
+		// and the leaves chain; the block comes to the state its changes
+		// leave.
+		let Policies { drafts, mut state } = policies(&came(), KEYS, false);
+		let came = came_with(&state);
+		let trees = state.trees();
+		let mut proving = Proving::with_rooms(&DEV, circuits(), ROOM, &PARTS_WITH_POLICIES);
+		let mut leaves = Vec::new();
+		let header = header(&came, &SMALL);
+		proving.begin(&came, &header, &trees, &mut state).unwrap();
+		for draft in &drafts {
+			let mut full = |proving: &mut Proving| leaves.push(leafed(proving));
+			proving
+				.transaction_in_parts(&signed(draft), &mut state, &mut full)
+				.unwrap();
+		}
+		let after = proving.end().unwrap();
+		leaves.push(leafed(&mut proving));
+		assert_eq!(after.state, state.root());
+		// The name is its new owner's; the block's slot has the secret; and
+		// the slot that was looked at is as it was.
+		let handed = record("carol", B);
+		assert_eq!(state.names.leaves[&handed.name.place()], handed.hash());
+		let own = Slot::begun(came.next, came.height + 1).showing(&[8; 32]);
+		let theirs = Slot::begun(3, came.height - 3).showing(&[1; 32]);
+		for slot in [own, theirs] {
+			let at = u128::from(slots::of(slot.height));
+			assert_eq!(state.slots.leaves[&at], slot.leaf());
+		}
+		assert_eq!(state.slots.leaves.len(), 2);
+		// A policy's name goes on in a part that has names. The third's
+		// outputs, and the last's keys, are more than there's room for with
+		// what's there: each begins another part.
+		let kinds: Vec<Leaf> = leaves.iter().map(|(leaf, _)| *leaf).collect();
+		let (names, policies) = (Leaf::Part(0), Leaf::Policies(2));
+		assert_eq!(
+			kinds,
+			[Leaf::Root, policies, names, policies, policies, policies]
+		);
+		let hashes: Vec<[Hash; 2]> = leaves.iter().map(|(_, public)| ends(public)).collect();
+		assert_eq!(hashes[0][0], came.hash());
+		for pair in hashes.windows(2) {
+			assert_eq!(pair[0][1], pair[1][0]);
+		}
+		assert_eq!(hashes.last().unwrap()[1], after.hash());
+		// Counted as they're cut.
+		let mut counted = super::Leaves::new(ROOM, &PARTS_WITH_POLICIES);
+		for draft in &drafts {
+			counted.add(&signed(draft).transaction());
+		}
+		assert_eq!(counted.count(), leaves.len());
+	}
+
+	#[test]
+	fn a_policys_signers_are_in_its_part() {
+		// Each as a channel's end is put out: a policy that two sign, with
+		// an output that it binds, and a signer who pays the fee and takes
+		// the change. A part has room for one's signatures, so it's a part
+		// each: no signer's is begun in a part that has no policies. The
+		// last goes on with more outputs than there's room for, with no
+		// policy to come: in a part of any kind.
+		use crate::policy::{Outputs, Policy, Way, cover};
+		use crate::transaction::Using;
+		let keys = [A, B];
+		let bound = [paid(&B, 90)];
+		let ways = [Way {
+			outputs: Outputs::These(cover(&bound)),
+			..Way::signed(2, &keys)
+		}];
+		let policy = Policy(&ways);
+		let mut unspent: Model = (0..3)
+			.flat_map(|at| {
+				[
+					(2 * at, paid(&policy.address(), 90)),
+					(2 * at + 1, paid(&A, 7)),
+				]
+			})
+			.collect();
+		unspent.insert(6, paid(&B, 3));
+		let mut state = State::of(&unspent);
+		let came = came_with(&state);
+		let input = |at: u64| Input::of(at, &unspent[&at]);
+		let mut drafts = vec![spend(&unspent, &[6], &[paid(&B, 3)])];
+		for at in 0..3 {
+			let using = Using {
+				policy,
+				way: 0,
+				inputs: &[input(2 * at)],
+				updates: &[],
+				signing: 0b11,
+				secret: None,
+				state: 0,
+				covered: 1,
+			};
+			let mut outputs = vec![bound[0]];
+			match at {
+				2 => outputs.extend([5, 1, 1].map(|value| paid(&A, value))),
+				_ => outputs.push(paid(&A, 7)),
+			}
+			let fee = [(A, input(2 * at + 1))];
+			drafts.push(Draft::with_policies(&fee, &[using], &outputs).unwrap());
+		}
+		let coins = new_coins(came.height + 1).unwrap();
+		drafts.push(Draft::new(&[], &[paid(&A, coins)]).unwrap());
+		let mut proving = Proving::with_rooms(&DEV, circuits(), LITTLE, &PARTS_WITH_POLICIES);
+		let (trees, header) = (state.trees(), header(&came, &SMALL));
+		let mut leaves = Vec::new();
+		let mut counted = super::Leaves::new(LITTLE, &PARTS_WITH_POLICIES);
+		proving.begin(&came, &header, &trees, &mut state).unwrap();
+		for draft in &drafts {
+			let mut full = |proving: &mut Proving| leaves.push(leafed(proving).0);
+			(proving.transaction_in_parts(&signed(draft), &mut state, &mut full)).unwrap();
+			counted.add(&signed(draft).transaction());
+		}
+		proving.end().unwrap();
+		leaves.push(leafed(&mut proving).0);
+		let (policies, any) = (Leaf::Policies(2), Leaf::Part(0));
+		assert_eq!(leaves, [Leaf::Root, policies, policies, policies, any]);
+		assert_eq!(counted.count(), leaves.len());
+	}
+
+	/// The first of a block, and those after them that begin with one that has
+	/// policies, take as many leaves counted apart, as the miner chooses them,
+	/// as they do in the block.
+	#[test]
+	fn leaves_counted_apart_are_as_many() {
+		use crate::policy::{Policy, Way};
+		use crate::test_support::FuzzRng;
+		use crate::transaction::Using;
+		let mut rng = FuzzRng::new(7);
+		let keys: Vec<Address> = (0..32).map(|at| [at; 32]).collect();
+		for _ in 0..200 {
+			let mut whole = super::Leaves::new(ROOT_ROOM, &PART_ROOMS);
+			let mut first = whole;
+			let mut after = super::Leaves::after_others(&PART_ROOMS);
+			let counts = [rng.below(40), 1 + rng.below(40)];
+			for (at, count) in counts.into_iter().enumerate() {
+				for nth in 0..count {
+					let payers: Vec<_> = (0..1 + rng.below(3))
+						.map(|at| ([at as u8 + 1; 32], Input::of(at as u64, &paid(&A, 9))))
+						.collect();
+					let few = [1 + rng.below(3), 1 + rng.below(40)][rng.below(8) / 7];
+					let outputs = vec![paid(&B, 1); few];
+					let most = [3, 32][rng.below(8) / 7];
+					let listed = 1 + rng.below(most);
+					let ways = [Way::signed(1 + rng.below(listed) as u8, &keys[..listed])];
+					let using = Using {
+						policy: Policy(&ways),
+						way: 0,
+						inputs: &[Input::of(90, &paid(&A, 9))],
+						updates: &[],
+						signing: u32::MAX >> (32 - ways[0].need),
+						secret: None,
+						state: 0,
+						covered: 0,
+					};
+					let bound = at == 1 && (nth == 0 || rng.below(4) > 0);
+					let using = &[using][..usize::from(bound)];
+					let draft = Draft::with_policies(&payers, using, &outputs).unwrap();
+					let transaction = Transaction::read(draft.as_bytes()).unwrap();
+					whole.add(&transaction);
+					[&mut first, &mut after][at].add(&transaction);
+				}
+			}
+			let apart = first.count() + after.count();
+			assert_eq!(whole.count(), apart);
+		}
+	}
+
+	#[test]
+	fn a_part_full_of_policies() {
+		// All that a part has room for, of everything its policies may ask
+		// of it: the ages of what they spend, secrets, keys, signatures and
+		// outputs that they bind.
+		use crate::policy::{Outputs, Policy, Way, cover, lock};
+		use crate::transaction::Using;
+		let bound = [paid(&A, 30), paid(&B, 31)];
+		let (secret, came) = ([8; 32], came());
+		let asks = Way {
+			lock: Some(lock(&secret)),
+			older: 5,
+			after: came.height + 1,
+			..Way::OPEN
+		};
+		let first = [Way {
+			need: 1,
+			keys: &KEYS,
+			..asks
+		}];
+		let second = [Way {
+			need: 1,
+			keys: &KEYS[..2],
+			outputs: Outputs::These(cover(&bound)),
+			..asks
+		}];
+		let [first, second] = [&first, &second].map(|ways| Policy(ways));
+		let unspent: Model = [
+			(1, paid(&first.address(), 100)),
+			(2, paid(&second.address(), 70)),
+			(7, paid(&A, 5)),
+		]
+		.into();
+		let input = |at: u64| Input::of(at, &unspent[&at]);
+		let mut state = State::of(&unspent);
+		state.keep(&Slot::begun(3, came.height - 3));
+		let came = came_with(&state);
+		let spends = [[input(1)], [input(2)]];
+		let using = |policy, inputs, covered| Using {
+			policy,
+			way: 0,
+			inputs,
+			updates: &[],
+			signing: 1,
+			secret: Some(secret),
+			state: 0,
+			covered,
+		};
+		let using = [using(first, &spends[0], 0), using(second, &spends[1], 2)];
+		let coins = new_coins(came.height + 1).unwrap();
+		let drafts = [
+			Draft::with_policies(&[], &using[..1], &[paid(&A, 100)]),
+			Draft::with_policies(
+				&[(A, input(7))],
+				&using[1..],
+				&[bound[0], bound[1], paid(&A, 14)],
+			),
+			Draft::new(&[], &[paid(&A, coins)]),
+		]
+		.map(Result::unwrap);
+		let mut proving = Proving::with_rooms(&DEV, circuits(), LITTLE, &PARTS_WITH_POLICIES);
+		let (trees, header) = (state.trees(), header(&came, &SMALL));
+		let mut leaves = Vec::new();
+		proving.begin(&came, &header, &trees, &mut state).unwrap();
+		for draft in &drafts {
+			let mut full = |proving: &mut Proving| {
+				leaves.push((leafed(proving).0, proving.counts, proving.during));
+			};
+			(proving.transaction_in_parts(&signed(draft), &mut state, &mut full)).unwrap();
+		}
+		assert_eq!(proving.end().unwrap().state, state.root());
+		assert_eq!(leaves[1].0, Leaf::Policies(2));
+		// (Its transactions were begun in the root's leaf, but for one; and
+		// the reward's head is the last there's room for.)
+		assert_eq!(leaves[1].1, PARTS_WITH_POLICIES[2].counts());
+		let secrets = slots::all_shown(&[secret, secret]);
+		assert_eq!(leaves[1].2.own().secrets, secrets);
+	}
+
+	#[test]
+	fn a_policy_whose_conditions_arent_met_isnt_gathered() {
+		// An output younger than its way asks; or whose age there's no slot
+		// to say.
+		for kept in [true, false] {
+			let Policies { drafts, mut state } = policies(&came(), KEYS, true);
+			let came = came_with(&state);
+			let trees = state.trees();
+			if !kept {
+				state.kept.clear();
+			}
+			let mut proving = Proving::with_rooms(&DEV, circuits(), ROOM, &PARTS_WITH_POLICIES);
+			let header = header(&came, &SMALL);
+			proving.begin(&came, &header, &trees, &mut state).unwrap();
+			let mut full = |proving: &mut Proving| _ = leafed(proving);
+			let result = proving.transaction_in_parts(&signed(&drafts[0]), &mut state, &mut full);
+			assert_eq!(result, Err(Broken::TooYoung));
+		}
+	}
+
+	/// What a state gave a block, to be given again with nothing allocated.
+	struct Given {
+		state: State,
+		outputs: Vec<[Hash; LEVELS]>,
+		named: Vec<Vec<Hash>>,
+		records: Vec<Option<Record>>,
+		slots: Vec<Option<Slot>>,
+		/// How many of each it has given again, once it does.
+		again: Option<[usize; 4]>,
+	}
+
+	impl Given {
+		/// Which of its `of` to give again: or `None`, as it's given first.
+		fn next(&mut self, of: usize) -> Option<usize> {
+			let at = &mut self.again.as_mut()?[of];
+			*at += 1;
+			Some(*at - 1)
+		}
+	}
+
+	impl Ways for Given {
+		fn output(&mut self, change: &Change) -> [Hash; LEVELS] {
+			if let Some(at) = self.next(0) {
+				return self.outputs[at];
+			}
+			self.outputs.push(self.state.output(change));
+			self.outputs[self.outputs.len() - 1]
+		}
+
+		fn named(&mut self, named: &Named, path: &mut [Hash]) {
+			if let Some(at) = self.next(1) {
+				return path.copy_from_slice(&self.named[at]);
+			}
+			self.state.named(named, path);
+			self.named.push(path.to_vec());
+		}
+
+		fn record(&mut self, place: u128) -> Option<Record> {
+			if let Some(at) = self.next(2) {
+				return self.records[at];
+			}
+			self.records.push(self.state.record(place));
+			self.records[self.records.len() - 1]
+		}
+
+		fn slot(&mut self, slot: u32) -> Option<Slot> {
+			if let Some(at) = self.next(3) {
+				return self.slots[at];
+			}
+			self.slots.push(self.state.slot(slot));
+			self.slots[self.slots.len() - 1]
+		}
+	}
+
+	#[test]
+	fn nothing_allocates_with_policies() {
+		let Policies { drafts, state } = policies(&came(), KEYS, false);
+		let came = came_with(&state);
+		let (header, trees) = (header(&came, &SMALL), state.trees());
+		let signed: Vec<Signed> = drafts.iter().map(signed).collect();
+		let mut proving = Proving::with_rooms(&DEV, circuits(), ROOM, &PARTS_WITH_POLICIES);
+		let mut given = Given {
+			state,
+			outputs: Vec::new(),
+			named: Vec::new(),
+			records: Vec::new(),
+			slots: Vec::new(),
+			again: None,
+		};
+		let mut leaves = 0;
+		let mut block = |given: &mut Given| {
+			let mut full = |proving: &mut Proving| {
+				proving.tables(circuits());
+				leaves += 1;
+			};
+			proving.begin(&came, &header, &trees, given).unwrap();
+			for transaction in &signed {
+				(proving.transaction_in_parts(transaction, given, &mut full)).unwrap();
+			}
+			proving.end().unwrap();
+			full(&mut proving);
+		};
+		block(&mut given);
+		given.again = Some([0; 4]);
+		assert_eq!(allocations_during(|| block(&mut given)), 0);
+		assert_eq!(leaves, 12);
+	}
+
+	#[test]
+	fn a_slot_changed_in_the_block_is_as_it_was_left() {
+		// The commit and the reveal of a block, and then either again: the
+		// block's slot has a commitment by then, and the other's none.
+		let (drafts, state) = naming(&came());
+		let came = Reach {
+			state: state.root(),
+			..came()
+		};
+		let read = Transaction::read(drafts[0].as_bytes()).unwrap();
+		let ops: Vec<Op> = read.ops().iter().collect();
+		let [Op::Commit { .. }, Op::Reveal { .. }, ..] = ops[..] else {
+			panic!("{ops:?}");
+		};
+		let header = header(&came, &SMALL);
+		for (op, refused) in [(ops[0], Broken::TooMany), (ops[1], Broken::NotCommitted)] {
+			let mut state = naming(&came).1;
+			let mut proving = Proving::with_rooms(&DEV, circuits(), ROOM, &PARTS);
+			let trees = state.trees();
+			proving.begin(&came, &header, &trees, &mut state).unwrap();
+			let mut full = |proving: &mut Proving| _ = leafed(proving);
+			proving
+				.transaction_in_parts(&signed(&drafts[0]), &mut state, &mut full)
+				.unwrap();
+			let inputs = [(A, Input::of(5, &unspent()[&5]))];
+			let again = Draft::with_names(&inputs, &[paid(&A, 1)], &[op], &[]).unwrap();
+			let result = proving.transaction_in_parts(&signed(&again), &mut state, &mut full);
+			assert_eq!(result, Err(refused));
+		}
+	}
+
 	#[test]
 	fn a_block_in_parts() {
 		// Cut where a leaf is full, within a transaction too: the first's
@@ -1820,7 +2672,7 @@ pub(crate) mod tests {
 		// The first ends part way: with how far the block has come, the
 		// registers after its first signer's input.
 		let mut registers = Registers::begin(15, came.next).unwrap();
-		let mut items = Items::with_room(&DEV, [1, 1, 1, 1, 0, 0, 0]);
+		let mut items = Items::with_room(&DEV, [1, 1, 1, 1, 0, 0, 0, 0, 0]);
 		let paying = drafts(&came);
 		let transaction = signed(&paying[0]);
 		let transaction = transaction.transaction();
@@ -1833,7 +2685,8 @@ pub(crate) mod tests {
 		let change = items.input(&mut registers, &input, &mut asked).unwrap();
 		let mut state = State::of(&unspent());
 		state.changed(&change);
-		// Its trees: one change of the outputs, and the block's slot emptied.
+		state.keep(&Slot::begun(came.next, 15));
+		// Its trees: one change of the outputs, and the block's slot written.
 		let first = Within {
 			number: 3,
 			registers,
@@ -2033,9 +2886,8 @@ pub(crate) mod tests {
 			signers: 1,
 			inputs: 2,
 			outputs: 4,
-			commits: 0,
-			reveals: 0,
-			updates: 0,
+			signatures: 1,
+			..Room::NONE
 		};
 		let circuits = Circuits::new(&DEV, Params::MAIN);
 		let mut proving = Proving::with_room(&DEV, &circuits, room);

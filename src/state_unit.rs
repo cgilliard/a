@@ -4,7 +4,7 @@
 //! against the header.
 //!
 //! The state is three trees ([`Tree`]): the outputs, the names, and the
-//! commitments' slots. A unit is the part of one of them of one of its
+//! blocks' slots. A unit is the part of one of them of one of its
 //! heights at an index: the whole tree, then six levels down at a time, to
 //! its lowest (`Tree::lowest`). It's one of two things, by how many records
 //! the part has at the point:
@@ -29,7 +29,6 @@
 //!   and header before (`Reach`); and the three roots to the header's
 //!   state (`reach::state_of`). So the names' and the slots' tops are
 //!   checked against roots it holds.
-//! - **The slots** are one unit: the whole tree, always a piece.
 //!
 //! ```text
 //! outputs' top: the next position (8) | the names' root (32) | the slots'
@@ -38,7 +37,7 @@
 //! piece: 0, then how many records (2), then for each, by place:
 //!          its place less the part's first (as many bytes as its
 //!          height takes, `place_bytes`) | the record's value (an
-//!          output 44, a name's record 128, a slot's commitment 36)
+//!          output 44, a name's record 128, a slot 76)
 //! ```
 //!
 //! Numbers are little-endian. A unit is checked whole: only the one that's
@@ -51,8 +50,9 @@
 use crate::domain::Hash;
 use crate::header::Header;
 use crate::name;
-use crate::names::{self, Names, Slots};
+use crate::names::Names;
 use crate::reach::Reach;
+use crate::slots::{SLOT, SLOTS_HEIGHT, Slots};
 use crate::state_tree::{HEIGHT, Key, OUTPUT, Outputs, RecordOf, Shape, StateTree, TreeOf};
 use crate::touch;
 use std::ops::Range;
@@ -78,7 +78,7 @@ impl Tree {
 		match self {
 			Self::Outputs => HEIGHT,
 			Self::Names => name::HEIGHT,
-			Self::Slots => names::SLOTS_HEIGHT,
+			Self::Slots => SLOTS_HEIGHT,
 		}
 	}
 
@@ -87,17 +87,17 @@ impl Tree {
 		match self {
 			Self::Outputs => OUTPUTS_LOWEST,
 			Self::Names => NAMES_LOWEST,
-			Self::Slots => names::SLOTS_HEIGHT,
+			Self::Slots => SLOTS_LOWEST,
 		}
 	}
 
 	/// The most records in a piece: at least as many as a part of the lowest
-	/// height has places (the slots: as many as there are).
+	/// height has places.
 	pub const fn piece(self) -> usize {
 		match self {
 			Self::Outputs => PIECE_OUTPUTS,
 			Self::Names => PIECE_NAMES,
-			Self::Slots => name::SLOTS as usize,
+			Self::Slots => PIECE_SLOTS,
 		}
 	}
 
@@ -106,12 +106,12 @@ impl Tree {
 		match self {
 			Self::Outputs => OUTPUT,
 			Self::Names => name::RECORD,
-			Self::Slots => 36,
+			Self::Slots => SLOT,
 		}
 	}
 
 	/// The longest piece of it: of the top, whose places take the most.
-	const fn piece_most(self) -> usize {
+	pub const fn piece_most(self) -> usize {
 		1 + COUNT + self.piece() * (place_bytes(self.height()) + self.value())
 	}
 
@@ -140,13 +140,16 @@ impl Sent for Slots {
 
 /// How many levels a list's parts are below it.
 const STEP: u32 = 6;
-/// The heights of the outputs' lowest units, and the names'.
+/// The heights of the outputs' lowest units, the names' and the slots'.
 const OUTPUTS_LOWEST: u32 = 11;
 const NAMES_LOWEST: u32 = 7;
+const SLOTS_LOWEST: u32 = SLOTS_HEIGHT - STEP;
 /// The most outputs in a piece: as many as the lowest part has places.
 pub const PIECE_OUTPUTS: usize = 1 << OUTPUTS_LOWEST;
 /// The most names in a piece: a piece is about as long as the outputs'.
 pub const PIECE_NAMES: usize = 512;
+/// The most slots in one: as many as the lowest part has.
+pub const PIECE_SLOTS: usize = 1 << SLOTS_LOWEST;
 /// The most records in a piece of any tree.
 pub const PIECE_MOST_RECORDS: usize = PIECE_OUTPUTS;
 /// The most parts in a list.
@@ -169,20 +172,19 @@ pub const MOST: usize = TOP_HEAD + Tree::Outputs.piece_most();
 
 const _: () = {
 	assert!(Tree::Outputs.piece_most() == 102_403 && MOST == 102_475);
-	assert!(Tree::Names.piece_most() == 73_731 && Tree::Slots.piece_most() == 10_985);
+	assert!(Tree::Names.piece_most() == 73_731 && Tree::Slots.piece_most() == 79_875);
 	assert!(LIST_MOST <= Tree::Slots.piece_most());
 	assert!(PIECE_OUTPUTS < 1 << (8 * COUNT));
 	let mut at = 0;
 	while at < Tree::ALL.len() {
 		let tree = Tree::ALL[at];
 		assert!((tree.height() - tree.lowest()).is_multiple_of(STEP));
-		assert!(1 << tree.lowest() <= tree.piece() || tree.height() == tree.lowest());
+		assert!(1 << tree.lowest() <= tree.piece());
 		assert!(tree.piece() <= PIECE_MOST_RECORDS);
 		assert!(tree.piece_most() <= MOST - TOP_HEAD);
 		at += 1;
 	}
-	assert!(Tree::Outputs.heights() == 6 && MOST_HEIGHTS == 21 && Tree::Slots.heights() == 1);
-	assert!(Tree::Slots.piece() <= 1 << names::SLOTS_HEIGHT);
+	assert!(Tree::Outputs.heights() == 6 && MOST_HEIGHTS == 21 && Tree::Slots.heights() == 2);
 };
 
 /// The bytes a record's place in a part of `height` takes.
@@ -320,6 +322,7 @@ pub struct UnitRoom {
 	/// One more than a piece has: so a part with more is found to be.
 	pub(crate) records: Vec<RecordOf<Outputs>>,
 	pub(crate) names: Vec<RecordOf<Names>>,
+	pub(crate) slots: Vec<RecordOf<Slots>>,
 	/// A list's hashes a past has.
 	pub(crate) name_hashes: Vec<(u128, Hash)>,
 }
@@ -338,6 +341,7 @@ impl UnitRoom {
 			hashes: Vec::with_capacity(LIST),
 			records: Vec::with_capacity(PIECE_OUTPUTS + 1),
 			names: Vec::with_capacity(PIECE_NAMES + 1),
+			slots: Vec::with_capacity(PIECE_SLOTS + 1),
 			name_hashes: Vec::with_capacity(LIST),
 		};
 		touch::vec(&mut room.bases, 1);
@@ -345,6 +349,7 @@ impl UnitRoom {
 		touch::vec(&mut room.hashes, [1; HASH]);
 		touch::vec(&mut room.records, (1, [1; OUTPUT]));
 		touch::vec(&mut room.names, (1, [1; name::RECORD]));
+		touch::vec(&mut room.slots, (1, [1; SLOT]));
 		touch::vec(&mut room.name_hashes, (1, [1; HASH]));
 		room
 	}
@@ -646,7 +651,8 @@ pub fn piece_holds<S: Sent>(
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
-	use crate::names::{Held, Kept, NamesTree, SlotsTree};
+	use crate::names::{Held, NamesTree};
+	use crate::slots::{Kept, SlotsTree};
 	use crate::state_tree::Record;
 	use crate::state_tree::tests::{Model, empty_hashes, output, simple_hash};
 	use crate::test_support::{FuzzRng, allocations_during};
@@ -677,7 +683,7 @@ pub(crate) mod tests {
 		assert_eq!(heights(Tree::Outputs), [41, 35, 29, 23, 17, 11]);
 		let names: Vec<u32> = (0..21).map(|at| 127 - 6 * at).collect();
 		assert_eq!(heights(Tree::Names), names);
-		assert_eq!(heights(Tree::Slots), [9]);
+		assert_eq!(heights(Tree::Slots), [16, 10]);
 		assert_eq!(Unit::new(Tree::Outputs, HEIGHT, 0), Some(Unit::TOP));
 		assert_eq!(Unit::new(Tree::Outputs, HEIGHT, 1), None);
 		for tree in Tree::ALL {
@@ -706,8 +712,8 @@ pub(crate) mod tests {
 		}
 		assert_eq!(Tree::from_byte(3), None);
 		// A place takes as many bytes as the part's height needs.
-		let places = [41, 35, 29, 23, 17, 11, 127, 7, 9].map(place_bytes);
-		assert_eq!(places, [6, 5, 4, 3, 3, 2, 16, 1, 2]);
+		let places = [41, 35, 29, 23, 17, 11, 127, 7, 16, 10].map(place_bytes);
+		assert_eq!(places, [6, 5, 4, 3, 3, 2, 16, 1, 2, 2]);
 		// Each tree has heights of its own, and its units are its own.
 		assert_eq!(Unit::new(Tree::Names, 11, 0), None);
 		assert_eq!(Unit::new(Tree::Outputs, 13, 0), None);
@@ -739,7 +745,7 @@ pub(crate) mod tests {
 		for next in [0, 1, u64::MAX] {
 			assert_eq!(Unit::top(Tree::Names).parts(next), 0..64);
 			assert_eq!(named(13, 5).parts(next), 5 << 6..6 << 6);
-			assert_eq!(Unit::top(Tree::Slots).parts(next), 0..0);
+			assert_eq!(Unit::top(Tree::Slots).parts(next), 0..64);
 		}
 		assert_eq!(named(13, 5).part(5 << 6), named(7, 5 << 6));
 	}
@@ -1240,40 +1246,68 @@ pub(crate) mod tests {
 		put_piece::<Names>(at, &over, &mut Vec::new());
 	}
 
-	/// The slots are one piece: every slot there can be, and no more.
+	/// The slots are one piece while there are no more than a part has places,
+	/// and then a list of 64 parts, each a piece: full, as many as a part has.
 	#[test]
-	fn the_slots_are_one_piece() {
+	fn the_slots_are_a_piece_or_a_list_of_them() {
 		let tree = SlotsTree::new();
-		let unit = Unit::top(Tree::Slots);
-		assert_eq!(unit.below(), None);
-		let mut records = Vec::with_capacity(Tree::Slots.piece());
+		let top = Unit::top(Tree::Slots);
+		assert_eq!(top.below(), Some(10));
+		assert_eq!(top.parts(0), 0..64);
+		let mut records = Vec::with_capacity(PIECE_SLOTS);
 		let mut hashes = Vec::with_capacity(LIST);
 		let kept = |slot: u64| -> Kept { core::array::from_fn(|i| (slot as u8) ^ (i as u8)) };
-		let all: Vec<(u64, Kept)> = (0..u64::from(crate::name::SLOTS))
-			.map(|slot| (slot, kept(slot)))
-			.collect();
 		let mut bytes = unit_room();
-		for slots in [&all[..0], &all[..1], &all[3..9], &all] {
-			let hash = tree.records_hash(0, unit.height(), slots);
-			put_piece::<Slots>(unit, slots, &mut bytes);
-			assert_eq!(bytes.len(), 3 + 38 * slots.len());
-			assert!(take_piece(&tree, unit, 0, &hash, &bytes, &mut records));
-			assert_eq!(records, slots);
-			let read = read_unit(&tree, unit, 0, &hash, &bytes, &mut hashes, &mut records);
-			assert_eq!(read, Some(Form::Piece));
-			assert!(!take_piece(&tree, unit, 0, &[7; 32], &bytes, &mut records));
+		for (unit, places) in [(top, 0..3000), (top.part(63), 64_512..65_536)] {
+			let all: Vec<(u64, Kept)> = places.map(|slot| (slot, kept(slot))).collect();
+			for slots in [&all[..0], &all[..1], &all[3..9], &all[..PIECE_SLOTS]] {
+				let hash = tree.records_hash(unit.base() as u64, unit.height(), slots);
+				put_piece::<Slots>(unit, slots, &mut bytes);
+				assert_eq!(bytes.len(), 3 + 78 * slots.len());
+				let read = read_unit(&tree, unit, 0, &hash, &bytes, &mut hashes, &mut records);
+				assert_eq!(read, Some(Form::Piece));
+				assert_eq!(records, slots);
+				assert!(piece_holds(&tree, unit, &hash, &records));
+				assert!(!piece_holds(&tree, unit, &[7; 32], &records));
+			}
+			assert_eq!(bytes.len(), Tree::Slots.piece_most());
 		}
-		assert_eq!(bytes.len(), Tree::Slots.piece_most());
-		// Not a list, nor more slots than there are.
-		let empty = tree.empty(unit.height());
-		assert!(!take_list(&tree, unit, 0, &empty, &[LISTED], &mut hashes));
+		// More than a piece has, though there'd be places for them.
 		let mut more = vec![PIECE];
-		more.extend(((all.len() + 1) as u16).to_le_bytes());
-		for slot in 0..=all.len() as u64 {
+		more.extend((PIECE_SLOTS as u16 + 1).to_le_bytes());
+		for slot in 0..=PIECE_SLOTS as u64 {
 			more.extend_from_slice(&slot.to_le_bytes()[..2]);
 			more.extend_from_slice(&kept(slot));
 		}
-		assert!(!read_piece::<Slots>(unit, 0, &more, &mut records));
+		assert!(!read_piece::<Slots>(top, 0, &more, &mut records));
+		// A list, of all 64 parts: whatever the outputs' next position.
+		let parts: Vec<Hash> = (0..64).map(|part| [part; 32]).collect();
+		put_list(&parts, &mut bytes);
+		let hash = (0..6).fold(parts.clone(), |hashes, _| {
+			let (pairs, _) = hashes.as_chunks::<2>();
+			pairs.iter().map(|[a, b]| Slots::node(a, b)).collect()
+		})[0];
+		let read = read_unit(&tree, top, 0, &hash, &bytes, &mut hashes, &mut records);
+		assert_eq!((read, &hashes), (Some(Form::List), &parts));
+		assert!(!take_list(&tree, top, 0, &[7; 32], &bytes, &mut hashes));
+		assert!(!take_list(
+			&tree,
+			top,
+			0,
+			&hash,
+			&bytes[..bytes.len() - 32],
+			&mut hashes
+		));
+		// The lowest part is never one.
+		let empty = tree.empty(10);
+		assert!(!take_list(
+			&tree,
+			top.part(0),
+			0,
+			&empty,
+			&[LISTED],
+			&mut hashes
+		));
 	}
 
 	#[test]

@@ -25,13 +25,23 @@
 //! - An input comes after a signer, or another input of theirs: its output's
 //!   owner is that signer's key. It spends an output made in an earlier block:
 //!   one at a position below the block's first.
+//! - A policy comes where a signer may ([`Registers::policy`]), with its
+//!   first input. What it shows comes to the address its outputs are paid
+//!   to, and all that its way asks holds: the block's height, the secret, the
+//!   number of a channel's state, and as many keys to have signed as it
+//!   needs. Its inputs were made as many blocks before as the way says: below
+//!   the first position of a block so far back. Then it's as a signer is, with
+//!   its address for a key.
+//! - One whose way binds the outputs has no input but that one, and the
+//!   outputs it binds come next ([`Registers::covered`]), before anything
+//!   else: until the last of them nothing is whole.
 //! - An output has a value, and takes the next position.
 //! - An update of a name comes after a signer, or an input or update of
 //!   theirs: the name's record was that signer's. So the owner signed it.
 //! - A commit and a reveal come where an output may, and then are as an
 //!   output for what may follow. A block has one commit at the most, and
 //!   five reveals; a reveal is of a commitment of its window
-//!   ([`name::in_time`]).
+//!   ([`name::in_time`]), which its block's slot keeps.
 //! - At the end, the block's outputs are worth exactly its inputs and its new
 //!   coins.
 //!
@@ -49,12 +59,16 @@
 //! spent, and none can be spent twice.
 //!
 //! The names are the same: an operation says what it changes in the tree
-//! of names or of the commitments' slots ([`Named`]), and whoever keeps
-//! those trees makes it. A reveal takes its commitment out of its slot,
-//! which finds it there, and puts its record where no name is; an update
-//! takes the record that was there out, and puts its own. The block's own
-//! slot is emptied as it begins (by whoever begins it: in a proof, the
-//! root), and a commit puts its commitment there.
+//! of names ([`Named`]), and whoever keeps it makes it. A reveal puts its
+//! record where no name is; an update takes the record that was there out,
+//! and puts its own.
+//!
+//! And so are the blocks' slots ([`crate::slots`]). The block writes its own
+//! as it begins ([`Registers::begun`]; whoever begins it: in a proof, the
+//! root), with its first position and height. A commit puts its commitment
+//! in it, and a secret shown is taken into its hash of them. A reveal takes
+//! its commitment out of its block's slot, and a policy that asks how old its
+//! outputs are reads one, which it leaves as it was ([`Slotted`]).
 //!
 //! Positions stay below 2^41, the places of the state's tree, by the size of
 //! blocks.
@@ -62,9 +76,10 @@
 use crate::coins::new_coins;
 use crate::domain::{self, Domain, Hash};
 use crate::name::{self, Op, Record};
-use crate::names::{self, Slots};
 use crate::network::Network;
-use crate::state_tree::{Output, Shape};
+use crate::policy::{self, Outputs, Shown};
+use crate::slots::{self, During, Slot};
+use crate::state_tree::Output;
 use crate::transaction::{self, Address, Input, Signed};
 
 /// A place in the state with nothing there, or nothing put.
@@ -77,6 +92,8 @@ pub enum Last {
 	/// A signer or one of their inputs.
 	Signer,
 	Output,
+	/// A policy that binds outputs, or one of those: with more to come.
+	Covered,
 }
 
 /// A rule that an item breaks.
@@ -99,9 +116,25 @@ pub enum Broken {
 	TooMany,
 	/// A reveal of a commitment of a height out of its window.
 	OutOfTime,
+	/// A reveal of a commitment that its block's slot doesn't keep.
+	NotCommitted,
 	/// An update of a name that isn't registered, or that isn't the
 	/// signer's.
 	NotOwned,
+	/// A policy's way that can't be used before a later block.
+	TooEarly,
+	/// An input of a policy whose way asks for an older output.
+	TooYoung,
+	/// A policy that doesn't show the secret its way is locked with.
+	Locked,
+	/// A state of a channel that isn't above the one its way says.
+	OldState,
+	/// A policy with other keys to sign than its way needs, or whose way
+	/// isn't one ([`policy::Way::is_sound`]).
+	Unsigned,
+	/// An output that isn't the next of those a policy binds, or a policy
+	/// that binds others than its way says.
+	NotCovered,
 }
 
 /// Which of the names' trees a change is of.
@@ -111,8 +144,8 @@ pub enum Of {
 	Slots,
 }
 
-/// What an operation on names does: in the tree `of`, at `place`, the
-/// leaf `before` becomes `after`, either being [`EMPTY`].
+/// What an item does to the names or the slots: in the tree `of`, at
+/// `place`, the leaf `before` becomes `after`, either being [`EMPTY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Named {
 	pub of: Of,
@@ -121,9 +154,38 @@ pub struct Named {
 	pub after: Hash,
 }
 
-/// The leaf of a slot that keeps `commitment`, of the block at `height`.
-pub fn slot_leaf(commitment: &Hash, height: u32) -> Hash {
-	Slots::leaf(&names::kept(commitment, height))
+/// What an item does to the slot of a block: it was as `before`, and is as
+/// `after`, of the same height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slotted {
+	pub before: Slot,
+	pub after: Slot,
+}
+
+impl Slotted {
+	/// The change of the tree of slots.
+	pub fn named(&self) -> Named {
+		Named {
+			of: Of::Slots,
+			place: slots::of(self.before.height).into(),
+			before: self.before.leaf(),
+			after: self.after.leaf(),
+		}
+	}
+}
+
+/// What a policy does, with its first input ([`Registers::policy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spending {
+	/// What the keys that sign for it have to have signed.
+	pub message: Hash,
+	/// What the input changes.
+	pub change: Change,
+	/// The slot of the block that what it spends was made before, if its way
+	/// asks how old that is: read, and left as it was.
+	pub aged: Option<Slotted>,
+	/// The block's own slot, if it shows a secret.
+	pub shows: Option<Slotted>,
 }
 
 /// What an input or output does to the state: at `position`, the leaf
@@ -142,8 +204,12 @@ pub struct Registers {
 	/// have been hashed to so far.
 	pub id: Hash,
 	pub body: Hash,
-	/// The signer in hand.
+	/// The signer in hand, or the policy, by its address: and while there are
+	/// outputs to come that it binds, their hash.
 	pub key: Address,
+	/// The position that what the signer in hand spends is below: the
+	/// block's first, or for a policy that of an earlier block.
+	pub below: u64,
 	pub last: Last,
 	/// The block's first position, and the one the next output takes.
 	pub first: u64,
@@ -151,11 +217,9 @@ pub struct Registers {
 	/// What has been spent, with the new coins; and what made.
 	pub spent: u128,
 	pub made: u128,
-	/// The block's height, and the slot it writes ([`name::slot`]).
+	/// The block's height, and how many reveals it has had. (That it has no
+	/// second commit is seen from its slot.)
 	pub height: u32,
-	pub slot: u32,
-	/// How many commits and reveals the block has had.
-	pub commits: u32,
 	pub reveals: u32,
 }
 
@@ -168,32 +232,48 @@ impl Registers {
 			id: EMPTY,
 			body: EMPTY,
 			key: [0; 32],
+			below: first,
 			last: Last::Output,
 			first,
 			next: first,
 			spent: new.into(),
 			made: 0,
 			height,
-			slot: name::slot(height),
-			commits: 0,
 			reveals: 0,
 		})
 	}
 
-	/// What the block's beginning does to its own slot, which keeps
-	/// `kept`'s leaf: empties it, for a commit of its own.
-	pub fn emptied(&self, kept: &Hash) -> Named {
+	/// What the block's beginning does to its own slot, whose leaf is
+	/// `kept`, of a block long before: it's written anew.
+	pub fn begun(&self, kept: &Hash) -> Named {
 		Named {
 			of: Of::Slots,
-			place: self.slot.into(),
+			place: slots::of(self.height).into(),
 			before: *kept,
-			after: EMPTY,
+			after: Slot::begun(self.first, self.height).leaf(),
 		}
 	}
 
-	/// A commit of `commitment`: kept in the block's slot.
-	pub fn commit(&mut self, commitment: &Hash) -> Result<Named, Broken> {
-		if self.commits as usize >= name::COMMITS {
+	/// The block's own slot, `own`, as `after` says: of its first position
+	/// and height, whatever `own` has.
+	fn own(&self, own: &Slot, after: impl FnOnce(Slot) -> Slot) -> Slotted {
+		let before = Slot {
+			first: self.first,
+			height: self.height,
+			..*own
+		};
+		Slotted {
+			before,
+			after: after(before),
+		}
+	}
+
+	/// A commit of `commitment`: put in the block's slot, which is `own`.
+	pub fn commit(&mut self, commitment: &Hash, own: &Slot) -> Result<Slotted, Broken> {
+		if self.last == Last::Covered {
+			return Err(Broken::OutOfPlace);
+		}
+		if own.commitment != slots::NOTHING {
 			return Err(Broken::TooMany);
 		}
 		self.body = transaction::signed_op(
@@ -202,47 +282,49 @@ impl Registers {
 				commitment: *commitment,
 			},
 		);
-		self.commits += 1;
 		self.last = Last::Output;
-		Ok(Named {
-			of: Of::Slots,
-			place: self.slot.into(),
-			before: EMPTY,
-			after: slot_leaf(commitment, self.height),
-		})
+		Ok(self.own(own, |own| own.committed(commitment)))
 	}
 
-	/// A reveal of `record` with `salt`, of the commitment of the block at
-	/// `at`: out of its slot, and the record put where no name is.
-	pub fn reveal(&mut self, record: &Record, salt: &Hash, at: u32) -> Result<[Named; 2], Broken> {
-		if !name::in_time(at, self.height) {
+	/// A reveal of `record` with `salt`, of the commitment of the block whose
+	/// slot is `slot`: out of it, and the record put where no name is.
+	pub fn reveal(
+		&mut self,
+		record: &Record,
+		salt: &Hash,
+		slot: &Slot,
+	) -> Result<(Slotted, Named), Broken> {
+		if self.last == Last::Covered {
+			return Err(Broken::OutOfPlace);
+		}
+		if !name::in_time(slot.height, self.height) {
 			return Err(Broken::OutOfTime);
 		}
 		if self.reveals as usize >= name::REVEALS {
 			return Err(Broken::TooMany);
 		}
+		if slot.commitment != record.commit(salt) {
+			return Err(Broken::NotCommitted);
+		}
 		let op = Op::Reveal {
 			record: *record,
 			salt: *salt,
-			height: at,
+			height: slot.height,
 		};
 		self.body = transaction::signed_op(&self.body, op);
 		self.reveals += 1;
 		self.last = Last::Output;
-		Ok([
-			Named {
-				of: Of::Slots,
-				place: name::slot(at).into(),
-				before: slot_leaf(&record.commit(salt), at),
-				after: EMPTY,
-			},
-			Named {
-				of: Of::Names,
-				place: record.name.place(),
-				before: EMPTY,
-				after: record.hash(),
-			},
-		])
+		let slotted = Slotted {
+			before: *slot,
+			after: slot.revealed(),
+		};
+		let named = Named {
+			of: Of::Names,
+			place: record.name.place(),
+			before: EMPTY,
+			after: record.hash(),
+		};
+		Ok((slotted, named))
 	}
 
 	/// An update of `record`'s name to it, of the signer in hand, whose the
@@ -269,7 +351,7 @@ impl Registers {
 
 	/// A transaction's head, which says that its ID is `id`.
 	pub fn head(&mut self, network: &Network, id: &Hash) -> Result<(), Broken> {
-		if self.body != self.id {
+		if !self.is_whole() {
 			return Err(Broken::NotWhole);
 		}
 		self.id = *id;
@@ -278,9 +360,17 @@ impl Registers {
 		Ok(())
 	}
 
+	/// Whether all of the transaction in hand has come: what its parts were
+	/// hashed to is its ID, and there's no output to come that a policy
+	/// binds. (Its ID is as whoever makes the block says, so it could be that
+	/// of the parts without those outputs.)
+	fn is_whole(&self) -> bool {
+		self.body == self.id && self.last != Last::Covered
+	}
+
 	/// A signer, with `key`. What has to be signed for it: the key, and the ID.
 	pub fn signer(&mut self, key: &Address) -> Result<(Address, Hash), Broken> {
-		if self.last == Last::Output {
+		if !matches!(self.last, Last::Head | Last::Signer) {
 			return Err(Broken::OutOfPlace);
 		}
 		Ok(self.signed_by(key))
@@ -290,8 +380,80 @@ impl Registers {
 	fn signed_by(&mut self, key: &Address) -> (Address, Hash) {
 		self.body = domain::hash(Domain::Signer, &[&self.body, key]);
 		self.key = *key;
+		self.below = self.first;
 		self.last = Last::Signer;
 		(*key, self.id)
+	}
+
+	/// A policy that shows `shown`, with its first `input`. `slots` gives the
+	/// slot of the block at a height, if it's kept: this block's own, or one
+	/// before.
+	pub fn policy(
+		&mut self,
+		network: &Network,
+		shown: &Shown,
+		input: &Input,
+		mut slots: impl FnMut(u32) -> Option<Slot>,
+	) -> Result<Spending, Broken> {
+		if !matches!(self.last, Last::Head | Last::Signer) {
+			return Err(Broken::OutOfPlace);
+		}
+		let way = &shown.way;
+		if !way.is_sound() || !shown.signs_enough() {
+			return Err(Broken::Unsigned);
+		}
+		if self.height < way.after {
+			return Err(Broken::TooEarly);
+		}
+		if way.lock != shown.secret.as_ref().map(policy::lock) {
+			return Err(Broken::Locked);
+		}
+		let (above, bound) = match way.outputs {
+			Outputs::Any => (None, policy::NOTHING),
+			Outputs::These(these) => (None, these),
+			Outputs::Channel { above, .. } => (Some(above), shown.cover),
+		};
+		// One that's no channel's has no state to be a number of.
+		if above.map_or(shown.state != 0, |above| shown.state <= above) {
+			return Err(Broken::OldState);
+		}
+		if shown.cover != bound {
+			return Err(Broken::NotCovered);
+		}
+		if input.position >= self.first {
+			return Err(Broken::NotEarlier);
+		}
+		let aged = match way.aged(self.height) {
+			_ if way.older <= 1 => None,
+			Some(height) => Some(slots(height).ok_or(Broken::TooYoung)?),
+			None => return Err(Broken::TooYoung),
+		};
+		let below = aged.map_or(self.first, |slot| slot.first);
+		if input.position >= below {
+			return Err(Broken::TooYoung);
+		}
+		let shows = shown.secret.map(|secret| {
+			let own = slots(self.height).expect("the block's own");
+			self.own(&own, |own| own.showing(&secret))
+		});
+		self.key = shown.address();
+		self.body = shown.signed_after(&self.body, &self.key);
+		self.below = below;
+		let change = self.spend(input);
+		self.last = Last::Signer;
+		if way.binds() {
+			self.key = bound;
+			self.last = Last::Covered;
+		}
+		Ok(Spending {
+			message: shown.message(network, &self.id),
+			change,
+			aged: aged.map(|slot| Slotted {
+				before: slot,
+				after: slot,
+			}),
+			shows,
+		})
 	}
 
 	/// An input of the signer in hand.
@@ -302,22 +464,53 @@ impl Registers {
 		if input.position >= self.first {
 			return Err(Broken::NotEarlier);
 		}
+		if input.position >= self.below {
+			return Err(Broken::TooYoung);
+		}
+		Ok(self.spend(input))
+	}
+
+	/// An input that the signer in hand may spend.
+	fn spend(&mut self, input: &Input) -> Change {
 		self.body = domain::hash(Domain::Input, &[&self.body, &input.to_bytes()]);
 		self.spent += u128::from(input.value);
 		let output = transaction::output(&self.key, input.value, &input.memo);
-		Ok(Change {
+		Change {
 			position: input.position,
 			before: domain::hash(Domain::Output, &[&output]),
 			after: EMPTY,
-		})
+		}
 	}
 
-	/// An output.
+	/// An output that no policy binds.
 	pub fn output(&mut self, output: &Output) -> Result<Change, Broken> {
+		if self.last == Last::Covered {
+			return Err(Broken::OutOfPlace);
+		}
 		if transaction::value(output) == 0 {
 			return Err(Broken::NoValue);
 		}
 		Ok(self.put(output))
+	}
+
+	/// The next output of those that the policy in hand binds, `rest` being
+	/// the hash of those after it ([`policy::cover`]).
+	pub fn covered(&mut self, output: &Output, rest: &Hash) -> Result<Change, Broken> {
+		if self.last != Last::Covered {
+			return Err(Broken::OutOfPlace);
+		}
+		if transaction::value(output) == 0 {
+			return Err(Broken::NoValue);
+		}
+		if policy::covered(&domain::hash(Domain::Output, &[output]), rest) != self.key {
+			return Err(Broken::NotCovered);
+		}
+		let change = self.put(output);
+		self.key = *rest;
+		if *rest != policy::NOTHING {
+			self.last = Last::Covered;
+		}
+		Ok(change)
 	}
 
 	/// An output that has a value.
@@ -338,7 +531,7 @@ impl Registers {
 
 	/// The block's end. The position after its last output.
 	pub fn end(&self) -> Result<u64, Broken> {
-		if self.body != self.id {
+		if !self.is_whole() {
 			return Err(Broken::NotWhole);
 		}
 		if self.spent != self.made {
@@ -357,15 +550,20 @@ impl Registers {
 		change: impl FnMut(Change),
 	) -> Result<(), Broken> {
 		let none = |_| unreachable!("no operations on names");
-		self.transaction(network, transaction, change, none, |_| None)
+		let mut during = During::begin(self.first, self.height);
+		let slots = (&mut during, |_| None);
+		self.transaction(network, transaction, change, none, |_| None, slots)
 	}
 
 	/// All of `transaction`'s items, each change given to `change` and each
-	/// of the names to `named`; `record` gives the record of the name at a
-	/// place, as the names are then. Its signatures are checked, so what
-	/// its signers ask for is signed; and as it was read, its signers come
-	/// where they may and its outputs have values. So only its head, its
-	/// inputs and its operations on names can be refused.
+	/// of the names and the slots to `named`; `record` gives the record of the
+	/// name at a place, as the names are then. The slots are as `during` has
+	/// them, which is left as they are after it, and `kept` gives what one
+	/// kept before the block. Its signatures are checked, so what its signers
+	/// ask for is signed; and as it was read, its signers come where they may
+	/// and its outputs have values, those that a policy binds first. So only
+	/// its head, its policies, its inputs and its operations on names can be
+	/// refused.
 	pub fn transaction(
 		&mut self,
 		network: &Network,
@@ -373,6 +571,7 @@ impl Registers {
 		mut change: impl FnMut(Change),
 		mut named: impl FnMut(Named),
 		mut record: impl FnMut(u128) -> Option<Record>,
+		(during, mut kept): (&mut During, impl FnMut(u32) -> Option<Slot>),
 	) -> Result<(), Broken> {
 		let transaction = transaction.transaction();
 		self.head(network, &transaction.commitment(network))?;
@@ -382,32 +581,75 @@ impl Registers {
 			for input in inputs {
 				change(self.input(&Input::from_bytes(input))?);
 			}
-			while let Some((_, op)) = updates.next_if(|(owner, _)| *owner == key) {
-				let Op::Update { record: new } = op else {
-					unreachable!("an update")
-				};
-				let was = record(new.name.place()).ok_or(Broken::NotOwned)?;
-				named(self.update(&new, &was)?);
+			while let Some((_, op)) = updates.next_if(|(owner, _)| owner == key) {
+				named(self.updated(op, &mut record)?);
 			}
 		}
-		for output in transaction.outputs() {
+		for (shown, inputs) in transaction.policies() {
+			let mut inputs = inputs.iter().map(Input::from_bytes);
+			let first = inputs.next().expect("a policy has an input");
+			let slots = |height| during.at(height, &mut kept);
+			let spends = self.policy(network, &shown, &first, slots)?;
+			change(spends.change);
+			if let Some(aged) = spends.aged {
+				named(aged.named());
+			}
+			if let Some(shows) = spends.shows {
+				during.put(&shows.after);
+				named(shows.named());
+			}
+			for input in inputs {
+				change(self.input(&input)?);
+			}
+			// (One that binds the outputs has none, and no key in hand.)
+			let address = self.key;
+			while let Some((_, op)) = updates.next_if(|(owner, _)| *owner == address) {
+				named(self.updated(op, &mut record)?);
+			}
+		}
+		let (covered, rest) = transaction.outputs().split_at(transaction.covered().len());
+		for (at, output) in covered.iter().enumerate() {
+			change(self.covered(output, &policy::cover(&covered[at + 1..]))?);
+		}
+		for output in rest {
 			change(self.put(output));
 		}
 		for op in transaction.named().iter() {
 			match op {
-				Op::Commit { commitment } => named(self.commit(&commitment)?),
+				Op::Commit { commitment } => {
+					let slotted = self.commit(&commitment, during.own())?;
+					during.put(&slotted.after);
+					named(slotted.named());
+				}
 				Op::Reveal {
 					record,
 					salt,
 					height,
-				} => self
-					.reveal(&record, &salt, height)?
-					.into_iter()
-					.for_each(&mut named),
+				} => {
+					let slot = during.at(height, &mut kept).ok_or(Broken::NotCommitted)?;
+					let (slotted, registered) = self.reveal(&record, &salt, &slot)?;
+					during.put(&slotted.after);
+					named(slotted.named());
+					named(registered);
+				}
 				Op::Update { .. } => unreachable!("the updates are the signers'"),
 			}
 		}
 		Ok(())
+	}
+
+	/// The update `op` of the signer in hand's, `record` giving what was
+	/// there.
+	fn updated(
+		&mut self,
+		op: Op,
+		record: &mut impl FnMut(u128) -> Option<Record>,
+	) -> Result<Named, Broken> {
+		let Op::Update { record: new } = op else {
+			unreachable!("an update")
+		};
+		let was = record(new.name.place()).ok_or(Broken::NotOwned)?;
+		self.update(&new, &was)
 	}
 }
 
@@ -417,6 +659,7 @@ mod tests {
 	use crate::block_body::BlockBody;
 	use crate::coins::{COIN, LAST_BLOCK};
 	use crate::network::DEV;
+	use crate::policy::Way;
 	use crate::test_support::{FuzzRng, allocations_during};
 	use crate::transaction::{Draft, Transaction, output};
 	use std::collections::BTreeMap;
@@ -464,6 +707,7 @@ mod tests {
 			Last::Output => {
 				registers.output(&paid(&A, 1)).unwrap();
 			}
+			Last::Covered => registers.last = Last::Covered,
 		}
 		registers
 	}
@@ -560,6 +804,12 @@ mod tests {
 		let mut registers = Registers::begin(20, 30).unwrap();
 		let (mut changes, mut named) = (Vec::new(), Vec::new());
 		let theirs = |place| (place == bob.name.place()).then_some(record("bob", B));
+		let alice = record("alice", A);
+		let slot = Slot::begun(4, 10)
+			.showing(&[1; 32])
+			.committed(&alice.commit(&[8; 32]));
+		let kept = |at| (at == 10).then_some(slot);
+		let mut during = During::begin(30, 20);
 		registers
 			.transaction(
 				&DEV,
@@ -567,15 +817,15 @@ mod tests {
 				|change| changes.push(change),
 				|change| named.push(change),
 				theirs,
+				(&mut during, kept),
 			)
 			.unwrap();
 		let id = signed(&draft).transaction().commitment(&DEV);
 		assert_eq!((registers.id, registers.body), (id, id));
-		assert_eq!(
-			(changes.len(), registers.commits, registers.reveals),
-			(3, 1, 1)
-		);
-		let alice = record("alice", A);
+		assert_eq!((changes.len(), registers.reveals), (3, 1));
+		let own = Slot::begun(30, 20);
+		assert_eq!(*during.own(), own.committed(&commitment));
+		assert_eq!(during.at(10, kept), Some(slot.revealed()));
 		assert_eq!(
 			named,
 			[
@@ -587,15 +837,15 @@ mod tests {
 				},
 				Named {
 					of: Of::Slots,
-					place: 20 % u128::from(name::SLOTS),
-					before: EMPTY,
-					after: slot_leaf(&commitment, 20),
+					place: 20,
+					before: own.leaf(),
+					after: own.committed(&commitment).leaf(),
 				},
 				Named {
 					of: Of::Slots,
 					place: 10,
-					before: slot_leaf(&alice.commit(&[8; 32]), 10),
-					after: EMPTY,
+					before: slot.leaf(),
+					after: slot.revealed().leaf(),
 				},
 				Named {
 					of: Of::Names,
@@ -608,19 +858,40 @@ mod tests {
 		// A name that isn't the signer's, or isn't registered.
 		for was in [Some(record("bob", A)), None] {
 			let mut block = Registers::begin(20, 30).unwrap();
-			let broken = block.transaction(&DEV, &signed(&draft), |_| (), |_| (), |_| was);
+			let slots = (&mut During::begin(30, 20), kept);
+			let draft = signed(&draft);
+			let broken = block.transaction(&DEV, &draft, |_| (), |_| (), |_| was, slots);
 			assert_eq!(broken, Err(Broken::NotOwned));
 		}
-		// The block begins by emptying its own slot.
+		// A commitment of a block whose slot has another's by now, or that
+		// was never made there.
+		let old = Slot {
+			height: 10 + slots::SLOTS,
+			..slot
+		};
+		for (kept, broken) in [
+			(None, Broken::NotCommitted),
+			(Some(old), Broken::NotCommitted),
+			(Some(slot.revealed()), Broken::NotCommitted),
+		] {
+			let mut block = Registers::begin(20, 30).unwrap();
+			let slots = (&mut During::begin(30, 20), |_| kept);
+			let draft = signed(&draft);
+			let got = block.transaction(&DEV, &draft, |_| (), |_| (), theirs, slots);
+			assert_eq!(got, Err(broken));
+		}
+		// The block begins by writing its own slot, over what's there.
 		assert_eq!(
-			registers.emptied(&[4; 32]),
+			registers.begun(&[4; 32]),
 			Named {
 				of: Of::Slots,
 				place: 20,
 				before: [4; 32],
-				after: EMPTY,
+				after: own.leaf(),
 			}
 		);
+		let past = Registers::begin(slots::SLOTS + 20, 30).unwrap();
+		assert_eq!(past.begun(&EMPTY).place, 20);
 	}
 
 	/// What a block's operations on names are held to: one commit, five
@@ -629,9 +900,10 @@ mod tests {
 	fn each_rule_of_the_names() {
 		let mut registers = after(Last::Signer);
 		registers.height = 300;
-		let reveal = |registers: &mut Registers, at: u32| {
-			registers.reveal(&record("carol", A), &[1; 32], at)
-		};
+		let carol = record("carol", A);
+		let kept = |at: u32| Slot::begun(2, at).committed(&carol.commit(&[1; 32]));
+		let reveal =
+			|registers: &mut Registers, at: u32| registers.reveal(&carol, &[1; 32], &kept(at));
 		// Its window: from six blocks before, to 288.
 		for at in [295, 299, 300, 301, 11] {
 			assert_eq!(
@@ -644,9 +916,20 @@ mod tests {
 			reveal(&mut registers, at).unwrap();
 		}
 		assert_eq!(refused(&mut registers, |r| reveal(r, 200)), Broken::TooMany);
-		registers.commit(&[1; 32]).unwrap();
+		// Of another name, another salt, or a slot whose commitment is gone.
+		registers.reveals = 0;
+		for (record, salt, slot) in [
+			(record("carol", B), [1; 32], kept(100)),
+			(carol, [2; 32], kept(100)),
+			(carol, [1; 32], kept(100).revealed()),
+		] {
+			let broken = refused(&mut registers, |r| r.reveal(&record, &salt, &slot));
+			assert_eq!(broken, Broken::NotCommitted);
+		}
+		let own = Slot::begun(registers.first, 300);
+		let slotted = registers.commit(&[1; 32], &own).unwrap();
 		assert_eq!(
-			refused(&mut registers, |r| r.commit(&[2; 32])),
+			refused(&mut registers, |r| r.commit(&[2; 32], &slotted.after)),
 			Broken::TooMany
 		);
 		// An update after a signer, of theirs: not after an output.
@@ -664,7 +947,7 @@ mod tests {
 		let broken = refused(&mut later, |r| r.update(&theirs, &mine));
 		assert_eq!(broken, Broken::OutOfPlace);
 		let mut later = after(Last::Signer);
-		later.commit(&[3; 32]).unwrap();
+		later.commit(&[3; 32], &Slot::begun(10, 1)).unwrap();
 		let broken = refused(&mut later, |r| r.update(&theirs, &mine));
 		assert_eq!(broken, Broken::OutOfPlace);
 		// An update's old leaf is of its own name, whatever the record says.
@@ -737,6 +1020,7 @@ mod tests {
 			(Last::Head, true, false, true),
 			(Last::Signer, true, true, true),
 			(Last::Output, false, false, true),
+			(Last::Covered, false, false, false),
 		] {
 			assert_eq!(after(last).signer(&B).is_ok(), signer, "{last:?}");
 			if !signer {
@@ -753,6 +1037,10 @@ mod tests {
 				);
 			}
 			assert_eq!(after(last).output(&output).is_ok(), output_ok, "{last:?}");
+			if !output_ok {
+				let broken = refused(&mut after(last), |r| r.output(&output));
+				assert_eq!(broken, Broken::OutOfPlace);
+			}
 		}
 		// An input after an input; a signer after it.
 		let mut registers = after(Last::Signer);
@@ -802,6 +1090,290 @@ mod tests {
 		let made = registers.output(&paid(&A, 5)).unwrap();
 		registers.signer(&A).unwrap_err();
 		assert!(made.position >= registers.first);
+	}
+
+	/// What's shown of a policy of the one way `way`, all its keys signing,
+	/// or as many as it needs.
+	fn show<'a>(way: Way<'a>, beside: &'a [Hash; policy::LEVELS]) -> Shown<'a> {
+		Shown {
+			way,
+			index: 0,
+			beside,
+			signing: ((1u64 << way.need) - 1) as u32,
+			secret: None,
+			state: 0,
+			cover: policy::NOTHING,
+		}
+	}
+
+	const AT: Input = Input {
+		position: 5,
+		value: 7,
+		memo: [4; 4],
+	};
+
+	/// What a policy is held to, a condition at a time: one more or less, and
+	/// it's refused.
+	#[test]
+	fn a_policy_is_held_to_what_its_way_asks() {
+		let begun = || {
+			let mut registers = after(Last::Head);
+			registers.height = 300;
+			registers
+		};
+		let beside = [[6; 32]; policy::LEVELS];
+		let run = |registers: &mut Registers, shown: &Shown| {
+			registers.policy(&DEV, shown, &AT, |_| unreachable!("no slot asked"))
+		};
+		let no = |shown: &Shown| refused(&mut begun(), |r| run(r, shown));
+		let yes = |shown: &Shown| run(&mut begun(), shown).unwrap();
+		// What it changes, and what's to be signed: the ID.
+		let plain = show(Way::signed(1, &[A, B]), &beside);
+		let mut registers = begun();
+		let body = registers.body;
+		let spending = run(&mut registers, &plain).unwrap();
+		let change = spending.change;
+		assert_eq!(spending.message, [7; 32]);
+		assert_eq!((spending.aged, spending.shows), (None, None));
+		let owned = output(&plain.address(), 7, &[4; 4]);
+		assert_eq!((change.position, change.before), (5, leaf(&owned)));
+		assert_eq!(change.after, EMPTY);
+		assert_eq!(registers.spent, u128::from(1500 * COIN) + 7);
+		assert_eq!(
+			(registers.key, registers.last),
+			(plain.address(), Last::Signer)
+		);
+		let hashed = plain.signed_after(&body, &plain.address());
+		let hashed = domain::hash(Domain::Input, &[&hashed, &AT.to_bytes()]);
+		assert_eq!(registers.body, hashed);
+		// Its keys: as many as it needs, and a way that's one.
+		for signing in [0, 0b11, 0b100] {
+			let shown = Shown { signing, ..plain };
+			assert_eq!(no(&shown), Broken::Unsigned, "{signing:b}");
+		}
+		yes(&Shown {
+			signing: 0b10,
+			..plain
+		});
+		let many = [A; policy::KEYS + 1];
+		assert_eq!(no(&show(Way::signed(1, &many), &beside)), Broken::Unsigned);
+		yes(&show(Way::signed(1, &many[1..]), &beside));
+		assert_eq!(no(&show(Way::signed(0, &[A]), &beside)), Broken::Unsigned);
+		// The block's height.
+		let from = |after| show(Way { after, ..Way::OPEN }, &beside);
+		assert_eq!(no(&from(301)), Broken::TooEarly);
+		yes(&from(300));
+		// The secret: the lock's, and none where there's no lock.
+		let way = Way {
+			lock: Some(policy::lock(&[8; 32])),
+			..Way::OPEN
+		};
+		let secret = |way, secret| Shown {
+			secret,
+			..show(way, &beside)
+		};
+		assert_eq!(no(&secret(way, None)), Broken::Locked);
+		assert_eq!(no(&secret(way, Some([9; 32]))), Broken::Locked);
+		assert_eq!(no(&secret(Way::OPEN, Some([8; 32]))), Broken::Locked);
+		// It's shown in the block's own slot, after those shown before it.
+		let own = Slot::begun(10, 300).showing(&[1; 32]).committed(&[2; 32]);
+		let step = |r: &mut Registers| {
+			r.policy(&DEV, &secret(way, Some([8; 32])), &AT, |height| {
+				assert_eq!(height, 300);
+				Some(own)
+			})
+		};
+		let shows = step(&mut begun()).unwrap().shows.unwrap();
+		assert_eq!((shows.before, shows.after), (own, own.showing(&[8; 32])));
+		// A channel's state: above the way's; and none where there's none.
+		let way = Way {
+			outputs: Outputs::Channel {
+				channel: [2; 32],
+				above: 9,
+			},
+			..Way::signed(1, &[A])
+		};
+		let state = |way, state, cover| Shown {
+			state,
+			cover,
+			..show(way, &beside)
+		};
+		for old in [0, 8, 9] {
+			assert_eq!(no(&state(way, old, [3; 32])), Broken::OldState, "{old}");
+		}
+		assert_eq!(no(&state(Way::OPEN, 1, EMPTY)), Broken::OldState);
+		let message = yes(&state(way, 10, [3; 32])).message;
+		let signed = policy::state_signed(&DEV, &[2; 32], 10, &[3; 32]);
+		assert_eq!(message, signed);
+		// The outputs it binds: those its way says, and none if it doesn't.
+		let these = Way {
+			outputs: Outputs::These([3; 32]),
+			..Way::OPEN
+		};
+		assert_eq!(no(&state(these, 0, [4; 32])), Broken::NotCovered);
+		assert_eq!(no(&state(these, 0, EMPTY)), Broken::NotCovered);
+		assert_eq!(no(&state(Way::OPEN, 0, [3; 32])), Broken::NotCovered);
+		let mut registers = begun();
+		let message = run(&mut registers, &state(these, 0, [3; 32]))
+			.unwrap()
+			.message;
+		assert_eq!(message, [7; 32]);
+		assert_eq!((registers.key, registers.last), ([3; 32], Last::Covered));
+		// Its place, and an output of this block.
+		for last in [Last::Output, Last::Covered] {
+			let broken = refused(&mut after(last), |r| run(r, &plain));
+			assert_eq!(broken, Broken::OutOfPlace);
+		}
+		run(&mut after(Last::Signer), &plain).unwrap();
+		let own = Input { position: 10, ..AT };
+		let broken = refused(&mut begun(), |r| r.policy(&DEV, &plain, &own, |_| None));
+		assert_eq!(broken, Broken::NotEarlier);
+	}
+
+	/// How old what a policy spends has to be: its inputs are all below the
+	/// first position of a block so far back, and the signer's after it only
+	/// below this block's.
+	#[test]
+	fn a_policys_inputs_are_as_old_as_its_way_asks() {
+		let beside = [EMPTY; policy::LEVELS];
+		let shown = |older| show(Way { older, ..Way::OPEN }, &beside);
+		let begun = || {
+			let mut registers = after(Last::Head);
+			registers.height = 300;
+			registers
+		};
+		// Which block it's asked of, and where that begins: at 6, 5 is old.
+		for (older, begins, done) in [
+			(2, Some((299, 6)), Ok(())),
+			(300, Some((1, 6)), Ok(())),
+			(300, Some((1, 5)), Err(Broken::TooYoung)),
+			(300, None, Err(Broken::TooYoung)),
+		] {
+			let slot = begins.map(|(height, first)| Slot {
+				commitment: [1; 32],
+				..Slot::begun(first, height)
+			});
+			let asked = |height| {
+				slot.inspect(|slot| {
+					assert_eq!(height, slot.height);
+				})
+			};
+			let step = |r: &mut Registers| r.policy(&DEV, &shown(older), &AT, asked);
+			let got = match done {
+				// The slot it reads is left as it is.
+				Ok(()) => step(&mut begun()).map(|spending| {
+					let aged = spending.aged.unwrap();
+					assert_eq!((Some(aged.before), Some(aged.after)), (slot, slot));
+				}),
+				Err(_) => Err(refused(&mut begun(), step)),
+			};
+			assert_eq!(got, done, "{older} {begins:?}");
+		}
+		// Older than the chain: no block to ask about.
+		let step =
+			|r: &mut Registers| r.policy(&DEV, &shown(301), &AT, |_| unreachable!("no such block"));
+		assert_eq!(refused(&mut begun(), step), Broken::TooYoung);
+		// Its other inputs, and then a signer's.
+		let mut registers = begun();
+		let from = |first| move |height| Some(Slot::begun(first, height));
+		(registers.policy(&DEV, &shown(2), &AT, from(7))).unwrap();
+		let at = |position| Input { position, ..AT };
+		registers.input(&at(6)).unwrap();
+		for (position, broken) in [(7, Broken::TooYoung), (10, Broken::NotEarlier)] {
+			assert_eq!(refused(&mut registers, |r| r.input(&at(position))), broken);
+		}
+		registers.signer(&A).unwrap();
+		registers.input(&at(9)).unwrap();
+		// And a policy's that asks for no age, after one that does.
+		let mut registers = begun();
+		(registers.policy(&DEV, &shown(2), &AT, from(6))).unwrap();
+		let open = show(Way::OPEN, &beside);
+		(registers.policy(&DEV, &open, &at(8), |_| None)).unwrap();
+		registers.input(&at(9)).unwrap();
+	}
+
+	/// The outputs a policy binds come right after it, each in its turn, and
+	/// nothing else comes till they all have: whatever the ID is said to be.
+	#[test]
+	fn the_outputs_a_policy_binds_come_next() {
+		let outputs = [paid(&A, 3), paid(&B, 4)];
+		let rest = policy::cover(&outputs[1..]);
+		let cover = policy::cover(&outputs);
+		let way = Way {
+			outputs: Outputs::These(cover),
+			..Way::OPEN
+		};
+		let beside = [EMPTY; policy::LEVELS];
+		let shown = Shown {
+			cover,
+			..show(way, &beside)
+		};
+		let mut registers = after(Last::Head);
+		(registers.policy(&DEV, &shown, &AT, |_| None)).unwrap();
+		type Step<'a> = &'a dyn Fn(&mut Registers) -> Result<(), Broken>;
+		let nothing_else = |registers: &mut Registers| {
+			// Its parts so far are of the ID it's said to have.
+			registers.id = registers.body;
+			registers.spent = registers.made;
+			let steps: [(Step, Broken); 9] = [
+				(&|r| r.head(&DEV, &[1; 32]), Broken::NotWhole),
+				(&|r| r.end().map(|_| ()), Broken::NotWhole),
+				(&|r| r.signer(&A).map(|_| ()), Broken::OutOfPlace),
+				(&|r| r.input(&AT).map(|_| ()), Broken::OutOfPlace),
+				(&|r| r.output(&paid(&A, 3)).map(|_| ()), Broken::OutOfPlace),
+				(
+					&|r| r.commit(&[1; 32], &Slot::begun(10, 1)).map(|_| ()),
+					Broken::OutOfPlace,
+				),
+				(
+					&|r| {
+						let slot = Slot::begun(0, 0).committed(&record("a", A).commit(&[1; 32]));
+						r.reveal(&record("a", A), &[1; 32], &slot).map(|_| ())
+					},
+					Broken::OutOfPlace,
+				),
+				(
+					&|r| r.update(&record("a", A), &record("a", r.key)).map(|_| ()),
+					Broken::OutOfPlace,
+				),
+				(
+					&|r| r.policy(&DEV, &shown, &AT, |_| None).map(|_| ()),
+					Broken::OutOfPlace,
+				),
+			];
+			for (at, (step, broken)) in steps.into_iter().enumerate() {
+				assert_eq!(refused(registers, step), broken, "{at}");
+			}
+		};
+		nothing_else(&mut registers);
+		// The next of them, and what's after it, or it's not of them.
+		for (output, rest) in [
+			(outputs[1], rest),
+			(outputs[0], EMPTY),
+			(outputs[0], cover),
+			(paid(&A, 4), rest),
+			(paid(&B, 3), rest),
+		] {
+			let broken = refused(&mut registers, |r| r.covered(&output, &rest));
+			assert_eq!(broken, Broken::NotCovered);
+		}
+		let change = registers.covered(&outputs[0], &rest).unwrap();
+		assert_eq!((change.position, change.after), (10, leaf(&outputs[0])));
+		assert_eq!(registers.made, 3);
+		nothing_else(&mut registers);
+		registers.covered(&outputs[1], &EMPTY).unwrap();
+		assert_eq!(registers.last, Last::Output);
+		let more = |r: &mut Registers| r.covered(&outputs[1], &EMPTY);
+		assert_eq!(refused(&mut registers, more), Broken::OutOfPlace);
+		registers.output(&paid(&A, 9)).unwrap();
+		registers.id = registers.body;
+		registers.head(&DEV, &[1; 32]).unwrap();
+		// One that's worth nothing is no output, bound or not.
+		let free = [paid(&A, 0)];
+		let mut registers = after(Last::Covered);
+		registers.key = policy::cover(&free);
+		let broken = refused(&mut registers, |r| r.covered(&free[0], &EMPTY));
+		assert_eq!(broken, Broken::NoValue);
 	}
 
 	#[test]
@@ -923,6 +1495,10 @@ mod tests {
 			registers.paying(&DEV, &signed, |_| count += 1).unwrap();
 			assert_eq!(count, 3);
 			assert_eq!(registers.end(), Err(Broken::Unbalanced));
+			let beside = [EMPTY; policy::LEVELS];
+			let shown = show(Way::OPEN, &beside);
+			registers.head(&DEV, &[1; 32]).unwrap();
+			(registers.policy(&DEV, &shown, &AT, |_| None)).unwrap();
 		});
 		assert_eq!(n, 0);
 	}

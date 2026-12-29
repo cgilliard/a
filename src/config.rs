@@ -853,7 +853,7 @@ options:
 				self.follow.push(rule);
 			}
 			Opt::MaxTx => {
-				let smallest = crate::pool::SMALLEST as u64;
+				let smallest = crate::pool::PAYMENT as u64;
 				let most = Self::MAX_MAX_TX as u64;
 				let size = parse_size(value).filter(|size| (smallest..=most).contains(size));
 				self.relay.max_tx = size.ok_or_else(|| Error::new(Code::InvalidMaxTx))? as usize;

@@ -194,14 +194,18 @@ A transaction has **[agreed]**:
 
 | | Each has | Bytes |
 |---|---|---|
-| Counts | Signers, outputs, operations on names | 4 + 4 + 4 |
+| Counts | Signers, outputs, operations on names, policies | 4 + 4 + 2 + 2 |
 | Signers, by key | Public key, how many inputs, how many names it updates | 32 + 4 + 2 |
-| Inputs, by signer and then position | Position, value, memo | 6 + 8 + 4 |
+| Policies, by address, but one that binds the outputs last | What's shown of it ([Policies](policies.md#the-bytes)) | 148 or more |
+| Inputs, by signer, then policy, and then position | Position, value, memo | 6 + 8 + 4 |
 | Outputs | Address, value, memo | 32 + 8 + 4 |
-| Operations on names: the commit, then reveals by the name's place, then updates by signer and then place | A kind, and what it has ([The operations](#the-operations)) | 33, 165 or 129 |
-| Signatures, by signer | Signature | 6,208 |
+| Operations on names: the commit, then reveals by the name's place, then updates by signer or policy and then place | A kind, and what it has ([The operations](#the-operations)) | 33, 165 or 129 |
+| Signatures, by signer, then policy and its keys | Signature | 6,208 |
 
-Numbers are little-endian.
+Numbers are little-endian. A policy spends as a signer does **[agreed, 2026-12-28]**: in
+the rules below, what's said of a signer is so of a policy, with its address for a key,
+and with what its way asks for a signature. Its own rules are in
+[Policies](policies.md).
 
 As it's relayed, a stamp may follow it, 48 bytes that are no part of it
 **[agreed]**: see [Stamps](stamps.md#whats-sent).
@@ -288,6 +292,8 @@ from the height alone. The sums are made so that they can't overflow.
     for each signer:   c = H4(c || public key)
        each input:     c = H5(c || position || value || memo)
        each update:    c = H43(c || H(record))
+    for each policy:   c = H55[state's number](H54(c || address) || H50(way))
+       its inputs and updates, as a signer's
     for each output:   c = H6(c || H1(output))
     the commit:        c = H40(c || commitment)
     each reveal:       c = H42(c || H34(salt || H(record)) || height)
@@ -423,22 +429,24 @@ tree's root beside the outputs'. A state taken at a sync point has the
 names with it.
 
 **Commitments are kept apart from the outputs [agreed],** by the height of
-their block, as a block has one at the most. In 289 slots,
-the slot of a commitment made at height `h` being `h mod 289`: each slot the
-hash committed to and its height, 36 bytes, about 10 KB in all, with a root
-of its own in the state: a third tree of the same kind, of 9 levels. The
-names' part of the state is the hash of the two roots. A slot is only ever written by the block whose
-height it is, so nothing builds up there.
+their block, as a block has one at the most: in the block's slot. **[built,
+2026-12-28]** The slots are a third tree of the same kind, of 16 levels:
+65,536, one for each of the last blocks, the slot of the block at height `h`
+being `h mod 65,536`. A slot keeps the block's first position and height, its
+commitment, and the hash of the secrets shown in it, for
+[policies](policies.md#the-slots): 76 bytes, 5 MB in all. (They were 289 slots
+of a commitment and its height until policies needed more.) The names' part
+of the state is the hash of the two roots.
 
 - **On disk, with the state,** as the outputs and names are: in the state's
-  file, read and written with it. 10 KB, whatever the chain's length, so
+  file, read and written with it. 5 MB, whatever the chain's length, so
   it's no matter of memory either way. **[built]** The two roots are on a
   page of their own, which the root record names.
-- **Undoing a block** puts back the slot it wrote: the commitment of
-  `h − 289` that was there, or none. **[built]** A block's undo record names
-  a page of what it did to the names and slots, 145 bytes a thing done: a
-  name registered, a record replaced, a slot written, written over or
-  emptied.
+- **Undoing a block** puts back the slot it wrote: that of the block at
+  `h − 65,536`, or none; and the commitments it revealed. **[built]** A block's
+  undo record names a page of what it did to the names and slots, 145 bytes a
+  thing done: a name registered, a record replaced, a slot written where none
+  was, or written over.
 - **A state taken at a sync point** has the slots with it, as it has the
   names.
 
@@ -466,11 +474,9 @@ fee for their bytes as for any.
   with; the name stands in for an input, so a signer may have no inputs if
   it updates a name. **[agreed]** As many a block as its bytes hold.
   129 bytes: the kind and the record, which has the name.
-- **No sweep [agreed].** Taking the block at height `h` empties the slot of
-  height `h − 289`, whether or not its commitment was revealed, so a
-  commitment not revealed in time is gone with nobody doing anything. With
-  the slots, that's the slot block `h` writes in any case. What's lost is
-  the committer's fee.
+- **No sweep [agreed].** A commitment not revealed in time does nothing more:
+  it stays in its block's slot, which 65,536 blocks on is written over, with
+  nobody doing anything. What's lost is the committer's fee.
 
 A block isn't valid if a reveal in it is of a name that's
 taken, is out of its window, or doesn't match its commitment; if an update
@@ -506,16 +512,15 @@ block's proof, the leaves after its first: a leaf is of sixteen tables at
 the most, and the first's has fifteen without them. A table for each kind
 (commit, reveal, update) and the changes of the tree of names, with the
 items of a payment; the changes of the slots in every leaf, as the first
-empties the block's own slot as it begins. So a block with any operation
+writes the block's own slot as it begins. So a block with any operation
 on names has two leaves at the least. A row of an operation:
 
-- **a commit** is the block's first (the count of commits is none before
-  it), after an output; its commitment, with the block's height, is put in
-  the block's slot, which is empty;
+- **a commit** is after an output; its commitment is put in the block's
+  slot, which has none (so it's the block's first);
 - **a reveal** is of a commitment of a block 6 to 288 before, one of five
-  at the most in the block, after an output; it's taken out of its slot,
-  which the row works out from its height, and the record is put at the
-  name's place, which is empty;
+  at the most in the block, after an output; it's taken out of that block's
+  slot, whose place the row works out from the height, and the rest of the
+  slot stays; the record is put at the name's place, which is empty;
 - **an update** is after its signer, or an input or update of theirs; the
   record that was, of the same name, has the signer's key for its owner,
   and the new one takes its place.
@@ -568,4 +573,5 @@ the state when shown.
 
 1. **What else a transaction can do.** The prototype also had policies
    (covenants and channels). This design has payments, and names (see
-   [Names](#names)).
+   [Names](#names)). Policies are agreed and being built: see
+   [Policies](policies.md).

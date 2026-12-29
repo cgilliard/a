@@ -63,7 +63,7 @@ pub fn change(head: Sum, rest: Sum, before: [Sum; 2], after: [Sum; 2]) -> Vec<Su
 }
 
 /// A leaf of the tree of names changed for another, and of the tree of the
-/// commitments' slots, as [`CHANGE`] is of the state's: their lists are the
+/// blocks' slots, as [`CHANGE`] is of the state's: their lists are the
 /// same. The reference has one kind, which says the tree.
 pub const NAME_CHANGE: u32 = 1 << 16;
 pub const SLOT_CHANGE: u32 = 1 << 17;
@@ -139,6 +139,19 @@ pub const STEPPED: u32 = 1 << 14;
 /// A signature of a transaction ([`crate::signed`]). The reference numbers
 /// its signatures so.
 pub const SIGNED: u32 = 1 << 4;
+
+/// The keys of a policy's way, as one leaves them for the next
+/// ([`crate::items`]): how many are still to sign and how many more there may
+/// be, what they sign, what the keys so far are hashed to and what all of
+/// them are to be. The policy sends the first and receives the last.
+pub const WAY_KEYS: u32 = 1 << 19;
+
+/// A secret whose SHA-256 is asked, and the lock it comes to
+/// ([`crate::locks`]): each the kind and the asking policy's number as one
+/// element, then eight words. Two lists, as the first of the table's rows of
+/// a secret has it, and the last what it comes to.
+pub const SECRET: u32 = 1 << 20;
+pub const LOCK: u32 = 1 << 21;
 
 /// The list that says a signature: the kind (one word), the public key's
 /// seed and root, and the message signed, eight words as two elements.

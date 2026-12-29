@@ -48,9 +48,9 @@ use crate::compression::{Call, Compressions};
 use crate::domain::{Domain, Hash};
 use crate::field::F;
 use crate::header::Header;
-use crate::logic::Registers;
-use crate::name;
+use crate::logic::{Last, Registers};
 use crate::reach::{self, Reach, Trees, Within};
+use crate::slots::{self, NOTHING, SLOTS as SLOT_COUNT};
 use crate::work::{MIX, Params};
 
 /// The flags of a hash's first block, of its last, and of one that's both.
@@ -60,13 +60,14 @@ pub(crate) const ALONE: u32 = FIRST | LAST;
 
 /// The heads of the compressions the row asks for: the length hashed of the
 /// block, and the flags.
-pub(crate) const HEADS: [(u32, u32); 6] = [
+pub(crate) const HEADS: [(u32, u32); 7] = [
 	(64, FIRST),
 	(12, LAST),
 	(32, LAST),
 	(64, ALONE),
 	(64, LAST),
 	(64, KEYED_HASH),
+	(44, ALONE),
 ];
 pub(crate) const FIRST_64: usize = 0;
 pub(crate) const LAST_12: usize = 1;
@@ -74,9 +75,10 @@ const LAST_32: usize = 2;
 pub(crate) const ALONE_64: usize = 3;
 pub(crate) const LAST_64: usize = 4;
 pub(crate) const MIDDLE_64: usize = 5;
+const ALONE_44: usize = 6;
 
 /// The domains the row hashes in, as the first words of their keys.
-const KEYS: [Domain; 8] = [
+const KEYS: [Domain; 9] = [
 	Domain::Reach,
 	Domain::HeaderWork,
 	Domain::WorkSeed,
@@ -85,10 +87,11 @@ const KEYS: [Domain; 8] = [
 	Domain::Within,
 	Domain::NamesState,
 	Domain::State,
+	Domain::Slot,
 ];
 
 /// How many compressions the row asks for.
-pub const ASKS: usize = 20;
+pub const ASKS: usize = 21;
 
 /// How many runs of heights a table of the work can be of: the main
 /// network's six.
@@ -120,18 +123,20 @@ pub mod at {
 	pub const OPENS: usize = LOGIC_KIND + 1;
 	/// What the block is given.
 	pub const COINS: usize = OPENS + 2;
-	/// The block's height and the slot it writes, as the logic begins with
-	/// them; the kind of the change that empties the slot, and the slot;
-	/// the leaf it kept; the height over the slots, and how far the slot is
-	/// from the last.
+	/// What the logic begins with, as a list has it: the block's first
+	/// position (two words) and its height; then the position that what's
+	/// spent is below, and the next, both the first.
 	pub const BEGUN: usize = COINS + 2;
-	pub const EMPTIES: usize = BEGUN + 2;
-	pub const KEPT: usize = EMPTIES + 2;
-	pub const ROUNDS: usize = KEPT + 8;
-	pub const SLOT_GAP: usize = ROUNDS + 1;
+	/// The change that writes the block's slot: its kind, and the slot; the
+	/// leaf it kept; what a block that has done nothing did
+	/// ([`crate::slots::did`]), and the leaf of that.
+	pub const WRITES: usize = BEGUN + 7;
+	pub const KEPT: usize = WRITES + 2;
+	pub const DID: usize = KEPT + 8;
+	pub const FRESH: usize = DID + 8;
 	/// Of the header before the block's: the rest's hash and its nonce; what
 	/// its work was done on, and that hash's first block's; the seed.
-	pub const REST: usize = SLOT_GAP + 1;
+	pub const REST: usize = FRESH + 8;
 	pub const NONCE: usize = REST + 8;
 	pub const WORK_HALF: usize = NONCE + 8;
 	pub const WORK: usize = WORK_HALF + 8;
@@ -176,19 +181,21 @@ pub mod at {
 /// Where the logic's registers are within the words of a list
 /// ([`crate::items::said`]).
 pub(crate) mod reg {
+	pub const LAST: usize = 1;
 	pub const ID: usize = 2;
 	pub const BODY: usize = 10;
 	pub const KEY: usize = 18;
 	pub const FIRST: usize = 26;
-	pub const NEXT: usize = 28;
-	pub const SPENT: usize = 30;
-	pub const MADE: usize = 34;
-	pub const HEIGHT: usize = 38;
+	pub const HEIGHT: usize = 28;
+	pub const BELOW: usize = 30;
+	pub const NEXT: usize = 32;
+	pub const SPENT: usize = 34;
+	pub const MADE: usize = 38;
 }
 
 /// The list of the logic's thread that says the registers at `at` of the
 /// row `w`, of the kind at `kind`.
-pub(crate) fn registers<V>(w: &[V], kind: usize, at: usize) -> [Part<'_, V>; 13] {
+pub(crate) fn registers<V>(w: &[V], kind: usize, at: usize) -> [Part<'_, V>; 12] {
 	let words = |of: usize, count: usize| Some(&w[at + of..at + of + count]);
 	[
 		Some(&w[kind..kind + 1]),
@@ -199,12 +206,24 @@ pub(crate) fn registers<V>(w: &[V], kind: usize, at: usize) -> [Part<'_, V>; 13]
 		words(reg::BODY + 4, 4),
 		words(reg::KEY, 4),
 		words(reg::KEY + 4, 4),
-		words(reg::FIRST, 2),
-		words(reg::NEXT, 2),
+		words(reg::FIRST, 4),
+		words(reg::BELOW, 4),
 		words(reg::SPENT, 4),
 		words(reg::MADE, 4),
-		words(reg::HEIGHT, 4),
 	]
+}
+
+/// That where `closes` is all ones, the logic's registers at `last` of the
+/// row `w` are those of a block that's whole ([`Registers::end`]): the last
+/// transaction's ID is what it says, with no output still to come that a
+/// policy binds; and as much is made as was spent and given.
+pub(crate) fn whole<C: Ctx>(c: &mut C, w: &[C::V], last: usize, closes: &C::V) {
+	let words = |of: usize, count: usize| &w[last + of..last + of + count];
+	same_if(c, closes, words(reg::BODY, 8), words(reg::ID, 8));
+	same_if(c, closes, words(reg::MADE, 4), words(reg::SPENT, 4));
+	let covered = c.constant(crate::items::code(Last::Covered));
+	let open = c.and(&w[last + reg::LAST], &covered);
+	c.disjoint(&open, closes);
 }
 
 /// The kinds of the trees' threads, in the order a row has them.
@@ -294,11 +313,15 @@ fn fixed() -> impl Iterator<Item = (usize, u32)> {
 		(at::LOGIC_KIND, LOGIC),
 		(at::OPENS, 0),
 		(at::OPENS + 1, 4),
-		(at::EMPTIES, SLOT_CHANGE),
+		(at::WRITES, SLOT_CHANGE),
 		(at::MIXED_KIND, MIXED),
 		(at::REACH_KIND, REACH),
 	];
-	kinds.into_iter().chain(threads).chain(heads).chain(keys)
+	let did = words_of(&slots::did(&NOTHING, &NOTHING));
+	let did = did.into_iter().enumerate();
+	let did = did.map(|(at, word)| (at::DID + at, word));
+	let lists = kinds.into_iter().chain(threads);
+	lists.chain(heads).chain(keys).chain(did)
 }
 
 /// The runs of heights of the ages of `params`'s table, and the mask of
@@ -459,32 +482,31 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, params: &Params) {
 		],
 	);
 	same(c, words(at::COINS, 2), &given);
-	// The slot it writes: the height, less the slots as often as it goes.
-	let (rounds, slot) = (&w[at::ROUNDS], &w[at::BEGUN + 1]);
-	let few = c.constant(!((1 << 23) - 1));
-	c.disjoint(rounds, &few);
-	let (by_256, by_32) = (c.rotr(rounds, 24), c.rotr(rounds, 27));
-	let some = c.add(rounds, &by_32);
-	let all = c.add(&some, &by_256);
-	added(c, &all, slot, height);
-	let last_slot = c.constant(name::SLOTS - 1);
-	added(c, slot, &w[at::SLOT_GAP], &last_slot);
-	same(c, words(at::BEGUN, 1), std::slice::from_ref(height));
-	same(c, words(at::EMPTIES + 1, 1), std::slice::from_ref(slot));
-	// Which it empties, of the leaf it kept.
-	let [kept_low, kept_high] = halves(at::KEPT);
+	let next = words(came + 1, 2);
+	same(c, words(at::BEGUN, 2), next);
+	same(c, words(at::BEGUN + 2, 1), std::slice::from_ref(height));
+	same(c, words(at::BEGUN + 3, 2), next);
+	same(c, words(at::BEGUN + 5, 2), next);
+	// Its slot, the height's lowest bits: written over the leaf it kept, as
+	// of a block that has done nothing.
+	let low = c.constant(SLOT_COUNT - 1);
+	let slot = c.and(height, &low);
+	same(c, words(at::WRITES + 1, 1), &[slot]);
+	let (first, below) = (words(at::BEGUN, 3), words(at::BEGUN + 3, 4));
+	let [did_low, did_high] = halves(at::DID);
+	let block = [did_low, did_high, Some(first), None];
+	compress(bus, head(ALONE_44), key(8), block, words(at::FRESH, 8));
+	let ([kept_low, kept_high], [fresh_low, fresh_high]) = (halves(at::KEPT), halves(at::FRESH));
 	bus.send(&[
-		Some(words(at::EMPTIES, 2)),
+		Some(words(at::WRITES, 2)),
 		None,
 		kept_low,
 		kept_high,
-		None,
-		None,
+		fresh_low,
+		fresh_high,
 	]);
-	let logic = Some(words(at::LOGIC_KIND, 1));
-	let next = Some(words(came + 1, 2));
 	bus.send(&[
-		logic,
+		Some(words(at::LOGIC_KIND, 1)),
 		Some(words(at::OPENS, 2)),
 		None,
 		None,
@@ -492,29 +514,17 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, params: &Params) {
 		None,
 		None,
 		None,
-		next,
-		next,
+		Some(first),
+		Some(below),
 		Some(words(at::COINS, 2)),
 		None,
-		Some(words(at::BEGUN, 2)),
 	]);
 	bus.receive(&registers(&w, at::LOGIC_KIND, at::LAST));
 	// Where the block ends: whole, and as much made as spent and given. Part
 	// way through it, the logic is as the items left it.
 	let closes = &w[at::CLOSES];
 	mask(c, closes);
-	same_if(
-		c,
-		closes,
-		words(at::LAST + reg::BODY, 8),
-		words(at::LAST + reg::ID, 8),
-	);
-	same_if(
-		c,
-		closes,
-		words(at::LAST + reg::MADE, 4),
-		words(at::LAST + reg::SPENT, 4),
-	);
+	whole(c, &w, at::LAST, closes);
 	same_if(
 		c,
 		closes,
@@ -803,7 +813,7 @@ pub struct Given<'a> {
 	/// The roots of the state's trees, as the chain had them: the state is
 	/// of them.
 	pub trees: &'a Trees,
-	/// The leaf the block's slot kept, which it empties.
+	/// The leaf the block's slot kept, which it writes over.
 	pub kept: &'a Hash,
 	/// The trees after the changes.
 	pub changed: &'a Trees,
@@ -893,12 +903,13 @@ pub fn root(params: &Params, given: &Given, asked: &mut Compressions) -> Root {
 	let (number, last) = given.last;
 	w[at::LAST..at::LAST + crate::items::REGISTERS]
 		.copy_from_slice(&crate::items::register_words(number, last));
-	let slot = name::slot(height);
-	w[at::BEGUN..at::BEGUN + 2].copy_from_slice(&[height, slot]);
-	w[at::EMPTIES + 1] = slot;
+	let [low, high] = [came[1], came[2]];
+	w[at::BEGUN..at::BEGUN + 7].copy_from_slice(&[low, high, height, low, high, low, high]);
+	w[at::WRITES + 1] = slots::of(height);
 	w[at::KEPT..at::KEPT + 8].copy_from_slice(&words_of(given.kept));
-	w[at::ROUNDS] = height / name::SLOTS;
-	w[at::SLOT_GAP] = name::SLOTS - 1 - slot;
+	let did = words_of(&slots::did(&NOTHING, &NOTHING));
+	let fresh = block(&[&did, &[low, high, height]]);
+	hashed(&mut w, key(Domain::Slot), fresh, HEADS[ALONE_44], at::FRESH);
 	let era = ERAS
 		.iter()
 		.position(|(first, last, _)| (*first..=*last).contains(&height));
@@ -1096,9 +1107,9 @@ pub(crate) mod tests {
 	}
 
 	/// The sizes of the elements of the lists the root sends and receives.
-	pub(crate) const LOGIC_PARTS: [usize; 13] = [1, 2, 4, 4, 4, 4, 4, 4, 2, 2, 4, 4, 4];
+	pub(crate) const LOGIC_PARTS: [usize; 12] = [1, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 	pub(crate) const TREE_PARTS: [usize; 3] = [2, 4, 4];
-	const EMPTIED_PARTS: [usize; 6] = [2, 0, 4, 4, 0, 0];
+	const WRITTEN_PARTS: [usize; 6] = [2, 0, 4, 4, 4, 4];
 	const MIXED_PARTS: [usize; 11] = [2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 
 	/// The parts of `sizes` laid out from `at`, one after another: a part of
@@ -1117,7 +1128,7 @@ pub(crate) mod tests {
 
 	/// A table that stands for the rest of a block's: its one row receives
 	/// the logic's first registers and sends its last, receives each tree's
-	/// first root and sends its last, receives the emptying of the block's
+	/// first root and sends its last, receives the writing of the block's
 	/// slot, and sends what the work mixed.
 	fn others() -> Circuit {
 		let mut symbolic = Symbolic::new();
@@ -1132,12 +1143,12 @@ pub(crate) mod tests {
 			symbolic.receive(layout(&mut at, &TREE_PARTS));
 			symbolic.send(layout(&mut at, &TREE_PARTS));
 		}
-		symbolic.receive(layout(&mut at, &EMPTIED_PARTS));
+		symbolic.receive(layout(&mut at, &WRITTEN_PARTS));
 		symbolic.send(layout(&mut at, &MIXED_PARTS));
 		symbolic.finish(0, 0)
 	}
 
-	const OTHERS: usize = 2 * 43 + 6 * 10 + 10 + 42;
+	const OTHERS: usize = 2 * 43 + 6 * 10 + 18 + 42;
 
 	/// The words of the trees' threads, from `came` to `changed`.
 	pub(crate) fn tree_threads(came: &Trees, changed: &Trees) -> Vec<u32> {
@@ -1154,8 +1165,8 @@ pub(crate) mod tests {
 	}
 
 	/// Its row: the logic from `begin` to `end` (the number the last has),
-	/// the trees from `trees` to `changed` after the slot `slot` is emptied
-	/// of `kept`, and `mixed` from the seed `seed`.
+	/// the trees from `trees` to `changed` after the block's slot is written
+	/// over `kept`, and `mixed` from the seed `seed`.
 	fn other(
 		logic: (&Registers, (u32, &Registers)),
 		(trees, changed, kept): (&Trees, &Trees, &Hash),
@@ -1167,8 +1178,10 @@ pub(crate) mod tests {
 		words.push(LOGIC);
 		words.extend(crate::items::register_words(logic.1.0, logic.1.1));
 		words.extend(tree_threads(trees, changed));
-		words.extend([SLOT_CHANGE, logic.0.slot]);
-		words.extend(words_of(kept));
+		let begun = logic.0.begun(kept);
+		words.extend([SLOT_CHANGE, begun.place as u32]);
+		words.extend(words_of(&begun.before));
+		words.extend(words_of(&begun.after));
 		words.extend([MIXED, mixed.0]);
 		words.extend(seed);
 		words.extend(mixed.1);
@@ -1342,14 +1355,14 @@ pub(crate) mod tests {
 	#[test]
 	fn the_circuit() {
 		let circuit = &circuits()[0];
-		assert_eq!((circuit.log_cols, circuit.constraints.len()), (9, 187));
+		assert_eq!((circuit.log_cols, circuit.constraints.len()), (9, 197));
 		assert_eq!(
 			(
 				circuit.sends.len(),
 				circuit.receives.len(),
 				circuit.public_sends.len()
 			),
-			(25, 6, 1)
+			(26, 6, 1)
 		);
 		assert_eq!((circuit.public_words, circuit.program_cols), (PUBLIC, 0));
 		assert!(circuit.muls.is_empty());
@@ -1480,6 +1493,21 @@ pub(crate) mod tests {
 		assert_eq!(ages(&SMALL)[3], (1, 0, 0));
 	}
 
+	/// A block's slot is its height's lowest 16 bits: whatever the height,
+	/// each side of where they come round.
+	#[test]
+	fn the_slot_a_block_writes() {
+		for height in [1, 65_535, 65_536, 65_537, 3 << 16, 200_000] {
+			let block = block(Reach {
+				height: height - 1,
+				..came()
+			});
+			let (root, asked) = rooted(&block);
+			assert_eq!(root.free[at::WRITES + 1], height & 0xffff);
+			assert!(holds(&root, &asked, &block.other()), "{height}");
+		}
+	}
+
 	/// Whether the root's row, with `change` made to its words, holds.
 	fn forced(change: impl Fn(&mut [u32; at::FREE])) -> bool {
 		forced_where(true, change)
@@ -1511,6 +1539,15 @@ pub(crate) mod tests {
 		// and was given.
 		assert!(!forced(|w| w[at::LAST + reg::BODY + 3] ^= 1));
 		assert!(!forced(|w| w[at::LAST + reg::MADE] ^= 1));
+		// One whose last item was a policy's, with outputs to come that it
+		// binds: whatever the ID is said to be.
+		assert!(!forced(|w| w[at::LAST + reg::LAST] = 8));
+		// Begun other than where the chain had come to, or at another height;
+		// or written in another slot.
+		for word in 0..7 {
+			assert!(!forced(|w| w[at::BEGUN + word] ^= 1), "word {word}");
+		}
+		assert!(!forced(|w| w[at::WRITES + 1] ^= 1));
 		// Given other coins than its height's.
 		assert!(!forced(|w| w[at::COINS + 1] ^= 1));
 		// Of another height, or the next position other than the logic left.
@@ -1544,6 +1581,7 @@ pub(crate) mod tests {
 		assert!(forced_where(false, |_| {}));
 		assert!(forced_where(false, |w| w[at::LAST + reg::BODY + 3] ^= 1));
 		assert!(forced_where(false, |w| w[at::LAST + reg::MADE] ^= 1));
+		assert!(forced_where(false, |w| w[at::LAST + reg::LAST] = 8));
 		assert!(forced_where(false, |w| w[at::AFTER + 1] ^= 1));
 		assert!(!forced_where(false, |w| w[at::CLOSES] = !0));
 		assert!(!forced_where(false, |w| w[at::CLOSES] = 1 << 31));

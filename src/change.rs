@@ -9,7 +9,7 @@
 //! The same table for each of the state's trees ([`Tree`]), a circuit
 //! each: the outputs' ([`crate::state_tree`]), of 41 levels, which inputs
 //! and outputs change; the names' ([`crate::names`]), of 127, which reveals
-//! and updates change; and the commitments' slots, of 9, which commits,
+//! and updates change; and the blocks' slots, of 16, which commits,
 //! reveals and each block change. Each has its own kind of change and its
 //! own thread, and hashes its nodes in its own domain. What's said below of
 //! 41 rows is of as many as the tree has levels.
@@ -72,8 +72,8 @@ use crate::domain::{Domain, Hash};
 use crate::field::F;
 use crate::logic::Change;
 use crate::name;
-use crate::names::SLOTS_HEIGHT;
 use crate::par;
+use crate::slots::SLOTS_HEIGHT;
 use crate::state_tree::HEIGHT;
 
 /// The flags of a hash of one block that's all there is.
@@ -93,7 +93,7 @@ pub struct Tree {
 	pub thread: u32,
 }
 
-/// The outputs', the names' and the commitments' slots'.
+/// The outputs', the names' and the blocks' slots'.
 pub const OUTPUTS: Tree = Tree {
 	levels: LEVELS,
 	node: Domain::StateNode,
@@ -798,7 +798,8 @@ mod tests {
 	/// hold, and with whoever asks, what's sent is what's received.
 	#[test]
 	fn the_trees_of_names_and_slots() {
-		use crate::names::{NamesTree, SlotsTree};
+		use crate::names::NamesTree;
+		use crate::slots::SlotsTree;
 		assert_eq!(
 			root_and_path(&NAMES, &BTreeMap::new(), 0).0,
 			NamesTree::new().empty(name::HEIGHT)
@@ -809,7 +810,7 @@ mod tests {
 		);
 		for (tree, places) in [
 			(NAMES, [5u128, u128::MAX >> 1, 1 << 100 | 3, 5]),
-			(SLOTS, [0, 288, 17, 288]),
+			(SLOTS, [0, 65_535, 17, 65_535]),
 		] {
 			let circuit = circuit(&tree);
 			let mut leaves = BTreeMap::new();
