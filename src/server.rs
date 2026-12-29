@@ -1179,7 +1179,7 @@ mod tests {
 	use crate::peers::{Due, OurAddress, PING_AFTER, RoundTrip, State};
 	use crate::request_log::POLL_INTERVAL;
 	use crate::stats::Connections;
-	use crate::test_support::{FuzzRng, allocations_during, fuzz};
+	use crate::test_support::{FuzzRng, HUNG, allocations_during, fuzz, wait_until};
 	use std::fs;
 	use std::path::{Path, PathBuf};
 	use std::thread;
@@ -1336,12 +1336,10 @@ mod tests {
 		fn stop(self) {
 			let client = client();
 			let packet = stop_packet();
-			let deadline = Instant::now() + Duration::from_secs(5);
-			while !self.thread.is_finished() {
-				assert!(Instant::now() < deadline, "server didn't stop");
+			wait_until("the server to stop", || {
 				client.send_to(&packet, self.addr).unwrap();
-				thread::sleep(Duration::from_millis(1));
-			}
+				self.thread.is_finished()
+			});
 			self.thread.join().unwrap();
 		}
 	}
@@ -1356,21 +1354,9 @@ mod tests {
 		.to_bytes()
 	}
 
-	fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while !done() {
-			assert!(Instant::now() < deadline, "timed out waiting for {what}");
-			thread::sleep(Duration::from_millis(1));
-		}
-	}
-
 	fn client() -> UdpSocket {
 		let socket = UdpSocket::bind(LOCALHOST_ANY_PORT).unwrap();
-		// Only for tests that wait for a reply; keeps a missing one from
-		// hanging the test.
-		socket
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		socket.set_read_timeout(Some(HUNG)).unwrap();
 		socket
 	}
 
@@ -1410,6 +1396,15 @@ mod tests {
 		let mut buf = [0u8; MAX_PACKET_SIZE + 1];
 		let (len, from) = client.recv_from(&mut buf).expect("no reply");
 		(buf[..len].to_vec(), from)
+	}
+
+	/// The next packet of the type `kind` that `client` receives: past the
+	/// PINGs a connected peer gets, of which there are a few at the most.
+	fn next_of(client: &UdpSocket, kind: Type) -> (Vec<u8>, SocketAddr) {
+		(0..8)
+			.map(|_| next_packet(client))
+			.find(|(packet, _)| Header::parse(packet).unwrap().kind == kind)
+			.expect("only others")
 	}
 
 	/// Introduces `client` to `server` and returns the server's answer: the
@@ -1470,16 +1465,8 @@ mod tests {
 		let len = packet::get_block([3; 16], &ask, &mut out);
 		stranger.send_to(&out[..len], server.addr).unwrap();
 		peer.send_to(&out[..len], server.addr).unwrap();
-		// Past the PINGs a connected peer gets.
-		let deadline = Instant::now() + Duration::from_secs(5);
-		let answer = loop {
-			assert!(Instant::now() < deadline, "no answer");
-			let (answer, from) = next_packet(&peer);
-			assert_eq!(from, SocketAddr::V4(server.addr));
-			if Header::parse(&answer).unwrap().kind == Type::NoBlock {
-				break answer;
-			}
-		};
+		let (answer, from) = next_of(&peer, Type::NoBlock);
+		assert_eq!(from, SocketAddr::V4(server.addr));
 		assert_eq!(answer, packet::no_block([3; 16]));
 		let state = packet::GetBlock {
 			asked: packet::Asked::State(crate::state_unit::Unit::TOP),
@@ -1488,13 +1475,7 @@ mod tests {
 		};
 		let len = packet::get_block([4; 16], &state, &mut out);
 		peer.send_to(&out[..len], server.addr).unwrap();
-		let answer = loop {
-			assert!(Instant::now() < deadline, "no answer");
-			let (answer, _) = next_packet(&peer);
-			if Header::parse(&answer).unwrap().kind == Type::NoBlock {
-				break answer;
-			}
-		};
+		let (answer, _) = next_of(&peer, Type::NoBlock);
 		assert_eq!(answer, packet::no_block([4; 16]));
 		stranger.set_nonblocking(true).unwrap();
 		let mut buf = [0; MAX_PACKET_SIZE];
@@ -1550,16 +1531,11 @@ mod tests {
 	#[test]
 	fn test_stop_ends_the_reader_at_once() {
 		let dir = temp_dir("stops");
-		let server = spawn(bind(&dir, false));
-		let asked = Instant::now();
-		server.stop();
-		// No read timeout to wait out: it stops as soon as the packet lands.
-		// The limit only leaves slack for slow CI machines.
-		assert!(
-			asked.elapsed() < Duration::from_millis(500),
-			"{:?}",
-			asked.elapsed()
-		);
+		// Its reads have no timeout to wait out: a packet ends the wait, or
+		// nothing does.
+		let server = bind(&dir, false);
+		assert_eq!(server.socket.read_timeout().unwrap(), None);
+		spawn(server).stop();
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -2453,11 +2429,9 @@ mod tests {
 		let state = server.peers.lock().unwrap().state(&peer_addr);
 		assert_eq!(state, Some(State::Introducing));
 		assert_eq!(server.stats.totals().peer_drops, 1);
-		// Neither is answered.
-		peer.set_read_timeout(Some(Duration::from_millis(200)))
-			.unwrap();
-		let mut buf = [0u8; 64];
-		assert!(peer.recv_from(&mut buf).is_err());
+		// Neither is answered: the next it gets is what's sent after.
+		server.socket.send_to(b"no more", peer_addr).unwrap();
+		assert_eq!(next_packet(&peer).0, b"no more");
 		let _ = fs::remove_dir_all(dir);
 	}
 

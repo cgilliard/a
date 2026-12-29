@@ -80,9 +80,15 @@ impl RequestLog {
 	/// `RequestLog` is dropped (within `POLL_INTERVAL`), after writing what's
 	/// left in the queue.
 	pub fn start(logger: Logger, capacity: usize) -> Self {
+		Self::with_thread(logger, capacity).0
+	}
+
+	/// The same, with its thread: joined once every end is dropped, all
+	/// that's to be written is.
+	fn with_thread(logger: Logger, capacity: usize) -> (Self, thread::JoinHandle<()>) {
 		let (log, entries) = Self::with_capacity(capacity);
-		spawn_writer(entries, logger, |logger, entry| logger.log(entry), |_| {});
-		log
+		let thread = spawn_writer(entries, logger, |logger, entry| logger.log(entry), |_| {});
+		(log, thread)
 	}
 
 	/// The queue, without a thread reading it.
@@ -243,9 +249,19 @@ impl PacketLog {
 	/// `capacity` packets (1.5 KB each), allocated here, once. The thread
 	/// exits when every thread's end is dropped, as [`RequestLog`]'s does.
 	pub fn start(logger: Logger, capacity: usize, stats: &Arc<Counters>) -> Self {
+		Self::with_thread(logger, capacity, stats).0
+	}
+
+	/// The same, with its thread: joined once every end is dropped, all
+	/// that's to be written is.
+	pub(crate) fn with_thread(
+		logger: Logger,
+		capacity: usize,
+		stats: &Arc<Counters>,
+	) -> (Self, thread::JoinHandle<()>) {
 		let (log, lines) = Self::with_capacity(capacity, stats);
 		let missing = Arc::clone(&log.missing);
-		spawn_writer(
+		let thread = spawn_writer(
 			lines,
 			logger,
 			|logger, line| logger.log_at(line.at, line),
@@ -254,7 +270,7 @@ impl PacketLog {
 				n => logger.log(format_args!("# {n} packets missing: the log fell behind")),
 			},
 		);
-		log
+		(log, thread)
 	}
 
 	/// The queue, without a thread reading it.
@@ -376,7 +392,7 @@ fn sleep_after(ran: Duration) -> Duration {
 mod tests {
 	use super::*;
 	use crate::logger::{LogConfig, LogName};
-	use crate::test_support::{allocations_during, temp_dir};
+	use crate::test_support::{allocations_during, temp_dir, wait_until};
 	use std::fs;
 	use std::net::Ipv4Addr;
 	use std::path::Path;
@@ -466,7 +482,8 @@ mod tests {
 	}
 
 	#[test]
-	fn entries_are_written_within_a_poll_interval() {
+	fn entries_are_written_while_the_log_is_open() {
+		// Each round, that is: `rounds_start_every_poll_interval`.
 		let dir = temp_dir("request_log_polls");
 		let mut log = RequestLog::start(logger(&dir), 16);
 		let path = dir.join("request.log");
@@ -478,17 +495,7 @@ mod tests {
 		};
 		for n in 1..=3 {
 			log.push(request(Type::Pong, None, n));
-			let pushed = Instant::now();
-			while lines() < n as usize {
-				assert!(pushed.elapsed() < Duration::from_secs(5), "never written");
-				thread::sleep(Duration::from_millis(1));
-			}
-			// Generous, for slow CI machines; normally within `POLL_INTERVAL`.
-			assert!(
-				pushed.elapsed() < Duration::from_secs(1),
-				"{:?}",
-				pushed.elapsed()
-			);
+			wait_until("the entry", || lines() == n as usize);
 		}
 		let _ = fs::remove_dir_all(dir);
 	}
@@ -654,34 +661,23 @@ mod tests {
 		drop(log);
 		// In the log itself: once for each time some were. A queue of one,
 		// filled faster than it's emptied.
-		let log = PacketLog::start(logger(&dir), 1, &stats);
+		let (log, thread) = PacketLog::with_thread(logger(&dir), 1, &stats);
 		for _ in 0..500 {
 			log.sends(&ping, FROM);
 		}
-		let missing = Arc::clone(&log.missing);
 		drop(log);
-		let written = || fs::read_to_string(dir.join("request.log")).unwrap_or_default();
-		let deadline = Instant::now() + Duration::from_secs(5);
-		let count = || {
-			let (mut sent, mut lost) = (0, 0);
-			for line in written().lines() {
-				match line[26..].strip_prefix("# ") {
-					Some(said) => {
-						let (n, rest) = said.split_once(' ').unwrap();
-						assert_eq!(rest, "packets missing: the log fell behind");
-						lost += n.parse::<u64>().unwrap();
-					}
-					None => sent += 1,
+		thread.join().unwrap();
+		let (mut sent, mut lost) = (0, 0);
+		for line in fs::read_to_string(dir.join("request.log")).unwrap().lines() {
+			match line[26..].strip_prefix("# ") {
+				Some(said) => {
+					let (n, rest) = said.split_once(' ').unwrap();
+					assert_eq!(rest, "packets missing: the log fell behind");
+					lost += n.parse::<u64>().unwrap();
 				}
+				None => sent += 1,
 			}
-			(sent, lost)
-		};
-		// (The file is read as it's written: its last line may be cut.)
-		while missing.load(Relaxed) > 0 || !written().ends_with("behind\n") {
-			assert!(Instant::now() < deadline, "{}", written());
-			thread::sleep(Duration::from_millis(5));
 		}
-		let (sent, lost) = count();
 		assert_eq!(sent + lost, 500);
 		assert!(lost > 0);
 		assert_eq!(stats.totals().log_dropped, 4 + lost);
@@ -693,15 +689,16 @@ mod tests {
 		let stats = Arc::default();
 		let (mut log, lines) = PacketLog::with_capacity(2, &stats);
 		let ago = Duration::from_millis(300);
-		let start = Instant::now().checked_sub(ago).unwrap();
 		let before = SystemTime::now();
+		let start = Instant::now().checked_sub(ago).unwrap();
 		log.came((b"", None), FROM, Fate::Dropped, start);
 		log.sends(b"", FROM);
 		let after = SystemTime::now();
 		let (came, sent) = (lines.recv().unwrap(), lines.recv().unwrap());
 		assert!(came.at <= after - ago);
-		// (The two clocks aren't read at once.)
-		assert!(came.at >= before - ago - Duration::from_millis(100));
+		// (However long any of that took: but for how finely the two clocks
+		// tell the time.)
+		assert!(came.at >= before - ago - Duration::from_millis(1));
 		assert!((before..=after).contains(&sent.at));
 		let Way::Came(_, latency) = came.way else {
 			panic!("it came")
@@ -709,22 +706,14 @@ mod tests {
 		assert!(latency >= ago);
 		// And so in the file, whenever it's written.
 		let dir = temp_dir("request_log_when");
-		let mut log = PacketLog::start(logger(&dir), 2, &stats);
-		let start = Instant::now().checked_sub(10 * ago).unwrap();
-		let when = SystemTime::now() - start.elapsed();
-		log.came((b"", None), FROM, Fate::Dropped, start);
-		let written = || fs::read_to_string(dir.join("request.log")).unwrap_or_default();
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while !written().ends_with('\n') {
-			assert!(Instant::now() < deadline, "not written");
-			thread::sleep(Duration::from_millis(5));
-		}
-		// (To the second, and the clocks aren't read at once.)
-		let second = Duration::from_secs(1);
-		let stamps = [when - second, when, when + second];
-		let stamps = stamps.map(|at| format!("[{}:", crate::logger::UtcTime(at)));
-		let line = written();
-		assert!(stamps.iter().any(|at| line.starts_with(at)), "{line}");
+		let (log, thread) = PacketLog::with_thread(logger(&dir), 2, &stats);
+		let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+		let way = Way::Came(Fate::Dropped, ago);
+		log.push(Line::new((when, way), (FROM, None), b"", MAX_PACKET_SIZE));
+		drop(log);
+		thread.join().unwrap();
+		let line = fs::read_to_string(dir.join("request.log")).unwrap();
+		assert!(line.starts_with("[2001-09-09 01:46:40:000] "), "{line}");
 		let _ = fs::remove_dir_all(dir);
 	}
 

@@ -263,9 +263,18 @@ reference's design had the tree, and its code for both circuits works and is tes
 They were left off the list when blocks were first split into parts, and the note
 saying so was easy to read as a detail of its prover.
 
-**Here both are on the list from the start.** Then all parts are proven at once,
-joined in a tree, and one step adds the block to the chain: for 900 parts, ten rounds
-of joining. This miner never needs them, and checking a block costs the same.
+**Here both are on the list from the start [built 2026-12-28].** All of a block's
+leaves are proven at once, each is wrapped by itself, and the runs are joined two by
+two; one more join adds the block to the chain. The largest block of payments is
+1,048 leaves: eleven rounds of joining, where steps would be 1,048 proofs one after
+another. A wrap, a step and a join each take the same, about 9 s on this machine, so
+that's about two minutes in place of two and a half hours, with blocks ten minutes
+apart. This miner only steps and never needs the others. Checking a block costs the
+same either way, and miners of both kinds can follow each other on one chain.
+
+A run of leaves that begins part way through a block is no chain's proof, and can't be
+passed off as one. How far a block has come is hashed in another domain than how far a
+chain has come, and whoever checks holds the proof to begin where the chain began.
 
 A pool may also want larger parts, and to prove signatures as transactions arrive,
 before it knows the block. Both would be more names on the list. That's best
@@ -794,8 +803,8 @@ error type, our tests.
      leaf is wrapped, and each after, of every block, is a step from the
      proof before, so the proof states where the chain began and how far
      it has come with its last leaf in. The set is the names of a wrap of
-     the root's leaf (no chain begins with a part) and of a step by each
-     kind of leaf: five, of the thirty-two it has room for. Each kind of
+     each kind of leaf and a step by each, and of the join: eleven, of the
+     thirty-two it has room for (five kinds of leaf, with policies'). Each kind of
      node is named once, and each step kept laid out; every leaf and every node is proven
      in one room, as much as the largest proof wants (a prover's room for
      several shapes, `argument::Prover::with_room`, and the commitment's,
@@ -824,8 +833,23 @@ error type, our tests.
    them of checks that did nothing and are gone, the rest caught, two by
    tests added for it; of the memory brought down, 13, every one caught.*
 
+   *Leaves joined (2026-12-28): the wraps of parts and the join are in the
+   set, which changed what a chain's proof states, so a chain made before
+   isn't gone on from. Tested: leaves of two kinds, each proven by itself
+   and joined two by two, each proof stating where its run begins and ends,
+   and what they come to going on by a step or a join; refused, runs that
+   don't meet, a join or a wrap not of its name, and a run given as the
+   chain's that begins elsewhere; a slow test in which a pool's miner, which
+   proves a block's leaves each by itself and joins them, and ours, which
+   steps, take turns on one chain, each block taken as any node takes it;
+   and the largest block of payments counted out as 1,048 leaves and 11
+   rounds. Run once at the main network's rooms and level: a block of three
+   leaves, joined in two rounds and to the chain, and a step after it, at
+   most 4.93 GB; on the tests' 4 threads a wrap took 13.9 to 14.7 s, a step
+   14.3 to 15.2 s and a join 14.1 to 15.5 s.*
+
    *The names built in (`chained::MAIN`): whoever only checks a chain's
-   proof has the set's five names, and room for checking a node's proof
+   proof has the set's eleven names, and room for checking a node's proof
    (`chained::Checking`), made in 1 ms at the main network's level: no
    node is laid out. A slow test lays the main network's nodes out (6 s,
    at most 1 GB) and holds the names to what that makes, so a change to a
@@ -972,3 +996,5 @@ a decision and a test before the network starts:
 - How large the miner's table is at first (1 GB in the reference, which marks it as
   open).
 - With the pool's authors: larger parts, and signatures proven ahead of the block.
+  (The wrap of parts and the join are in. The set has room for 21 names more, but
+  adding one after launch changes the consensus rules.)

@@ -669,7 +669,7 @@ impl fmt::Write for StackStr {
 mod tests {
 	use super::*;
 	use crate::logger::{LogConfig, LogName};
-	use crate::test_support::{allocations_during, temp_dir};
+	use crate::test_support::{allocations_during, temp_dir, wait_until};
 	use std::fs;
 	use std::path::Path;
 
@@ -962,9 +962,7 @@ mod tests {
 		let counters = Arc::new(Counters::default());
 		let interval = Duration::from_millis(5);
 		let thread = StatLog::new(logger(&dir), &counters, interval).spawn();
-		while lines(&dir).len() < 5 {
-			thread::sleep(Duration::from_millis(1));
-		}
+		wait_until("five lines", || lines(&dir).len() >= 5);
 		drop(counters);
 		thread.join().unwrap();
 		let lines = lines(&dir);

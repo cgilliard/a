@@ -78,21 +78,15 @@ mod tests {
 		let start = Instant::now() - Duration::from_millis(5);
 		let mut request = Request::parse(&ping, FROM, start).unwrap();
 		request.response = Some(Type::Pong);
+		let before = start.elapsed();
 		let entry = request.log_entry();
+		let after = start.elapsed();
 		assert_eq!(
 			(entry.from, entry.kind, entry.response),
 			(FROM, Type::Ping, Some(Type::Pong))
 		);
 		// The latency runs from the start time to the call.
-		assert!(
-			entry.latency >= Duration::from_millis(5),
-			"{:?}",
-			entry.latency
-		);
-		assert!(
-			entry.latency < Duration::from_secs(5),
-			"{:?}",
-			entry.latency
-		);
+		assert!(before >= Duration::from_millis(5));
+		assert!((before..=after).contains(&entry.latency));
 	}
 }

@@ -1301,10 +1301,15 @@ lately) is gone over to by taking the state at a point of it (see
   trip and a few parts' time (between 100 ms and 10 s). An ask behind
   another to the same peer isn't judged until it's at the front. What's
   missing goes back to be asked for; a part that comes late for an ask
-  that's over is still taken, while its room holds that block.
-- **Never giving up.** A peer that sends nothing, and hasn't been heard
-  from lately, is asked again after longer each time (half a second,
-  doubled, up to a minute), while the others are asked meanwhile.
+  that's over is still taken, while its room holds that block. The chain
+  thread sleeps until the first of these is due, those asks counted that
+  were just sent or just came to the front. (Until 2026-12-28 they weren't:
+  a lost end of an ask was seen only after a second, for each block. Tested
+  in virtual time: 5 ms of loss, at any moment of a 420 KB block's coming,
+  costs it less than 250 ms.)
+- **Never giving up.** A peer that sends nothing, and hadn't been heard
+  from lately when it was asked, is asked again after longer each time (half
+  a second, doubled, up to a minute), while the others are asked meanwhile.
   A peer is let go from the crew only for one that answers; one that is
   the only one stays. A temporary ban on the only peer delays the block,
   but it isn't given up. None is banned for being slow, only for what it
@@ -1435,7 +1440,7 @@ is kept for the next.
 
 ## Transactions between nodes
 
-**Decided 2026-12-26**, but where marked **Proposed**; not built yet. How a
+**Decided 2026-12-26**, but where marked **Proposed**; built. How a
 payment gets from the node it's made on to the miners, and what each node
 keeps of the payments waiting for a block: its pool. As in the reference,
 the receiver pulls: a node says which transactions it has, and its peers
@@ -1537,11 +1542,27 @@ to; all its memory made at startup.
   gets to other nodes before the block does. Each would refuse it, and as no
   peer tells of one twice, it would stay with its sender. So one that a peer
   was asked for, and that only the state is against, is kept, once its
-  signatures are seen to hold: on a shelf of its own (a 128th of the pool,
-  1 MiB by default, the oldest going first). After each block it's held to
-  the state again; if it's taken then, peers are told of it. It matters most
-  for what waits for a height or an age, as a wallet sends that the moment
-  it's due.
+  signatures are seen to hold: in room of its own (a 128th of the pool,
+  1 MiB by default, or 166 payments). After each block it's held to the
+  state again; if it's taken then, peers are told of it. It matters most for
+  what waits for a height or an age, as a wallet sends that the moment it's
+  due.
+  - **What can't come isn't kept.** Each output it spends must be there now,
+    as it says, or have a position that no block has reached yet: then a
+    block on its way may make it. One of a position before that was spent,
+    or never was so, and no block to come changes that. What waits goes too
+    once a block has spent what it was to spend.
+  - **The room is shared out by host.** An output that no block has made yet
+    costs nothing to make up, and nobody can tell it from a real one before
+    its block comes. So when the room is full, whichever host has the most
+    in it loses the first of its own, what it's just sent counted. Whoever
+    floods it only pushes out what they sent themselves, and another's
+    payment waits undisturbed. Tested: three hosts at once sending ten times
+    what there's room for, and one payment of a fourth's still there, and
+    taken when its block comes.
+  - What it's worth to an attacker is little in any case: a payment pushed
+    out is still held by its sender, and by every node that has the block
+    already.
 - **Expiry:** 14 days in the pool, as in Bitcoin and the reference
   (looked for once a second, on the chain thread); then
   the id is refused for 14 days more (**Proposed:** kept with the others
@@ -3245,7 +3266,7 @@ and correctness comes from always being able to recover from that.
 | `machine`, `hashes` and `recursion` modules: a proof checked by two tables, the machine's operations and the hash table's compressions, laid out once from the proof's shape and then made of each proof with no allocation | done, not used yet |
 | `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | done: wrap, step and join fit nodes of 2^19 and 2^16 rows; tested |
 | `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and four rooms of parts, the last for policies; tested |
-| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, in one room for every leaf and node | begun: proven and checked at the main network's level, at most 4.7 GB, or 4.8 GB with policies; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
+| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, or a block's leaves each wrapped by itself and joined two by two; in one room for every leaf and node | done: proven and checked at the main network's level, at most 4.7 GB, or 4.8 GB with policies; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (7 zero bits, where the difficulty starts) and, apart from it, the floor (6 zero bits, the easiest it may go), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
 | mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
 | `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the chain thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |

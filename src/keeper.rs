@@ -687,7 +687,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 					let (id, tx) = world.relay.whole(room);
 					let (state, next) = (world.store.state(), world.store.tip().height + 1);
 					let mut unspent = AtTip { state, next };
-					let offered = world.pool.offer(tx, Some(id), secs, &mut unspent)?;
+					let offered =
+						world
+							.pool
+							.offer(tx, Some((id, from.host)), secs, &mut unspent)?;
 					let len = tx.len() as u32;
 					let stamped = Transaction::read(tx).is_ok_and(|tx| tx.stamp().is_some());
 					let another = offered.is_err_and(|r| r.is_of_this_copy(stamped));
@@ -6019,7 +6022,7 @@ mod tests {
 			net.step();
 		}
 		let b = &net.nodes[1].keeper;
-		assert!(b.pool().knows(&id));
+		assert_eq!(b.pool().waits_from(&id), Some(host(0)), "a's share");
 		assert_eq!((b.tip().height, b.pool().len()), (3, 0));
 		net.run(|net| net.nodes[1].keeper.pool().get(&id).is_some());
 		assert_eq!(net.nodes[1].keeper.tip().height, 4);

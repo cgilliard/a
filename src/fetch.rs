@@ -815,6 +815,8 @@ pub struct Fetch {
 	/// are the first `block_asks`, for units the rest.
 	next_ask: [usize; 2],
 	block_asks: usize,
+	/// Whether an ask was over since the wake was last reckoned.
+	over: bool,
 	/// Units' bytes, and its chunks not taken.
 	pool: Vec<u8>,
 	free_chunks: Vec<u16>,
@@ -873,6 +875,7 @@ impl Fetch {
 			order: 0,
 			next_ask: [0; 2],
 			block_asks: sizes.peers * ASKS,
+			over: false,
 			pool,
 			free_chunks: (0..POOL_CHUNKS as u16).rev().collect(),
 			unit_parts: FIRST_UNIT_PARTS,
@@ -1282,6 +1285,7 @@ impl Fetch {
 	/// latest.
 	pub fn poll(&mut self, now: Micros, net: &mut impl Net) -> Micros {
 		let mut wake = now + SECOND;
+		self.over = false;
 		for a in 0..self.asks.len() {
 			let ask = &self.asks[a];
 			if !ask.live {
@@ -1301,6 +1305,12 @@ impl Fetch {
 			self.check_whole(r, net);
 			if self.rooms[r].live {
 				self.ask_for(r, now, net, &mut wake);
+			}
+		}
+		// Those after an ask that's over are now waited for.
+		if self.over {
+			for ask in self.asks.iter().filter(|ask| ask.live) {
+				wake = wake.min(self.due(ask));
 			}
 		}
 		wake
@@ -1432,6 +1442,7 @@ impl Fetch {
 			return;
 		}
 		self.asks[a].live = false;
+		self.over = true;
 		let r = usize::from(ask.room);
 		self.rooms[r].out -= 1;
 		for part in ask.parts() {
@@ -1453,9 +1464,9 @@ impl Fetch {
 			return;
 		}
 		if ask.got == 0 {
-			// Lost on the way, if the peer was heard from lately; otherwise
-			// it's asked again after longer each time.
-			if end == End::Done || now < p.heard_at + p.link.silence() {
+			// Lost on the way, if the peer had been heard from lately as it was
+			// asked; otherwise it's asked again after longer each time.
+			if end == End::Done || ask.sent < p.heard_at + p.link.silence() {
 				return;
 			}
 			p.backoff = (p.backoff * 2).clamp(FIRST_BACKOFF, MOST_BACKOFF);
@@ -2097,7 +2108,7 @@ impl Fetch {
 					pick.add(part);
 				}
 				if pick.parts > 0 {
-					self.send_ask(peer, r, &pick, now, net);
+					self.send_ask((peer, r), &pick, now, net, wake);
 				}
 			}
 			return;
@@ -2141,7 +2152,7 @@ impl Fetch {
 				self.pick_stolen(r, peer, now, &mut pick);
 			}
 			if pick.parts > 0 {
-				self.send_ask(peer, r, &pick, now, net);
+				self.send_ask((peer, r), &pick, now, net, wake);
 			}
 		}
 	}
@@ -2236,7 +2247,16 @@ impl Fetch {
 		}
 	}
 
-	fn send_ask(&mut self, peer: usize, r: usize, pick: &Pick, now: Micros, net: &mut impl Net) {
+	/// Asks `peer` for `pick` of the room `r`; and when that's over, if
+	/// nothing comes, into `wake`.
+	fn send_ask(
+		&mut self,
+		(peer, r): (usize, usize),
+		pick: &Pick,
+		now: Micros,
+		net: &mut impl Net,
+		wake: &mut Micros,
+	) {
 		let units = self.pooled(r);
 		let (first, asks) = match units {
 			false => (0, self.block_asks),
@@ -2291,6 +2311,7 @@ impl Fetch {
 		};
 		self.asks[a] = ask;
 		self.peers[peer].asks[slot] = a as u16;
+		*wake = (*wake).min(self.due(&self.asks[a]));
 		self.peers[peer].link.tried = true;
 		let room = &mut self.rooms[r];
 		room.out += 1;
@@ -2825,7 +2846,9 @@ mod tests {
 			world.aux(fetch);
 			let mut wake = 0;
 			self.allocations += allocations_during(|| wake = fetch.poll(now, world));
-			if wake < self.wake_at || self.wake_at <= now {
+			// As the chain thread has it: polled next when it was last told, and
+			// not when it was told before.
+			if wake != self.wake_at {
 				self.wake_at = wake;
 				self.at(wake, What::Wake);
 			}
@@ -2990,7 +3013,16 @@ mod tests {
 
 	/// One block from peers alike over `way`: when it came.
 	fn fetch_from(peers: usize, way: &Way, len: usize, limit: Micros) -> (Sim, Option<Micros>) {
-		let mut sim = Sim::new(SIZES);
+		fetch_by(Sim::new(SIZES), peers, way, len, limit)
+	}
+
+	fn fetch_by(
+		mut sim: Sim,
+		peers: usize,
+		way: &Way,
+		len: usize,
+		limit: Micros,
+	) -> (Sim, Option<Micros>) {
 		let truth = block(len, 1);
 		let id = id_of(&truth);
 		sim.world.truth.push((id, truth.clone()));
@@ -3697,6 +3729,42 @@ mod tests {
 		assert!(at < 600 * MILLI, "{at}");
 		assert!(sim.world.banned.is_empty());
 		assert_eq!(sim.allocations, 0, "fetching allocated");
+	}
+
+	#[test]
+	fn what_is_lost_is_asked_again_at_once() {
+		// The way is down for a moment, at any moment of a block's coming: so
+		// the end of an ask is lost, or the ask itself, or its beginning.
+		// Whatever it was, it's asked again as soon as it's seen to be lost:
+		// a round trip or two and the least silence, and not when there's
+		// next something else to do.
+		let way = Way::new(mbit(100), 20 * MILLI, 0);
+		let (_, whole) = fetch_from(1, &way, 420_000, 10 * SECOND);
+		let whole = whole.expect("the block came");
+		let late = |from: Micros, down: Micros, first: usize| {
+			let mut way = way.clone();
+			way.down.push(from..from + down);
+			let mut sim = Sim::new(SIZES);
+			sim.fetch.next_ask[0] = first;
+			let (sim, at) = fetch_by(sim, 1, &way, 420_000, 10 * SECOND);
+			assert!(sim.world.banned.is_empty());
+			at.expect("the block came").saturating_sub(whole)
+		};
+		let moments = |step: Micros| (0..whole).step_by((step * MILLI) as usize);
+		let worst = moments(2)
+			.map(|from| late(from, 5 * MILLI, 0))
+			.max()
+			.unwrap();
+		assert!(worst < 250 * MILLI, "{worst}");
+		// Down for longer, all that's out is lost, and what's asked again: one
+		// ask after another is then seen to be, wherever they are among the
+		// asks: here the table's last, and those after them its first.
+		let last = SIZES.peers * ASKS - 1;
+		let worst = moments(10)
+			.flat_map(|from| (0..ASKS).map(move |before| (from, last - before)))
+			.map(|(from, first)| late(from, 300 * MILLI, first))
+			.max();
+		assert!(worst.unwrap() < 1_800 * MILLI, "{worst:?}");
 	}
 
 	#[test]

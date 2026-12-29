@@ -651,7 +651,7 @@ mod tests {
 		GET_PEERS_SIZE, HELLO_SIZE, Header, MAX_PACKET_SIZE, PING_SIZE, hello_echo,
 	};
 	use crate::peers::{Cookie, Limits, PING_AFTER};
-	use crate::test_support::{allocations_during, temp_dir};
+	use crate::test_support::{HUNG, allocations_during, temp_dir, wait_until};
 	use std::fs;
 	use std::net::{Ipv4Addr, SocketAddr};
 	use std::path::Path;
@@ -669,9 +669,7 @@ mod tests {
 	/// socket.
 	fn socket() -> (UdpSocket, SocketAddrV4) {
 		let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-		socket
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		socket.set_read_timeout(Some(HUNG)).unwrap();
 		let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
 			unreachable!()
 		};
@@ -781,20 +779,16 @@ mod tests {
 			path: Some(path.clone()),
 			..LogConfig::default()
 		};
-		let log = PacketLog::start(Logger::new(config).unwrap(), 4, &Arc::default());
+		let (log, thread) =
+			PacketLog::with_thread(Logger::new(config).unwrap(), 4, &Arc::default());
 		let mut timer = timer.with_verbose(Some(log));
 		timer.send(&sent, Type::Hello, fixed_peer_addr);
 		drop(timer);
+		thread.join().unwrap();
 		let hex: String = sent.iter().map(|byte| format!("{byte:02x}")).collect();
 		let line = format!("] {fixed_peer_addr} <- HELLO 3 data={hex}\n");
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while !fs::read_to_string(&path)
-			.unwrap_or_default()
-			.ends_with(&line)
-		{
-			assert!(Instant::now() < deadline, "not logged: {line}");
-			thread::sleep(Duration::from_millis(5));
-		}
+		let log = fs::read_to_string(&path).unwrap();
+		assert!(log.ends_with(&line), "{line}: {log}");
 		let _ = fs::remove_dir_all(dir);
 	}
 
@@ -817,9 +811,6 @@ mod tests {
 		let mut due = Vec::with_capacity(16);
 		let mut nonces = Vec::new();
 		let mut buf = [0u8; MAX_PACKET_SIZE];
-		fixed_peer
-			.set_read_timeout(Some(Duration::from_millis(200)))
-			.unwrap();
 		for n in 1..=4 {
 			timer.tick(&mut due, now + PING_AFTER * n);
 			let (len, _) = fixed_peer.recv_from(&mut buf).unwrap();
@@ -983,11 +974,7 @@ mod tests {
 		assert!(!thread.is_finished());
 		// The table's owner goes away; the thread exits at its next tick.
 		drop(peers);
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while !thread.is_finished() {
-			assert!(Instant::now() < deadline, "timer thread didn't exit");
-			thread::sleep(Duration::from_millis(1));
-		}
+		wait_until("the timer's thread to end", || thread.is_finished());
 		thread.join().unwrap();
 		let _ = fs::remove_dir_all(dir);
 	}
@@ -1144,9 +1131,6 @@ mod tests {
 		timer.tick(&mut due, now + Duration::from_secs(2));
 		let mut buf = [0u8; MAX_PACKET_SIZE];
 		for target in [&t1, &t2] {
-			target
-				.set_read_timeout(Some(Duration::from_millis(200)))
-				.unwrap();
 			let (len, _) = target.recv_from(&mut buf).unwrap();
 			assert_eq!(Header::parse(&buf[..len]).unwrap().kind, Type::Hello);
 		}
@@ -1432,8 +1416,6 @@ mod tests {
 		timer.tick(&mut due, now + Duration::from_secs(1));
 		let mut buf = [0u8; MAX_PACKET_SIZE];
 		for p in [&p1, &p2] {
-			p.set_read_timeout(Some(Duration::from_millis(200)))
-				.unwrap();
 			let ours = loop {
 				let (len, _) = p.recv_from(&mut buf).unwrap();
 				let header = Header::parse(&buf[..len]).unwrap();

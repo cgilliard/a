@@ -473,10 +473,15 @@ impl Exchange {
 			block,
 			made: None,
 		};
-		Self {
+		let exchange = Self {
 			desk: Mutex::new(desk),
 			posted: Condvar::new(),
-		}
+		};
+		// Some systems (macOS) allocate a lock, and what's waited on, when
+		// it's first used. So that's now.
+		let desk = exchange.desk.lock().unwrap();
+		drop(exchange.posted.wait_timeout(desk, Duration::ZERO));
+		exchange
 	}
 
 	/// A job for the miner, in place of any it hasn't taken.
@@ -918,7 +923,7 @@ pub(crate) mod tests {
 	use crate::state::MAX_CHANGES;
 	use crate::store;
 	use crate::target::{Schedule, Target};
-	use crate::test_support::temp_dir;
+	use crate::test_support::{HUNG, temp_dir};
 	use std::fs;
 	use std::path::Path;
 
@@ -1007,6 +1012,7 @@ pub(crate) mod tests {
 		while store.tip().height < last {
 			job.of(&mut store, &mut buf, &mut spent).unwrap();
 			let to = ([7; 32], &mut rng);
+			let start = Instant::now();
 			let mined = mine_on(
 				&job,
 				(&rules, &mut miner),
@@ -1017,7 +1023,8 @@ pub(crate) mod tests {
 				|| false,
 			);
 			let made = mined.map_err(|e| e.to_string())?.expect("not stopped");
-			assert!(made.worked < Duration::from_secs(5));
+			// How long each part took, of all it took.
+			assert!(made.proven + made.worked <= start.elapsed());
 			let proof = |proof: &[u8], begin: &_, end: &_| {
 				provers.received(proof, begin, end, &mut received)
 			};
@@ -1539,7 +1546,7 @@ pub(crate) mod tests {
 		job.of(&mut store, &mut buf, &mut spent).unwrap();
 		let posted = Instant::now();
 		exchange.post(&job);
-		let at = handed_in.recv_timeout(Duration::from_secs(20)).unwrap();
+		let at = handed_in.recv_timeout(HUNG).unwrap();
 		assert!(at >= posted + every);
 		let mut block = Vec::with_capacity(block_bytes::MOST);
 		assert!(exchange.take_block(&mut block).is_some());
@@ -1562,8 +1569,8 @@ pub(crate) mod tests {
 		assert!(!exchange.fresh_by(due));
 		assert!(Instant::now() >= due);
 		assert!(!exchange.fresh_by(start));
-		// One comes, or is there.
-		let long = Instant::now() + Duration::from_secs(60);
+		// One comes, or is there: the hour isn't waited out.
+		let long = Instant::now() + Duration::from_secs(60 * 60);
 		thread::scope(|s| {
 			let waits = s.spawn(|| exchange.fresh_by(long));
 			thread::sleep(Duration::from_millis(5));
@@ -1571,7 +1578,6 @@ pub(crate) mod tests {
 			assert!(waits.join().unwrap());
 		});
 		assert!(exchange.fresh_by(long) && exchange.fresh_by(start));
-		assert!(start.elapsed() < Duration::from_secs(30));
 	}
 
 	#[test]
@@ -1685,6 +1691,131 @@ pub(crate) mod tests {
 				(u64::from(last), u64::from(last))
 			);
 		}
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Proves a block as the software of a pool would, with many machines:
+	/// every leaf by itself, their proofs joined two by two, and the block's
+	/// to the chain's.
+	#[cfg(not(coverage))]
+	struct AtOnce<'a, 'c> {
+		provers: Provers<'a, 'c>,
+		/// How many leaves the last block had, and in how many rounds they
+		/// were joined.
+		last: (usize, usize),
+	}
+
+	#[cfg(not(coverage))]
+	impl Proves for AtOnce<'_, '_> {
+		fn prove(
+			&mut self,
+			miner: &mut Miner,
+			at: (&Tip, &Job),
+			transactions: &[Signed],
+			chained: &mut Chained,
+		) -> Result<(), Error> {
+			let Provers {
+				circuits,
+				proving,
+				chaining,
+			} = &mut self.provers;
+			// (A leaf's tables are read off the block, and take no other's
+			// proof: here one's proven after another, for want of machines.)
+			let mut runs = Vec::new();
+			let mut take = |proving: &mut Proving| {
+				let mut run = chaining.chained();
+				chaining
+					.take(&proving.tables(circuits), &mut run)
+					.expect("a leaf's proof");
+				runs.push(run);
+			};
+			let after = miner.gather(at, transactions, proving, &mut take)?;
+			let leaves = runs.len();
+			let (block, rounds) = crate::chained::tests::joined(runs, |first, second| {
+				chaining.join(first, second).expect("a join");
+			});
+			self.last = (leaves, rounds);
+			match chained.name {
+				None => *chained = block,
+				Some(_) => chaining.join(chained, &block).expect("the chain's join"),
+			}
+			assert_eq!(chained.said.end, after.hash());
+			Ok(())
+		}
+
+		fn received(&mut self, bytes: &[u8], begin: &Hash, end: &Hash, into: &mut Chained) -> bool {
+			self.provers.received(bytes, begin, end, into)
+		}
+
+		fn chained(&self) -> Chained {
+			self.provers.chained()
+		}
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_a_block_proven_at_once() {
+		// A chain whose miners prove as they like: our own, a leaf after
+		// another; a pool's, all the leaves of a block at once. Each block is
+		// taken as any node takes it, and each miner goes on from what the
+		// other made.
+		use crate::sphincs::SecretKey;
+		use crate::transaction::{Draft, Input, output, value};
+		crate::par::tests::started();
+		let circuits = circuits();
+		let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS);
+		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
+		let names = chain.names();
+		let mut chaining = Chaining::new(&chain, &names);
+		let begins = begins();
+		let dir = temp_dir("mining-at-once");
+		let key: SecretKey = SecretKey::from_seeds([1; 16], [3; 16], [5; 16]);
+		let me = key.public_key().to_bytes();
+		let open = || store::open(&dir, &begins.first(), &begins.rules()).unwrap();
+		// Pays the output at each of `positions` on, as two of half of it.
+		let paying = |positions: &[u64]| -> Vec<Vec<u8>> {
+			let store = open();
+			let paying = positions.iter().map(|position| {
+				let coin = store.state().get(*position).unwrap().unwrap();
+				let half = output(&me, value(&coin) / 2 - 500_000, &[0; 4]);
+				let input = [(me, Input::of(*position, &coin))];
+				let mut draft = Draft::new(&input, &[half, half]).unwrap();
+				assert!(draft.sign(&DEV, &key));
+				draft.as_bytes().to_vec()
+			});
+			paying.collect()
+		};
+		// A pool's first block, of a leaf: a chain may begin with it. Then
+		// one of ours, a step from the pool's.
+		let mut pool = AtOnce {
+			provers: Provers {
+				circuits,
+				proving: &mut proving,
+				chaining: &mut chaining,
+			},
+			last: (0, 0),
+		};
+		mine_these(&dir, &begins, &mut pool, me, &[]);
+		assert_eq!(pool.last, (1, 0));
+		mine_these(&dir, &begins, &mut pool.provers, me, &paying(&[0]));
+		// Both rewards and their halves, spent in one block of the pool's.
+		let store = open();
+		let unspent: Vec<u64> = (0..store.state().next_position())
+			.filter(|position| store.state().get(*position).unwrap().is_some())
+			.collect();
+		drop(store);
+		assert_eq!(unspent, [1, 2, 3]);
+		mine_these(&dir, &begins, &mut pool, me, &paying(&unspent));
+		let (leaves, rounds) = pool.last;
+		assert!(leaves > 2, "a block of {leaves} leaves");
+		assert_eq!(1 << rounds, leaves.next_power_of_two());
+		// And ours again, from what the pool joined.
+		mine_these(&dir, &begins, &mut pool.provers, me, &[]);
+		let store = open();
+		assert_eq!(store.tip().height, 4);
+		assert!((1..4).all(|position| store.state().get(position).unwrap().is_none()));
+		drop(store);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

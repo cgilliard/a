@@ -24,7 +24,11 @@
 //! - Another ([`EARLY_PART`]) of what peers sent that the state isn't ready
 //!   for: it's held to it again after each block ([`Pool::ready`]). A
 //!   transaction can come sooner than the block it follows, as it's quicker to
-//!   pass on, and no peer tells of it twice.
+//!   pass on, and no peer tells of it twice. One that spends an output of a
+//!   block that hasn't come can't be told from one that spends what nobody
+//!   will ever make, which costs nothing to make up: so the room is shared out
+//!   among the hosts they come from, and one that sends too many pushes out
+//!   its own ([`Early`]).
 //!
 //! # Taking one
 //!
@@ -53,6 +57,7 @@ use crate::error::Error;
 use crate::name::{self, Ops};
 use crate::network::Network;
 use crate::page_file::Disk;
+use crate::serve::Host;
 use crate::slots::Slot;
 use crate::sphincs::{self, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
 use crate::state::State;
@@ -303,10 +308,6 @@ impl Shelf {
 		}
 	}
 
-	fn has(&self, id: &Hash) -> bool {
-		self.kept.iter().any(|kept| kept.len > 0 && kept.id == *id)
-	}
-
 	fn put(&mut self, id: Hash, bytes: &[u8]) {
 		if bytes.len() > self.size {
 			return;
@@ -337,6 +338,120 @@ impl Shelf {
 	}
 }
 
+/// What came early: transactions peers were asked for that wait for a block,
+/// and the host each is from. When there's no room, the host that has the most
+/// of it, what's come now counted, loses the first of its own. So whoever
+/// fills it, with whatever they make up, fills it with theirs: each more they
+/// send pushes out one of those, and what other hosts sent stays.
+#[derive(Default)]
+struct Early {
+	/// Twice as much as is kept at the most: so what's kept is moved up once
+	/// for as much again that comes, at the most.
+	bytes: Vec<u8>,
+	/// How much may be kept, as it's [`counted`].
+	size: usize,
+	/// In the order they came, which is that of their bytes.
+	kept: Vec<Waiting>,
+	end: usize,
+	/// How much each host has, as it's counted: of those that have any.
+	shares: Vec<(Host, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Waiting {
+	shelved: Shelved,
+	from: Host,
+}
+
+impl Early {
+	fn new(size: usize) -> Self {
+		let most = size / PAYMENT + 1;
+		Self {
+			bytes: vec![0; 2 * size],
+			size,
+			kept: Vec::with_capacity(most),
+			end: 0,
+			shares: Vec::with_capacity(most),
+		}
+	}
+
+	fn has(&self, id: &Hash) -> bool {
+		self.kept.iter().any(|kept| kept.shelved.id == *id)
+	}
+
+	fn put(&mut self, id: Hash, from: Host, bytes: &[u8]) {
+		let len = bytes.len();
+		if counted(len) > self.size {
+			return;
+		}
+		loop {
+			let kept: usize = self.shares.iter().map(|(_, share)| share).sum();
+			if kept + counted(len) <= self.size {
+				break;
+			}
+			// Whoever has the most, this one in: of as much, its sender.
+			let most = self.shares.iter().max_by_key(|(host, share)| {
+				let its = *host == from;
+				(share + if its { counted(len) } else { 0 }, its)
+			});
+			let &(host, _) = most.expect("one that's kept");
+			let first = self.kept.iter().position(|kept| kept.from == host);
+			self.let_go(first.expect("one of its"));
+		}
+		if self.end + len > self.bytes.len() {
+			self.move_up();
+		}
+		let at = self.end;
+		self.bytes[at..at + len].copy_from_slice(bytes);
+		self.end += len;
+		self.kept.push(Waiting {
+			shelved: Shelved { id, at, len },
+			from,
+		});
+		self.adds(from, counted(len));
+	}
+
+	/// Lets go of the one at `at` of those kept.
+	fn let_go(&mut self, at: usize) {
+		let gone = self.kept.remove(at);
+		let share = self.shares.iter().position(|(host, _)| *host == gone.from);
+		let share = share.expect("its host's share");
+		self.shares[share].1 -= counted(gone.shelved.len);
+		if self.shares[share].1 == 0 {
+			self.shares.swap_remove(share);
+		}
+	}
+
+	/// Lets go of those whose length is 0: they were taken, or can't be.
+	fn clear_gone(&mut self) {
+		self.kept.retain(|kept| kept.shelved.len > 0);
+		self.shares.clear();
+		for at in 0..self.kept.len() {
+			let Waiting { shelved, from } = self.kept[at];
+			self.adds(from, counted(shelved.len));
+		}
+	}
+
+	/// `size` more is `from`'s.
+	fn adds(&mut self, from: Host, size: usize) {
+		match self.shares.iter_mut().find(|(host, _)| *host == from) {
+			Some((_, share)) => *share += size,
+			None => self.shares.push((from, size)),
+		}
+	}
+
+	/// Moves the bytes kept up to the start, in their order.
+	fn move_up(&mut self) {
+		self.end = 0;
+		for Waiting { shelved, .. } in &mut self.kept {
+			let bytes = shelved.at..shelved.at + shelved.len;
+			self.bytes.copy_within(bytes, self.end);
+			shelved.at = self.end;
+			self.end += shelved.len;
+		}
+	}
+}
+
 /// The pool. `H` is the signatures' parameters, the node's
 /// [`sphincs::Blake3`].
 pub struct Pool<H = sphincs::Blake3> {
@@ -362,7 +477,7 @@ pub struct Pool<H = sphincs::Blake3> {
 	seen: Seen,
 	/// What blocks took, and what came early.
 	shelf: Shelf,
-	early: Shelf,
+	early: Early,
 	/// For a transaction being taken: those it would take the place of, and
 	/// those that would go to make room.
 	replaced: Vec<u32>,
@@ -413,6 +528,24 @@ impl<D: Disk> View for AtTip<'_, D> {
 	fn height(&self) -> u32 {
 		self.next
 	}
+
+	fn next_position(&self) -> u64 {
+		self.state.next_position()
+	}
+}
+
+/// Whether what `transaction` spends may be there for a later block, if the
+/// state is as `unspent` has it now: each output there as it says, or still to
+/// come. (One that was there and is spent comes back only if a block is
+/// undone.)
+fn may_come(transaction: &Transaction, unspent: Unspent<'_>) -> Result<bool, Error> {
+	let next = unspent.next_position();
+	for (position, output) in transaction.spends() {
+		if position < next && unspent.unspent(position)? != Some(output) {
+			return Ok(false);
+		}
+	}
+	Ok(true)
 }
 
 /// How a transaction comes out against the state.
@@ -447,7 +580,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			heap: Vec::with_capacity(most),
 			seen: Seen::new((size / BYTES_AN_ID_SEEN).max(1024)),
 			shelf: Shelf::new(size / SHELF_PART),
-			early: Shelf::new((size / EARLY_PART).max(rules.max_tx)),
+			early: Early::new((size / EARLY_PART).max(rules.max_tx)),
 			replaced: Vec::with_capacity(
 				(spent_most + rules.max_tx / name::UPDATE_BYTES).min(most),
 			),
@@ -486,6 +619,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		self.ids.contains(id) || self.seen.has(id) || self.early.has(id)
 	}
 
+	/// Whose share of the room for what came early the transaction `id` is in.
+	#[cfg(test)]
+	pub(crate) fn waits_from(&self, id: &Hash) -> Option<Host> {
+		let kept = self.early.kept.iter().find(|kept| kept.shelved.id == *id);
+		kept.map(|kept| kept.from)
+	}
+
 	/// The bytes of a transaction held.
 	pub fn get(&self, id: &Hash) -> Option<&[u8]> {
 		let entry = &self.entries[self.ids.get(id)? as usize];
@@ -499,15 +639,16 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			.map(|entry| &self.bytes[entry.at..entry.at + entry.len])
 	}
 
-	/// Takes the transaction `bytes` are, if it's `asked` for (when that's
-	/// given) and holds to the rules, at `now`, against the state as
-	/// `unspent` has it: its ID, or why not. One that was asked for, and that
-	/// only the state is against, waits for the next block
-	/// ([`Pool::ready`]). An `Err` only if the state can't be read.
+	/// Takes the transaction `bytes` are, if it's the one `asked` for, and of
+	/// whom (when that's given), and holds to the rules, at `now`, against the
+	/// state as `unspent` has it: its ID, or why not. One that was asked for,
+	/// and that only the state is against, waits for the next block
+	/// ([`Pool::ready`]), if what it spends is there or may come. An `Err`
+	/// only if the state can't be read.
 	pub fn offer(
 		&mut self,
 		bytes: &[u8],
-		asked: Option<&Hash>,
+		asked: Option<(&Hash, Host)>,
 		now: u64,
 		unspent: Unspent<'_>,
 	) -> Result<Result<Hash, Refusal>, Error> {
@@ -517,12 +658,12 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	fn take(
 		&mut self,
 		bytes: &[u8],
-		asked: Option<&Hash>,
+		asked: Option<(&Hash, Host)>,
 		now: u64,
 		unspent: Unspent<'_>,
 		again: bool,
 	) -> Result<Result<Hash, Refusal>, Error> {
-		if asked.is_some_and(|id| self.knows(id)) {
+		if asked.is_some_and(|(id, _)| self.knows(id)) {
 			return Ok(Err(Refusal::Known));
 		}
 		if bytes.len() > self.rules.max_tx {
@@ -532,13 +673,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			return Ok(Err(Refusal::Unreadable));
 		};
 		let id = transaction.commitment(&self.network);
-		if asked.is_some_and(|asked| *asked != id) {
+		if asked.is_some_and(|(asked, _)| *asked != id) {
 			return Ok(Err(Refusal::NotAsked));
 		}
 		if self.ids.contains(&id) || (!again && self.seen.has(&id)) {
 			return Ok(Err(Refusal::Known));
 		}
-		let refused = match self.check(&transaction, bytes.len(), unspent)? {
+		let refused = match self.check(&transaction, bytes.len(), &mut *unspent)? {
 			Ok(fee) => {
 				self.put(id, bytes, fee, &transaction, now);
 				return Ok(Ok(id));
@@ -550,11 +691,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		// what's there. A peer's waits here for that, if its signatures hold:
 		// so whoever sends a false copy doesn't keep a true one out.
 		if refused.is_for_the_state() {
-			if asked.is_some() {
+			if let Some((_, from)) = asked
+				&& may_come(&transaction, unspent)?
+			{
 				if transaction.verify_with::<H>(&self.network).is_err() {
 					return Ok(Err(Refusal::Unsigned));
 				}
-				self.early.put(id, bytes);
+				self.early.put(id, from, bytes);
 			}
 			return Ok(Err(refused));
 		}
@@ -851,15 +994,17 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		}
 		// (Nothing's put on a shelf while its own are taken again.)
 		let mut shelf = std::mem::take(&mut self.shelf);
-		let again = self.again(&mut shelf, now, unspent, |_| true, |_, _| ());
+		let kept = shelf.kept.iter_mut();
+		let stay = |_, _: &Transaction, _: Unspent| Ok(true);
+		let again = self.again((&shelf.bytes, kept), now, unspent, stay, |_, _| ());
 		self.shelf = shelf;
 		again
 	}
 
 	/// A block was taken: what came early is held to the state again. `taken`
 	/// is told of each that's in the pool with it, and how long it is. What's
-	/// refused for anything but the state goes. Allocates nothing, but to build
-	/// an error.
+	/// refused for anything but the state goes, and so does what spends an
+	/// output the block spent. Allocates nothing, but to build an error.
 	pub fn ready(
 		&mut self,
 		now: u64,
@@ -867,28 +1012,37 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		taken: impl FnMut(&Hash, u32),
 	) -> Result<(), Error> {
 		let mut early = std::mem::take(&mut self.early);
-		let waits = Refusal::is_for_the_state;
-		let again = self.again(&mut early, now, unspent, waits, taken);
+		let kept = early.kept.iter_mut().map(|kept| &mut kept.shelved);
+		let waits = |refused: Refusal, transaction: &Transaction, unspent: Unspent| {
+			Ok(refused.is_for_the_state() && may_come(transaction, unspent)?)
+		};
+		let again = self.again((&early.bytes, kept), now, unspent, waits, taken);
+		early.clear_gone();
 		self.early = early;
 		again
 	}
 
-	/// Holds each of `shelf` to the state again: those that are taken go from
-	/// it, and `taken` is told; and those refused, unless they `stay` for that.
-	fn again(
+	/// Holds each of a shelf's to the state again, `kept` in `bytes`: those
+	/// that are taken go from it, and `taken` is told; and those refused,
+	/// unless they `stay` for that.
+	fn again<'k>(
 		&mut self,
-		shelf: &mut Shelf,
+		(bytes, kept): (&[u8], impl Iterator<Item = &'k mut Shelved>),
 		now: u64,
 		unspent: Unspent<'_>,
-		stay: impl Fn(Refusal) -> bool,
+		stay: impl Fn(Refusal, &Transaction, Unspent<'_>) -> Result<bool, Error>,
 		mut taken: impl FnMut(&Hash, u32),
 	) -> Result<(), Error> {
-		for kept in shelf.kept.iter_mut().filter(|kept| kept.len > 0) {
-			let bytes = &shelf.bytes[kept.at..kept.at + kept.len];
+		for kept in kept.filter(|kept| kept.len > 0) {
+			let bytes = &bytes[kept.at..kept.at + kept.len];
 			match self.take(bytes, None, now, &mut *unspent, true)? {
 				Ok(id) => taken(&id, kept.len as u32),
-				Err(refused) if stay(refused) => continue,
-				Err(_) => {}
+				Err(refused) => {
+					let transaction = Transaction::read(bytes).expect("read when taken");
+					if stay(refused, &transaction, &mut *unspent)? {
+						continue;
+					}
+				}
 			}
 			kept.len = 0;
 		}
@@ -1031,6 +1185,9 @@ mod tests {
 		height: u32,
 		keys: Vec<SecretKey<Quick>>,
 		next: u64,
+		/// The next block's first position, if that's not all there are: those
+		/// from it on are of blocks to come.
+		coming: Option<u64>,
 	}
 
 	/// The state of a world, as the pool sees it.
@@ -1052,6 +1209,15 @@ mod tests {
 		fn height(&self) -> u32 {
 			self.0.height
 		}
+
+		fn next_position(&self) -> u64 {
+			self.0.coming.unwrap_or(self.0.next)
+		}
+	}
+
+	/// The host `n`, of those that send.
+	fn host(n: u8) -> Host {
+		([10, 0, 0, n].into(), 0)
 	}
 
 	impl World {
@@ -1065,6 +1231,7 @@ mod tests {
 				height: 1,
 				keys: (0..4).map(|_| SecretKey::generate(&mut rng)).collect(),
 				next: 0,
+				coming: None,
 			}
 		}
 
@@ -1155,9 +1322,14 @@ mod tests {
 
 		/// The same, as a peer sends it that it was asked of.
 		fn sent(&mut self, bytes: &[u8]) -> Result<Hash, Refusal> {
+			self.sent_by(1, bytes)
+		}
+
+		/// The same, by the host `n`.
+		fn sent_by(&mut self, n: u8, bytes: &[u8]) -> Result<Hash, Refusal> {
 			let id = Transaction::read(bytes).unwrap().commitment(&DEV);
 			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
-			let offered = pool.offer(bytes, Some(&id), 1000, &mut Ahead(self));
+			let offered = pool.offer(bytes, Some((&id, host(n))), 1000, &mut Ahead(self));
 			self.pool = pool;
 			offered.unwrap()
 		}
@@ -1238,10 +1410,11 @@ mod tests {
 			for place in 1..pool.heap.len() {
 				assert!(!pool.less(place, (place - 1) / 2), "a heap");
 			}
-			// What waits is whole, and none of it is what's held.
-			for &Shelved { id, at, len } in pool.early.kept.iter().filter(|kept| kept.len > 0) {
-				let transaction = Transaction::read(&pool.early.bytes[at..at + len]).unwrap();
-				assert_eq!(transaction.commitment(&DEV), id);
+			// What waits is whole.
+			for Waiting { shelved, .. } in &pool.early.kept {
+				let bytes = shelved.at..shelved.at + shelved.len;
+				let transaction = Transaction::read(&pool.early.bytes[bytes]).unwrap();
+				assert_eq!(transaction.commitment(&DEV), shelved.id);
 			}
 		}
 	}
@@ -1453,6 +1626,7 @@ mod tests {
 		let made = world.paying(fee);
 		let at = world.next - 1;
 		let coin = world.state.remove(&at).unwrap();
+		world.coming = Some(at);
 		// Ours is refused, and that's that: whoever offered it is told.
 		assert_eq!(world.offer(&locked), Err(Refusal::TooEarly));
 		let id = Transaction::read(&locked).unwrap().commitment(&DEV);
@@ -1476,6 +1650,7 @@ mod tests {
 		world.height = 19;
 		assert_eq!(world.ready(), []);
 		world.state.insert(at, coin);
+		world.coming = None;
 		let made = Transaction::read(&made).unwrap().commitment(&DEV);
 		assert_eq!(world.ready(), [(made, 6_320)]);
 		world.height = 20;
@@ -1489,14 +1664,187 @@ mod tests {
 		let late = world.pay(&[(0, at)], &[(1, COIN - fee)]);
 		let first = world.pay(&[(0, at)], &[(2, COIN - fee)]);
 		let coin = world.state.remove(&at).unwrap();
+		world.coming = Some(at);
 		assert_eq!(world.sent(&late), Err(Refusal::Missing));
 		world.state.insert(at, coin);
+		world.coming = None;
 		world.offer(&first).unwrap();
 		assert_eq!(world.ready(), []);
-		assert!(!world.pool.early.kept.iter().any(|kept| kept.len > 0));
+		assert!(world.pool.early.kept.is_empty() && world.pool.early.shares.is_empty());
 		let late = Transaction::read(&late).unwrap().commitment(&DEV);
 		assert!(world.pool.knows(&late), "seen, as any that's refused");
 		world.check();
+	}
+
+	/// What spends an output that's gone, or isn't as it says, isn't kept: only
+	/// what no block has made yet may come. Nor is it once a block has spent
+	/// what it was to spend.
+	#[test]
+	fn what_cant_come_doesnt_wait() {
+		let mut world = world();
+		let fee = COIN / 10;
+		let keys = [world.address(0)];
+		let after = [Way {
+			after: 20,
+			..Way::signed(1, &keys)
+		}];
+		world.height = 18;
+		let locked = world.using(Policy(&after), None, fee);
+		let at = world.next - 1;
+		let gone = world.paying(fee);
+		let spent = world.next - 1;
+		world.state.remove(&spent);
+		let id = |bytes: &[u8]| Transaction::read(bytes).unwrap().commitment(&DEV);
+		assert_eq!(world.sent(&gone), Err(Refusal::Missing));
+		assert!(!world.pool.knows(&id(&gone)));
+		// A position that another output has.
+		let other = output(&world.address(1), 7, &[0; MEMO]);
+		world.state.insert(spent, other);
+		assert_eq!(world.sent(&gone), Err(Refusal::Mismatch));
+		assert!(!world.pool.knows(&id(&gone)));
+		// Nor what waits for a height, if what it's to spend is gone.
+		let coin = world.state.remove(&at).unwrap();
+		assert_eq!(world.sent(&locked), Err(Refusal::TooEarly));
+		assert!(!world.pool.knows(&id(&locked)));
+		// It's there, and so it waits: till a block spends it.
+		world.state.insert(at, coin);
+		assert_eq!(world.sent(&locked), Err(Refusal::TooEarly));
+		assert_eq!(world.ready(), []);
+		assert!(world.pool.knows(&id(&locked)));
+		world.state.remove(&at);
+		assert_eq!(world.ready(), []);
+		assert!(!world.pool.knows(&id(&locked)));
+		assert!(world.pool.early.kept.is_empty() && world.pool.early.shares.is_empty());
+		world.check();
+	}
+
+	/// What costs nothing to make up, of outputs no block has made, pushes out
+	/// only what the same host sent: another's waits, and is taken when its
+	/// block comes.
+	#[test]
+	fn whoever_fills_the_early_room_fills_it_with_theirs() {
+		let mut world = world();
+		// Of a policy that no key signs, all of it the fee.
+		let nobody = [Way::signed(0, &[])];
+		let policy = Policy(&nobody);
+		let coin = output(&policy.address(), COIN, &[0; MEMO]);
+		let mut made = 1_000_000;
+		let mut junk = || {
+			made += 1;
+			let using = Using {
+				policy,
+				way: 0,
+				inputs: &[Input::of(made, &coin)],
+				updates: &[],
+				signing: 0,
+				secret: None,
+				state: 0,
+				covered: 0,
+			};
+			let draft = Draft::with_policies(&[], &[using], &[]).unwrap();
+			draft.as_bytes().to_vec()
+		};
+		let honest = world.paying(COIN / 10);
+		let at = world.next - 1;
+		let coin = world.state.remove(&at).unwrap();
+		world.coming = Some(at);
+		let id = Transaction::read(&honest).unwrap().commitment(&DEV);
+		// Before it and after it, from three hosts at once, many times what
+		// there's room for.
+		let most = world.pool.early.size / PAYMENT;
+		for n in 0..2 * most {
+			assert_eq!(world.sent_by(n as u8 % 3, &junk()), Err(Refusal::Missing));
+		}
+		assert_eq!(world.sent_by(9, &honest), Err(Refusal::Missing));
+		for n in 0..10 * most {
+			assert_eq!(world.sent_by(n as u8 % 3, &junk()), Err(Refusal::Missing));
+		}
+		assert!(world.pool.knows(&id));
+		assert_eq!(world.pool.early.kept.len(), most);
+		world.check();
+		// Its block comes: it's taken, and told of.
+		world.state.insert(at, coin);
+		world.coming = None;
+		assert_eq!(world.ready(), [(id, 6_320)]);
+		// Those that were made up are of positions that are still to come.
+		assert_eq!(world.pool.early.kept.len(), most - 1);
+		world.check();
+	}
+
+	/// The early room, against a plain list of what was put in it: while
+	/// there's no room, the host with the most, what's come counted, loses its
+	/// first, and of as much, whoever sends. What's kept is whole, however it's
+	/// been moved; and nothing's allocated.
+	#[test]
+	fn the_early_room_is_shared_out() {
+		const SIZE: usize = 10 * PAYMENT;
+		struct Held {
+			id: Hash,
+			from: Host,
+			len: usize,
+		}
+		fn size<'a>(held: impl Iterator<Item = &'a Held>) -> usize {
+			held.map(|held| counted(held.len)).sum()
+		}
+		let mut rng = FuzzRng::new(11);
+		for hosts in [1, 2, 3, 12] {
+			let mut early = Early::new(SIZE);
+			let mut plain: Vec<Held> = Vec::new();
+			for n in 0..2_000u32 {
+				let mut id = [0; 32];
+				id[..4].copy_from_slice(&n.to_le_bytes());
+				let from = host(rng.below(hosts) as u8);
+				let len = match rng.below(4) {
+					0 => PAYMENT / 3,
+					1 => PAYMENT + rng.below(3 * PAYMENT),
+					2 if rng.one_in(20) => SIZE + 1,
+					_ => PAYMENT,
+				};
+				let bytes = vec![n as u8; len];
+				assert_eq!(allocations_during(|| early.put(id, from, &bytes)), 0);
+				let fits = len <= SIZE;
+				while fits && size(plain.iter()) + counted(len) > SIZE {
+					let share = |host: Host| {
+						let more = if host == from { counted(len) } else { 0 };
+						size(plain.iter().filter(|held| held.from == host)) + more
+					};
+					let most = plain.iter().map(|held| share(held.from)).max().unwrap();
+					let its = plain.iter().any(|held| held.from == from) && share(from) == most;
+					// Of others with as much, any may be the one.
+					let goes = (0..plain.len()).find(|at| {
+						let Held { id, from: of, .. } = plain[*at];
+						let first = plain.iter().position(|held| held.from == of);
+						let may = if its { of == from } else { share(of) == most };
+						may && first == Some(*at) && !early.has(&id)
+					});
+					plain.remove(goes.expect("the first of whoever has the most"));
+				}
+				if fits {
+					plain.push(Held { id, from, len });
+				}
+				// Now and then, some are taken.
+				if rng.one_in(50) {
+					for at in (0..plain.len()).rev().filter(|at| at % 3 == 0) {
+						early.kept[at].shelved.len = 0;
+						plain.remove(at);
+					}
+					early.clear_gone();
+				}
+				assert_eq!(early.kept.len(), plain.len());
+				for (Waiting { shelved, from }, held) in early.kept.iter().zip(&plain) {
+					let is = (shelved.id, *from, shelved.len);
+					assert_eq!(is, (held.id, held.from, held.len));
+					let bytes = &early.bytes[shelved.at..shelved.at + shelved.len];
+					assert!(bytes.iter().all(|byte| *byte == held.id[0]));
+				}
+				for (from, share) in &early.shares {
+					let its = plain.iter().filter(|held| held.from == *from);
+					assert!(*share > 0 && *share == size(its));
+				}
+				let shares: usize = early.shares.iter().map(|(_, share)| share).sum();
+				assert!(shares == size(plain.iter()) && shares <= SIZE);
+			}
+		}
 	}
 
 	/// Undoing a block takes its height back, and it comes again: so what waits
@@ -1635,7 +1983,7 @@ mod tests {
 		let mut unspent = |at| Ok(state.get(&at).copied());
 		let pool = &mut world.pool;
 		assert_eq!(
-			pool.offer(&bytes, Some(&id), 0, &mut unspent).unwrap(),
+			(pool.offer(&bytes, Some((&id, host(1))), 0, &mut unspent)).unwrap(),
 			Err(Refusal::Known)
 		);
 		world.check();
@@ -1726,12 +2074,12 @@ mod tests {
 		let mut unspent = |at| Ok(state.get(&at).copied());
 		let pool = &mut world.pool;
 		assert_eq!(
-			pool.offer(&signed, Some(&[7; 32]), 0, &mut unspent)
+			pool.offer(&signed, Some((&[7; 32], host(1))), 0, &mut unspent)
 				.unwrap(),
 			Err(Refusal::NotAsked)
 		);
 		assert_eq!(
-			pool.offer(&signed, Some(&id), 0, &mut unspent).unwrap(),
+			(pool.offer(&signed, Some((&id, host(1))), 0, &mut unspent)).unwrap(),
 			Ok(id)
 		);
 		for refused in [Refusal::Unreadable, Refusal::Unsigned, Refusal::NotAsked] {
@@ -1991,7 +2339,7 @@ mod tests {
 		let third = SIZE / 3 + 1;
 		for n in 0..10u8 {
 			shelf.put([n; 32], &vec![n; third]);
-			assert!(shelf.has(&[n; 32]) && !shelf.has(&[n + 1; 32]));
+			assert_eq!(shelf.kept.back().unwrap().id, [n; 32]);
 			let mut before = None;
 			for &Shelved { at, len, .. } in &shelf.kept {
 				assert!(
@@ -2007,8 +2355,6 @@ mod tests {
 			}
 		}
 		assert_eq!(shelf.kept.len(), 2);
-		shelf.kept.back_mut().unwrap().len = 0;
-		assert!(!shelf.has(&[9; 32]), "one that's gone");
 	}
 
 	/// Nor for policies, or what comes early.
@@ -2032,7 +2378,8 @@ mod tests {
 		let allocated = allocations_during(|| {
 			world.height = 29;
 			for (bytes, id) in held.iter().zip(&ids) {
-				let offered = pool.offer(bytes, Some(id), 0, &mut Ahead(&world));
+				let asked = Some((id, host(1)));
+				let offered = pool.offer(bytes, asked, 0, &mut Ahead(&world));
 				assert_eq!(offered.unwrap(), Err(Refusal::TooYoung));
 			}
 			world.height = 30;

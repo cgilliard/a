@@ -4,6 +4,25 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long a test waits for another thread, or for a packet, before that's
+/// taken to have hung. It's the only limit there is, and no claim of how fast
+/// anything is: a machine that's busy may take what time it likes, and nothing
+/// that works comes near this. What a test has to say of time, it says by
+/// moments it makes up and passes in, or in a simulator; and what a thread
+/// wrote is read once the thread's joined, where that can be.
+pub const HUNG: Duration = Duration::from_secs(60);
+
+/// Waits until `done`, which another thread is to bring about.
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+	let start = Instant::now();
+	while !done() {
+		assert!(start.elapsed() < HUNG, "hung: waited for {what}");
+		thread::sleep(Duration::from_millis(1));
+	}
+}
 
 /// A fresh, empty directory unique to this test run.
 pub fn temp_dir(name: &str) -> PathBuf {

@@ -58,6 +58,11 @@ pub trait View {
 	fn height(&self) -> u32 {
 		0
 	}
+
+	/// The position its first output takes: none before it is still to come.
+	fn next_position(&self) -> u64 {
+		0
+	}
 }
 
 /// Outputs alone, with no names: for what only pays.

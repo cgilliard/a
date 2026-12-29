@@ -644,7 +644,7 @@ mod tests {
 	}
 
 	/// Has a chain thread, checking proofs or not, take a block that the
-	/// quick provers made, changed by `change`; and waits for it to log
+	/// quick provers made, changed by `change`; and it's to have logged
 	/// `line`. A job of the tip comes as it starts, the block's made on it
 	/// and handed back, and another job comes if it's taken. A packet from
 	/// an address that isn't a peer's is let go. With its queue gone, the
@@ -720,23 +720,12 @@ mod tests {
 			.packet(&[0; 22], SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
 			.unwrap();
 		queue.mined();
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while !std::fs::read_to_string(&log)
-			.unwrap_or_default()
-			.contains(line)
-		{
-			let log = || std::fs::read_to_string(&log).unwrap();
-			assert!(Instant::now() < deadline, "not logged: {line}: {}", log());
-			thread::sleep(Duration::from_millis(2));
-		}
-		let taken = line.starts_with("Mined");
-		while taken && !exchange.fresh() {
-			assert!(Instant::now() < deadline, "no other job");
-			thread::sleep(Duration::from_millis(2));
-		}
-		assert_eq!(exchange.fresh(), taken);
+		// It goes through what's queued, and then ends.
 		drop(queue);
 		running.join().unwrap();
+		let log = std::fs::read_to_string(&log).unwrap();
+		assert!(log.contains(line), "not logged: {line}: {log}");
+		assert_eq!(exchange.fresh(), line.starts_with("Mined"));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -843,7 +832,8 @@ mod tests {
 			..crate::logger::LogConfig::default()
 		};
 		let verbose = Logger::without_stderr(verbose).unwrap();
-		wire.verbose = Some(PacketLog::start(verbose, 4, &stats));
+		let (packets, writing) = PacketLog::with_thread(verbose, 4, &stats);
+		wire.verbose = Some(packets);
 		serve::Out::send(&mut wire, 1, &crate::packet::no_block([3; 16]));
 		serve::Out::send(&mut wire, 0, &crate::packet::no_block([4; 16]));
 		apply(Change::Gone(1), &mut keeper, &mut wire);
@@ -851,6 +841,7 @@ mod tests {
 		assert_eq!(wire.addrs, [None, None]);
 		drop(keeper);
 		drop(wire);
+		writing.join().unwrap();
 		let log = std::fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = log.lines().filter(|l| l.contains("Banned ")).collect();
 		assert_eq!(lines.len(), 2, "{log}");
@@ -861,17 +852,8 @@ mod tests {
 		let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
 		let kind = Type::NoBlock;
 		let line = format!("] {} <- {kind} {} data={hex}\n", peer.addr, kind as u8);
-		let deadline = Instant::now() + Duration::from_secs(5);
-		let sent = || std::fs::read_to_string(dir.join("request.log")).unwrap_or_default();
-		while !sent().ends_with('\n') {
-			assert!(Instant::now() < deadline, "not logged");
-			thread::sleep(Duration::from_millis(2));
-		}
-		assert!(
-			sent().ends_with(&line) && sent().lines().count() == 1,
-			"{}",
-			sent()
-		);
+		let sent = std::fs::read_to_string(dir.join("request.log")).unwrap();
+		assert!(sent.ends_with(&line) && sent.lines().count() == 1, "{sent}");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

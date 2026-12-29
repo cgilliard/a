@@ -185,9 +185,8 @@ fn read_pages(shared: &Shared, file: &File, buffer: &mut [u8]) {
 mod tests {
 	use super::*;
 	use crate::error::{Code, StoreFileProblem};
-	use crate::test_support::{allocations_during, temp_dir};
+	use crate::test_support::{allocations_during, temp_dir, wait_until};
 	use std::fs;
-	use std::time::Instant;
 
 	fn page(start: u64, len: u32) -> PageRef {
 		let mut bytes = [0; 16];
@@ -198,11 +197,9 @@ mod tests {
 
 	/// Waits until `n` pages are done.
 	fn wait_for(ahead: &ReadAhead, n: usize) {
-		let start = Instant::now();
-		while ahead.shared.done.load(Ordering::Relaxed) < n {
-			assert!(start.elapsed() < Duration::from_secs(20));
-			std::thread::sleep(Duration::from_millis(1));
-		}
+		wait_until("the pages", || {
+			ahead.shared.done.load(Ordering::Relaxed) >= n
+		});
 	}
 
 	/// More pages than the queue holds, some longer than the buffer, and some
@@ -241,11 +238,9 @@ mod tests {
 		let pages: Vec<PageRef> = (0..QUEUE as u64 + 10).map(|i| page(i, 1)).collect();
 		std::thread::scope(|threads| {
 			let fetch = threads.spawn(|| ahead.fetch(&pages));
-			let start = Instant::now();
-			while ahead.shared.queue.lock().unwrap().pages.len() < QUEUE {
-				assert!(start.elapsed() < Duration::from_secs(20));
-				std::thread::yield_now();
-			}
+			wait_until("a full queue", || {
+				ahead.shared.queue.lock().unwrap().pages.len() == QUEUE
+			});
 			assert!(!fetch.is_finished());
 			for page in &pages {
 				assert_eq!(ahead.shared.next(), Some(*page));
