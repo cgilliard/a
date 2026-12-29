@@ -150,9 +150,9 @@ const _: () = assert!(NO_BLOCK_SIZE < GET_BLOCK_HEAD + RUN_SIZE);
 /// The most parts a transaction is in, as `GET_TX` asks for it and
 /// `TX_FRAGMENT` answers: so the most a transaction relayed may be is
 /// [`TX_MOST`] bytes.
-pub const TX_PARTS: u16 = 48;
+pub const TX_PARTS: u16 = 96;
 pub const TX_MOST: usize = TX_PARTS as usize * PART_SIZE;
-const _: () = assert!(TX_MOST >= 65_536 && TX_PARTS <= MAX_ASKED);
+const _: () = assert!(TX_MOST >= 128 << 10 && TX_PARTS <= MAX_ASKED);
 
 /// An entry of a `HAVE`: a transaction's id, and its length in bytes.
 pub const HAVE_ENTRY: usize = 32 + 4;

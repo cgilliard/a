@@ -502,8 +502,8 @@ options:
                                   e.g. 512K or 10M (default: no limit)
       --pool-size <size>          bytes of transactions kept for a block, 1M to 64G
                                   (default 128M)
-      --max-tx <size>             largest transaction relayed and kept (6320 to 64K,
-                                  default 64K)
+      --max-tx <size>             largest transaction relayed and kept (6320 to 128K,
+                                  default 128K)
       --min-fee <units>           least fee relayed, in units a byte, where a coin
                                   is 10000000000 units (default 25)
       --dust <units>              least value of an output relayed (default 160000)
@@ -562,9 +562,9 @@ options:
 	/// Each room is 2 MB, and as many again are held: 16 MB.
 	pub const DEFAULT_FETCH_ROOMS: usize = 4;
 
-	/// The largest `--max-tx`: 64 KiB, which `GET_TX` and `TX_FRAGMENT`
+	/// The largest `--max-tx`: 128 KiB, which `GET_TX` and `TX_FRAGMENT`
 	/// carry ([`crate::packet::TX_MOST`]).
-	pub const MAX_MAX_TX: usize = 64 << 10;
+	pub const MAX_MAX_TX: usize = 128 << 10;
 	const _MAX_TX_CARRIED: () = assert!(Self::MAX_MAX_TX <= crate::packet::TX_MOST);
 
 	/// `--mine-leaves`: the root's leaf and three parts. A step by each leaf
@@ -1633,7 +1633,7 @@ mod tests {
 		assert_eq!(parse(&["--pool-size", "1M"]).unwrap().pool_size, 1 << 20);
 		assert_eq!(parse(&["--pool-size", "64G"]).unwrap().pool_size, 64 << 30);
 		assert_eq!(parse(&["--max-tx", "6320"]).unwrap().relay.max_tx, 6_320);
-		assert_eq!(parse(&["--max-tx", "64K"]).unwrap().relay.max_tx, 65_536);
+		assert_eq!(parse(&["--max-tx", "128K"]).unwrap().relay.max_tx, 131_072);
 		assert_eq!(parse(&[]).unwrap().mine_leaves, 4);
 		assert_eq!(parse(&["--mine-leaves", "16"]).unwrap().mine_leaves, 16);
 		for bad in ["0", "17", "x"] {
@@ -1642,7 +1642,7 @@ mod tests {
 		for bad in ["0", "1023K", "65G", "x"] {
 			assert_eq!(parse_err(&["--pool-size", bad]), Code::InvalidPoolSize);
 		}
-		for bad in ["6313", "65537", "x"] {
+		for bad in ["6313", "131073", "129K", "x"] {
 			assert_eq!(parse_err(&["--max-tx", bad]), Code::InvalidMaxTx);
 		}
 		for flag in ["--min-fee", "--dust"] {

@@ -13,9 +13,11 @@
 //!   ([`crate::items`]) and receives the last: with no transaction in hand,
 //!   and as much made as spent and given. A block past the last has no
 //!   coins to begin with, and holds nothing.
-//! - **the state** begins at the root the chain had, and has done to it
-//!   what the items asked: the row begins the state's thread
-//!   ([`crate::change`]) and receives where it ends.
+//! - **the state** begins at the roots the chain had, and has done to it
+//!   what the items asked: the row receives the one change of the outputs'
+//!   root that all of them come to ([`crate::shared`]), and begins the
+//!   threads of the names and the slots ([`crate::change`]) and receives
+//!   where they end.
 //! - **the header before the block's** goes on from the header the chain
 //!   held, states the hash this proof begins from, and was worked, among the
 //!   pairs of its height: what its work was done on is hashed here from those
@@ -39,7 +41,7 @@
 //! [`ASKS`] compressions, asked of the hashing table. The row allocates
 //! nothing.
 
-use crate::ask::{COMPRESSION, LOGIC, MIXED, NAMES, REACH, SLOT_CHANGE, SLOTS, STATE};
+use crate::ask::{COMPRESSION, LOGIC, MIXED, NAMES, REACH, SLOT_CHANGE, SLOTS};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
 use crate::bus::{Bus, Gathered, Part, Silent};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
@@ -112,14 +114,16 @@ pub mod at {
 	pub const CAME_NAMED: usize = CAME_TREES + 24;
 	/// The logic's last registers ([`crate::items::said`]).
 	pub const LAST: usize = CAME_NAMED + 8;
-	/// The threads of the trees: each one's kind and how many changes it
-	/// ends after; how many of each, together; and each one's kind and
-	/// nothing, where it begins.
+	/// The threads of the names and the slots: each one's kind and how many
+	/// changes it ends after; how many of each, together; and each one's kind
+	/// and nothing, where it begins.
 	pub const ENDS: usize = LAST + crate::items::REGISTERS;
-	pub const COUNTS: usize = ENDS + 6;
-	pub const BEGINS: usize = COUNTS + 3;
+	pub const COUNTS: usize = ENDS + 4;
+	pub const BEGINS: usize = COUNTS + 2;
+	/// What says the change of the outputs' root ([`crate::shared::head`]).
+	pub const CHANGED: usize = BEGINS + 4;
 	/// The logic's kind; its first item's number and what came before it.
-	pub const LOGIC_KIND: usize = BEGINS + 6;
+	pub const LOGIC_KIND: usize = CHANGED + 4;
 	pub const OPENS: usize = LOGIC_KIND + 1;
 	/// What the block is given.
 	pub const COINS: usize = OPENS + 2;
@@ -226,13 +230,36 @@ pub(crate) fn whole<C: Ctx>(c: &mut C, w: &[C::V], last: usize, closes: &C::V) {
 	c.disjoint(&open, closes);
 }
 
-/// The kinds of the trees' threads, in the order a row has them.
-pub(crate) const THREADS: [u32; 3] = [STATE, NAMES, SLOTS];
+/// The kinds of the threads of the names and the slots, in the order a row
+/// has them.
+pub(crate) const THREADS: [u32; 2] = [NAMES, SLOTS];
 
-/// The trees' threads: each begun at its root among `came` (eight words
-/// each, one after another), with its kind and number at `begins` (two
-/// words each); and each received at its root among `after`, with its kind
-/// and how many changes at `ends`, which are those at `counts`.
+/// The head of the list that says the change of the outputs' root.
+pub(crate) const ROOT_CHANGED: [u32; 4] = crate::shared::head(0, crate::shared::LEVELS);
+
+/// The change of the outputs' root, received: from the one at `before` of the
+/// row `w` to the one at `after`, its list's head at `head`.
+pub(crate) fn changed<V, B: Bus<V>>(
+	bus: &mut B,
+	w: &[V],
+	head: usize,
+	(before, after): (usize, usize),
+) {
+	let four = |at: usize| Some(&w[at..at + 4]);
+	bus.receive(&[
+		four(head),
+		None,
+		four(before),
+		four(before + 4),
+		four(after),
+		four(after + 4),
+	]);
+}
+
+/// The threads of the names and the slots: each begun at its root among
+/// `came` (eight words each, one after another), with its kind and number at
+/// `begins` (two words each); and each received at its root among `after`,
+/// with its kind and how many changes at `ends`, which are those at `counts`.
 pub(crate) fn threads<C: Ctx, B: Bus<C::V>>(
 	c: &mut C,
 	bus: &mut B,
@@ -241,7 +268,7 @@ pub(crate) fn threads<C: Ctx, B: Bus<C::V>>(
 	(ends, counts, after): (usize, usize, usize),
 ) {
 	let words = |at: usize, count: usize| &w[at..at + count];
-	for tree in 0..3 {
+	for tree in 0..THREADS.len() {
 		let root = came + 8 * tree;
 		let head = Some(words(begins + 2 * tree, 2));
 		bus.send(&[head, Some(words(root, 4)), Some(words(root + 4, 4))]);
@@ -278,7 +305,7 @@ pub(crate) fn state_of<'a, V, B: Bus<V>>(
 }
 
 /// The words of `trees`' roots, one after another, and of its counts.
-pub(crate) fn tree_words(trees: &Trees) -> ([u32; 24], [u32; 3]) {
+pub(crate) fn tree_words(trees: &Trees) -> ([u32; 24], [u32; 2]) {
 	let mut roots = [0; 24];
 	for (at, root) in [&trees.outputs, &trees.names, &trees.slots]
 		.into_iter()
@@ -286,7 +313,7 @@ pub(crate) fn tree_words(trees: &Trees) -> ([u32; 24], [u32; 3]) {
 	{
 		roots[8 * at..][..8].copy_from_slice(&words_of(root));
 	}
-	(roots, [trees.changes, trees.named, trees.slotted])
+	(roots, [trees.named, trees.slotted])
 }
 
 /// The words of what's fixed in the row: the kinds of its lists, and the
@@ -320,7 +347,9 @@ fn fixed() -> impl Iterator<Item = (usize, u32)> {
 	let did = words_of(&slots::did(&NOTHING, &NOTHING));
 	let did = did.into_iter().enumerate();
 	let did = did.map(|(at, word)| (at::DID + at, word));
-	let lists = kinds.into_iter().chain(threads);
+	let changed = ROOT_CHANGED.into_iter().enumerate();
+	let changed = changed.map(|(at, word)| (at::CHANGED + at, word));
+	let lists = kinds.into_iter().chain(threads).chain(changed);
 	lists.chain(heads).chain(keys).chain(did)
 }
 
@@ -533,8 +562,9 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, params: &Params) {
 	);
 	// The trees: from the roots the chain had, to the ones the changes
 	// leave; and the state they're of.
-	let ends = (at::ENDS, at::COUNTS, at::AFTER_TREES);
-	threads(c, bus, &w, (at::BEGINS, at::CAME_TREES), ends);
+	changed(bus, &w, at::CHANGED, (at::CAME_TREES, at::AFTER_TREES));
+	let ends = (at::ENDS, at::COUNTS, at::AFTER_TREES + 8);
+	threads(c, bus, &w, (at::BEGINS, at::CAME_TREES + 8), ends);
 	let laid = (at::AFTER_TREES, at::AFTER_NAMED, at::AFTER + 3);
 	state_of(bus, &w, laid, (state_keys, head(ALONE_64)));
 	// The header before the block's: what its work was done on, the seed.
@@ -698,7 +728,7 @@ pub(crate) fn within<'a, V, B: Bus<V>>(
 			four(regs + 32),
 			four(regs + 36),
 			Some(words(regs + 40, 2)),
-			Some(words(laid.counts, 3)),
+			Some(words(laid.counts, 2)),
 		],
 		[
 			four(laid.state),
@@ -921,7 +951,7 @@ pub fn root(params: &Params, given: &Given, asked: &mut Compressions) -> Root {
 	}
 	// The trees.
 	let (_, counts) = tree_words(given.changed);
-	w[at::COUNTS..at::COUNTS + 3].copy_from_slice(&counts);
+	w[at::COUNTS..at::COUNTS + 2].copy_from_slice(&counts);
 	for (tree, count) in counts.into_iter().enumerate() {
 		w[at::ENDS + 2 * tree + 1] = count;
 	}
@@ -1109,6 +1139,7 @@ pub(crate) mod tests {
 	/// The sizes of the elements of the lists the root sends and receives.
 	pub(crate) const LOGIC_PARTS: [usize; 12] = [1, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 	pub(crate) const TREE_PARTS: [usize; 3] = [2, 4, 4];
+	pub(crate) const CHANGED_PARTS: [usize; 6] = [4, 0, 4, 4, 4, 4];
 	const WRITTEN_PARTS: [usize; 6] = [2, 0, 4, 4, 4, 4];
 	const MIXED_PARTS: [usize; 11] = [2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 
@@ -1127,8 +1158,9 @@ pub(crate) mod tests {
 	}
 
 	/// A table that stands for the rest of a block's: its one row receives
-	/// the logic's first registers and sends its last, receives each tree's
-	/// first root and sends its last, receives the writing of the block's
+	/// the logic's first registers and sends its last, sends the change of the
+	/// outputs' root, receives the names' and the slots' first roots and
+	/// sends their last, receives the writing of the block's
 	/// slot, and sends what the work mixed.
 	fn others() -> Circuit {
 		let mut symbolic = Symbolic::new();
@@ -1139,7 +1171,8 @@ pub(crate) mod tests {
 		let mut at = symbolic.place(&first);
 		symbolic.receive(layout(&mut at, &LOGIC_PARTS));
 		symbolic.send(layout(&mut at, &LOGIC_PARTS));
-		for _ in 0..3 {
+		symbolic.send(layout(&mut at, &CHANGED_PARTS));
+		for _ in 0..2 {
 			symbolic.receive(layout(&mut at, &TREE_PARTS));
 			symbolic.send(layout(&mut at, &TREE_PARTS));
 		}
@@ -1148,18 +1181,21 @@ pub(crate) mod tests {
 		symbolic.finish(0, 0)
 	}
 
-	const OTHERS: usize = 2 * 43 + 6 * 10 + 18 + 42;
+	const OTHERS: usize = 2 * 43 + 20 + 4 * 10 + 18 + 42;
 
-	/// The words of the trees' threads, from `came` to `changed`.
+	/// The words of the change of the outputs' root and of the other trees'
+	/// threads, from `came` to `changed`.
 	pub(crate) fn tree_threads(came: &Trees, changed: &Trees) -> Vec<u32> {
-		let (came, _) = tree_words(came);
+		let (roots, begun) = tree_words(came);
 		let (after, counts) = tree_words(changed);
-		let mut words = Vec::new();
+		let mut words = ROOT_CHANGED.to_vec();
+		words.extend(roots[..8].iter().chain(&after[..8]));
 		for (tree, kind) in THREADS.into_iter().enumerate() {
-			words.extend([kind, 0]);
-			words.extend(&came[8 * tree..8 * tree + 8]);
+			let own = 8 * (tree + 1)..8 * (tree + 2);
+			words.extend([kind, begun[tree]]);
+			words.extend(&roots[own.clone()]);
 			words.extend([kind, counts[tree]]);
-			words.extend(&after[8 * tree..8 * tree + 8]);
+			words.extend(&after[own]);
 		}
 		words
 	}
@@ -1249,7 +1285,6 @@ pub(crate) mod tests {
 			trees: trees(),
 			kept: [12; 32],
 			changed: Trees {
-				changes: 1,
 				outputs: [8; 32],
 				slotted: 1,
 				slots: [13; 32],
@@ -1362,7 +1397,7 @@ pub(crate) mod tests {
 				circuit.receives.len(),
 				circuit.public_sends.len()
 			),
-			(26, 6, 1)
+			(25, 6, 1)
 		);
 		assert_eq!((circuit.public_words, circuit.program_cols), (PUBLIC, 0));
 		assert!(circuit.muls.is_empty());

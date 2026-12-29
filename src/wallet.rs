@@ -91,6 +91,10 @@ use std::path::{Path, PathBuf};
 
 /// The wallet's file, in the data directory.
 pub const FILE: &str = "wallet.dat";
+/// The most bytes of a transaction it makes, where the rules let one be more:
+/// room for some 3,300 outputs gathered together. (More is for policies of
+/// many signatures, which it has none of.)
+const LONGEST: usize = 64 << 10;
 /// How many addresses a wallet has, unless `--max-addresses` says.
 pub const DEFAULT_ADDRESSES: u32 = 20;
 /// The most `--max-addresses` can be: each is a key made as the node starts.
@@ -1030,7 +1034,7 @@ impl Wallet {
 		for (number, owned) in free {
 			let new_signer = chosen.iter().all(|(n, _)| *n != number);
 			let more = signers + usize::from(new_signer);
-			if bytes(more, chosen.len() + 1, 2) > rules.max_tx {
+			if bytes(more, chosen.len() + 1, 2) > rules.max_tx.min(LONGEST) {
 				continue;
 			}
 			signers = more;
@@ -1154,7 +1158,7 @@ impl Wallet {
 			// (Its length is the same whatever the change.)
 			let draft = self.draft(chosen, &[change(1)], does);
 			let length = draft.as_bytes().len();
-			match length <= rules.max_tx {
+			match length <= rules.max_tx.min(LONGEST) {
 				true => Ok(rate.saturating_mul(length as u64)),
 				false => Err(Unpaid::TooMany),
 			}
@@ -2475,7 +2479,7 @@ mod tests {
 		// More inputs than a transaction holds.
 		let mut world = World::new("wallet-many");
 		let a = world.address(0);
-		let room = (RULES.max_tx - bytes(1, 0, 2)) / INPUT;
+		let room = (LONGEST - bytes(1, 0, 2)) / INPUT;
 		let many = vec![transaction::output(&a, RULES.dust, &[0; 4]); room + 10];
 		world.block(&[], &many);
 		let need = RULES.dust * (room as u64 + 5);
@@ -2491,7 +2495,7 @@ mod tests {
 				.len(),
 			room
 		);
-		assert!(all.draft.as_bytes().len() <= RULES.max_tx);
+		assert!(all.draft.as_bytes().len() <= LONGEST);
 		world.send(&all).unwrap();
 	}
 

@@ -49,13 +49,15 @@ pub fn climb(head: Sum, seed: Sum, leaf: Sum, place: Sum, root: Sum) -> Vec<Sum>
 	vec![head, seed, leaf, place, root]
 }
 
-/// A leaf of the state's tree changed for another ([`crate::change`]): the
-/// reference numbers its changes so.
+/// A node of the state's tree of outputs changed for another
+/// ([`crate::shared`]): a leaf, for the items that ask it. The reference
+/// numbers its changes so.
 pub const CHANGE: u32 = 1 << 2;
 
 /// The list that says what an item changes in a tree. `head` is four words
 /// as one element: the kind, and the place's lowest three words, the lowest
-/// first; `rest` is its highest word. Then the leaf that was there and the
+/// first; `rest` is its highest word. (A place of the outputs' is two words:
+/// the third is how high the node is, which for a leaf is nothing.) Then the leaf that was there and the
 /// leaf that's put, eight words each as two elements. Allocates: circuits are made once.
 pub fn change(head: Sum, rest: Sum, before: [Sum; 2], after: [Sum; 2]) -> Vec<Sum> {
 	let parts = before.into_iter().chain(after);
@@ -69,8 +71,8 @@ pub const NAME_CHANGE: u32 = 1 << 16;
 pub const SLOT_CHANGE: u32 = 1 << 17;
 
 /// The roots of the tree of names and of the slots, as one change leaves
-/// each for the next: threads, as [`STATE`] is. The reference numbers what's
-/// kept of its tree of names so.
+/// each for the next ([`crate::change`]): threads, so that every change is in
+/// one, each once. The reference numbers what's kept of its tree of names so.
 pub const NAMES: u32 = 1 << 15;
 pub const SLOTS: u32 = 1 << 18;
 
@@ -81,12 +83,7 @@ pub const SLOTS: u32 = 1 << 18;
 /// The reference numbers its logic's thread so.
 pub const LOGIC: u32 = 1 << 5;
 
-/// The state's root as one change leaves it for the next
-/// ([`crate::change`]): a thread, so that every change is in it, each once.
-/// The reference numbers what's kept of its tree of outputs so.
-pub const STATE: u32 = 1 << 6;
-
-/// The list that says the state's root after `head`'s number of changes.
+/// The list that says a tree's root after `head`'s number of changes.
 /// `head` is two words as one element: the kind, and the number. Then the
 /// root, eight words as two elements. Allocates: circuits are made once.
 pub fn state(head: Sum, root: [Sum; 2]) -> Vec<Sum> {

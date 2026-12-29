@@ -14,8 +14,8 @@
 //! A block more than one proof holds is proven in parts, each of a run of
 //! its items in their order. What one part ends with and the next begins
 //! from is how far the block has come ([`Within`]): the logic's registers
-//! as the last item left them, the height, how many changes the state has
-//! had and its root, and the id of the header before the block's. Its hash
+//! as the last item left them, the height, the roots of the state's trees
+//! and how many changes some have had, and the id of the header before the block's. Its hash
 //! is in a domain of its own, so no proof takes one for the hash of a
 //! reach: a chain's proof that ends part way through a block states what no
 //! header does. The reference's, but for names and the set of what's
@@ -72,11 +72,11 @@ pub fn state_of(outputs: &Hash, names: &Hash, slots: &Hash) -> Hash {
 	domain::hash(Domain::State, &[outputs, &named])
 }
 
-/// The state's trees, as a block has changed them: how many changes each
-/// has had in it, and its root after them.
+/// The state's trees, as a block has changed them: the root of each, and
+/// how many changes the names and the slots have had in it. (The outputs'
+/// are made together, a leaf's at a time: [`crate::shared`].)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trees {
-	pub changes: u32,
 	pub outputs: Hash,
 	pub named: u32,
 	pub names: Hash,
@@ -121,7 +121,7 @@ pub const WITHIN: usize = 80;
 /// each part is words a row has side by side.
 pub mod within {
 	pub const REGISTERS: usize = 0;
-	/// How many changes of the outputs, of the names and of the slots.
+	/// How many changes of the names and of the slots.
 	pub const COUNTS: usize = 44;
 	pub const STATE: usize = 48;
 	pub const TIP: usize = 56;
@@ -136,14 +136,14 @@ impl Within {
 	}
 
 	/// Its words, as hashed: the registers as the logic's lists have them
-	/// ([`crate::items`]); how many changes of each tree, together; the
-	/// root of the outputs; the tip; the roots of the names and the slots.
+	/// ([`crate::items`]); how many changes of the names and the slots,
+	/// together; the root of the outputs; the tip; the roots of the names and the slots.
 	pub fn words(&self) -> [u32; WITHIN] {
 		let mut words = [0; WITHIN];
 		let registers = register_words(self.number, &self.registers);
 		words[within::REGISTERS..][..registers.len()].copy_from_slice(&registers);
 		let trees = &self.trees;
-		words[within::COUNTS..][..3].copy_from_slice(&[trees.changes, trees.named, trees.slotted]);
+		words[within::COUNTS..][..2].copy_from_slice(&[trees.named, trees.slotted]);
 		for (at, hash) in [
 			(within::STATE, &trees.outputs),
 			(within::TIP, &self.tip),
@@ -210,7 +210,6 @@ mod tests {
 		// it, and none of it is a reach's.
 		let registers = Registers::begin(3, 1 << 33).unwrap();
 		let trees = Trees {
-			changes: 9,
 			outputs: [4; 32],
 			named: 10,
 			names: [6; 32],
@@ -226,7 +225,7 @@ mod tests {
 		let words = within.words();
 		assert_eq!(&words[..42], &register_words(7, &registers));
 		assert_eq!(within.height(), 3);
-		assert_eq!(&words[within::COUNTS..][..4], &[9, 10, 11, 0]);
+		assert_eq!(&words[within::COUNTS..][..4], &[10, 11, 0, 0]);
 		assert_eq!(words[42..44], [0, 0]);
 		assert_eq!(
 			&words[within::TIP..within::TIP + 2],
@@ -254,10 +253,6 @@ mod tests {
 			},
 		];
 		for changed in [
-			Trees {
-				changes: 8,
-				..trees
-			},
 			Trees {
 				outputs: [5; 32],
 				..trees

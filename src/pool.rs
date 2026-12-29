@@ -70,7 +70,8 @@ use std::marker::PhantomData;
 /// What a node relays and keeps: none of it a rule of blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rules {
-	/// The most bytes a transaction may be.
+	/// The most bytes a transaction may be. By default, room for twenty
+	/// signatures.
 	pub max_tx: usize,
 	/// The least fee, in units a byte of the whole transaction
 	/// ([`counted`]).
@@ -81,7 +82,7 @@ pub struct Rules {
 
 impl Rules {
 	pub const DEFAULT: Self = Self {
-		max_tx: 64 << 10,
+		max_tx: 128 << 10,
 		min_fee: 25,
 		dust: 160_000,
 	};
@@ -2041,6 +2042,30 @@ mod tests {
 			DEFAULT_SIZE,
 		);
 		assert_eq!(short.pays(COIN / 10), Err(Refusal::TooLong));
+		// Of the default's length: twenty signatures of a way of 32 keys, with
+		// one that pays the fee among them; and 11 of 15, which half of it
+		// wouldn't hold.
+		let length = |need: usize, listed: usize, payers: usize| {
+			let keys: Vec<Address> = (0..listed).map(|at| [at as u8; 32]).collect();
+			let coin = output(&keys[0], COIN, &[0; 4]);
+			let using = Using {
+				policy: Policy(&[Way::signed(need as u8, &keys)]),
+				way: 0,
+				inputs: &[Input::of(1, &coin)],
+				updates: &[],
+				signing: u32::MAX >> (32 - need),
+				secret: None,
+				state: 0,
+				covered: 0,
+			};
+			let payers = vec![([99; 32], Input::of(2, &coin)); payers];
+			let draft = Draft::with_policies(&payers, &[using], &[coin, coin]).unwrap();
+			draft.as_bytes().len()
+		};
+		let most = Rules::DEFAULT.max_tx;
+		assert!(length(20, 32, 0) <= most && length(19, 32, 1) <= most);
+		assert!(length(21, 32, 0) > most);
+		assert!((most / 2 + 1..most).contains(&length(11, 15, 0)));
 		// None of those bans its sender, or is taken if it comes again.
 		for refused in [
 			Refusal::FeeTooLow,

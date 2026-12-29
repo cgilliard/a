@@ -9,8 +9,8 @@
 //! - the signatures' climbs, their WOTS+ keys and the signatures
 //!   themselves ([`crate::climb`], [`crate::wots`], [`crate::signed`]);
 //! - the items, a table of each kind ([`crate::items`]);
-//! - the changes of the state's outputs, and of its blocks' slots
-//!   ([`crate::change`]);
+//! - the changes of the state's outputs, all of a leaf's together
+//!   ([`crate::shared`]), and of its blocks' slots ([`crate::change`]);
 //! - the work of the header before: the text, the cache, the items, the
 //!   steps and the mixing ([`crate::worked`]);
 //! - the operations on names, a table of each kind, and the changes of the
@@ -60,7 +60,7 @@
 
 use crate::argument::TABLES_MOST;
 use crate::block::{self, Given, Root};
-use crate::change::{self, Changes, LEVELS};
+use crate::change::{self, Changes};
 use crate::circuit::{Circuit, Table};
 use crate::climb::{self, Climbs};
 use crate::compression::{self, Compressions};
@@ -75,6 +75,7 @@ use crate::network::Network;
 use crate::part;
 use crate::policy::{self, Shown};
 use crate::reach::{Reach, Trees, Within};
+use crate::shared::{self, LEVELS, Shared};
 use crate::signed::{self, Asked, Signatures};
 use crate::slots::{self, During, SLOTS_HEIGHT, Slot};
 use crate::sphincs::SIGNATURE_SIZE;
@@ -187,7 +188,6 @@ const UPDATE_ASKS: usize = 6;
 const POLICY_ASKS: usize = 18;
 const COVERED_ASKS: usize = OUTPUT_ASKS + 1;
 const WAY_KEY_ASKS: usize = 1;
-const CHANGE_ASKS: usize = 2 * LEVELS;
 const NAME_ASKS: usize = 2 * name::HEIGHT as usize;
 const SLOT_ASKS: usize = 2 * SLOTS_HEIGHT as usize;
 const ROOT_ASKS: usize = block::ASKS;
@@ -217,7 +217,7 @@ impl Circuits {
 			item(Kind::Signer),
 			item(Kind::Input),
 			item(Kind::Output),
-			change::circuit(&change::OUTPUTS),
+			shared::circuit(),
 			change::circuit(&change::SLOTS),
 			worked::text(),
 			worked::text(),
@@ -314,8 +314,7 @@ impl Room {
 			self.commits * COMMIT_ASKS + self.reveals * REVEAL_ASKS + self.updates * UPDATE_ASKS;
 		let policies =
 			self.policies * POLICY_ASKS + self.covered * COVERED_ASKS + self.keys * WAY_KEY_ASKS;
-		let changes =
-			self.changes() * CHANGE_ASKS + self.names() * NAME_ASKS + self.slotted() * SLOT_ASKS;
+		let changes = 2 * self.nodes() + self.names() * NAME_ASKS + self.slotted() * SLOT_ASKS;
 		signed + items + named + policies + changes
 	}
 
@@ -323,6 +322,12 @@ impl Room {
 	/// first input itself.
 	fn changes(&self) -> usize {
 		self.inputs + self.outputs + self.policies + self.covered
+	}
+
+	/// The most nodes of the tree of outputs that those change, wherever what
+	/// it spends is: what it makes is side by side.
+	const fn nodes(&self) -> usize {
+		shared::most(self.inputs + self.policies, self.outputs + self.covered)
 	}
 
 	/// How many changes of the names it has room for, and of the slots: of
@@ -399,13 +404,14 @@ fn policy_takes(shown: &Shown) -> [usize; COUNTS] {
 }
 
 /// The room of a block's first leaf, the root's: a block that fits it is
-/// proven in one leaf, as most are.
+/// proven in one leaf, as most are. It's of as many signers as its hashing has
+/// room for in 2^14 rows: one more would double them.
 pub const ROOT_ROOM: Room = Room {
 	transactions: 16,
-	signers: 8,
-	inputs: 16,
-	outputs: 32,
-	signatures: 8,
+	signers: 15,
+	inputs: 32,
+	outputs: 64,
+	signatures: 15,
 	..Room::NONE
 };
 
@@ -639,7 +645,7 @@ pub struct Proving {
 	keys: Wots,
 	signatures: Signatures,
 	items: Items,
-	changes: Changes,
+	changes: Shared,
 	slots: Changes,
 	names: Changes,
 	way_keys: Keys,
@@ -700,7 +706,7 @@ fn sizes(circuits: &Circuits, room: Room, leaf: Leaf, items: usize) -> [usize; T
 		of(table::ITEMS + 1, signers),
 		of(table::ITEMS + 2, inputs),
 		of(table::ITEMS + 3, outputs),
-		of(table::CHANGE, room.changes() * LEVELS),
+		of(table::CHANGE, room.nodes()),
 		of(table::SLOTS, room.slotted() * SLOTS_HEIGHT as usize),
 		TEXT_ROW * WINDOWS,
 		TEXT_ROW << params.log_cache,
@@ -810,7 +816,7 @@ impl Proving {
 			keys: Wots::with_room(signatures * signed::KEYS),
 			signatures: Signatures::with_room(signatures),
 			items: Items::with_room(network, counts),
-			changes: Changes::with_room(change::OUTPUTS, changes),
+			changes: Shared::with_room(changes, biggest(Room::nodes)),
 			slots: Changes::with_room(change::SLOTS, slotted),
 			names: Changes::with_room(change::NAMES, names),
 			way_keys: Keys::with_room(biggest(|room| room.keys)),
@@ -1123,11 +1129,7 @@ impl Proving {
 	}
 
 	fn change(&mut self, change: &Change, ways: &mut impl Ways) {
-		let path = ways.output(change);
-		let trees = &mut self.trees;
-		let [before, after] = (self.changes).push(change, trees.changes, &path, &mut self.asked);
-		assert!(before == trees.outputs, "a path that isn't of the state");
-		(trees.changes, trees.outputs) = (trees.changes + 1, after);
+		self.changes.push(change, &ways.output(change));
 	}
 
 	/// What an item did to a slot.
@@ -1147,7 +1149,7 @@ impl Proving {
 		let path = &mut path[..changes.levels()];
 		ways.named(named, path);
 		let leaves = [named.before, named.after];
-		let [before, after] = changes.push_at(named.place, leaves, *count, path, &mut self.asked);
+		let [before, after] = changes.push(named.place, leaves, *count, path, &mut self.asked);
 		assert!(before == *root, "a path that isn't of the state");
 		(*count, *root) = (*count + 1, after);
 	}
@@ -1155,6 +1157,10 @@ impl Proving {
 	/// Closes the leaf, the block ending with it if `closes`: its row is
 	/// made, and how far the block has come after it.
 	fn close(&mut self, closes: bool) {
+		let outputs = &mut self.trees.outputs;
+		let [before, after] = self.changes.close(outputs, &mut self.asked);
+		assert!(before == *outputs, "paths that aren't of the state");
+		*outputs = after;
 		let last = (self.items.number(), &self.registers);
 		match self.leaf {
 			Leaf::Root => {
@@ -1696,7 +1702,7 @@ pub(crate) mod tests {
 			tip: header.id(),
 		};
 		assert_eq!(after, expected);
-		assert_eq!(proving.trees.changes, 7);
+		assert_eq!(proving.changes.len(), 7);
 		let most = proving.most();
 		let tables = proving.tables(circuits());
 		// Every table is of the most rows a block of the room has, though
@@ -2227,6 +2233,24 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn a_room_has_rows_for_every_change() {
+		// Whatever it spends, by a signer or a policy, may be far from all the
+		// rest; what it makes, bound by a policy or not, is side by side, but
+		// may begin at the last place under many nodes.
+		for room in PART_ROOMS.iter().chain([&ROOT_ROOM]) {
+			let spent = (room.inputs + room.policies) as u64;
+			let made = room.changes() as u64 - spent;
+			let apart = (1 << LEVELS) / spent.max(1);
+			let places = (0..spent).map(|at| at * apart + apart / 2);
+			let places = places.chain((0..made).map(|at| (1 << 40) - 1 + at));
+			let nodes: std::collections::BTreeSet<(usize, u64)> = places
+				.flat_map(|at| (1..=LEVELS).map(move |height| (height, at >> height)))
+				.collect();
+			assert!(nodes.len() <= room.nodes(), "{room:?}: {}", nodes.len());
+		}
+	}
+
+	#[test]
 	fn no_part_is_bigger_than_the_roots_leaf() {
 		// What a prover has in memory of a leaf goes by its tables' words,
 		// each at its most rows. A part of any kind takes no more than the
@@ -2691,7 +2715,6 @@ pub(crate) mod tests {
 			number: 3,
 			registers,
 			trees: Trees {
-				changes: 1,
 				slotted: 1,
 				..state.trees()
 			},
@@ -2790,7 +2813,7 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	#[should_panic(expected = "a path that isn't of the state")]
+	#[should_panic(expected = "paths that aren't of the state")]
 	fn a_path_that_isnt_of_the_state() {
 		let came = came();
 		let mut proving = Proving::with_room(&DEV, circuits(), ROOM);
@@ -2800,6 +2823,7 @@ pub(crate) mod tests {
 			.unwrap();
 		let drafts = drafts(&came);
 		let _ = proving.transaction(&signed(&drafts[0]), &mut |_: &Change| [[1; 32]; LEVELS]);
+		proving.close(false);
 	}
 
 	#[test]

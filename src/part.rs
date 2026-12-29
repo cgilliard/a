@@ -9,9 +9,10 @@
 //! - **the logic** goes on from the registers the items before left: the
 //!   row sends them as the first of the logic's thread ([`crate::items`]),
 //!   and receives the last.
-//! - **the state** goes on from the root it had after so many changes: the
-//!   row begins the state's thread there ([`crate::change`]), and receives
-//!   where it ends.
+//! - **the state** goes on from the roots it had: the row receives the one
+//!   change of the outputs' root that the part's items come to
+//!   ([`crate::shared`]), and begins the threads of the names and the slots
+//!   where they'd come to ([`crate::change`]) and receives where they end.
 //!
 //! Where the part ends is the prover's to say, as the root's is: if the
 //! block ends here, it's whole, as much is made as spent and given, and the
@@ -62,13 +63,16 @@ pub mod at {
 	/// The logic's kind, and its last registers ([`crate::items::said`]).
 	pub const LOGIC_KIND: usize = BEGIN + 8;
 	pub const LAST: usize = LOGIC_KIND + 1;
-	/// The threads of the trees: each one's kind and how many changes it
-	/// begins after, and its kind and how many it ends after; how many of
-	/// each, together; and the roots they end with, one after another.
-	pub const BEGINS: usize = LAST + crate::items::REGISTERS;
-	pub const ENDS: usize = BEGINS + 6;
-	pub const COUNTS: usize = ENDS + 6;
-	pub const TREES: usize = COUNTS + 3;
+	/// What says the change of the outputs' root ([`crate::shared::head`]).
+	pub const CHANGED: usize = LAST + crate::items::REGISTERS;
+	/// The threads of the names and the slots: each one's kind and how many
+	/// changes it begins after, and its kind and how many it ends after; how
+	/// many of each, together; and the roots the trees end with, one after
+	/// another.
+	pub const BEGINS: usize = CHANGED + 4;
+	pub const ENDS: usize = BEGINS + 4;
+	pub const COUNTS: usize = ENDS + 4;
+	pub const TREES: usize = COUNTS + 2;
 	/// The names' part of the state they're of.
 	pub const NAMED: usize = TREES + 24;
 	/// How far the chain has come, if the block ends here; its hash, and its
@@ -109,7 +113,14 @@ fn fixed() -> impl Iterator<Item = (usize, u32)> {
 		.enumerate()
 		.flat_map(|(tree, kind)| [(at::BEGINS + 2 * tree, kind), (at::ENDS + 2 * tree, kind)]);
 	let kinds = [(at::LOGIC_KIND, LOGIC), (at::REACH_KIND, REACH)];
-	kinds.into_iter().chain(threads).chain(heads).chain(keys)
+	let changed = block::ROOT_CHANGED.into_iter().enumerate();
+	let changed = changed.map(|(at, word)| (at::CHANGED + at, word));
+	kinds
+		.into_iter()
+		.chain(changed)
+		.chain(threads)
+		.chain(heads)
+		.chain(keys)
 }
 
 /// Where the row has how far the block had come, and has.
@@ -151,15 +162,14 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	// The logic: from the registers the items before left, to the last.
 	bus.send(&registers(&w, at::LOGIC_KIND, CAME.registers));
 	bus.receive(&registers(&w, at::LOGIC_KIND, at::LAST));
-	// The trees: from the roots after the changes before, to the last. The
-	// roots of the outputs and of the names aren't side by side in what the
-	// block had come to, so the outputs' thread is begun on its own.
-	for tree in 0..3 {
+	// The trees: from the roots after the changes before, to the last.
+	block::changed(bus, &w, at::CHANGED, (CAME.state, at::TREES));
+	for tree in 0..THREADS.len() {
 		let count = CAME.counts + tree;
 		same(c, words(at::BEGINS + 2 * tree + 1, 1), words(count, 1));
 	}
-	let ends = (at::ENDS, at::COUNTS, at::TREES);
-	threads_from(c, bus, &w, ends);
+	let ends = (at::ENDS, at::COUNTS, at::TREES + 8);
+	block::threads(c, bus, &w, (at::BEGINS, CAME.names), ends);
 	let laid = (at::TREES, at::NAMED, at::AFTER + 3);
 	state_of(bus, &w, laid, ([key(2), key(3)], head(4)));
 	// Where the block ends, if it does here: whole, and as much made as
@@ -197,29 +207,6 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 		said_low,
 		said_high,
 	]);
-}
-
-/// The trees' threads, begun where the block had come to, and ended as
-/// [`block::threads`] ends them.
-fn threads_from<C: Ctx, B: Bus<C::V>>(
-	c: &mut C,
-	bus: &mut B,
-	w: &[C::V],
-	ends: (usize, usize, usize),
-) {
-	let words = |at: usize, count: usize| &w[at..at + count];
-	let roots = [CAME.state, CAME.names, CAME.names + 8];
-	for (tree, root) in roots.into_iter().enumerate() {
-		let head = Some(words(at::BEGINS + 2 * tree, 2));
-		bus.send(&[head, Some(words(root, 4)), Some(words(root + 4, 4))]);
-	}
-	let (ends, counts, after) = ends;
-	for tree in 0..3 {
-		let root = after + 8 * tree;
-		let head = Some(words(ends + 2 * tree, 2));
-		bus.receive(&[head, Some(words(root, 4)), Some(words(root + 4, 4))]);
-		same(c, words(ends + 2 * tree + 1, 1), words(counts + tree, 1));
-	}
 }
 
 /// The circuit of the row.
@@ -304,14 +291,11 @@ pub fn part(given: &Given, asked: &mut Compressions) -> Row {
 	w[at::LAST..at::LAST + crate::items::REGISTERS]
 		.copy_from_slice(&crate::items::register_words(number, last));
 	let came = &given.came.trees;
-	for (tree, count) in [came.changes, came.named, came.slotted]
-		.into_iter()
-		.enumerate()
-	{
+	for (tree, count) in [came.named, came.slotted].into_iter().enumerate() {
 		w[at::BEGINS + 2 * tree + 1] = count;
 	}
 	let (_, counts) = block::tree_words(given.changed);
-	w[at::COUNTS..at::COUNTS + 3].copy_from_slice(&counts);
+	w[at::COUNTS..at::COUNTS + 2].copy_from_slice(&counts);
 	for (tree, count) in counts.into_iter().enumerate() {
 		w[at::ENDS + 2 * tree + 1] = count;
 	}
@@ -359,7 +343,7 @@ pub fn stated(before: &Hash, after: &Hash) -> [u32; PUBLIC] {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::block::tests::{LOGIC_PARTS, TREE_PARTS, layout};
+	use crate::block::tests::{CHANGED_PARTS, LOGIC_PARTS, TREE_PARTS, layout, tree_threads};
 	use crate::circuit::{Table, balanced};
 	use crate::coins::new_coins;
 	use crate::compression;
@@ -374,11 +358,12 @@ mod tests {
 		MADE.get_or_init(|| [circuit(), compression::circuit(), others()])
 	}
 
-	const OTHERS: usize = 2 * 43 + 6 * 10;
+	const OTHERS: usize = 2 * 43 + 20 + 4 * 10;
 
 	/// A table that stands for the rest of a part's: its one row receives
-	/// the logic's first registers and sends its last, and receives each
-	/// tree's first root and sends its last.
+	/// the logic's first registers and sends its last, sends the change of the
+	/// outputs' root, and receives the names' and the slots' first roots and
+	/// sends their last.
 	fn others() -> Circuit {
 		let mut symbolic = Symbolic::new();
 		let first = symbolic.free();
@@ -388,7 +373,8 @@ mod tests {
 		let mut at = symbolic.place(&first);
 		symbolic.receive(layout(&mut at, &LOGIC_PARTS));
 		symbolic.send(layout(&mut at, &LOGIC_PARTS));
-		for _ in 0..3 {
+		symbolic.send(layout(&mut at, &CHANGED_PARTS));
+		for _ in 0..2 {
 			symbolic.receive(layout(&mut at, &TREE_PARTS));
 			symbolic.send(layout(&mut at, &TREE_PARTS));
 		}
@@ -421,14 +407,7 @@ mod tests {
 			words.extend(crate::items::register_words(came.number, &came.registers));
 			words.push(LOGIC);
 			words.extend(crate::items::register_words(self.last.0, &self.last.1));
-			for (tree, kind) in THREADS.into_iter().enumerate() {
-				let (roots, counts) = block::tree_words(&came.trees);
-				words.extend([kind, counts[tree]]);
-				words.extend(&roots[8 * tree..8 * tree + 8]);
-				let (roots, counts) = block::tree_words(&self.changed);
-				words.extend([kind, counts[tree]]);
-				words.extend(&roots[8 * tree..8 * tree + 8]);
-			}
+			words.extend(tree_threads(&came.trees, &self.changed));
 			words.resize(1 << circuits()[2].log_cols, 0);
 			words
 		}
@@ -476,7 +455,6 @@ mod tests {
 			},
 			last: (2, end),
 			changed: Trees {
-				changes: 1,
 				outputs: [8; 32],
 				slotted: 1,
 				..Trees::of(&[3; 32], &[10; 32], &[11; 32])
@@ -550,7 +528,7 @@ mod tests {
 				circuit.receives.len(),
 				circuit.public_sends.len()
 			),
-			(18, 5, 1)
+			(17, 5, 1)
 		);
 		assert_eq!((circuit.public_words, circuit.program_cols), (PUBLIC, 0));
 		assert!(circuit.muls.is_empty());
@@ -648,9 +626,8 @@ mod tests {
 		for at in [
 			at::BEGINS + 1,
 			at::BEGINS + 3,
-			at::BEGINS + 5,
 			at::ENDS + 1,
-			at::ENDS + 5,
+			at::ENDS + 3,
 			at::AFTER,
 			at::AFTER + 2,
 			at::AFTER + 11,

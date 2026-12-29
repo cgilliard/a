@@ -144,7 +144,7 @@ pass values to each other. These come from the reference:
 |---|---|---|
 | Hashing | One a BLAKE3 compression | All hashing is done here, for the others |
 | Items | One each | A transaction's start, a signer, an input, an output |
-| State | One a level of the tree | Takes an output away, or adds one: 41 levels |
+| State | One a node of the tree that changes | Takes outputs away and adds them, all together |
 | Work | 65,536 steps, and the 16 MB cache | The memory-hard work of header N-1 |
 | Block | One | Begins and ends the block, and holds the rest together |
 
@@ -267,18 +267,242 @@ saying so was easy to read as a detail of its prover.
 leaves are proven at once, each is wrapped by itself, and the runs are joined two by
 two; one more join adds the block to the chain. The largest block of payments is
 1,048 leaves: eleven rounds of joining, where steps would be 1,048 proofs one after
-another. A wrap, a step and a join each take the same, about 9 s on this machine, so
-that's about two minutes in place of two and a half hours, with blocks ten minutes
-apart. This miner only steps and never needs the others. Checking a block costs the
+another. A wrap, a step and a join each take about the same, 10.4 to 11.5 s on this
+machine, so that's under two and a half minutes in place of three hours, with blocks
+ten minutes apart. This miner only steps and never needs the others. Checking a block costs the
 same either way, and miners of both kinds can follow each other on one chain.
 
 A run of leaves that begins part way through a block is no chain's proof, and can't be
 passed off as one. How far a block has come is hashed in another domain than how far a
 chain has come, and whoever checks holds the proof to begin where the chain began.
 
-A pool may also want larger parts, and to prove signatures as transactions arrive,
-before it knows the block. Both would be more names on the list. That's best
-decided together with whoever writes the pool's software, before launch.
+That still leaves a pool waiting for the block before: a part begins from the state
+that block leaves, so none can be proven earlier. The next section changes that.
+
+### Proving transactions before the block is known **[agreed]**
+
+**What it's for.** A pool proves transactions as they reach it, with no block in mind.
+When a block arrives, it does two things at the same moment:
+
+1. It sends its miners the next block to work on.
+2. It starts the **final step**: it joins what it has proven to that block.
+
+Mining should nearly always take longer than the final step, so that nobody waits for a
+proof. The aim is a full block's final step in 5 to 20 s on one A100.
+
+**What stays.** This node remains the simple miner. It uses the processor only, does one
+thing after another, and has no pipeline and no GPU code. A block of one part takes the
+same 17 to 18 s. And there's **one way to prove a block, not two**: our miner joins one
+part made just as a pool makes its many.
+
+#### Why it isn't possible today
+
+Each part proves two kinds of things together:
+
+| | Changes with the next block? | Share of a part |
+|---|---|---|
+| The transactions: signatures, and that each is whole | No | nearly 90% |
+| The state: each coin is there, and what's left after | Yes | the rest |
+
+So they're separated.
+
+#### The three parts
+
+| Part | Proves | Knows the block? |
+|---|---|---|
+| **The first part**, as today | The work of the header before, up to 15 signers' payments, and the state they leave | Yes |
+| **A transaction part**, new | Transactions: every rule but those of the state. It states the list of what they do | **No** |
+| **A state part**, new | That such a list, done to the state, leaves the next state | Yes |
+
+- A small block is the first part alone.
+- A larger one is the first part, then state parts. Each takes in one or more transaction
+  parts. The last has the reward.
+- **Both new parts replace today's four** (general, outputs, inputs, policies).
+
+A transaction's rules are written once. The same tables check them in the first part
+and in a transaction part. Only one new table, the list, stands between them and the
+state.
+
+#### What a transaction part states
+
+A list, hashed, of what its transactions do, in order:
+
+| Entry | |
+|---|---|
+| A coin spent | Its position and hash, and the lowest part of its way up the tree (below) |
+| A coin made | Its hash. It has no position yet: the state part gives it one |
+| A name updated | Its record before and after |
+| A commitment, a reveal, a secret shown | What goes in the block's slot, or out of an earlier one |
+| A slot read | For a policy that asks how old a coin is |
+| A transaction's end | What it spent and made in all |
+
+**Rules about height still hold later.** A part is checked as if it were in a block of
+some height, whose first new position is some number, and states both. "Not before
+height H", "at least N blocks old" and "made in an earlier block" all stay true in any
+later block. So the state part checks only that its block is no earlier than that.
+
+**Parts follow each other like today's.** The list goes on from one transaction part to
+the next, so they're joined by the join we have, and a transaction may be of any size.
+
+#### What a state part does with it
+
+- **It can leave any transaction out.** If the block that arrived already has some of
+  them, the rest of the part is still good. It's all of a transaction or none: one that
+  runs on past the state part has to go on in the next.
+- **It adds up** what was spent and made, for the block's balance.
+- **It changes the state:** every coin of its list at once.
+
+**All its coins share their way up.** Today each coin's change is a way of its own, 41
+levels to the root. Most of those levels are the same for thousands of coins. In the new
+table a row is a node of the tree that changes, whichever coins are below it, and it's
+there once. New coins lie side by side, so theirs is nearly all shared.
+
+*Tried in a scratch copy: 128 words and 123 rules a row (today's has 128 and 172). 15
+coins took 144 rows in place of 615. 2,048 spent and 2,048 made took 49,447 in place of
+167,936. Refused: a coin spent twice, one left out, one swapped, one moved, a node beside
+the way changed, and any word of a row changed.*
+
+**The lowest levels are proven ahead.** What another block changes is mostly near the top
+of the tree, and seldom close to a given coin. So a transaction part also climbs the
+first levels from each coin it spends, 4 to 18 of them, and lists the node it comes to,
+before and after. The state part goes on from there.
+
+If another block did change something under that node, the state part climbs from the
+coin itself. Nothing is proven again. That was so for 6 to 16% of coins in a simulation of
+full blocks, on chains from 1 to 100 years old.
+
+How far up to climb is the prover's to choose for each coin, and may be nothing. Ours
+always chooses nothing: it already knows the block.
+
+#### How they're joined
+
+One new kind of node, and the wrap, the step and the join as they are:
+
+```text
+ before the block               when it arrives
+
+ transaction part - wrap -+
+ transaction part - wrap -+- joins ------+
+ transaction part - wrap -+              |
+                          state part - TIE -+
+                                            +- joins - the chain's proof
+ the chain so far - STEP by the first part -+
+```
+
+- **The tie** checks a state part, and the proof of the very list it took in. What it
+  states is a run of the block like any other.
+- **Nobody can pass off a list as a chain.** It's hashed in a domain of its own, as how
+  far a block has come is now.
+
+| | Our miner | A pool |
+|---|---|---|
+| Transaction parts | One at a time, once it has picked its transactions | Many, as transactions arrive |
+| Joining those | Seldom any to join | As they're proven |
+| State parts, ties | One after another | At the same time, on every card it has |
+| The search for a nonce | As now | From the moment the block arrives |
+
+A pool can also send its miners a block of the reward alone first, and larger ones as
+their proofs are done. That's up to its software. The rules allow it: a state part rests
+only on what's before it, so a larger block keeps all but the last of a smaller one's.
+
+#### Sizes
+
+The rows are what checking a part takes, laid out with the real tables. The list, and
+what's done to the slots, had stand-ins of about the same size **[measure]**. A node has
+room for 524,288 and 65,536.
+
+| Transaction parts | Holds | Words | Rows of its wrap |
+|---|---|---|---|
+| Payments | 64 signatures, 256 coins in, 256 out, names | 50 million | 308,634 and 16,874 |
+| Payments, large | 256 signatures, 1,024 in, 1,024 out, names | 198 million | 321,512 and 20,457 |
+| Bulk, for payouts and gathering | 4 signatures, 2,048 in, 2,048 out | 20 million | 299,498 and 15,864 |
+| Policies | 12 policies, 64 keys, 44 signatures | 49 million | 314,618 and 16,509 |
+| Policies, large | 32 policies, 128 keys, 96 signatures | 98 million | 324,276 and 19,285 |
+
+| State parts | Holds | Words | Rows of its tie |
+|---|---|---|---|
+| Small | 256 coins in and 256 out | about 18 million **[measure]** | under 442,914 |
+| Medium | 2,048 in and out, or 5,000 climbed ahead | 74 million | 442,914 and 35,871 |
+| Large | 4,096 in and out, or 10,500 climbed ahead | 147 million | 445,950 and 36,622 |
+
+(Millions are of 2^20.) The first part takes 517,396 rows, as built with the
+shared ways up and room for 15 signers, where it took 515,287 with room for 8. **The list of accepted circuits stays at eleven names:** the first
+part's wrap and step, five wraps, three ties and the join. It has room for 32.
+
+#### Times
+
+**Measured on this machine,** 12 threads: the shared ways up and their hashing, which are
+nearly all of a state part, proven in 16.5 s with 5.3 GB for a medium one, and in 35 s
+with 10.5 GB for a large one. That's about 4.4 million words a second, which the rest is
+worked out from **[measure]**.
+
+**Our miner:**
+
+| Payments, a signature each | Today | Then |
+|---|---|---|
+| Up to 15: one part | 17 to 18 s | the same |
+| 16 to 31 | 33 s | about 65 s |
+| 32 to 79 | 49 to 81 s | about 65 s |
+
+(One part held 8 until 2026-12-28. The shared ways up made room for 15, for 0.3 s more.)
+
+So blocks of 16 to about 50 payments get slower. That's the price of a single way: a wrap, a
+tie and a join, where one step did. A way of its own for those blocks would save it, but
+would be a second one to write, test and keep on the list. Our miner's memory
+stays as it is: the smaller parts take less than a node does.
+
+**A pool, a full block** (1,575,000 bytes, 12,600 payments of 2.5 coins in and 2.5 out),
+the final step on one card:
+
+| A card is | Final step |
+|---|---|
+| 10 times this machine | about 18 s |
+| 20 times | about 9 s |
+| 30 times | about 6 s |
+
+That's three large state parts, their ties and joins, and the first part: 183 s of this
+machine's time. Without climbing ahead it would be about 390 to 620 s. On several cards it's
+less, down to the 66 s of one state part and the nodes above it: 7, 3 and 2 s.
+
+Ahead of the block, a card of 10 times this machine proves about 22,000 signatures in the
+ten minutes. A full block has 12,600 if each payment has one signer, and 31,500 if every
+coin has its own.
+
+How fast an A100 is, isn't known. It has the instruction our field needs (NVIDIA's CUDA
+13.3), and published figures for that and for hashing suggest more than 10 times. It
+has to be timed on a rented one before launch, as it decides whether these sizes are right.
+
+#### What changes for the network
+
+- **The names on the list,** so a chain made before isn't gone on from.
+- **Nothing in a block's bytes,** the state, the header, or what checking a block costs.
+
+#### How we'll know it's right
+
+- Each rule of the new tables broken in a row, and any word of one changed.
+- A list that isn't the one proven, one taken twice, half a transaction left out, a
+  part of a later height than the block, a coin climbed from a node since changed: all
+  refused.
+- The same transactions in the first part, and by way of a list, leave the same state.
+- **A transaction larger than any part,** cut between one signer's inputs and among its
+  outputs, over several transaction parts and several state parts. Parts limit no
+  transaction's shape: only a single item, such as a policy with its keys, has to fit in one.
+- **A pool from start to finish,** as a slow test: transactions proven before the block
+  exists, some of them then taken by another miner's block, a small block and then a larger
+  one from the same parts. An ordinary node takes the result, and our miner builds on it.
+- The largest block counted out, as now, so the final step doesn't grow unseen.
+
+#### Order of work
+
+Each step leaves a node that works:
+
+1. **The shared ways up,** in place of the outputs' changes, in every part. *Done
+   (`shared`, 2026-12-28).*
+2. **The list and the transaction part,** with names and policies. What policies and names
+   do to the block's own slot moves to where the block is known.
+3. **The state part and the tie.** Our miner uses them, and today's four parts go.
+4. **The lowest levels climbed ahead,** and the test of a pool.
+5. **The real sizes and times** in the tables above, and an A100 timed.
 
 ## Smaller SPHINCS+ signatures **[agreed]**
 
@@ -562,6 +786,21 @@ error type, our tests.
    tree's hash on the definition, in two orders, and with leaves taken that
    aren't there, are other than what's there, or are taken twice.*
 
+   *That's how names and slots are changed still. The outputs, which a block
+   changes by the thousand, are changed all together (`shared`, 2026-12-28),
+   as most of their ways up are the same nodes. A row is one node that
+   changes: it receives the change of each node under it that does, asks for
+   its hash before and after, and sends its own change up. So the items' lists
+   go in at the bottom, unchanged, and one comes out at the top: the root's,
+   which the block's or the part's row receives in place of a thread. There's
+   one of it, so nothing is changed twice. Where one node under it changes, the
+   other is the same before and after. A part that changes no output has one
+   row, which says the root stays. 128 words and 149 constraints. 256 outputs
+   made side by side take at most 328 rows, where they took 10,496. Tested as the
+   other table is, and: the rows it may take at the most, tried at their worst;
+   a change asked for twice, or one not asked for; and every word of a row
+   changed.*
+
    *And the item tables (`items`): a table each for heads, signers,
    inputs and outputs, a row an item, threaded through the logic's
    registers on the bus as the reference has them: each row receives them
@@ -646,9 +885,8 @@ error type, our tests.
    - **The root** (`block`), one row: it opens how far the chain had come;
      begins the logic as a block of the next height does, with what such a
      block is given (by its era of coins), and ends it with no transaction
-     in hand and as much made as was spent and given; begins the state's
-     changes at the root the chain had and takes the root they leave;
-     opens the header before the block's, which goes on from the tip and
+     in hand and as much made as was spent and given; takes the state's
+     change, from the root the chain had to the one it leaves; opens the header before the block's, which goes on from the tip and
      states the first hash, and takes what its work mixed, among the pairs
      of its height (by its age of the table); and from those, its id, the
      tip after. Eleven compressions; 127 constraints.
@@ -683,7 +921,8 @@ error type, our tests.
    also works out the block's slot (the lowest 16 bits of its height) and
    asks it written with the block's first position and height, over what it
    kept, the first change of the slots. How far a block has come within it
-   (`reach::Within`, 80 words) has the three roots and their counts. The
+   (`reach::Within`, 80 words) has the three roots, and how many changes the
+   names and the slots have had. The
    root is 197 constraints and twenty-one compressions; a part's row 87 and
    fourteen. *Tested: each rule
    of the operations broken in a row, and any word of one changed; a block
@@ -752,11 +991,11 @@ error type, our tests.
    node ends. A node proven and taken against its name and what it states,
    and against nothing else. At the main network's level, a wrap of a
    small block (two inputs, three outputs and the reward, its tables at
-   its room's most) takes 314,964 rows of the machine and 19,679 of
-   hashing; a step from a node of 2^19 and 2^16 by such a block, 506,492
+   its room's most) takes 315,071 rows of the machine and 19,679 of
+   hashing; a step from a node of 2^19 and 2^16 by such a block, 506,599
    and 37,519; a join of two such nodes, 383,062 and 35,682: each in a node
-   of those sizes, the step with 17,796 rows of the machine to spare.
-   (With names and the slots in every leaf, from 2026-12-28.)
+   of those sizes, the step with 17,689 rows of the machine to spare.
+   (With names, the slots, and the outputs changed together, from 2026-12-28.)
    A block's tables are now of its room's most rows, the rows it doesn't
    use idle, so every block of a room is one kind of leaf. Measured on 12
    threads, a block of the reward alone: in a room for it, proven in 3.7
@@ -764,14 +1003,16 @@ error type, our tests.
    outputs, 5.1 to 5.7 s; 0.7 s more for the programs either way, at most
    2.45 and 2.49 GB. The step after it, a node of 2^19 and 2^16 rows, is
    proven in 8.6 to 9.0 s, at most 4.56 GB: the most memory of the two,
-   whatever the block's room.*
+   whatever the block's room. (Then, on 2026-12-28, with the outputs changed
+   together: 5.1 to 5.5 s in that room, and 5.5 to 5.8 s in one of 15 signers,
+   30 inputs and 48 outputs, whose tables are the size of today's.)*
 
    *Decided: a block's only limit is its bytes (outputs × 44 + inputs × 6,
    at most 1,575,000, `state::MAX_BODY`; the header, 236, and the proof
    are besides, the proof never more than its shape lets it be, 440,746
    bytes, `chained::PROOF_MOST`), and a transaction may be
    of any shape. Most blocks are proven in one leaf, the root's, of 16
-   transactions, 8 signers, 16 inputs and 32 outputs. A block of more is
+   transactions, 15 signers, 32 inputs and 64 outputs. A block of more is
    proven in parts, cut wherever a leaf is full, within a transaction too:
    each part after the first of 32 transactions, 16 signers, 32 inputs and
    64 outputs; of 256 outputs, for payouts; or of one signer's 256 inputs,
@@ -792,10 +1033,10 @@ error type, our tests.
      given the part of outputs; rows that say the block ends where it
      doesn't, or state other than they say, refused; and nothing allocated.
      A step by each kind of leaf, at the main network's level and rooms:
-     the root's, 515,287 rows of the machine and 38,140 of hashing (9,001
-     of the machine to spare); the general part's, 498,665 and 33,756; the
-     part of outputs, 479,780 and 32,604; the part of inputs, 485,363 and
-     32,912 (with the slots, from 2026-12-28). Each fits a node of 2^19 and
+     the root's, 517,396 rows of the machine and 38,294 of hashing (6,892
+     of the machine to spare); the general part's, 498,400 and 33,721; the
+     part of outputs, 462,387 and 28,401; the part of inputs, 485,468 and
+     32,912 (with the outputs changed together, from 2026-12-28). Each fits a node of 2^19 and
      2^16 rows. Mutation checks of
      the part's row, the root's mark, the hash of how far a block has come
      and the cutting: 20, every one caught.*
@@ -984,7 +1225,7 @@ What a pool's software can't change after launch, because nodes check it. Each n
 a decision and a test before the network starts:
 
 1. **The list of accepted circuits,** with the wrap and the join for parallel
-   proving, and anything else pools need.
+   proving, and the parts proven before the block is known.
 2. **The circuits themselves,** and what a proof states.
 3. **The proof's format and security parameters.**
 4. **The SPHINCS+ parameters.**
@@ -995,6 +1236,5 @@ a decision and a test before the network starts:
 - The exact SPHINCS+ parameters, after the security is worked out.
 - How large the miner's table is at first (1 GB in the reference, which marks it as
   open).
-- With the pool's authors: larger parts, and signatures proven ahead of the block.
-  (The wrap of parts and the join are in. The set has room for 21 names more, but
-  adding one after launch changes the consensus rules.)
+- [Proving transactions before the block is known](#proving-transactions-before-the-block-is-known-agreed):
+  the design, and its sizes. Adding a size after launch changes the consensus rules.

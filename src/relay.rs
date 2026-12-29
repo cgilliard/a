@@ -156,13 +156,13 @@ struct Room {
 	/// Its parts, once one's come; which have; and its length, once the
 	/// last has.
 	count: u16,
-	got: u64,
+	got: u128,
 	len: usize,
 	/// When something last came for it, or it was asked.
 	heard: Micros,
 }
 
-const _: () = assert!(TX_PARTS as usize <= u64::BITS as usize);
+const _: () = assert!(TX_PARTS as usize <= u128::BITS as usize);
 
 pub struct Relay {
 	peers: Vec<Peer>,
@@ -791,6 +791,40 @@ mod tests {
 		assert_eq!(relay.waiting(), 0);
 		relay.poll(2, &NOTHING, &mut sent);
 		assert!(sent.asks().is_empty());
+	}
+
+	#[test]
+	fn the_longest_comes_in_all_its_parts() {
+		// As many parts as there may be, the last first: whole only once each
+		// has come, and none counted twice.
+		let mut relay = relay(1);
+		let mut sent = Sent::default();
+		let longest: Vec<u8> = (0..TX_MOST).map(|at| (at / 7) as u8).collect();
+		relay.have(0, [(id(1), TX_MOST as u32)].into_iter(), |_| false, TX_MOST);
+		relay.poll(0, &NOTHING, &mut sent);
+		let [(0, _, ask)] = sent.asks()[..] else {
+			panic!("asked");
+		};
+		let mut parts = parts(ask, &longest);
+		assert_eq!(parts.len(), usize::from(TX_PARTS));
+		parts.reverse();
+		let (last, before) = parts.split_last().unwrap();
+		for (header, bytes) in before.iter().chain(before) {
+			assert_eq!(relay.fragment(0, header, bytes, 1), Came::Nothing);
+		}
+		let Came::Whole(room) = relay.fragment(0, &last.0, &last.1, 1) else {
+			panic!("whole");
+		};
+		assert_eq!(relay.whole(room), (&id(1), &longest[..]));
+		// Longer than a node's rules let one be, it isn't asked for.
+		relay.offered(room);
+		relay.have(
+			0,
+			[(id(2), TX_MOST as u32)].into_iter(),
+			|_| false,
+			TX_MOST - 1,
+		);
+		assert_eq!(relay.waiting(), 0);
 	}
 
 	#[test]

@@ -196,7 +196,7 @@ pub enum Code {
 	InvalidSize(&'static str),
 	/// `--pool-size` isn't from 1M to 64G.
 	InvalidPoolSize,
-	/// `--max-tx` isn't from the smallest transaction relayed to 64K.
+	/// `--max-tx` isn't from the smallest transaction relayed to 128K.
 	InvalidMaxTx,
 	/// A `--follow` that isn't a rule, or rules given that overlap, or more
 	/// than four.
@@ -456,7 +456,7 @@ impl fmt::Display for Code {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
 			Code::InvalidPoolSize => f.write_str("--pool-size expects a size from 1M to 64G"),
-			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6320 to 64K"),
+			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6320 to 128K"),
 			Code::InvalidFollow => f.write_str(
 				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4, none overlapping another",
 			),
@@ -831,7 +831,7 @@ mod tests {
 			),
 			(
 				Code::InvalidMaxTx,
-				"--max-tx expects a size from 6320 to 64K",
+				"--max-tx expects a size from 6320 to 128K",
 			),
 			(
 				Code::InvalidFollow,

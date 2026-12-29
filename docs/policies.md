@@ -47,9 +47,10 @@ until it's spent, and any wallet can pay it.
   one, so a channel where everyone signs has as many signatures as members. 32 is the
   most that fits a part of a block's proof without more memory than parts take today.
   (64 would take 1.6 times today's most.)
-- **Relaying stops at about ten signatures,** as a transaction may have 64 KiB. That's
-  not a rule of the chain, so it can be raised without a fork. Until then, a larger one
-  has to go to a miner directly.
+- **Relaying stops at 20 signatures [agreed, 2026-12-28],** as a transaction may have
+  128 KiB. So 11 of 15 is relayed, and up to 20 of 32, and a channel of 19 whose fee
+  someone else pays. That's not a rule of the chain, so it can be raised without a fork.
+  Until then, a larger one has to go to a miner directly.
 - **More members than that** don't have to share a channel's keys. One output can hold
   any number of channels, by ways of **Outputs** that pay to more of them, and that
   nobody signs. And with secrets, people pay each other through channels they aren't in.
@@ -224,9 +225,9 @@ rows. As built:
 
 | Step by | Before | With policies | To spare |
 |---|---|---|---|
-| The first part, which every block has | 514,536 | 515,287 | 9,001 |
-| The general part, with names | 494,216 | 498,665 | 25,623 |
-| The new part, for policies | | 511,082 | 13,206 |
+| The first part, which every block has | 514,536 | 517,396 | 6,892 |
+| The general part, with names | 494,216 | 498,400 | 25,888 |
+| The new part, for policies | | 510,470 | 13,818 |
 
 **The policies' part has 15 tables** of the 16 a part can have: the ones every part has,
 and one each for a way, an output that's held to, a key, and SHA-256.

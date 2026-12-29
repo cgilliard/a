@@ -5877,7 +5877,7 @@ mod tests {
 			.map(|signed| signed.transaction().commitment(&MAIN))
 			.collect();
 		assert_eq!(ids, [offered[1], offered[2], offered[0]]);
-		// Of one leaf: the root's room is of 16 heads and 8 signers, and
+		// Of one leaf: the root's room is of 16 heads and 15 signers, and
 		// the reward is a head.
 		node.keeper.world.mine_leaves = 1;
 		assert!(node.keeper.job(&mut job).unwrap());
@@ -5885,14 +5885,14 @@ mod tests {
 		node.mine(1);
 		assert!(node.keeper.pool().is_empty());
 		assert_eq!(node.keeper.store().state().next_position(), 7);
-		// A payout of 32 outputs fills the root's leaf, which then hasn't
+		// A payout of 64 outputs fills the root's leaf, which then hasn't
 		// room for the reward's: it takes two leaves.
 		node.mine_to(1, key.public_key().to_bytes());
 		let at = 7;
 		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
 		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
-		let each = (value - 10_000_000) / 32;
-		let paid: Vec<_> = (0..32).map(|_| output(&[9; 32], each, &[0; 4])).collect();
+		let each = (value - 10_000_000) / 64;
+		let paid: Vec<_> = (0..64).map(|_| output(&[9; 32], each, &[0; 4])).collect();
 		let from = (key.public_key().to_bytes(), Input::of(at, &coin));
 		let mut draft = Draft::new(&[from], &paid).unwrap();
 		assert!(draft.sign(&MAIN, &key));
@@ -5939,10 +5939,10 @@ mod tests {
 		let mut node = Node::new("keeper-policies");
 		node.mine_to(1, me);
 		let coin = node.keeper.store().state().get(0).unwrap().unwrap();
-		// 24 coins of ours, and two of the policy's.
-		let each = crate::transaction::value(&coin) / 27;
-		let paid: Vec<_> = (0..26)
-			.map(|at| output([&me, &policy.address()][at / 24], each, &[0; 4]))
+		// 32 coins of ours, and two of the policy's.
+		let each = crate::transaction::value(&coin) / 35;
+		let paid: Vec<_> = (0..34)
+			.map(|at| output([&me, &policy.address()][at / 32], each, &[0; 4]))
 			.collect();
 		let mut draft = Draft::new(&[(me, Input::of(0, &coin))], &paid).unwrap();
 		assert!(draft.sign(&MAIN, &key));
@@ -5950,10 +5950,10 @@ mod tests {
 		node.mine(1);
 		assert!(node.keeper.pool().is_empty());
 		// One of the policy's pays the most.
-		let coin = node.keeper.store().state().get(25).unwrap().unwrap();
-		let best = from_policy(policy, (25, &coin), [9; 32], 9_000_000);
+		let coin = node.keeper.store().state().get(33).unwrap().unwrap();
+		let best = from_policy(policy, (33, &coin), [9; 32], 9_000_000);
 		node.keeper.offer(&best, now()).unwrap().unwrap();
-		for at in 1..25 {
+		for at in 1..33 {
 			let paying = payment(&node, &key, at, [9; 32], 1_000_000 + at);
 			node.keeper.offer(&paying, now()).unwrap().unwrap();
 		}
@@ -5976,15 +5976,15 @@ mod tests {
 			policies
 		};
 		// The root's leaf alone has no room for a policy; with a part, it's
-		// after the 8 that the root's leaf takes, and 10 more go with it.
-		assert_eq!(order(&mut node, 1), [false; 8]);
-		let mut expected = vec![false; 19];
-		expected[8] = true;
+		// after the 15 that the root's leaf takes, and 10 more go with it.
+		assert_eq!(order(&mut node, 1), [false; 15]);
+		let mut expected = vec![false; 26];
+		expected[15] = true;
 		assert_eq!(order(&mut node, 2), expected);
 		// Mined, and gone from the pool.
 		node.mine(1);
-		assert_eq!(node.keeper.pool().len(), 6);
-		assert_eq!(node.keeper.store().state().get(25).unwrap(), None);
+		assert_eq!(node.keeper.pool().len(), 7);
+		assert_eq!(node.keeper.store().state().get(33).unwrap(), None);
 	}
 
 	/// A transaction is quicker to pass on than the block it follows: a node

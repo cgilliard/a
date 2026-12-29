@@ -243,7 +243,7 @@ Nothing depends on these once it's in a block, so they needn't be proven:
 - **[agreed 2026-12-27]** Its operations on names are in their order, no
   name is revealed or updated twice in it, and it has no more commits or
   reveals than a block may.
-- **[agreed 2026-12-26]** At most 64 KiB; a fee of at least 25 units a byte
+- **[agreed 2026-12-26]** At most 128 KiB (64 until 2026-12-28); a fee of at least 25 units a byte
   of the whole transaction; and no output below 160,000 units (dust: about
   what spending it alone costs at that fee). Each node can set its own:
   [the relay rules](protocol.md#the-relay-rules) have them, with Bitcoin's

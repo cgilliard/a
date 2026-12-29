@@ -1578,7 +1578,7 @@ mod tests {
 		assert_eq!(error(check(&swapped, &DEV)), bad(0));
 		// Another transaction's: this one pays a bit more.
 		let mut other = good.to_vec();
-		other[start - 24] += 1;
+		other[start - MEMO - 8] += 1;
 		assert_eq!(error(check(&other, &DEV)), bad(0));
 
 		let stranger = SecretKey::<Quick>::from_bytes(&[1; 64]);

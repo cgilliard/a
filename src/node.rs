@@ -1500,7 +1500,7 @@ pub(crate) mod tests {
 	/// How many rows of the machine and of the hash table a wrap, a step and
 	/// a join take at full size: of `2^19` and `2^16`.
 	#[cfg(not(coverage))]
-	const FULL: [(usize, usize); 3] = [(314_964, 19_679), (506_492, 37_519), (383_062, 35_682)];
+	const FULL: [(usize, usize); 3] = [(315_071, 19_679), (506_599, 37_519), (383_062, 35_682)];
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
@@ -1551,11 +1551,11 @@ pub(crate) mod tests {
 	/// kind of leaf takes: the root's, and each part's.
 	#[cfg(not(coverage))]
 	const STEPS: [(usize, usize); 5] = [
-		(515_287, 38_140),
-		(498_665, 33_756),
-		(479_780, 32_604),
-		(485_363, 32_912),
-		(511_082, 33_932),
+		(517_396, 38_294),
+		(498_400, 33_721),
+		(462_387, 28_401),
+		(485_468, 32_912),
+		(510_470, 33_864),
 	];
 
 	/// How many rows of the machine and of the hash table a join of two of

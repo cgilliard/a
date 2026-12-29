@@ -88,6 +88,7 @@ pub mod serve;
 pub mod server;
 pub mod shake;
 pub mod share;
+pub mod shared;
 pub mod signed;
 pub mod slots;
 pub mod space_map;

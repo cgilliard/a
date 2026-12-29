@@ -150,7 +150,7 @@ any state:
 | Type | Maximum size | Maximum `count` |
 |---|---|---|
 | Block | 2,015,991 B (`block_bytes::MOST`): the header 236, the counts of inputs (3), outputs, operations on names and secrets shown (2 each), all of those 1,575,000, the proof 440,746 | ⌈max / 1,378⌉: **1,463** for 2,015,991 |
-| Transaction | 65,536 B (the relay rule; **Proposed**) | ⌈max / 1,378⌉: **48** |
+| Transaction | 131,072 B (the relay rule) | ⌈max / 1,378⌉: **96** |
 | Single-packet messages | 1,378 B | 1 |
 
 ## Message types
@@ -165,7 +165,7 @@ any state:
 | 4 | `GET_PEERS` | 1, exactly 1,400 bytes (padded) | Timer thread sends; reader replies with `PEERS` | Ask a connected peer for addresses of other peers, carrying its challenge: per outbound connection, sent again every 5 seconds while no `PEERS` comes, 3 times at most; answered up to 3 times per connection. See [Peer exchange](#peer-exchange-get_peers--peers). *(Implemented.)* |
 | 5 | `PEERS` | 1, at most 1,400 bytes | Reader | Up to 228 addresses, answering a `GET_PEERS` and repeating its ID, and the address the `GET_PEERS` came from. *(Implemented.)* |
 | 6 | `BLOCK_FRAGMENT` | 1..1,463 | The asker | A part of a block, answering a `GET_BLOCK`; see [Blocks between nodes](#blocks-between-nodes). *(Decided.)* |
-| 7 | `TX_FRAGMENT` | 1..48 | The asker | A part of a transaction, answering a `GET_TX`; see [Transactions between nodes](#transactions-between-nodes). *(Proposed.)* |
+| 7 | `TX_FRAGMENT` | 1..96 | The asker | A part of a transaction, answering a `GET_TX`; see [Transactions between nodes](#transactions-between-nodes). *(Proposed.)* |
 | 8 | `RESET` | 1 | Reader sends and handles | "I don't know you": the reply to a `PING` or a `TIP` from an address we have no entry for (or to the final HELLO of a stranger we have no room for), header only (22 bytes), repeating the ID of what it answers; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 9 | `ANNOUNCE` | 1, at most 84 bytes | Timer thread sends; reader handles | Up to 10 addresses passed on unasked, carrying the receiver's challenge; no reply. See [Address gossip](#address-gossip-announce). *(Implemented.)* |
 | 10 | `TIP` | 1, 302 to 1,382 bytes | Sent to each connected peer | The sender's last header, its block's length, the next output's position after it, its chain's work (rounded) and the hashes of the block's sections, carrying the receiver's challenge. *(Decided.)* |
@@ -1463,7 +1463,7 @@ its own.
 
 | Rule | Default | |
 |---|---|---|
-| Size | at most 64 KiB (`--max-tx`, which may lower it, not raise it: 64 KiB is what `GET_TX` carries, 48 parts) | one signer and about 1,480 outputs, or about 3,600 inputs, or 10 signers. Bitcoin's is 100 kvB, about 500 typical payments; ours is about ten. |
+| Size | at most 128 KiB (`--max-tx`, which may lower it, not raise it: 128 KiB is what `GET_TX` carries, 96 parts) | one signer and about 2,830 outputs, or about 6,930 inputs, or 20 signatures. Bitcoin's is 100 kvB, about 500 typical payments; ours is about twenty. Our own wallet makes none over 64 KiB. |
 | Floor | 25 units a byte of the transaction (`--min-fee`), counted as 6,320 bytes at the least | a payment of one input and two outputs, 6,364 bytes, pays about 159,000 units (0.000016 coin) |
 | Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 12 + 6,246 + 18 bytes |
 | Inputs | at least one, and they come to at least the outputs | |
@@ -1583,7 +1583,7 @@ in bytes (4). Sent only for what's in the sender's pool.
 
 **`GET_TX` (19): "send me these parts of this transaction."** Laid out as
 `GET_BLOCK` is, with the transaction's id where the block's is and a height
-of 0. A transaction is at most 48 parts.
+of 0. A transaction is at most 96 parts.
 
 **`TX_FRAGMENT` (7): a part of a transaction,** as `BLOCK_FRAGMENT` is of
 a block, answering a `GET_TX`: its `id` the request's, `seq` the part,
@@ -1613,7 +1613,7 @@ new to it. **Proposed:**
   for 2 s, or answers `NO_BLOCK`, or goes, it's asked of the next, and
   begun again: a transaction's parts all come from one peer. At most 32
   transactions are being fetched at once, 4 from any one peer: rooms of
-  48 parts, 2.1 MB in all. At most 4,096 ids wait to be asked for, 64
+  96 parts, 4.2 MB in all. At most 4,096 ids wait to be asked for, 64
   first told of by any one peer. Of a length below the smallest
   transaction (178 bytes), or above `--max-tx`, an id isn't asked for.
 - **The chain thread's queue:** transactions' messages (`HAVE`, `GET_TX`,
@@ -1638,7 +1638,7 @@ costs little.
 
 **Decided:** our miner takes the best paying first, as many as a block may
 hold and its prover can prove in time. **Proposed:** `--mine-leaves`, by
-default 4: the root's leaf (16 transactions, 8 signers, 16 inputs, 32
+default 4: the root's leaf (16 transactions, 15 signers, 32 inputs, 64
 outputs) and up to three parts ([the proof](proof.md)). A transaction that
 doesn't fit is passed over for the next, and the reward takes the fees.
 The leaves are counted as the prover cuts them, the reward's last.
@@ -3277,7 +3277,8 @@ and correctness comes from always being able to recover from that.
 | `header`, `target` and `work` modules: a block's header (the reference's, 236 bytes) and the checks of one that follows another; targets by `aserti3-2d`; the memory-hard work, from the text in `resources/` and a 16 MB cache, items of 256 steps | done, not used yet |
 | `items` module: the proof's tables of a block's items, heads, signers, inputs and outputs, a row an item: the logic's registers a thread through them, each row held to its rule; each hash asked of the compression table, each signer of the signature table, each input's and output's change of the change table | done, not used yet |
 | `items::policies` and `locks` modules: the proof's tables of policies, a row a way that's shown, an output it binds and a key it lists, and SHA-256 of a secret at a round a row | done: held to the plain code, and proven; the pool and the miner to come (see [policies](policies.md#order-of-work)) |
-| `change` module: the proof's table of changes of the state, a row a level of the tree: from the leaf before and the leaf after, beside the same nodes, to the root before and after; each change asked for by an input or output, and the roots a thread from one change to the next, in any order | done, not used yet |
+| `change` module: the proof's table of changes of the names and of the slots, a row a level of the tree: from the leaf before and the leaf after, beside the same nodes, to the root before and after; each change asked for by an item, and the roots a thread from one change to the next, in any order | done |
+| `shared` module: the proof's table of changes of the outputs, all together, a row for each node of the tree that changes; each change asked for by an input or output, and one of the root's comes out | done |
 | `logic` module: a block's rules item by item, as the proof's tables are to hold them: the registers one item leaves for the next, what each signer asks to be signed, and what each input and output changes in the state | done, not used yet |
 | `signed` module: the proof's table of signatures of transactions, a row each, which checks a signature as `sphincs` does and asks the compression, WOTS+ and climb tables for its parts; says the key and the message on the bus. One signature proven in 0.18 s on 12 threads, checked in 2.9 ms | done, not used yet |
 | `climb` module: the proof's table of climbs of trees, FORS and XMSS, a row a level, each hash asked of the compression table, the root said on the bus; held row by row, with no program; no allocation after setup | done, not used yet |
@@ -3294,7 +3295,7 @@ and correctness comes from always being able to recover from that.
 ## Open questions
 
 1. **Maximum block size and maximum transaction size**: decided, a block
-   by its bytes (see [Size limits](#size-limits)), a transaction 64 KiB for
+   by its bytes (see [Size limits](#size-limits)), a transaction 128 KiB for
    relaying (see [the relay rules](#the-relay-rules)).
 2. **Byte order.** Proposed: big-endian, which the header code already uses.
 3. **Message types and payload formats**: what `HELLO` carries besides

@@ -6,13 +6,14 @@
 //!
 //! # The trees
 //!
-//! The same table for each of the state's trees ([`Tree`]), a circuit
-//! each: the outputs' ([`crate::state_tree`]), of 41 levels, which inputs
-//! and outputs change; the names' ([`crate::names`]), of 127, which reveals
-//! and updates change; and the blocks' slots, of 16, which commits,
-//! reveals and each block change. Each has its own kind of change and its
-//! own thread, and hashes its nodes in its own domain. What's said below of
-//! 41 rows is of as many as the tree has levels.
+//! The same table for two of the state's trees ([`Tree`]), a circuit each:
+//! the names' ([`crate::names`]), of 127 levels, which reveals and updates
+//! change; and the blocks' slots, of 16, which commits, reveals and each
+//! block change. Each has its own kind of change and its own thread, and
+//! hashes its nodes in its own domain. A block changes few of either, and may
+//! change one place more than once, so they're made one after another. The
+//! outputs, which it changes by the thousand, are changed together
+//! ([`crate::shared`]).
 //!
 //! # A row
 //!
@@ -26,7 +27,7 @@
 //!
 //! # A change
 //!
-//! Its 41 rows lie one after another, from the leaves up. The first says
+//! Its rows, as many as the tree has levels, lie one after another, from the leaves up. The first says
 //! it's the first, and the last that it's the last. What holds them
 //! together is what each row is held to by the row before:
 //!
@@ -37,19 +38,18 @@
 //! - a row after one in use that isn't a change's last goes on from it: so
 //!   a change that's begun is finished;
 //! - the first has all of the position left, at the height one;
-//! - the last is at the height 41, with nothing left of the position: so
+//! - the last is at the tree's height, with nothing left of the position: so
 //!   it's a place of the tree, and one place is never two.
 //!
 //! The first row receives the list that says the change: the position, the
-//! leaf before and the leaf after, from the input or output that asks it.
-//! The last receives the state's root before it, with its number, and
+//! leaf before and the leaf after, from the item that asks it.
+//! The last receives the tree's root before it, with its number, and
 //! sends the root after it with the next number. Whoever begins the block's
 //! changes sends the root it begins with, numbered nothing, and whoever
 //! ends them receives the root it ends with, numbered as many as there were.
 //! So the changes are a thread: each in it once, in whatever order they're
 //! made, as they're numbered. A leaf taken away is there in the tree as the
-//! change before left it, and one put finds its place empty: so nothing is
-//! spent that isn't there, or twice.
+//! change before left it, and one put finds its place empty.
 //!
 //! # A row that's not in use
 //!
@@ -64,22 +64,18 @@
 //! each row needs only its own words and those the row before is given.
 //! After setup, nothing allocates.
 
-use crate::ask::{self, CHANGE, COMPRESSION, NAME_CHANGE, SLOT_CHANGE, STATE};
+use crate::ask::{self, COMPRESSION, NAME_CHANGE, SLOT_CHANGE};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::compression::{Call, Compressions};
 use crate::domain::{Domain, Hash};
 use crate::field::F;
-use crate::logic::Change;
 use crate::name;
 use crate::par;
 use crate::slots::SLOTS_HEIGHT;
-use crate::state_tree::HEIGHT;
 
 /// The flags of a hash of one block that's all there is.
 const ALONE: u32 = KEYED_HASH | CHUNK_START | CHUNK_END | ROOT;
-/// The levels of a change of the outputs' tree: a row each.
-pub const LEVELS: usize = HEIGHT as usize;
 
 /// One of the state's trees, as the table has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,13 +89,7 @@ pub struct Tree {
 	pub thread: u32,
 }
 
-/// The outputs', the names' and the blocks' slots'.
-pub const OUTPUTS: Tree = Tree {
-	levels: LEVELS,
-	node: Domain::StateNode,
-	change: CHANGE,
-	thread: STATE,
-};
+/// The names' and the blocks' slots'.
 pub const NAMES: Tree = Tree {
 	levels: name::HEIGHT as usize,
 	node: Domain::NamesNode,
@@ -355,17 +345,6 @@ fn place_words(place: u128) -> [u32; 4] {
 	std::array::from_fn(|word| (place >> (32 * word)) as u32)
 }
 
-/// The list that says `change`, as an input or output asks for it on the
-/// bus.
-pub fn asked(change: &Change) -> [F; 6] {
-	asked_of(
-		&OUTPUTS,
-		change.position.into(),
-		&change.before,
-		&change.after,
-	)
-}
-
 /// The list that says a change of `tree` at `place`, from `before` to
 /// `after`, as it's asked for on the bus.
 pub fn asked_of(tree: &Tree, place: u128, before: &Hash, after: &Hash) -> [F; 6] {
@@ -378,12 +357,6 @@ pub fn asked_of(tree: &Tree, place: u128, before: &Hash, after: &Hash) -> [F; 6]
 		element(&after[..4]),
 		element(&after[4..]),
 	]
-}
-
-/// The list that says the state's root is `root` after `number` changes, as
-/// it is on the bus.
-pub fn state(number: u32, root: &Hash) -> [F; 3] {
-	thread(&OUTPUTS, number, root)
 }
 
 /// The list that says `tree`'s root is `root` after `number` changes, as it
@@ -440,24 +413,11 @@ impl Changes {
 		self.rows.is_empty()
 	}
 
-	/// One more change of the outputs: `change`, the `number`th of the
-	/// thread, with `path` the nodes beside its way up at each level, from
-	/// the lowest. The compressions it asks for are put with `asked`. The
-	/// roots before and after are given.
+	/// One more change, the `number`th of the thread: at `place`, the leaf
+	/// `leaves[0]` becoming `leaves[1]`, with `path` the nodes beside its way
+	/// up, as many as the tree has levels, from the lowest. The compressions it
+	/// asks for are put with `asked`. The roots before and after are given.
 	pub fn push(
-		&mut self,
-		change: &Change,
-		number: u32,
-		path: &[Hash; LEVELS],
-		asked: &mut Compressions,
-	) -> [Hash; 2] {
-		let leaves = [change.before, change.after];
-		self.push_at(change.position.into(), leaves, number, path, asked)
-	}
-
-	/// The same, of the tree's: at `place`, the leaf `leaves[0]` becoming
-	/// `leaves[1]`, with as many nodes in `path` as the tree has levels.
-	pub fn push_at(
 		&mut self,
 		place: u128,
 		leaves: [Hash; 2],
@@ -552,17 +512,52 @@ impl Changes {
 mod tests {
 	use super::*;
 	use crate::argument::{Proof, Prover, Stated, Verifier};
+	use crate::ask::CHANGE;
 	use crate::circuit::{Table, balanced};
 	use crate::commit::Params;
 	use crate::compression;
 	use crate::domain;
-	use crate::logic::EMPTY;
+	use crate::logic::{Change, EMPTY};
+	use crate::shared::LEVELS;
 	use crate::state_tree::Output;
 	use crate::state_tree::tests::{Model, hash_of, output};
 	use crate::test_support::{FuzzRng, allocations_during};
 	use crate::transcript::Transcript;
 	use std::collections::BTreeMap;
 	use std::sync::OnceLock;
+
+	/// A tree as high as the outputs', whose nodes are hashed as theirs: so
+	/// that a model of the state gives its roots and its paths.
+	const OUTPUTS: Tree = Tree {
+		levels: LEVELS,
+		node: Domain::StateNode,
+		change: CHANGE,
+		thread: STATE,
+	};
+	const STATE: u32 = 1 << 6;
+
+	/// The list that says `change`, as whoever asks for it has it.
+	fn asked(change: &Change) -> [F; 6] {
+		let place = change.position.into();
+		asked_of(&OUTPUTS, place, &change.before, &change.after)
+	}
+
+	/// The list that says the root is `root` after `number` changes.
+	fn state(number: u32, root: &Hash) -> [F; 3] {
+		thread(&OUTPUTS, number, root)
+	}
+
+	/// `change` pushed, the `number`th.
+	fn push(
+		changes: &mut Changes,
+		change: &Change,
+		number: u32,
+		path: &[Hash; LEVELS],
+		asked: &mut Compressions,
+	) -> [Hash; 2] {
+		let leaves = [change.before, change.after];
+		changes.push(change.position.into(), leaves, number, path, asked)
+	}
 
 	fn shared() -> &'static Circuit {
 		static CIRCUIT: OnceLock<Circuit> = OnceLock::new();
@@ -669,7 +664,7 @@ mod tests {
 		let mut changes = Changes::with_room(OUTPUTS, count);
 		let mut asked = Compressions::with_room(count * 2 * LEVELS);
 		for (number, (change, path)) in made.changes.iter().enumerate() {
-			changes.push(change, number as u32, path, &mut asked);
+			push(&mut changes, change, number as u32, path, &mut asked);
 		}
 		(changes, asked)
 	}
@@ -825,7 +820,7 @@ mod tests {
 				let was = leaves.get(&place).copied().unwrap_or(EMPTY);
 				let now = [number as u8 + 1; 32];
 				leaves.insert(place, now);
-				let ends = changes.push_at(place, [was, now], number as u32, &path, &mut asked);
+				let ends = changes.push(place, [was, now], number as u32, &path, &mut asked);
 				root = root_and_path(&tree, &leaves, place).0;
 				assert_eq!(ends, [before, root]);
 				lists.push(asked_of(&tree, place, &was, &now).to_vec());
@@ -847,7 +842,7 @@ mod tests {
 		let mut asked = Compressions::with_room(2 * SLOTS.levels);
 		let path = [EMPTY; SLOTS_HEIGHT as usize];
 		let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			changes.push_at(1 << SLOTS_HEIGHT, [EMPTY; 2], 0, &path, &mut asked)
+			changes.push(1 << SLOTS_HEIGHT, [EMPTY; 2], 0, &path, &mut asked)
 		}));
 		assert!(past.is_err());
 	}
@@ -871,7 +866,7 @@ mod tests {
 		for (at, (change, path)) in made.changes.iter().enumerate() {
 			let mut changes = Changes::with_room(OUTPUTS, 1);
 			let mut asked = Compressions::with_room(2 * LEVELS);
-			let roots = changes.push(change, 0, path, &mut asked);
+			let roots = push(&mut changes, change, 0, path, &mut asked);
 			assert_eq!(roots, [made.roots[at], made.roots[at + 1]], "{at}");
 			assert_eq!((asked.len(), changes.len()), (2 * LEVELS, LEVELS));
 			assert!(!changes.is_empty());
@@ -901,7 +896,7 @@ mod tests {
 		assert_eq!(sent, expected);
 		let mut expected = Vec::new();
 		for (number, (change, _)) in made.changes.iter().enumerate() {
-			expected.push(super::asked(change).to_vec());
+			expected.push(self::asked(change).to_vec());
 			expected.push(state(number as u32, &made.roots[number]).to_vec());
 		}
 		assert_eq!(received, expected);
@@ -993,7 +988,7 @@ mod tests {
 		for (change, beside, root) in &wrong {
 			let mut changes = Changes::with_room(OUTPUTS, 1);
 			let mut asked = Compressions::with_room(2 * LEVELS);
-			let [before, _] = changes.push(change, 0, beside, &mut asked);
+			let [before, _] = push(&mut changes, change, 0, beside, &mut asked);
 			assert_ne!(before, *root, "{change:?}");
 		}
 	}
@@ -1151,7 +1146,7 @@ mod tests {
 		let mut asked = Compressions::with_room(2 * LEVELS);
 		let mut words = vec![0; (1 << shared().log_cols) << 6];
 		let n = allocations_during(|| {
-			changes.push(change, 0, path, &mut asked);
+			push(&mut changes, change, 0, path, &mut asked);
 			changes.rows(shared(), &mut words);
 			changes.clear();
 			asked.clear();
@@ -1170,7 +1165,8 @@ mod tests {
 			after: [1; 32],
 		};
 		let mut asked = Compressions::with_room(2 * LEVELS);
-		Changes::with_room(OUTPUTS, 1).push(&change, 0, &[EMPTY; LEVELS], &mut asked);
+		let mut changes = Changes::with_room(OUTPUTS, 1);
+		push(&mut changes, &change, 0, &[EMPTY; LEVELS], &mut asked);
 	}
 
 	#[test]
@@ -1180,7 +1176,7 @@ mod tests {
 		let mut changes = Changes::with_room(OUTPUTS, 1);
 		let mut asked = Compressions::with_room(4 * LEVELS);
 		for (change, path) in &made.changes {
-			changes.push(change, 0, path, &mut asked);
+			push(&mut changes, change, 0, path, &mut asked);
 		}
 	}
 
