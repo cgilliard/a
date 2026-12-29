@@ -689,15 +689,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		};
 		// What's refused for the state isn't kept as seen, as the state may
 		// change: what's missing may come in a block, and a reorg may move
-		// what's there. A peer's waits here for that, if its signatures hold:
-		// so whoever sends a false copy doesn't keep a true one out.
+		// what's there. A peer's waits here for that. (Its signatures hold, as
+		// they're checked before: so whoever sends a false copy doesn't keep a
+		// true one out.)
 		if refused.is_for_the_state() {
 			if let Some((_, from)) = asked
 				&& may_come(&transaction, unspent)?
 			{
-				if transaction.verify_with::<H>(&self.network).is_err() {
-					return Ok(Err(Refusal::Unsigned));
-				}
 				self.early.put(id, from, bytes);
 			}
 			return Ok(Err(refused));
@@ -804,7 +802,13 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 				}
 			}
 		}
-		// The state, and the signatures.
+		// The signatures, before the state: looking up what thousands of inputs
+		// spend takes far longer than they do. So nobody has it done but with
+		// outputs that are theirs.
+		if transaction.verify_with::<H>(&self.network).is_err() {
+			self.restore();
+			return Ok(Err(Refusal::Unsigned));
+		}
 		let holds = match names_hold(transaction, unspent) {
 			Ok(Ok(())) => policies_hold(transaction, unspent),
 			refused => refused,
@@ -838,10 +842,6 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			};
 			self.restore();
 			return Ok(Err(refused));
-		}
-		if transaction.verify_with::<H>(&self.network).is_err() {
-			self.restore();
-			return Ok(Err(Refusal::Unsigned));
 		}
 		Ok(Ok(fee))
 	}
@@ -1579,6 +1579,33 @@ mod tests {
 		}
 		assert_eq!(world.pool.len(), 2);
 		world.check();
+	}
+
+	#[test]
+	fn nothing_of_the_state_is_read_for_one_not_signed() {
+		// What anyone may list, others' outputs by the thousand, isn't looked
+		// up for them: neither of one offered here, nor of a peer's.
+		struct Unread;
+		impl View for Unread {
+			fn unspent(&mut self, _: u64) -> Result<Option<Output>, Error> {
+				panic!("read of the state");
+			}
+			fn next_position(&self) -> u64 {
+				u64::MAX
+			}
+		}
+		let mut world = World::new(Rules::DEFAULT, DEFAULT_SIZE);
+		let coins = [world.coin(0, COIN), world.coin(0, COIN)];
+		let signed = world.pay(&coins.map(|at| (0, at)), &[(1, COIN)]);
+		let mut wrong = signed.clone();
+		*wrong.last_mut().unwrap() ^= 1;
+		let id = Transaction::read(&wrong).unwrap().commitment(&DEV);
+		for asked in [None, Some((&id, host(1)))] {
+			let offered = world.pool.offer(&wrong, asked, 1000, &mut Unread).unwrap();
+			assert_eq!(offered, Err(Refusal::Unsigned));
+		}
+		// Signed, it is.
+		assert!(world.offer(&signed).is_ok());
 	}
 
 	/// One that no key signs is a few bytes: it pays as a payment does, and

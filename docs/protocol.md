@@ -1518,15 +1518,18 @@ to; all its memory made at startup.
      changed again only once a block has the first, as the record it
      changes is the one the state has. Commits don't stand in each
      other's way: a block takes one, the best paying;
-  5. against the state at the tip, as the next block would be held to it:
+  5. its signatures: 0.06 ms each, so checked on the chain thread. **[2026-12-28]**
+     Before the state, as anyone may list thousands of other people's outputs:
+     3,290 of them, 64 KiB, took 117 ms to look up. Now only their owner can have
+     that done;
+  6. against the state at the tip, as the next block would be held to it:
      each input there, unspent, of its signer's key, of the value and memo
      it says; each reveal's commitment kept in its slot, in its time, and
      its name not registered; each name it updates registered, its owner
      one of the signers or policies; and what its policies ask of the next
      block's height, and of how old its outputs are in it. What's refused
      for the state isn't kept as seen, as a block may change it: see what
-     comes early, below;
-  6. its signatures: 0.06 ms each, so checked on the chain thread.
+     comes early, below.
 - **No chains of unconfirmed transactions:** a block can't spend what it
   makes, so the pool doesn't keep what spends what's in it.
 - **A block taken:** what spent any of the block's inputs goes, to a shelf
