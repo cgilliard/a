@@ -51,11 +51,21 @@ jobs:
       - run: cargo test --locked
 
   # No hosted riscv64 runners, so cross-compile on x64 and run each test
-  # binary under QEMU user-mode emulation.
+  # binary under QEMU user-mode emulation. That's slow, and on some of the
+  # runners it takes over twice as long as on others, so it's in two halves of
+  # about the same length: what the second skips is what the first runs.
   test-riscv64:
-    name: test (linux-riscv64, qemu)
+    name: test (linux-riscv64, qemu, ${{ matrix.half }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - half: state
+            tests: "--lib -- fetch:: state:: store::"
+          - half: the rest
+            tests: "-- --skip fetch:: --skip state:: --skip store::"
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64
@@ -76,7 +86,7 @@ jobs:
             gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user \
             qemu-user-binfmt
           qemu-riscv64 --version
-      - run: cargo test --locked --target riscv64gc-unknown-linux-gnu
+      - run: cargo test --locked --target riscv64gc-unknown-linux-gnu ${{ matrix.tests }}
 
   # The slow fuzz tests, which plain `cargo test` leaves out. A different seed
   # every run, so they keep covering new ground; a failure prints the seed to

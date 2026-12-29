@@ -333,7 +333,10 @@ impl Compressions {
 			"rows of another number"
 		);
 		par::chunks(out, cols, cols << 4, |from, part| {
-			for (at, place) in part.chunks_exact_mut(cols).enumerate() {
+			// (Those that aren't in use are all the same: made once a chunk.)
+			let used = self.calls.len().saturating_sub(from / cols);
+			let made = (part.len() / cols).min(used + 1);
+			for (at, place) in part[..made * cols].chunks_exact_mut(cols).enumerate() {
 				let call = self.calls.get(from / cols + at);
 				let (kind, on) = call.map_or((0, 0), |_| (COMPRESSION, !0));
 				let call = call.copied().unwrap_or_default();
@@ -345,6 +348,9 @@ impl Compressions {
 				let mut concrete = Concrete::new(place, &free, &[], &[], &[]);
 				row(&mut concrete);
 				concrete.finish();
+			}
+			for at in made..part.len() / cols {
+				part.copy_within((made - 1) * cols..made * cols, at * cols);
 			}
 		});
 	}
@@ -512,6 +518,18 @@ mod tests {
 			assert_eq!(words[512 * at..512 * (at + 1)], alone[..]);
 		}
 		assert_eq!(table(&words).traffic().1.len(), 61);
+		// Those that aren't in use too, wherever the threads' parts are cut.
+		let none = rows_of(&gathered(&[]));
+		for count in [0, 1, 15, 16, 17, 40, 63, 64] {
+			let mut some = gathered(&calls(41, count));
+			some.at_least(6);
+			let words = rows_of(&some);
+			assert_eq!(words.len(), 64 * 512);
+			let unused = &words[512 * count..];
+			assert!(unused.chunks(512).all(|row| row == none), "{count}");
+			assert_eq!(table(&words).traffic().1.len(), count);
+			assert_eq!(table(&words).broken(), None);
+		}
 	}
 
 	#[test]

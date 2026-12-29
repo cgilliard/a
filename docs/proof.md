@@ -211,8 +211,10 @@ the data itself, and its hash tree. What we can do **[measure]**:
 **Then speed, without changing the rules.** New provers for this kind of proof do
 BLAKE3 much faster: [Flock](https://arxiv.org/html/2607.27491v1) reports 661,000
 compressions a second on an Apple M4 Max. The reference does about 5,000 on a
-slower computer. Some of its methods change what a proof contains, so we should know
-before launch whether we want them. They'd help pools most.
+slower computer. Some of its methods change what a proof contains, so they'd have to come
+before launch. **We don't pursue them [agreed]** (2026-12-29): one A100 proving full blocks
+is enough, and those are easy to buy or rent. It's looked at again only if the timing of an
+A100 (the last step of [the order of work](#order-of-work)) shows that one or two aren't.
 
 **A node that doesn't mine** takes none of this memory. It needs a few MB to check a
 proof.
@@ -551,8 +553,12 @@ part with its tie, and 11 s for a join. Without climbing ahead it would be about
 it: 7, 4 and 2 s.
 
 Ahead of the block, a card of 10 times this machine proves about 22,000 signatures in the
-ten minutes. A full block has 12,600 if each payment has one signer, and 31,500 if every
-coin has its own.
+ten minutes. A full block is taken to have 18,900: 1.5 for each payment, whose 2.5 coins
+in are of one key or of a few. (It has 12,600 if each payment has one signer, and 31,500
+if every coin has its own.) That's 74 of the large payment parts, wrapped and joined: about
+5,000 s of this machine's time, worked out from their size. So with the final step, a card
+of 10 times this machine is busy 87% of the time, and one of 20 times 44%. The least that
+keeps up is about 9 times.
 
 How fast an A100 is, isn't known. It has the instruction our field needs (NVIDIA's CUDA
 13.3), and published figures for that and for hashing suggest more than 10 times. It

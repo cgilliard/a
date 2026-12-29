@@ -4087,15 +4087,16 @@ pub(crate) mod tests {
 			// what the list says, by hand, comes to.
 			// However many levels were climbed from what it spends.
 			// (Of the last, more than any leaf has room for.)
-			for climbs in [0, 1, 2, 30] {
-				for (made, kinds) in blocks() {
-					let (drafts, mut state) = made();
+			for (made, kinds) in blocks() {
+				let (drafts, state) = made();
+				let came = came_with(&state);
+				let expected = block_of(&came, state, &drafts);
+				for climbs in [0, 1, 2, 30] {
+					let mut state = made().1;
 					state.climbs = climbs;
-					let came = came_with(&state);
 					let (reward, run) = drafts.split_last().unwrap();
 					let (leaves, lists) = run_of(&as_if(&came), &mut state, run);
 					assert_eq!(leaves, kinds);
-					let expected = block_of(&came, made().1, &drafts);
 					let all = joined(&lists);
 					let model = Doing::begin(state, &came).all(&all.entries, reward);
 					assert_eq!(model, (expected.next, expected.state));
@@ -4449,7 +4450,10 @@ pub(crate) mod tests {
 					let nothing = vec![0; table.words.len()];
 					let mut others = tables.to_vec();
 					others[at].words = &nothing;
-					assert!(!holds_but_signatures(&others), "table {}", own[at]);
+					// (The bus first: most often it's that, and then the rest that
+					// holds needn't be looked at again.)
+					let holds = balanced(&others) && holds_but_signatures(&others);
+					assert!(!holds, "table {}", own[at]);
 					found[own[at]] = true;
 				}
 			};

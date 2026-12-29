@@ -652,7 +652,26 @@ impl Table<'_> {
 	/// table's to satisfy.
 	pub fn broken(&self) -> Option<Broken> {
 		let rows = self.rows();
-		(0..rows).find_map(|row| self.broken_in(rows, row))
+		let mut looked = (0..rows).zip(self.like_last()).filter(|(_, like)| !like);
+		looked.find_map(|(row, _)| self.broken_in(rows, row))
+	}
+
+	/// Of each row, in order, whether it's sure to come out as the one before it
+	/// does, as all that it can name is the same: it and its program are as the
+	/// row before has them, and that's as the one before it. So it needn't be
+	/// looked at again. Most rows of a table are so where it's filled out, with
+	/// rows that aren't in use.
+	fn like_last(&self) -> impl Iterator<Item = bool> + '_ {
+		let cols = 1 << self.circuit.log_cols;
+		let program_cols = self.circuit.program_cols;
+		let words = move |row: usize| &self.words[row * cols..][..cols];
+		let program = move |row: usize| &self.program[row * program_cols..][..program_cols];
+		let mut same = 0;
+		(0..self.rows()).map(move |row| {
+			let is = row > 0 && words(row) == words(row - 1) && program(row) == program(row - 1);
+			same = if is { same + 1 } else { 0 };
+			same >= 2
+		})
 	}
 
 	/// The same, of the row `row` alone: what the circuit says of it,
@@ -699,6 +718,7 @@ impl Table<'_> {
 	#[cfg(test)]
 	fn each_list(&self, mut sent: impl FnMut(&[F]), mut received: impl FnMut(&[F])) {
 		let rows = self.rows();
+		let like: Vec<bool> = self.like_last().collect();
 		let mut list = Vec::new();
 		let mut said =
 			|sums: &[Sum], word: &dyn Fn(Source, usize) -> u32, to: &mut dyn FnMut(&[F])| {
@@ -712,10 +732,25 @@ impl Table<'_> {
 			(&self.circuit.sends, &mut sent as &mut dyn FnMut(&[F])),
 			(&self.circuit.receives, &mut received),
 		] {
-			for row in 0..rows {
-				let word = self.words_of(rows, row);
-				for sums in lists {
-					said(sums, &word, to);
+			// What the last row looked at said, a list after a list, and where each
+			// ends.
+			let (mut last, mut ends) = (Vec::new(), Vec::new());
+			for (row, like) in like.iter().enumerate() {
+				if !like {
+					let word = self.words_of(rows, row);
+					last.clear();
+					ends.clear();
+					for sums in lists {
+						said(sums, &word, &mut |list| {
+							last.extend_from_slice(list);
+							ends.push(last.len());
+						});
+					}
+				}
+				let mut from = 0;
+				for end in &ends {
+					to(&last[from..*end]);
+					from = *end;
 				}
 			}
 			if std::ptr::eq(lists, &self.circuit.sends) {
@@ -1338,6 +1373,60 @@ mod tests {
 			..table
 		};
 		assert_eq!(broken.broken(), Some(Broken::Mul { row: 1, at: 0 }));
+	}
+
+	#[test]
+	fn rows_that_are_the_same_come_out_the_same() {
+		// Rows that are sure to come out as the one before aren't looked at, and
+		// it's as if each were: whatever rows come after one another, in runs, and
+		// whichever of them breaks a rule.
+		let circuit = passing();
+		let mut rng = FuzzRng::new(17);
+		let mut draw = |of: u64| rng.next() % of;
+		let (mut skipped, mut broken) = (0, 0);
+		for _ in 0..300 {
+			let (mut words, mut program) = (Vec::new(), Vec::new());
+			let (mut element, mut tag, mut wrong) = (F(1), 9, 0);
+			for _ in 0..16 {
+				// Most often a row is as the last; and else other in one thing.
+				match draw(10) {
+					0 => element = F(1 + u128::from(draw(2))),
+					1 => tag = 8 + draw(2) as u32,
+					2 => wrong = u32::from(draw(8) == 0),
+					_ => (),
+				}
+				words.extend(split(element));
+				let mut squared = split(element.square());
+				squared[0] ^= wrong;
+				program.push(tag);
+				program.extend(squared);
+			}
+			let table = Table {
+				circuit: &circuit,
+				words: &words,
+				program: &program,
+				public: &[9],
+			};
+			let first = (0..16).find_map(|row| table.broken_at(row));
+			assert_eq!(table.broken(), first);
+			broken += usize::from(first.is_some());
+			skipped += table.like_last().filter(|like| *like).count();
+			let lists = |lists: &[Vec<Sum>]| -> Vec<Vec<F>> {
+				let each = |row| {
+					let word = table.at(row);
+					let list =
+						move |sums: &Vec<Sum>| sums.iter().map(|sum| sum.value(word)).collect();
+					lists.iter().map(list)
+				};
+				(0..16).flat_map(each).collect()
+			};
+			let traffic = (lists(&circuit.sends), lists(&circuit.receives));
+			assert_eq!(table.traffic(), traffic);
+		}
+		assert!(
+			skipped > 1_000 && (50..250).contains(&broken),
+			"{skipped} {broken}"
+		);
 	}
 
 	#[test]
