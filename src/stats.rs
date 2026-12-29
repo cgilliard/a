@@ -969,10 +969,22 @@ mod tests {
 		thread.join().unwrap();
 		let lines = lines(&dir);
 		assert!(lines[0].starts_with("Uptime: 0:00:00"));
+		// If it's woken late, there may be a summary among them, or a line of
+		// whole seconds.
+		let mut spans = 0;
 		for line in &lines[3..] {
-			let ms: u128 = line.split("ms ending ").next().unwrap().parse().unwrap();
+			let Some((span, _)) = line.split_once(" ending ") else {
+				continue;
+			};
+			let (count, each) = match span.strip_suffix("ms") {
+				Some(count) => (count, 1),
+				None => (span.strip_suffix('s').unwrap(), 1000),
+			};
+			let ms = count.parse::<u128>().unwrap() * each;
 			assert!(ms > 0 && ms.is_multiple_of(5), "{line}");
+			spans += 1;
 		}
+		assert!(spans > 0, "{lines:?}");
 		let _ = fs::remove_dir_all(dir);
 	}
 
