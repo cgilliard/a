@@ -13,18 +13,19 @@
 //!
 //! A block more than one proof holds is proven in parts, each of a run of
 //! its items in their order. What one part ends with and the next begins
-//! from is how far the block has come ([`Within`]): the logic's registers
-//! as the last item left them, the height, the roots of the state's trees
-//! and how many changes some have had, and the id of the header before the block's. Its hash
-//! is in a domain of its own, so no proof takes one for the hash of a
-//! reach: a chain's proof that ends part way through a block states what no
-//! header does. The reference's, but for names and the set of what's
-//! signed: a signer's signature is asked for where the signer is, and what
-//! comes after of theirs needs only their key, which the registers have.
+//! from is how far the block has come ([`Within`]): what it has spent and
+//! made, the roots of the state's trees, and the id of the header before the
+//! block's. Its hash is in a domain of its own, so no proof takes one for the
+//! hash of a reach: a chain's proof that ends part way through a block states
+//! what no header does.
+//!
+//! The first part's transactions are whole, and what comes after is done from
+//! lists ([`crate::part`]). So there's nothing of the logic's to go on with,
+//! but where a list has ended part way through a transaction that the block
+//! has: then how far that list's run had come, which the next part has to go
+//! on from.
 
 use crate::domain::{self, Domain, Hash};
-use crate::items::register_words;
-use crate::logic::Registers;
 
 /// How far a chain has come.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,26 +73,21 @@ pub fn state_of(outputs: &Hash, names: &Hash, slots: &Hash) -> Hash {
 	domain::hash(Domain::State, &[outputs, &named])
 }
 
-/// The state's trees, as a block has changed them: the root of each, and
-/// how many changes the names and the slots have had in it. (The outputs'
-/// are made together, a leaf's at a time: [`crate::shared`].)
+/// The roots of the state's trees, as a block has changed them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trees {
 	pub outputs: Hash,
-	pub named: u32,
 	pub names: Hash,
-	pub slotted: u32,
 	pub slots: Hash,
 }
 
 impl Trees {
-	/// Of none, from the roots `outputs`, `names` and `slots`.
+	/// Of the roots `outputs`, `names` and `slots`.
 	pub fn of(outputs: &Hash, names: &Hash, slots: &Hash) -> Self {
 		Self {
 			outputs: *outputs,
 			names: *names,
 			slots: *slots,
-			..Self::default()
 		}
 	}
 
@@ -102,53 +98,68 @@ impl Trees {
 }
 
 /// How far a block has come, part way through it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Within {
-	/// The logic's registers, as the last item left them (the height among
-	/// them), and the number of the item after it.
-	pub number: u32,
-	pub registers: Registers,
+	/// The first position of the block's outputs, its height, and how many
+	/// reveals it has had.
+	pub first: u64,
+	pub height: u32,
+	pub reveals: u32,
+	/// The position the next output takes.
+	pub next: u64,
+	/// What has been spent, with the new coins; and what made.
+	pub spent: u128,
+	pub made: u128,
 	/// The state's trees after the changes so far.
 	pub trees: Trees,
 	/// The id of the header before the block's.
 	pub tip: Hash,
+	/// Where the last list ended part way through a transaction that the block
+	/// has, how far that list's run had come ([`crate::ahead::Ahead::hash`]).
+	/// Otherwise nothing.
+	pub open: Hash,
 }
 
 /// How many words that is, as hashed.
-pub const WITHIN: usize = 80;
+pub const WITHIN: usize = 56;
 
 /// Where each thing is among those words: four of them to a part, so that
 /// each part is words a row has side by side.
 pub mod within {
-	pub const REGISTERS: usize = 0;
-	/// How many changes of the names and of the slots.
-	pub const COUNTS: usize = 44;
-	pub const STATE: usize = 48;
-	pub const TIP: usize = 56;
-	pub const NAMES: usize = 64;
-	pub const SLOTS: usize = 72;
+	/// The first position (two words, the lower first), the height, and how
+	/// many reveals.
+	pub const FIRST: usize = 0;
+	pub const HEIGHT: usize = 2;
+	pub const REVEALS: usize = 3;
+	/// The next position, two words, and two of nothing.
+	pub const NEXT: usize = 4;
+	pub const SPENT: usize = 8;
+	pub const MADE: usize = 12;
+	pub const OUTPUTS: usize = 16;
+	pub const TIP: usize = 24;
+	pub const NAMES: usize = 32;
+	pub const SLOTS: usize = 40;
+	pub const OPEN: usize = 48;
 }
 
 impl Within {
-	/// The block's height.
-	pub fn height(&self) -> u32 {
-		self.registers.height
-	}
-
-	/// Its words, as hashed: the registers as the logic's lists have them
-	/// ([`crate::items`]); how many changes of the names and the slots,
-	/// together; the root of the outputs; the tip; the roots of the names and the slots.
+	/// Its words, as hashed.
 	pub fn words(&self) -> [u32; WITHIN] {
 		let mut words = [0; WITHIN];
-		let registers = register_words(self.number, &self.registers);
-		words[within::REGISTERS..][..registers.len()].copy_from_slice(&registers);
-		let trees = &self.trees;
-		words[within::COUNTS..][..2].copy_from_slice(&[trees.named, trees.slotted]);
+		let two = |of: u64| [of as u32, (of >> 32) as u32];
+		let four = |of: u128| -> [u32; 4] { std::array::from_fn(|at| (of >> (32 * at)) as u32) };
+		words[within::FIRST..][..2].copy_from_slice(&two(self.first));
+		words[within::HEIGHT] = self.height;
+		words[within::REVEALS] = self.reveals;
+		words[within::NEXT..][..2].copy_from_slice(&two(self.next));
+		words[within::SPENT..][..4].copy_from_slice(&four(self.spent));
+		words[within::MADE..][..4].copy_from_slice(&four(self.made));
 		for (at, hash) in [
-			(within::STATE, &trees.outputs),
+			(within::OUTPUTS, &self.trees.outputs),
 			(within::TIP, &self.tip),
-			(within::NAMES, &trees.names),
-			(within::SLOTS, &trees.slots),
+			(within::NAMES, &self.trees.names),
+			(within::SLOTS, &self.trees.slots),
+			(within::OPEN, &self.open),
 		] {
 			let (fours, _) = hash.as_chunks::<4>();
 			for (word, four) in words[at..at + 8].iter_mut().zip(fours) {
@@ -208,75 +219,45 @@ mod tests {
 	fn how_far_a_block_has_come() {
 		// Its hash is of its words, in a domain of its own: each thing is in
 		// it, and none of it is a reach's.
-		let registers = Registers::begin(3, 1 << 33).unwrap();
-		let trees = Trees {
-			outputs: [4; 32],
-			named: 10,
-			names: [6; 32],
-			slotted: 11,
-			slots: [7; 32],
-		};
 		let within = Within {
-			number: 7,
-			registers,
-			trees,
+			first: (1 << 33) + 5,
+			height: 3,
+			reveals: 2,
+			next: (3 << 32) + 7,
+			spent: 11 | 12 << 96,
+			made: 13 | 14 << 64,
+			trees: Trees::of(&[4; 32], &[6; 32], &[7; 32]),
 			tip: std::array::from_fn(|at| at as u8),
+			open: [8; 32],
 		};
 		let words = within.words();
-		assert_eq!(&words[..42], &register_words(7, &registers));
-		assert_eq!(within.height(), 3);
-		assert_eq!(&words[within::COUNTS..][..4], &[10, 11, 0, 0]);
-		assert_eq!(words[42..44], [0, 0]);
-		assert_eq!(
-			&words[within::TIP..within::TIP + 2],
-			&[0x0302_0100, 0x0706_0504]
-		);
-		assert_eq!(words[within::NAMES], 0x0606_0606);
-		assert_eq!(words[within::SLOTS + 7], 0x0707_0707);
+		assert_eq!(&words[..8], &[5, 2, 3, 2, 7, 3, 0, 0]);
+		assert_eq!(&words[within::SPENT..][..4], &[11, 0, 0, 12]);
+		assert_eq!(&words[within::MADE..][..4], &[13, 0, 14, 0]);
+		assert_eq!(words[within::OUTPUTS..][..8], [0x0404_0404; 8]);
+		assert_eq!(words[within::TIP..][..2], [0x0302_0100, 0x0706_0504]);
+		assert_eq!(words[within::NAMES..][..8], [0x0606_0606; 8]);
+		assert_eq!(words[within::SLOTS..][..8], [0x0707_0707; 8]);
+		assert_eq!(words[within::OPEN..], [0x0808_0808; 8]);
 		let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
 		assert_eq!(within.hash(), domain::hash(Domain::Within, &[&bytes]));
 		assert_ne!(within.hash(), domain::hash(Domain::Reach, &[&bytes]));
-		let mut spent = registers;
-		spent.spent += 1;
-		let mut others = vec![
-			Within {
-				number: 8,
-				..within
-			},
-			Within {
-				registers: spent,
-				..within
-			},
-			Within {
-				tip: [5; 32],
-				..within
-			},
+		let edits: [fn(&mut Within); 11] = [
+			|of| of.first += 1,
+			|of| of.height += 1,
+			|of| of.reveals += 1,
+			|of| of.next += 1,
+			|of| of.spent += 1,
+			|of| of.made += 1,
+			|of| of.trees.outputs[9] ^= 1,
+			|of| of.trees.names[9] ^= 1,
+			|of| of.trees.slots[9] ^= 1,
+			|of| of.tip[9] ^= 1,
+			|of| of.open[9] ^= 1,
 		];
-		for changed in [
-			Trees {
-				outputs: [5; 32],
-				..trees
-			},
-			Trees { named: 8, ..trees },
-			Trees {
-				names: [5; 32],
-				..trees
-			},
-			Trees {
-				slotted: 8,
-				..trees
-			},
-			Trees {
-				slots: [5; 32],
-				..trees
-			},
-		] {
-			others.push(Within {
-				trees: changed,
-				..within
-			});
-		}
-		for other in others {
+		for edit in edits {
+			let mut other = within;
+			edit(&mut other);
 			assert_ne!(other.hash(), within.hash());
 		}
 	}

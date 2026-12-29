@@ -167,6 +167,12 @@ pub enum Domain {
 	/// What a block makes, after its operations on names: the hash so far,
 	/// and a secret shown in it ([`crate::block_bytes::body_of`]).
 	MakesShown = 60,
+	/// The list of what some transactions do ([`crate::list`]): what its hash
+	/// begins from.
+	List = 61,
+	/// How far some transactions proven ahead of their block have come
+	/// ([`crate::ahead`]): the logic's registers, and their list's hash.
+	Ahead = 62,
 }
 
 impl Domain {

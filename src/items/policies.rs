@@ -14,13 +14,12 @@
 //! isn't the prover's to say.
 //!
 //! - **After:** the height isn't below it.
-//! - **Older:** the slot of the block so many before is asked of the tree of
-//!   slots, as it is and left as it is ([`crate::ask::SLOT_CHANGE`]): and
-//!   what's spent is below that block's first position. A slot has its height
-//!   in it, so another's slot is no use.
+//! - **Older:** what's spent is below the first position of the block so many
+//!   before. The row says what that position is, and puts it on the list with
+//!   the block's height: whoever knows the block looks at that block's slot.
 //! - **A secret:** the table of locks is asked what it comes to
-//!   ([`crate::locks`]), which is the way's lock; and the block's own slot is
-//!   changed for one that has it with the secrets shown before.
+//!   ([`crate::locks`]), which is the way's lock; and it's put on the list, for
+//!   the block's own slot.
 //! - **Outputs:** those the way has the hash of, or a channel's: then the
 //!   keys sign the state of it with those outputs, whose number is above the
 //!   way's.
@@ -29,6 +28,14 @@
 //!
 //! A policy that binds outputs leaves their hash in place of a key, and is
 //! followed by them.
+//!
+//! # Onto the list
+//!
+//! No block is known here ([`To::List`]): the row puts on the list what it
+//! spends, then the first position of the block it has been held to, if the
+//! way asks how old that is, and then the secret, if it shows one. All that a
+//! way asks still holds in a later block: the height is no less, and nor is the
+//! first position of a block so far before.
 //!
 //! # A key's row
 //!
@@ -43,7 +50,7 @@ use crate::ask::{self, WAY_KEYS};
 use crate::locks::Locks;
 use crate::logic::Spending;
 use crate::policy::{self, KEYS, LEVELS, Outputs, Shown};
-use crate::slots::{self, NOTHING};
+use crate::slots::{NOTHING, Slot};
 
 /// Where a policy's words are, after those every item has.
 pub(super) mod at {
@@ -78,44 +85,38 @@ pub(super) mod at {
 	pub const PAIRS: usize = OWN + 54;
 	pub const NODES: usize = OWN + 118;
 	pub const ADDRESS: usize = NODES + 24;
-	/// The block that what's spent was made before: its first position, its
-	/// height, what it did, and its slot's leaf.
+	/// The block that what's spent was made before: its first position, and
+	/// its height.
 	pub const THEIRS: usize = OWN + 150;
 	pub const THEN: usize = OWN + 152;
-	pub const DID: usize = OWN + 153;
-	/// The secret; what the block's own slot has of a commitment and of the
-	/// secrets before; the secrets with it; and that slot as it was and as it
-	/// is then, each what the block did and the leaf.
-	pub const SECRET: usize = OWN + 169;
-	pub const COMMITMENT: usize = OWN + 177;
-	pub const SECRETS: usize = OWN + 185;
-	pub const MORE: usize = OWN + 193;
-	pub const WAS: usize = OWN + 201;
-	pub const IS: usize = OWN + 217;
+	/// The secret.
+	pub const SECRET: usize = OWN + 153;
 	/// The state's number, and the hash of the outputs it binds, or nothing if
 	/// the way's no channel's; what the channel's hashed to, and its state; and
 	/// what the keys sign.
-	pub const STATE: usize = OWN + 233;
-	pub const COVER: usize = OWN + 234;
-	pub const BEGUN: usize = OWN + 242;
-	pub const SIGNED: usize = OWN + 250;
-	pub const MESSAGE: usize = OWN + 258;
+	pub const STATE: usize = OWN + 161;
+	pub const COVER: usize = OWN + 162;
+	pub const BEGUN: usize = OWN + 170;
+	pub const SIGNED: usize = OWN + 178;
+	pub const MESSAGE: usize = OWN + 186;
 	/// How many more keys the way could list.
-	pub const ROOM: usize = OWN + 266;
+	pub const ROOM: usize = OWN + 194;
 	/// The position that what's spent is below. Then the first input, as an
 	/// input's: its position, value and memo, and its leaf; the body with the
 	/// address, with the way, and with the input; and what's spent then.
-	pub const BELOW: usize = OWN + 267;
-	pub const POSITION: usize = OWN + 269;
-	pub const VALUE: usize = OWN + 271;
-	pub const MEMO: usize = OWN + 273;
-	pub const LEAF: usize = OWN + 274;
-	pub const BODIES: usize = OWN + 282;
+	pub const BELOW: usize = OWN + 195;
+	pub const POSITION: usize = OWN + 197;
+	pub const VALUE: usize = OWN + 199;
+	pub const MEMO: usize = OWN + 201;
+	pub const LEAF: usize = OWN + 202;
+	pub const BODIES: usize = OWN + 210;
 	pub const BODY: usize = BODIES + 16;
-	pub const SPENT: usize = OWN + 306;
+	pub const SPENT: usize = OWN + 234;
 	/// The key it leaves: its address, or the hash of the outputs it binds.
-	pub const KEY: usize = OWN + 310;
-	pub const FREE: usize = OWN + 318;
+	pub const KEY: usize = OWN + 238;
+	/// A mask: whether the lowest levels of the first input are climbed.
+	pub const CLIMBS: usize = OWN + 246;
+	pub const FREE: usize = OWN + 247;
 }
 
 /// Where the words are of an output that a policy binds: those of an output,
@@ -126,13 +127,6 @@ pub(super) mod covered_at {
 	pub const REST: usize = output::FREE;
 	pub const MORE: usize = output::FREE + 8;
 	pub const FREE: usize = output::FREE + 9;
-}
-
-/// That `mask` is one bit in every place.
-fn mask<C: Ctx>(c: &mut C, mask: &C::V) {
-	let turned = c.rotr(mask, 1);
-	let uneven = c.xor(mask, &turned);
-	c.zero(&uneven);
 }
 
 /// One, if `a` is above `b`, and nothing if it isn't: numbers of as many
@@ -260,8 +254,9 @@ pub(super) fn policy<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, start: &[u32;
 	c.zero(&early);
 
 	// Older: what's spent is below the first position of the block whose
-	// height and the age are one more than this block's, which its slot has;
-	// or if no age is asked (nor by one, which is the same), this block's.
+	// height and the age are one more than this block's, which its slot has,
+	// for whoever takes the list to see; or if no age is asked (nor by one,
+	// which is the same), this block's.
 	let low = c.and(w(OLDER), &k.one);
 	let more = c.xor(w(OLDER), &low);
 	c.disjoint(&more, &unaged);
@@ -270,41 +265,20 @@ pub(super) fn policy<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, start: &[u32;
 	let both = c.add(w(THEN), w(OLDER));
 	let next = c.add(&height[0], &k.one);
 	held(c, &both, &next, aged);
-	let (theirs, leaf) = (words(THEIRS, 3), words(DID, 16));
-	let [d0, d1] = halves(Some(&leaf[..8]));
-	let block = [d0, d1, Some(theirs), None];
-	hash(c, bus, aged, (Domain::Slot, 44), block, &leaf[8..]);
-	ask_slot(c, bus, aged, w(THEN), [leaf, leaf]);
 	let first = &regs[reg::FIRST..reg::FIRST + 2];
-	chosen(c, words(BELOW, 2), aged, [first, &theirs[..2]]);
+	chosen(c, words(BELOW, 2), aged, [first, words(THEIRS, 2)]);
 	let below = above(c, words(BELOW, 2), words(POSITION, 2));
 	held(c, &below, &k.one, on);
 
-	// A secret: it comes to the lock, and is put with the block's others.
+	// A secret: it comes to the lock.
 	for word in words(LOCK, 8) {
 		c.disjoint(word, &unlocked);
 	}
-	let (secret, secrets) = (halves(Some(words(SECRET, 8))), words(SECRETS, 8));
+	let secret = halves(Some(words(SECRET, 8)));
 	for (kind, [low, high]) in [(ask::SECRET, secret), (ask::LOCK, [l0, l1])] {
 		let head = [gated(c, locked, kind), c.and(locked, &regs[reg::NUMBER])];
 		bus.send(&[Some(&head), low, high]);
 	}
-	let ([s0, s1], [n0, n1]) = (halves(Some(secrets)), secret);
-	let more = words(MORE, 8);
-	hash(
-		c,
-		bus,
-		locked,
-		(Domain::SecretShown, 64),
-		[s0, s1, n0, n1],
-		more,
-	);
-	let own: [C::V; 3] = std::array::from_fn(|at| c.and(locked, &regs[reg::FIRST + at]));
-	let (commitment, was, is) = (words(COMMITMENT, 8), words(WAS, 16), words(IS, 16));
-	slot_leaf(c, bus, locked, &own, [Some(commitment), Some(secrets)], was);
-	slot_leaf(c, bus, locked, &own, [Some(commitment), Some(more)], is);
-	ask_slot(c, bus, locked, &height[0], [was, is]);
-
 	// The outputs it binds: the way's own, or those of a state of its
 	// channel, of a number above the way's. One that isn't a channel's has no
 	// state; and one that binds none has no hash of any.
@@ -387,8 +361,9 @@ pub(super) fn policy<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, start: &[u32;
 		leaf: words(LEAF, 8),
 		body: words(BODY, 8),
 		spent: words(SPENT, 4),
+		climbs: w(CLIMBS),
 	};
-	spend(c, bus, &k, regs, [address, bodies[1]], &spent);
+	spend(c, bus, (&k, To::List), regs, [address, bodies[1]], &spent);
 
 	// What it leaves: itself as a signer in hand, or the outputs to come.
 	let signer = gated(c, on, code(Last::Signer));
@@ -406,7 +381,30 @@ pub(super) fn policy<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, start: &[u32;
 	let below = below.map(|word| c.checkpoint(word));
 	let mut left = Left::kept(regs);
 	(left.key, left.body) = (words(KEY, 8), spent.body);
-	(left.below, left.spent) = (&below, spent.spent);
+	(left.below, left.spent) = (&below, Some(spent.spent));
+	// What it puts on the list after what's spent.
+	let count = after_spent(c, &k, spent.climbs, &regs[reg::COUNT]);
+	// (Said of a way that asks no age, they're nothing: or a list is sent that
+	// nobody receives.)
+	let first = [
+		gated(c, aged, list::kind::AGED),
+		c.checkpoint(w(THEN)),
+		c.checkpoint(w(THEIRS)),
+		c.checkpoint(w(THEIRS + 1)),
+	];
+	put_on_list(c, bus, aged, &count, [Some(&first), None, None, None]);
+	let count = after_it(c, &k, aged, &count);
+	let shown = [gated(c, locked, list::kind::SHOWN)];
+	put_on_list(
+		c,
+		bus,
+		locked,
+		&count,
+		[Some(&shown), secret[0], secret[1], None],
+	);
+	let count = after_it(c, &k, locked, &count);
+	let first = counted(c, regs, &count);
+	left.first = &first;
 	ended(bus, &kind, &free, left);
 }
 
@@ -421,7 +419,7 @@ pub(super) fn covered<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	let words = |from: usize, count: usize| &free[from..from + count];
 	let bound = c.constant(code(Last::Covered));
 	held(c, &regs[reg::LAST], &bound, &k.on);
-	let below = put(c, bus, &k, &free);
+	let (below, first) = put(c, bus, (&k, To::List), &free);
 	let (rest, more) = (words(REST, 8), &free[MORE]);
 	let ([l0, l1], [r0, r1]) = (halves(Some(words(LEAF, 8))), halves(Some(rest)));
 	let key = &regs[reg::KEY..reg::KEY + 8];
@@ -439,19 +437,20 @@ pub(super) fn covered<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	chosen(c, left, more, [&[output], &[covered]]);
 	let mut left = Left::kept(regs);
 	(left.key, left.body) = (rest, words(BODY, 8));
-	(left.below, left.made) = (&below, words(MADE, 4));
+	(left.below, left.made) = (&below, Some(words(MADE, 4)));
+	if let Some(first) = &first {
+		left.first = first;
+	}
 	ended(bus, &kind, &free, left);
 }
 
 /// What a policy's row is made of, whether or not it keeps the rules: what's
-/// shown, its first input, the slot of the block that what it spends was made
-/// before, if its way asks how old that is, and the block's own, if it shows
-/// a secret.
+/// shown, its first input, and the slot of the block that what it spends was
+/// made before, if its way asks how old that is.
 pub(super) struct Given<'a> {
 	pub shown: &'a Shown<'a>,
 	pub input: &'a Input,
 	pub aged: Option<Slot>,
-	pub own: Option<Slot>,
 }
 
 /// A policy's row, on a network of the start `start` ([`start`]).
@@ -463,12 +462,7 @@ pub(super) fn policy_row(
 	asked: &mut Compressions,
 ) -> [u32; super::at::MOST] {
 	use at::*;
-	let Given {
-		shown,
-		input,
-		aged,
-		own,
-	} = given;
+	let Given { shown, input, aged } = given;
 	let way = &shown.way;
 	let mut free = begin(Kind::Policy, number, before);
 	let set = |on: bool| if on { !0 } else { 0 };
@@ -529,33 +523,11 @@ pub(super) fn policy_row(
 		below = slot.first;
 		free[THEIRS..][..2].copy_from_slice(&wide::<2>(slot.first.into()));
 		free[THEN] = slot.height;
-		// (What the block did needn't be opened: its hash is enough.)
-		let did = slots::did(&slot.commitment, &slot.secrets);
-		let mut bytes = [0; 44];
-		bytes[..32].copy_from_slice(&did);
-		bytes[32..40].copy_from_slice(&slot.first.to_le_bytes());
-		bytes[40..].copy_from_slice(&slot.height.to_le_bytes());
-		let leaf = asked.push(call(Domain::Slot, block_of(&bytes), bytes.len()));
-		free[DID..][..8].copy_from_slice(&words(&did));
-		free[DID + 8..][..8].copy_from_slice(&leaf);
 	}
 	free[BELOW..][..2].copy_from_slice(&wide::<2>(below.into()));
 	// The secret.
-	if let Some(own) = own {
-		let secret = shown.secret.unwrap_or(NOTHING);
-		let more = own.showing(&secret);
-		pair_hashed(
-			asked,
-			(Domain::SecretShown, 0),
-			&words(&own.secrets),
-			&words(&secret),
-		);
-		free[SECRET..][..8].copy_from_slice(&words(&secret));
-		free[COMMITMENT..][..8].copy_from_slice(&words(&own.commitment));
-		free[SECRETS..][..8].copy_from_slice(&words(&own.secrets));
-		free[MORE..][..8].copy_from_slice(&words(&more.secrets));
-		slot_words(own, &mut free[WAS..], asked);
-		slot_words(&more, &mut free[IS..], asked);
+	if let Some(secret) = &shown.secret {
+		free[SECRET..][..8].copy_from_slice(&words(secret));
 	}
 	// What its keys sign.
 	let cover = words(&shown.cover);
@@ -653,7 +625,6 @@ impl Items {
 			shown,
 			input,
 			aged: spending.aged.map(|slot| slot.before),
-			own: spending.shows.map(|slot| slot.before),
 		};
 		let row = policy_row(self.number, &before, &self.start, &given, asked);
 		keys.push(&spending.message, shown, asked);
@@ -866,7 +837,7 @@ mod tests {
 	use super::super::tests::asks_the_same;
 	use super::*;
 	use crate::circuit::{Table, balanced};
-	use crate::logic::Slotted;
+	use crate::list::Entry;
 	use crate::network::DEV;
 	use crate::policy::Way;
 	use crate::test_support::{FuzzRng, allocations_during};
@@ -881,8 +852,8 @@ mod tests {
 		static MADE: OnceLock<[Circuit; 5]> = OnceLock::new();
 		MADE.get_or_init(|| {
 			[
-				circuit(Kind::Policy, &DEV),
-				circuit(Kind::Covered, &DEV),
+				circuit(Kind::Policy, To::List, &DEV),
+				circuit(Kind::Covered, To::List, &DEV),
 				keys_circuit(),
 				crate::compression::circuit(),
 				crate::locks::circuit(),
@@ -890,8 +861,13 @@ mod tests {
 		})
 	}
 
-	const POLICY: usize = 0;
-	const COVERED: usize = 1;
+	fn own(kind: Kind) -> &'static Circuit {
+		match kind {
+			Kind::Policy => &circuits()[0],
+			Kind::Covered => &circuits()[1],
+			_ => unreachable!("not a policy's"),
+		}
+	}
 
 	fn table<'a>(circuit: &'a Circuit, words: &'a [u32]) -> Table<'a> {
 		Table {
@@ -926,10 +902,12 @@ mod tests {
 		}
 	}
 
-	/// After a transaction's head.
+	/// After a transaction's head: as if in the block at that height, with five
+	/// blocks on the list.
 	fn begun() -> Registers {
-		let mut registers = Registers::begin(HEIGHT, first_of(HEIGHT)).unwrap();
+		let mut registers = Registers::ahead(HEIGHT, first_of(HEIGHT));
 		registers.head(&DEV, &[7; 32]).unwrap();
+		registers.count = 5;
 		registers
 	}
 
@@ -997,11 +975,11 @@ mod tests {
 	}
 
 	/// A row of `kind`, made into a table of its own.
-	fn row_words(circuit: &Circuit, kind: Kind, free: &Free) -> Vec<u32> {
-		let mut words = vec![0; 1 << circuit.log_cols];
+	fn row_words(kind: Kind, free: &Free) -> Vec<u32> {
+		let mut words = vec![0; 1 << own(kind).log_cols];
 		let idle = [0; super::super::at::MOST];
 		let mut concrete = Concrete::new(&mut words, &free[..free_of(kind)], &idle, &[], &[]);
-		row(kind, &mut concrete, &mut Silent, &start(&DEV));
+		row((kind, To::List), &mut concrete, &mut Silent, &start(&DEV));
 		concrete.finish();
 		words
 	}
@@ -1015,21 +993,20 @@ mod tests {
 		/// something here is asked and not done.
 		fn said(&self) -> Option<Lists> {
 			let all = circuits();
-			let policy = row_words(&all[POLICY], Kind::Policy, &self.row);
+			let policy = row_words(Kind::Policy, &self.row);
 			let mut keys = vec![0; (1 << all[2].log_cols) << self.keys.log_rows()];
 			self.keys.rows(&all[2], &mut keys);
 			let mut hashes = vec![0; (1 << all[3].log_cols) << self.asked.log_rows()];
 			self.asked.rows(&all[3], &mut hashes);
 			let mut locks = vec![0; (1 << all[4].log_cols) << self.locks.log_rows()];
 			self.locks.rows(&all[4], &mut locks);
-			let words = [&policy, &keys, &hashes, &locks];
-			let tables: Vec<Table> = [0, 2, 3, 4]
-				.into_iter()
-				.zip(words)
-				.map(|(at, words)| table(&all[at], words))
-				.collect();
-			let known = [LOGIC, CHANGE, SLOT_CHANGE, SIGNED];
-			said_by(&tables, &known)
+			let tables = [
+				table(&all[0], &policy),
+				table(&all[2], &keys),
+				table(&all[3], &hashes),
+				table(&all[4], &locks),
+			];
+			said_by(&tables, &[LOGIC, ENTRY, COIN_CLIMB, SIGNED])
 		}
 	}
 
@@ -1066,30 +1043,60 @@ mod tests {
 		[element(&words[..4]), element(&words[4..])]
 	}
 
-	fn change_list(kind: u32, place: u64, before: &Hash, after: &Hash) -> Vec<F> {
-		let [low, high] = wide::<2>(place.into());
-		let ([b0, b1], [a0, a1]) = (hash_elements(before), hash_elements(after));
-		vec![element(&[kind, low, high]), F::ZERO, b0, b1, a0, a1]
+	/// What's said of `entries`, put on a list where it has as many blocks as
+	/// `registers` count: which then count them too.
+	fn listed(registers: &mut Registers, entries: &[Entry]) -> Vec<Vec<F>> {
+		let blocks = entries.iter().flat_map(|entry| {
+			let (blocks, count) = entry.blocks();
+			blocks.into_iter().take(count)
+		});
+		let lists = (registers.count..).zip(blocks).map(|(count, block)| {
+			let block = block.as_chunks::<4>().0;
+			let head = std::iter::once(element(&[ENTRY, count]));
+			head.chain(block.iter().map(|part| element(part))).collect()
+		});
+		let lists: Vec<Vec<F>> = lists.collect();
+		registers.count += lists.len() as u32;
+		lists
 	}
 
-	/// What the logic has the policy say: what's changed, who's asked to have
-	/// signed, and the registers as they were and are.
+	/// What the logic has the policy say: what's put on the list;
+	/// who's asked to have signed; and the registers as they were and are.
 	fn expected(before: &Registers, given: &Given, slots: &dyn Fn(u32) -> Slot) -> Lists {
+		expected_with(before, given, slots, false)
+	}
+
+	/// The same, of a coin whose lowest levels are climbed, or not: whoever climbs
+	/// is told of it, and puts it on the list, and a block more.
+	fn expected_with(
+		before: &Registers,
+		given: &Given,
+		slots: &dyn Fn(u32) -> Slot,
+		climbs: bool,
+	) -> Lists {
 		let mut after = *before;
 		let spending = after
 			.policy(&DEV, given.shown, given.input, |height| Some(slots(height)))
 			.unwrap();
 		let change = &spending.change;
-		let mut sent = vec![
-			said(NUMBER + 1, &after).to_vec(),
-			change_list(CHANGE, change.position, &change.before, &change.after),
-		];
-		let slotted = spending.aged.iter().chain(&spending.shows);
-		sent.extend(slotted.map(|slotted: &Slotted| {
-			let named = slotted.named();
-			let place = named.place as u64;
-			change_list(SLOT_CHANGE, place, &named.before, &named.after)
+		let coin = Entry::Spent {
+			position: change.position,
+			coin: change.before,
+			climbed: None,
+		};
+		let mut sent = listed(&mut after, &[coin]);
+		if climbs {
+			sent[0][0] = element(&[COIN_CLIMB, before.count]);
+			after.count += 1;
+		}
+		let mut entries = Vec::new();
+		entries.extend(spending.aged.map(|aged| Entry::Aged {
+			height: aged.before.height,
+			first: aged.before.first,
 		}));
+		entries.extend(given.shown.secret.map(|secret| Entry::Shown { secret }));
+		sent.extend(listed(&mut after, &entries));
+		sent.push(said(NUMBER + 1, &after).to_vec());
 		sent.extend(given.shown.signers().map(|key| {
 			let ([k0, k1], [m0, m1]) = (hash_elements(key), hash_elements(&spending.message));
 			vec![element(&[SIGNED]), k0, k1, m0, m1]
@@ -1098,15 +1105,14 @@ mod tests {
 		[sent, vec![said(NUMBER, before).to_vec()]]
 	}
 
-	/// What a policy is given as whoever keeps the rules gives it: the slots
-	/// it asks for.
+	/// What a policy is given as whoever keeps the rules gives it: the slot of
+	/// the block it says the beginning of.
 	fn honest<'a>(shown: &'a Shown<'a>, input: &'a Input) -> Given<'a> {
 		let aged = policy::made_before(HEIGHT, shown.way.older).filter(|_| shown.way.older > 1);
 		Given {
 			shown,
 			input,
 			aged: aged.map(slot),
-			own: shown.secret.map(|_| slot(HEIGHT)),
 		}
 	}
 
@@ -1129,7 +1135,7 @@ mod tests {
 		});
 		assert_eq!(
 			shapes[..3],
-			[(10, 634, 25, 2), (7, 151, 5, 1), (7, 84, 3, 1)]
+			[(9, 549, 19, 2), (8, 157, 5, 1), (7, 84, 3, 1)]
 		);
 	}
 
@@ -1221,6 +1227,23 @@ mod tests {
 		}
 	}
 
+	/// Its coin may be climbed from ahead of its block: then it's said to whoever
+	/// climbs, and what comes after it on the list is one block further on.
+	#[test]
+	fn a_policys_coin_may_be_climbed_from() {
+		for (way, shown) in ways() {
+			let (before, input) = (begun(), input(first_of(HEIGHT - 250) - 1));
+			let given = honest(&shown, &input);
+			let mut climbed = made(&before, &given);
+			assert_eq!(climbed.row[at::CLIMBS], 0);
+			climbed.row[at::CLIMBS] = !0;
+			let expected = expected_with(&before, &given, &slot, true);
+			assert_eq!(climbed.said(), Some(expected), "{way:?}");
+			climbed.row[at::CLIMBS] = 1;
+			assert_eq!(climbed.said(), None);
+		}
+	}
+
 	/// The first of the inputs is below what the logic has it below: not the
 	/// position itself, nor any past it, of the block's or the older one's.
 	#[test]
@@ -1280,10 +1303,20 @@ mod tests {
 				aged: Some(false_slot),
 				..honest(&shown, &input)
 			};
+			// It's on the list, for whoever knows the block to refuse.
 			let [sent, _] = made(&begun(), &given).said().unwrap();
-			let truly = slot(then).leaf();
-			let place = slots::of(then).into();
-			assert!(!sent.contains(&change_list(SLOT_CHANGE, place, &truly, &truly)));
+			let aged = |first: u64| {
+				let mut registers = Registers {
+					count: 6,
+					..begun()
+				};
+				let entry = Entry::Aged {
+					height: then,
+					first,
+				};
+				listed(&mut registers, &[entry]).remove(0)
+			};
+			assert!(sent.contains(&aged(below + 1)) && !sent.contains(&aged(below)));
 		}
 		// Older than the chain, or past what may be asked: no block to say so.
 		let way = Way {
@@ -1303,7 +1336,6 @@ mod tests {
 				shown: &shown,
 				input: &input,
 				aged,
-				own: None,
 			};
 			let said = made(&begun(), &given).said();
 			// (The genesis' has no slot: what's asked for isn't there.)
@@ -1331,14 +1363,13 @@ mod tests {
 			shown: &shown,
 			input: &input,
 			aged: Some(slot(then)),
-			own: None,
 		};
 		let mut made = made(&registers, &given);
 		assert!(made.said().is_some());
 		made.row[at::OLDER] += 1;
 		made.row[at::THEN] -= 1;
-		let words = row_words(&circuits()[POLICY], Kind::Policy, &made.row);
-		assert!(table(&circuits()[POLICY], &words).broken().is_some());
+		let words = row_words(Kind::Policy, &made.row);
+		assert!(table(own(Kind::Policy), &words).broken().is_some());
 	}
 
 	/// Whatever a way asks that isn't so: a row that's made as if it were
@@ -1508,18 +1539,16 @@ mod tests {
 		let mut rng = FuzzRng::new(8);
 		let input = input(3);
 		for (way, shown) in ways() {
-			let before = begun();
-			let given = honest(&shown, &input);
-			let whole = made(&before, &given);
+			let whole = made(&begun(), &honest(&shown, &input));
 			let said = whole.said();
 			assert!(said.is_some());
-			let circuit = &circuits()[POLICY];
-			let words = row_words(circuit, Kind::Policy, &whole.row);
+			let circuit = own(Kind::Policy);
+			let words = row_words(Kind::Policy, &whole.row);
 			let lists = table(circuit, &words).traffic();
 			for word in 0..at::FREE {
 				let mut changed = whole.row;
 				changed[word] ^= 1 << rng.below(32);
-				let words = row_words(circuit, Kind::Policy, &changed);
+				let words = row_words(Kind::Policy, &changed);
 				let table = table(circuit, &words);
 				let held = table.broken().is_none();
 				let same = held && asks_the_same(&lists, &table.traffic());
@@ -1545,14 +1574,6 @@ mod tests {
 		let put = |row: &mut Free, at: usize, hash: [u32; 8]| {
 			row[at..][..8].copy_from_slice(&hash);
 		};
-		let slot = |asked: &mut Compressions, did: [u32; 8], rest: &[u32]| {
-			let mut bytes = [0; 44];
-			let said = did.iter().chain(rest);
-			for (four, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(said) {
-				*four = word.to_le_bytes();
-			}
-			asked.push(call(Domain::Slot, block_of(&bytes), bytes.len()))
-		};
 		let mut bytes = [0; 116];
 		let said = row[LISTED..][..24].iter().chain(&row[NEED..][..5]);
 		for (four, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(said) {
@@ -1571,24 +1592,6 @@ mod tests {
 			let (left, right) = (eight(row, pair), eight(row, pair + 8));
 			node = pair_hashed(&mut asked, (Domain::WayNode, 0), &left, &right);
 			put(row, NODES + 8 * level, node);
-		}
-		if row[AGED] != 0 {
-			let theirs = [row[THEIRS], row[THEIRS + 1], row[THEN]];
-			let leaf = slot(&mut asked, eight(row, DID), &theirs);
-			put(row, DID + 8, leaf);
-		}
-		if row[LOCKED] != 0 {
-			let (secrets, secret) = (eight(row, SECRETS), eight(row, SECRET));
-			let more = pair_hashed(&mut asked, (Domain::SecretShown, 0), &secrets, &secret);
-			put(row, MORE, more);
-			let commitment = eight(row, COMMITMENT);
-			for (at, secrets) in [(WAS, secrets), (IS, more)] {
-				let did = pair_hashed(&mut asked, (Domain::Did, 0), &commitment, &secrets);
-				put(row, at, did);
-				let [low, high] = wide::<2>(before.first.into());
-				let leaf = slot(&mut asked, did, &[low, high, before.height]);
-				put(row, at + 8, leaf);
-			}
 		}
 		let (of, cover) = (eight(row, OF), eight(row, COVER));
 		let mut message = words(&before.id);
@@ -1932,16 +1935,17 @@ mod tests {
 
 	fn covered_row_said(row: &Free, asked: &Compressions) -> Option<Lists> {
 		let all = circuits();
-		let words = row_words(&all[COVERED], Kind::Covered, row);
+		let words = row_words(Kind::Covered, row);
 		let mut hashes = vec![0; (1 << all[3].log_cols) << asked.log_rows()];
 		asked.rows(&all[3], &mut hashes);
-		let tables = [table(&all[COVERED], &words), table(&all[3], &hashes)];
-		said_by(&tables, &[LOGIC, CHANGE])
+		let tables = [table(&all[1], &words), table(&all[3], &hashes)];
+		said_by(&tables, &[LOGIC, ENTRY])
 	}
 
 	/// The outputs that a policy binds come after it, each in its turn, and
-	/// then it's as after any output. None else will do, nor the last of them
-	/// as if there were more, nor the first as if there weren't.
+	/// then it's as after any output; and they go on the list, with no position.
+	/// None else will do, nor the last of them as if there were more, nor the
+	/// first as if there weren't.
 	#[test]
 	fn the_outputs_a_policy_binds_are_the_logics() {
 		let outputs = [
@@ -1957,11 +1961,9 @@ mod tests {
 		for (at, output) in outputs.iter().enumerate() {
 			let rest = policy::cover(&outputs[at + 1..]);
 			let mut after = registers;
-			let change = after.covered(output, &rest).unwrap();
-			let mut sent = vec![
-				said(NUMBER + 1, &after).to_vec(),
-				change_list(CHANGE, change.position, &change.before, &change.after),
-			];
+			let coin = after.covered(output, &rest).unwrap().after;
+			let mut sent = listed(&mut after, &[Entry::Made { coin }]);
+			sent.push(said(NUMBER + 1, &after).to_vec());
 			sent.sort_by_key(|list| list.iter().map(|e| e.0).collect::<Vec<_>>());
 			let lists = [sent, vec![said(NUMBER, &registers).to_vec()]];
 			assert_eq!(covered_said(&registers, (output, &rest)), Some(lists));
@@ -2003,7 +2005,7 @@ mod tests {
 			}
 			registers = after;
 		}
-		assert_eq!(registers.last, Last::Output);
+		assert_eq!((registers.count, registers.last), (8, Last::Output));
 		// A policy binds nothing it could go on from, if it says it binds the
 		// outputs whose hash is nothing.
 		let bound = Registers {
@@ -2027,13 +2029,13 @@ mod tests {
 		let mut asked = Compressions::with_room(8);
 		let row = covered_row(NUMBER, &before, (&output, &rest), &mut asked);
 		assert!(covered_row_said(&row, &asked).is_some());
-		let circuit = &circuits()[COVERED];
-		let words = row_words(circuit, Kind::Covered, &row);
+		let circuit = own(Kind::Covered);
+		let words = row_words(Kind::Covered, &row);
 		let before = table(circuit, &words).traffic();
 		for word in 0..covered_at::FREE {
 			let mut changed = row;
 			changed[word] ^= 1 << rng.below(32);
-			let words = row_words(circuit, Kind::Covered, &changed);
+			let words = row_words(Kind::Covered, &changed);
 			let table = table(circuit, &words);
 			let held = table.broken().is_none();
 			let same = held && asks_the_same(&before, &table.traffic());
@@ -2128,9 +2130,9 @@ mod tests {
 		keys.rows(&circuits()[2], &mut words);
 		let key = table(&circuits()[2], &words);
 		assert_eq!((key.broken(), key.traffic()), (None, Default::default()));
-		for (at, kind) in [(POLICY, Kind::Policy), (COVERED, Kind::Covered)] {
-			let words = row_words(&circuits()[at], kind, &[0; super::super::at::MOST]);
-			let table = table(&circuits()[at], &words);
+		for kind in POLICY_KINDS {
+			let words = row_words(kind, &[0; super::super::at::MOST]);
+			let table = table(own(kind), &words);
 			assert_eq!(
 				(table.broken(), table.traffic()),
 				(None, Default::default())
@@ -2142,6 +2144,7 @@ mod tests {
 	#[test]
 	fn nothing_allocates() {
 		let mut items = Items::with_room(&DEV, [1, 1, 0, 0, 0, 0, 0, 1, 1]);
+		items.clear_from(To::List, 0);
 		let mut asked = Compressions::with_room(64);
 		let (mut keys, mut locks) = (Keys::with_room(8), Locks::with_room(1));
 		let listed = [A, B, C];

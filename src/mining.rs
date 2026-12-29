@@ -25,8 +25,8 @@
 use crate::block_body::{self, View, changes};
 use crate::block_bytes;
 use crate::block_check::{Rules, Tip};
-use crate::block_proof::{Circuits, PART_ROOMS, Proving, ROOT_ROOM};
-use crate::chained::{Chain, Chained, Chaining, MAIN as MAIN_NAMES, main_nodes};
+use crate::block_proof::{Circuits, OUR_ROOMS, Proving};
+use crate::chained::{Chain, Chained, Chaining, MAIN as MAIN_NAMES, OURS, main_nodes};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::genesis::Genesis;
@@ -76,9 +76,9 @@ pub struct Job {
 	/// our aux leaves (`aux_own`), zero for none.
 	pub aux: Hash,
 	/// The transactions for the block, one after another; and each one's
-	/// length, and whether it goes after those that don't.
+	/// length, and where it goes in the block's order.
 	transactions: Vec<u8>,
-	lens: Vec<(usize, bool)>,
+	lens: Vec<(usize, Goes)>,
 	/// What they spend, by position: the output there, and its path.
 	spent: Vec<(u64, Output, Path)>,
 	/// The paths of the positions from `at.next` on that the block's
@@ -96,6 +96,19 @@ pub struct Job {
 	commits: usize,
 	reveals: usize,
 	policies: usize,
+}
+
+/// Where a transaction goes in a block's order: so that its proof is of as few
+/// leaves as may be ([`crate::block_proof`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goes {
+	/// In the root's leaf, which has those that the block begins with.
+	First,
+	/// After those: payments that it hasn't room for, and operations on names.
+	Ahead,
+	/// After all the rest: what spends from policies, which are in leaves of
+	/// their own, and what goes with them.
+	Last,
 }
 
 /// A slot a job read: what it keeps, and the path there.
@@ -131,7 +144,7 @@ impl Job {
 		let mut transactions = Vec::with_capacity(JOB_BYTES);
 		touch::vec(&mut transactions, 0);
 		let mut lens = Vec::with_capacity(CHANGES);
-		touch::vec(&mut lens, (0, false));
+		touch::vec(&mut lens, (0, Goes::First));
 		let mut spent = Vec::with_capacity(CHANGES);
 		touch::vec(
 			&mut spent,
@@ -178,11 +191,11 @@ impl Job {
 	/// It has to have room ([`Job::has_room`]).
 	/// Allocates nothing, but to build an error.
 	pub fn add(&mut self, bytes: &[u8], state: &impl Reads) -> Result<bool, Error> {
-		self.add_in(false, bytes, state)
+		self.add_in(Goes::First, bytes, state)
 	}
 
-	/// The same, `after` all those that aren't: for the block's order.
-	pub fn add_in(&mut self, after: bool, bytes: &[u8], state: &impl Reads) -> Result<bool, Error> {
+	/// The same, where it `goes` in the block's order.
+	pub fn add_in(&mut self, goes: Goes, bytes: &[u8], state: &impl Reads) -> Result<bool, Error> {
 		let transaction = Transaction::read(bytes)?;
 		for (position, output) in transaction.spends() {
 			if state.get(position)? != Some(output) {
@@ -231,7 +244,7 @@ impl Job {
 			self.made.push(state.path(position)?);
 		}
 		self.transactions.extend_from_slice(bytes);
-		self.lens.push((bytes.len(), after));
+		self.lens.push((bytes.len(), goes));
 		self.spent
 			.sort_unstable_by_key(|(position, _, _)| *position);
 		Ok(true)
@@ -280,16 +293,17 @@ impl Job {
 
 	/// The transactions for the block, in its order.
 	pub fn transactions(&self) -> impl Iterator<Item = Signed<'_>> {
-		self.run(false).chain(self.run(true))
+		let order = [Goes::First, Goes::Ahead, Goes::Last];
+		order.into_iter().flat_map(|goes| self.run(goes))
 	}
 
-	/// Those that go after the rest, or the rest: as they were added.
-	fn run(&self, last: bool) -> impl Iterator<Item = Signed<'_>> {
+	/// Those that go in one place of the block's order: as they were added.
+	fn run(&self, place: Goes) -> impl Iterator<Item = Signed<'_>> {
 		let mut rest = &self.transactions[..];
-		self.lens.iter().filter_map(move |&(len, after)| {
+		self.lens.iter().filter_map(move |&(len, goes)| {
 			let (bytes, others) = rest.split_at(len);
 			rest = others;
-			(after == last).then(|| {
+			(goes == place).then(|| {
 				let transaction = Transaction::read(bytes).expect("read when added");
 				Signed::without_checking(transaction)
 			})
@@ -663,9 +677,9 @@ impl Mining {
 			threads + 1
 		));
 		let circuits = Circuits::new(&MAIN, genesis.work);
-		let mut proving = Proving::with_rooms(&MAIN, &circuits, ROOT_ROOM, &PART_ROOMS);
-		let chain = Chain::of_blocks(main_nodes(), &circuits, &proving);
-		let mut chaining = Chaining::new(&chain, &MAIN_NAMES);
+		let mut proving = Proving::with_rooms(&MAIN, &circuits, &OUR_ROOMS);
+		let chain = Chain::of_blocks(main_nodes(), &circuits, &OUR_ROOMS);
+		let mut chaining = Chaining::new(&chain, &MAIN_NAMES, &OURS);
 		logger.log(format_args!(
 			"Mining: ready in {} s; blocks are paid to {}",
 			begun.elapsed().as_secs(),
@@ -913,7 +927,9 @@ impl fmt::Display for Hex<'_> {
 pub(crate) mod tests {
 	use super::*;
 	use crate::block_check::check;
-	use crate::block_proof::tests::{LITTLE, PARTS, SMALL, circuits};
+	#[cfg(not(coverage))]
+	use crate::block_proof::Leaf;
+	use crate::block_proof::tests::{LITTLE_ROOMS, SMALL, circuits};
 	use crate::chained::SET;
 	use crate::chained::tests::small;
 	use crate::genesis::{Genesis, genesis};
@@ -1257,7 +1273,7 @@ pub(crate) mod tests {
 	/// what the next block may have, with all that its proof reads of the state.
 	#[test]
 	fn policies_are_mined_into_blocks() {
-		use crate::block_proof::tests::{PARTS_WITH_POLICIES, leafed};
+		use crate::block_proof::tests::{POLICY_ROOMS, leafed};
 		use crate::policy::{Outputs, Policy, Way, cover, lock};
 		use crate::test_support::allocations_during;
 		use crate::transaction::{Draft, Input, Using, output};
@@ -1330,22 +1346,24 @@ pub(crate) mod tests {
 		let allocated = allocations_during(|| {
 			job.of(&mut store, &mut buf, &mut spent).unwrap();
 			let state = store.state();
-			assert!(!job.add_in(true, &spends[4], state).unwrap());
-			assert!(job.add(&payments[0], state).unwrap());
+			assert!(!job.add_in(Goes::Last, &spends[4], state).unwrap());
+			assert!(job.add_in(Goes::Ahead, &payments[0], state).unwrap());
 			for spend in &spends[..4] {
-				assert!(job.add_in(true, spend, state).unwrap());
+				assert!(job.add_in(Goes::Last, spend, state).unwrap());
 			}
 			assert!(job.add(&payments[1], state).unwrap());
 			exchange.post(&job);
 			exchange.take(&mut given);
 		});
 		assert_eq!(allocated, 0);
-		// Three of an age read one slot; and those after the rest are.
+		// Three of an age read one slot; and each is where it goes in the block,
+		// and of those that go in one place, as they were added.
 		assert_eq!((given.slots.len(), given.policies), (2, 4));
-		let order: Vec<bool> = (given.transactions())
-			.map(|signed| signed.transaction().has_policies())
-			.collect();
-		assert_eq!(order, [false, false, true, true, true, true]);
+		let id = |transaction: &Transaction| transaction.commitment(&DEV);
+		let order = given.transactions().map(|signed| id(&signed.transaction()));
+		let expected = [&payments[1], &payments[0]].into_iter();
+		let expected = expected.chain(&spends[..4]);
+		assert!(order.eq(expected.map(|bytes| id(&Transaction::read(bytes).unwrap()))));
 		// Made and proven from the job alone, it's the block the state makes.
 		let mut miner = Miner::new(DEV, CHANGES);
 		let making = Making {
@@ -1363,7 +1381,7 @@ pub(crate) mod tests {
 			miner.header(&tip, &given, &transactions, &making).unwrap(),
 			header
 		);
-		let mut proving = Proving::with_rooms(&DEV, circuits(), LITTLE, &PARTS_WITH_POLICIES);
+		let mut proving = Proving::with_rooms(&DEV, circuits(), &POLICY_ROOMS);
 		let mut leaves = 0;
 		let mut take = |proving: &mut Proving| {
 			leafed(proving);
@@ -1669,10 +1687,11 @@ pub(crate) mod tests {
 		// and kept.
 		crate::par::tests::started();
 		let circuits = circuits();
-		let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS);
-		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
+		let rooms = one_ahead();
+		let mut proving = Proving::with_rooms(&DEV, circuits, &rooms);
+		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &rooms);
 		let names = chain.names();
-		let mut chaining = Chaining::new(&chain, &names);
+		let mut chaining = Chaining::new(&chain, &names, &names);
 		let mut provers = Provers {
 			circuits,
 			proving: &mut proving,
@@ -1694,14 +1713,24 @@ pub(crate) mod tests {
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
-	/// Proves a block as the software of a pool would, with many machines:
-	/// every leaf by itself, their proofs joined two by two, and the block's
-	/// to the chain's.
+	/// The rooms of the tests' blocks of payments: as few as there may be, so
+	/// there are few nodes to lay out.
+	#[cfg(not(coverage))]
+	fn one_ahead() -> crate::block_proof::Rooms<'static> {
+		crate::block_proof::Rooms {
+			ahead: &LITTLE_ROOMS.ahead[..1],
+			..LITTLE_ROOMS
+		}
+	}
+
+	/// Proves a block with many machines: every leaf by itself, each of the
+	/// state's tied to the one ahead whose list it does, and their proofs joined
+	/// two by two, and the block's to the chain's.
 	#[cfg(not(coverage))]
 	struct AtOnce<'a, 'c> {
 		provers: Provers<'a, 'c>,
-		/// How many leaves the last block had, and in how many rounds they
-		/// were joined.
+		/// How many proofs the last block's leaves were made into, the root's and
+		/// each tie's, and in how many rounds they were joined.
 		last: (usize, usize),
 	}
 
@@ -1721,12 +1750,16 @@ pub(crate) mod tests {
 			} = &mut self.provers;
 			// (A leaf's tables are read off the block, and take no other's
 			// proof: here one's proven after another, for want of machines.)
-			let mut runs = Vec::new();
+			let mut runs: Vec<Chained> = Vec::new();
 			let mut take = |proving: &mut Proving| {
+				let leaf = proving.leaf();
+				let tables = proving.tables(circuits);
+				if let Leaf::State(_) = leaf {
+					let run = runs.last_mut().expect("a list before what does it");
+					return chaining.tie(&tables, run).expect("a tie");
+				}
 				let mut run = chaining.chained();
-				chaining
-					.take(&proving.tables(circuits), &mut run)
-					.expect("a leaf's proof");
+				chaining.wrap(&tables, &mut run).expect("a leaf's proof");
 				runs.push(run);
 			};
 			let after = miner.gather(at, transactions, proving, &mut take)?;
@@ -1757,17 +1790,18 @@ pub(crate) mod tests {
 	#[cfg(not(coverage))]
 	fn slow_a_block_proven_at_once() {
 		// A chain whose miners prove as they like: our own, a leaf after
-		// another; a pool's, all the leaves of a block at once. Each block is
+		// another; another, all the leaves of a block at once. Each block is
 		// taken as any node takes it, and each miner goes on from what the
 		// other made.
 		use crate::sphincs::SecretKey;
 		use crate::transaction::{Draft, Input, output, value};
 		crate::par::tests::started();
 		let circuits = circuits();
-		let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS);
-		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
+		let rooms = one_ahead();
+		let mut proving = Proving::with_rooms(&DEV, circuits, &rooms);
+		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &rooms);
 		let names = chain.names();
-		let mut chaining = Chaining::new(&chain, &names);
+		let mut chaining = Chaining::new(&chain, &names, &names);
 		let begins = begins();
 		let dir = temp_dir("mining-at-once");
 		let key: SecretKey = SecretKey::from_seeds([1; 16], [3; 16], [5; 16]);
@@ -1786,9 +1820,9 @@ pub(crate) mod tests {
 			});
 			paying.collect()
 		};
-		// A pool's first block, of a leaf: a chain may begin with it. Then
-		// one of ours, a step from the pool's.
-		let mut pool = AtOnce {
+		// The other's first block, of a leaf: a chain may begin with it. Then
+		// one of ours, a step from that.
+		let mut other = AtOnce {
 			provers: Provers {
 				circuits,
 				proving: &mut proving,
@@ -1796,22 +1830,22 @@ pub(crate) mod tests {
 			},
 			last: (0, 0),
 		};
-		mine_these(&dir, &begins, &mut pool, me, &[]);
-		assert_eq!(pool.last, (1, 0));
-		mine_these(&dir, &begins, &mut pool.provers, me, &paying(&[0]));
-		// Both rewards and their halves, spent in one block of the pool's.
+		mine_these(&dir, &begins, &mut other, me, &[]);
+		assert_eq!(other.last, (1, 0));
+		mine_these(&dir, &begins, &mut other.provers, me, &paying(&[0]));
+		// Both rewards and their halves, spent in one block of the other's.
 		let store = open();
 		let unspent: Vec<u64> = (0..store.state().next_position())
 			.filter(|position| store.state().get(*position).unwrap().is_some())
 			.collect();
 		drop(store);
 		assert_eq!(unspent, [1, 2, 3]);
-		mine_these(&dir, &begins, &mut pool, me, &paying(&unspent));
-		let (leaves, rounds) = pool.last;
-		assert!(leaves > 2, "a block of {leaves} leaves");
+		mine_these(&dir, &begins, &mut other, me, &paying(&unspent));
+		let (leaves, rounds) = other.last;
+		assert_eq!(leaves, 1 + unspent.len());
 		assert_eq!(1 << rounds, leaves.next_power_of_two());
-		// And ours again, from what the pool joined.
-		mine_these(&dir, &begins, &mut pool.provers, me, &[]);
+		// And ours again, from what that joined.
+		mine_these(&dir, &begins, &mut other.provers, me, &[]);
 		let store = open();
 		assert_eq!(store.tip().height, 4);
 		assert!((1..4).all(|position| store.state().get(position).unwrap().is_none()));
@@ -1826,16 +1860,17 @@ pub(crate) mod tests {
 		// Coins paid to a policy that two sign and that asks for a secret, and
 		// spent from it with a fee of another's: each block mined as the node
 		// mines, and its proof checked as any node checks it.
-		use crate::block_proof::tests::PARTS_WITH_POLICIES;
+		use crate::block_proof::tests::POLICY_ROOMS;
 		use crate::policy::{Policy, Way, lock};
 		use crate::sphincs::SecretKey;
 		use crate::transaction::{Draft, Input, Using, output, value};
 		crate::par::tests::started();
 		let circuits = circuits();
-		let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS_WITH_POLICIES);
-		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
+		let rooms = POLICY_ROOMS;
+		let mut proving = Proving::with_rooms(&DEV, circuits, &rooms);
+		let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &rooms);
 		let names = chain.names();
-		let mut chaining = Chaining::new(&chain, &names);
+		let mut chaining = Chaining::new(&chain, &names, &names);
 		let mut provers = Provers {
 			circuits,
 			proving: &mut proving,

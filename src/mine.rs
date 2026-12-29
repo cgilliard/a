@@ -7,7 +7,7 @@
 //! its changes), and how far the chain has come with it. A block's proof is
 //! of nothing of its own header but its height, so the search for a nonce
 //! ([`search`]) may go on while the block is proven ([`Miner::prove`]):
-//! the leaves of the block's proof, and each a step of the chain's. Then
+//! the leaves of the block's proof, each taken into the chain's. Then
 //! its bytes ([`Miner::write`]), which the node holds to as any other's
 //! ([`crate::block_check`]), so it takes no block of its own making that
 //! another node wouldn't.
@@ -16,8 +16,8 @@
 //! change is made ([`Paths`]): read from the state as it is at the tip, and
 //! each made right, as the block goes, by the changes before it.
 //!
-//! All memory is taken when a miner is made, but for laying out the wrap
-//! of a chain's first leaf (`chained::Chaining::take`).
+//! All memory is taken when a miner is made, but for laying out each kind of
+//! node of the chain's proof, the first time (`chained::Chaining::take`).
 
 use crate::block_body::{BlockBody, View};
 use crate::block_bytes::{self, body_of};
@@ -602,7 +602,7 @@ impl Miner {
 	/// tip (of no leaf, if the tip is where the chain begins), which is then
 	/// the chain's proof to the block. Fails only if the prover refuses
 	/// what the rules let in, which is a bug. Allocates nothing, but to
-	/// build an error, and as a chain is begun.
+	/// build an error, and as a kind of node is first wanted.
 	pub fn prove(
 		&mut self,
 		(tip, state): (&Tip, &impl Reads),
@@ -694,13 +694,14 @@ impl Miner {
 		proving
 			.begin(&came, &tip.header, &trees, &mut given)
 			.map_err(|_| not_proven())?;
-		for signed in all() {
-			let gathered = proving.transaction_in_parts(signed, &mut given, take);
+		for signed in transactions {
+			let gathered = proving.transaction(signed, &mut given, take);
 			gathered.map_err(|_| not_proven())?;
 		}
-		let after = proving.end().map_err(|_| not_proven())?;
-		take(proving);
-		Ok(after)
+		if let Some(reward) = &reward {
+			proving.reward(reward).map_err(|_| not_proven())?;
+		}
+		proving.end(&mut given, take).map_err(|_| not_proven())
 	}
 
 	/// Into `out`, the bytes of the block of `header`, which is the one
@@ -1102,7 +1103,7 @@ mod tests {
 		// third to another owner. The header says the state after it, of
 		// the names and the slots too; its proof, in parts, holds; and a
 		// node takes it, and is left with the state the header says.
-		use crate::block_proof::tests::{LITTLE, PARTS, SMALL, circuits, header, leafed, record};
+		use crate::block_proof::tests::{LITTLE_ROOMS, SMALL, circuits, header, leafed, record};
 		let model: Model = [(3, paid(&A, 100)), (5, paid(&B, 300))].into();
 		let mut stored = stored("mine_names", &model, 9);
 		let (alice, bob) = (record("alice", A), record("bob", B));
@@ -1161,7 +1162,7 @@ mod tests {
 			.unwrap();
 		assert_ne!(header.state, came.state);
 		// Proven: each leaf holds, and the block comes to the header's state.
-		let mut proving = Proving::with_rooms(&DEV, circuits(), LITTLE, &PARTS);
+		let mut proving = Proving::with_rooms(&DEV, circuits(), &LITTLE_ROOMS);
 		let mut leaves = 0;
 		let mut take = |proving: &mut Proving| {
 			leafed(proving);
@@ -1313,20 +1314,195 @@ mod tests {
 
 	mod slow {
 		use super::*;
+		use crate::ahead::Ahead;
 		use crate::block_check::{Rules, check};
+		use crate::block_proof::Rooms;
 		use crate::block_proof::tests::{
-			LITTLE, PARTS, SMALL, circuits, header as worked_at, paid, spend,
+			LITTLE_ROOMS, SMALL, circuits, header as worked_at, paid, spend,
 		};
 		use crate::chained::tests::small;
 		use crate::chained::{Chain, SET};
-		use crate::header::MEDIAN;
+		use crate::list::Entry;
 		use crate::network::DEV;
 		use crate::node::Nodes;
+		use crate::reach::Within;
 		use crate::sphincs::SecretKey;
 		use crate::state::{self, MAX_CHANGES};
 		use crate::state_tree::tests::{Model, state_after};
 		use crate::test_support::temp_dir;
 		use std::fs;
+
+		/// The rooms of the tests' chain: of the least of leaves, so a block is of
+		/// several.
+		const ROOMS: Rooms<'static> = Rooms {
+			ahead: LITTLE_ROOMS.ahead.split_at(1).0,
+			..LITTLE_ROOMS
+		};
+
+		/// A node that checks each block it's given as a node does any, by its
+		/// proof, and applies it: from where a chain begins, with no outputs, and
+		/// a first header worked. What's not spent is kept beside its state, to
+		/// compare.
+		struct Node {
+			dir: PathBuf,
+			state: state::State<fs::File>,
+			rules: Rules,
+			header: Header,
+			times: Vec<u64>,
+			spent: Vec<u64>,
+			model: Model,
+			firsts: Vec<u64>,
+			received: Chained,
+		}
+
+		impl Drop for Node {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.dir);
+			}
+		}
+
+		impl Node {
+			fn begun(name: &str, received: Chained) -> Self {
+				let dir = temp_dir(name);
+				let path = dir.join("state.dat");
+				state::create(&path).unwrap();
+				let began = Reach {
+					height: 0,
+					next: 0,
+					state: state_after(&Model::new(), &[]),
+					tip: [0; 32],
+				};
+				let first = worked_at(&began, &SMALL);
+				let rules = Rules {
+					begin: began.hash(),
+					began: first.time,
+					schedule: Schedule::main(Target::MOST, Target::MOST),
+					work: SMALL,
+				};
+				Self {
+					dir,
+					state: state::open(&path).unwrap(),
+					rules,
+					header: first,
+					times: vec![first.time],
+					spent: Vec::with_capacity(MAX_CHANGES),
+					model: Model::new(),
+					firsts: Vec::new(),
+					received,
+				}
+			}
+
+			fn tip(&self) -> Tip<'_> {
+				Tip {
+					header: self.header,
+					times: &self.times[self.times.len().saturating_sub(MEDIAN)..],
+					next: self.state.next_position(),
+				}
+			}
+
+			/// What a header after the last holds of the miner's, who is paid at
+			/// `to`.
+			fn making(&self, to: &Address) -> Making {
+				Making {
+					to: *to,
+					memo: [self.header.height as u8; 4],
+					time: self.header.time + 600,
+					aux: [0; 32],
+				}
+			}
+
+			/// Checks the block of `bytes`, whose header is `header` and whose proof
+			/// is `chained`; and applies it, if `applies`.
+			fn takes(
+				&mut self,
+				bytes: &[u8],
+				(header, chained): (&Header, &Chained),
+				chaining: &mut Chaining,
+				applies: bool,
+			) {
+				let (times, next) = (self.times.clone(), self.state.next_position());
+				let tip = Tip {
+					header: self.header,
+					times: &times[times.len().saturating_sub(MEDIAN)..],
+					next,
+				};
+				let received = &mut self.received;
+				let proof = |proof: &[u8], begin: &Hash, end: &Hash| {
+					chaining.received(proof, begin, end, received)
+				};
+				let spent = &mut self.spent;
+				let checked = check(&self.rules, &tip, header.time, bytes, spent, proof).unwrap();
+				assert_eq!(checked.header, *header);
+				if applies {
+					let outputs = checked.outputs;
+					self.state.apply(checked.change).unwrap();
+					self.firsts.push(next);
+					for (position, output) in (next..).zip(outputs) {
+						self.model.insert(position, *output);
+					}
+					for position in &self.spent {
+						self.model.remove(position);
+					}
+					let after = state_after(&self.model, &self.firsts);
+					assert_eq!(self.state.hash(), after);
+					self.times.push(header.time);
+					self.header = *header;
+				}
+				assert!(self.received.proof == chained.proof);
+			}
+
+			/// Its state as the prover's tests have one, to be changed as a block is
+			/// proven.
+			fn leaves(&self) -> Leaves {
+				let mut leaves = Leaves::of(&self.model);
+				for (height, first) in (1..).zip(&self.firsts) {
+					leaves.keep(&Slot::begun(*first, height));
+				}
+				assert_eq!(leaves.root(), self.state.hash());
+				leaves
+			}
+		}
+
+		/// Mines `transactions` after the last of `node`'s blocks as our own miner
+		/// does, and has it take the block.
+		fn mined(
+			(miner, proving, chaining): (&mut Miner, &mut Proving, &mut Chaining),
+			node: &mut Node,
+			(transactions, to): (&[Signed], &Address),
+			chained: &mut Chained,
+		) {
+			let (tip, making) = (node.tip(), node.making(to));
+			let made = miner.header(&tip, &node.state, transactions, &making);
+			let mut header = made.unwrap();
+			assert!(search(&SMALL, &Target::MOST, &mut header, 0, 1));
+			let provers = Provers {
+				circuits: circuits(),
+				proving,
+				chaining: &mut *chaining,
+			};
+			(miner.prove((&tip, &node.state), transactions, provers, chained)).unwrap();
+			let mut bytes = Vec::with_capacity(MOST);
+			miner.write(&header, chained, &mut bytes);
+			node.takes(&bytes, (&header, chained), chaining, true);
+		}
+
+		fn key() -> (SecretKey, Address) {
+			let key = SecretKey::from_seeds([1; 16], [3; 16], [5; 16]);
+			let address = key.public_key().to_bytes();
+			(key, address)
+		}
+
+		/// A payment of the output at `position`, of `key`'s, signed.
+		fn payment(model: &Model, position: u64, outputs: &[Output]) -> Draft {
+			let mut draft = spend(model, &[position], outputs);
+			assert!(draft.sign(&DEV, &key().0));
+			draft
+		}
+
+		fn verified(draft: &Draft) -> Signed<'_> {
+			let read = Transaction::read(draft.as_bytes()).unwrap();
+			read.verify(&DEV).unwrap()
+		}
 
 		#[test]
 		#[ignore = "slow: has its own CI job"]
@@ -1337,101 +1513,249 @@ mod tests {
 			// and written, and then checked as a node checks any block, by its
 			// proof, and applied. Of the prover's tests' circuits and nodes.
 			crate::par::tests::started();
-			let key: SecretKey = SecretKey::from_seeds([1; 16], [3; 16], [5; 16]);
-			let address = key.public_key().to_bytes();
-			let circuits = circuits();
-			let mut proving = Proving::with_rooms(&DEV, circuits, LITTLE, &PARTS);
-			let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits, &proving);
+			let mut proving = Proving::with_rooms(&DEV, circuits(), &ROOMS);
+			let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits(), &ROOMS);
 			let names = chain.names();
-			let mut chaining = Chaining::new(&chain, &names);
+			let mut chaining = Chaining::new(&chain, &names, &names);
 			let mut chained = chaining.chained();
-			let mut received = chaining.chained();
-			let dir = temp_dir("mine_slow");
-			let path = dir.join("state.dat");
-			state::create(&path).unwrap();
-			let mut state = state::open(&path).unwrap();
-			// Where the chain begins: no outputs, and a first header worked.
-			let began = Reach {
-				height: 0,
-				next: 0,
-				state: state_after(&Model::new(), &[]),
-				tip: [0; 32],
-			};
-			let first = worked_at(&began, &SMALL);
-			let rules = Rules {
-				begin: began.hash(),
-				began: first.time,
-				schedule: crate::target::Schedule::main(Target::MOST, Target::MOST),
-				work: SMALL,
-			};
-			let mut times = vec![first.time];
-			let mut tip = Tip {
-				header: first,
-				times: &[],
-				next: 0,
-			};
+			let mut node = Node::begun("mine_slow", chaining.chained());
 			let mut miner = Miner::new(DEV, 64);
-			let mut spent = Vec::with_capacity(MAX_CHANGES);
-			let (mut model, mut firsts) = (Model::new(), Vec::new());
+			let (_, address) = key();
+			let mut ours = (&mut miner, &mut proving, &mut chaining);
+			let ours = &mut ours;
 			for at in 0..2 {
-				let made;
-				let signed: Vec<Signed> = match at {
-					0 => vec![],
-					_ => {
-						let mut draft = spend(&model, &[0], &[paid(&address, 7)]);
-						assert!(draft.sign(&DEV, &key));
-						made = draft;
-						let read = Transaction::read(made.as_bytes()).unwrap();
-						vec![read.verify(&DEV).unwrap()]
-					}
-				};
-				tip.times = &times[times.len().saturating_sub(MEDIAN)..];
-				let time = tip.header.time + 600;
-				let making = Making {
-					to: address,
-					memo: [at as u8; 4],
-					time,
-					aux: [0; 32],
-				};
-				let mut header = miner.header(&tip, &state, &signed, &making).unwrap();
-				assert!(search(&SMALL, &Target::MOST, &mut header, 0, 1));
-				let provers = Provers {
-					circuits,
-					proving: &mut proving,
-					chaining: &mut chaining,
-				};
-				miner
-					.prove((&tip, &state), &signed, provers, &mut chained)
-					.unwrap();
-				let mut bytes = Vec::with_capacity(block_bytes::MOST);
-				miner.write(&header, &chained, &mut bytes);
-				// As another node takes it.
-				let proof = |proof: &[u8], begin: &Hash, end: &Hash| {
-					chaining.received(proof, begin, end, &mut received)
-				};
-				let checked = check(&rules, &tip, time, &bytes, &mut spent, proof).unwrap();
-				assert_eq!(checked.header, header);
-				let outputs = checked.outputs;
-				state.apply(checked.change).unwrap();
-				firsts.push(tip.next);
-				for (position, output) in (tip.next..).zip(outputs) {
-					model.insert(position, *output);
-				}
-				for position in &spent {
-					model.remove(position);
-				}
-				assert_eq!(state.hash(), state_after(&model, &firsts));
-				assert!(received.proof == chained.proof);
-				times.push(header.time);
-				tip = Tip {
-					header,
-					times: &[],
-					next: state.next_position(),
-				};
+				let drafts: Vec<Draft> = (0..at)
+					.map(|_| payment(&node.model, 0, &[paid(&address, 7)]))
+					.collect();
+				let signed: Vec<Signed> = drafts.iter().map(verified).collect();
+				let prover = (&mut *ours.0, &mut *ours.1, &mut *ours.2);
+				mined(prover, &mut node, (&signed, &address), &mut chained);
 			}
-			assert_eq!(state.next_position(), 3);
-			drop(state);
-			fs::remove_dir_all(&dir).unwrap();
+			assert_eq!(node.state.next_position(), 3);
+		}
+
+		/// What a pool has of some transactions, proven with no block in mind: how
+		/// far their run had come before them and has with them, what they do, and
+		/// the proof of it.
+		struct Run {
+			from: Ahead,
+			to: Ahead,
+			entries: Vec<Entry>,
+			proof: Chained,
+		}
+
+		fn copy(of: &Chained) -> Chained {
+			Chained {
+				name: of.name,
+				said: of.said,
+				proof: of.proof.clone(),
+			}
+		}
+
+		/// Does `run` in the state's leaf that's begun, but for the transactions
+		/// whose numbers are in `out`. Of each coin it spends, its number among the
+		/// changes: if it's not left out.
+		fn does(
+			proving: &mut Proving,
+			run: &Run,
+			out: &[usize],
+			state: &mut Leaves,
+		) -> Vec<Option<usize>> {
+			let mut spent = Vec::new();
+			let mut number = 0;
+			let mut ended = false;
+			for entry in &run.entries {
+				let ends = matches!(entry, Entry::End { .. });
+				if ended && !ends {
+					if out.contains(&number) {
+						proving.leave_out();
+					}
+					number += 1;
+				}
+				let before = proving.changed();
+				proving.entry(entry, state).unwrap();
+				if matches!(entry, Entry::Spent { .. }) {
+					spent.push((proving.changed() > before).then_some(before));
+				}
+				ended = ends;
+			}
+			spent
+		}
+
+		#[test]
+		#[ignore = "slow: has its own CI job"]
+		#[cfg(not(coverage))]
+		fn slow_a_pool_from_start_to_finish() {
+			// Four payments are proven as they reach a pool, which knows of no block
+			// they'll be in: each in a leaf of its own, that climbs the lowest level
+			// from what it spends, and three of them joined. Then a block comes, of
+			// another miner's, that has the second. The pool proves the next by what it
+			// has: a small one, of the first alone; and from the same proofs a larger,
+			// of all that aren't in the other's. A node takes either, as it does any
+			// block; and our own miner goes on from the larger.
+			crate::par::tests::started();
+			let mut proving = Proving::with_rooms(&DEV, circuits(), &ROOMS);
+			let chain = Chain::of_blocks(Nodes::new(small(), 19, 13, SET), circuits(), &ROOMS);
+			let names = chain.names();
+			let mut chaining = Chaining::new(&chain, &names, &names);
+			let mut chained = chaining.chained();
+			let mut node = Node::begun("mine_pool", chaining.chained());
+			let mut miner = Miner::new(DEV, 64);
+			let (_, address) = key();
+			// A reward, and then a payment of it that leaves the pool's payers a coin
+			// each: at the positions 1 to 4, and the block's reward at the fifth.
+			let four = [50, 60, 70, 80].map(|value| paid(&address, value));
+			for at in 0..2 {
+				let drafts: Vec<Draft> = (0..at).map(|_| payment(&node.model, 0, &four)).collect();
+				let signed: Vec<Signed> = drafts.iter().map(verified).collect();
+				let ours = (&mut miner, &mut proving, &mut chaining);
+				mined(ours, &mut node, (&signed, &address), &mut chained);
+			}
+			let payers: Vec<u64> = node.model.keys().copied().collect();
+			assert_eq!(payers, [1, 2, 3, 4, 5]);
+
+			// The pool, as the payments reach it.
+			let other = [9; 32];
+			let drafts = [1, 2, 3, 4].map(|at| {
+				let left = paid(&address, 35 + 10 * at);
+				payment(&node.model, at, &[paid(&other, 4), left])
+			});
+			let payments = drafts.each_ref().map(verified);
+			let mut runs = Vec::new();
+			{
+				let from = Ahead::begin(node.header.height + 1, node.state.next_position());
+				let ahead = Rooms {
+					root: None,
+					state: &[],
+					..ROOMS
+				};
+				let mut proving = Proving::with_rooms(&DEV, circuits(), &ahead);
+				let mut looks = node.leaves();
+				looks.climbs = 1;
+				let mut came = from;
+				let mut take = |proving: &mut Proving| {
+					let (from, entries) = (came, proving.listed().to_vec());
+					came = *proving.run();
+					let mut proof = chaining.chained();
+					chaining
+						.wrap(&proving.tables(circuits()), &mut proof)
+						.unwrap();
+					runs.push(Run {
+						from,
+						to: came,
+						entries,
+						proof,
+					});
+				};
+				proving.begin_ahead(&from);
+				for payment in &payments {
+					proving.transaction(payment, &mut looks, &mut take).unwrap();
+				}
+				proving.end_ahead().unwrap();
+				take(&mut proving);
+			}
+			assert_eq!(runs.len(), 4);
+			let climbed =
+				|entry: &&Entry| matches!(entry, Entry::Spent { climbed, .. } if climbed.is_some());
+			assert!(
+				runs.iter()
+					.all(|run| run.entries.iter().filter(climbed).count() == 1)
+			);
+			let mut rest = runs.split_off(1).into_iter();
+			let first = runs.pop().unwrap();
+			let mut others = rest.next().unwrap();
+			for run in rest {
+				assert_eq!(run.from, others.to);
+				chaining.join(&mut others.proof, &run.proof).unwrap();
+				others.to = run.to;
+				others.entries.extend(run.entries);
+			}
+
+			// A block of another miner's, that has the second.
+			let ours = (&mut miner, &mut proving, &mut chaining);
+			mined(ours, &mut node, (&payments[1..2], &other), &mut chained);
+			assert!(!node.model.contains_key(&2));
+
+			// The pool's: the header before, with nothing of its own, is all that has
+			// to be proven of whichever block it is.
+			let came = Reach {
+				height: node.header.height,
+				next: node.state.next_position(),
+				state: node.header.state,
+				tip: node.header.before,
+			};
+			let mut state = node.leaves();
+			let trees = state.trees();
+			(proving.begin(&came, &node.header, &trees, &mut state)).unwrap();
+			let (began, slots) = proving.end_root();
+			chaining
+				.step(&proving.tables(circuits()), &mut chained)
+				.unwrap();
+			// Each block: which payments it has, and which of what's proven it's of,
+			// with the numbers of those of it that are left out.
+			let small = (vec![payments[0]], vec![(&first, vec![])]);
+			let large = (
+				vec![payments[0], payments[2], payments[3]],
+				vec![(&first, vec![]), (&others, vec![0])],
+			);
+			let mut last = None;
+			for (which, (payments, runs)) in [small, large].into_iter().enumerate() {
+				let (tip, making) = (node.tip(), node.making(&address));
+				let made = miner.header(&tip, &node.state, &payments, &making);
+				let mut header = made.unwrap();
+				assert!(search(&SMALL, &Target::MOST, &mut header, 0, 1));
+				let left = new_coins(header.height).unwrap() + payments.len() as u64;
+				let reward = output(&making.to, left, &making.memo);
+				// (As the pool has the state: after the header that it proved.)
+				let (mut state, mut within, mut during) = (node.leaves(), began, slots);
+				state.keep(during.own());
+				let mut proof = copy(&chained);
+				let mut from = Vec::new();
+				for (at, (run, out)) in runs.iter().enumerate() {
+					let closes = at + 1 == runs.len();
+					proving.begin_state(0, &within, &during, &run.from);
+					let spent = does(&mut proving, run, out, &mut state);
+					let reward = closes.then_some(&reward);
+					let ended = proving.end_state(&run.to, reward, closes, &mut state);
+					(within, during) = ended.unwrap();
+					let climbed = |at: Option<usize>| at.is_some_and(|at| proving.is_climbed(at));
+					from.extend(spent.into_iter().map(climbed));
+					let mut tied = copy(&run.proof);
+					chaining
+						.tie(&proving.tables(circuits()), &mut tied)
+						.unwrap();
+					chaining.join(&mut proof, &tied).unwrap();
+				}
+				// What was beside the third's coin is gone, with the other's block. The
+				// first's and the fourth's are spent from where they were climbed to.
+				let expected = [vec![true], vec![true, false, false, true]];
+				assert_eq!(from, expected[which]);
+				let Within { height, next, .. } = within;
+				assert_eq!(
+					(height, within.trees.state()),
+					(header.height, header.state)
+				);
+				assert_eq!(next, tip.next + 2 * payments.len() as u64 + 1);
+				let mut bytes = Vec::with_capacity(MOST);
+				miner.write(&header, &proof, &mut bytes);
+				node.takes(&bytes, (&header, &proof), &mut chaining, which == 1);
+				last = Some(proof);
+			}
+			let there: Vec<u64> = node.model.keys().copied().collect();
+			assert!(!there.iter().any(|at| (1..5).contains(at)));
+
+			// And our own miner, from there.
+			let mut chained = last.unwrap();
+			let at = *there.last().unwrap();
+			let draft = payment(&node.model, at, &[paid(&other, 1)]);
+			let ours = (&mut miner, &mut proving, &mut chaining);
+			mined(
+				ours,
+				&mut node,
+				(&[verified(&draft)], &address),
+				&mut chained,
+			);
+			assert_eq!(node.header.height, 5);
 		}
 	}
 }

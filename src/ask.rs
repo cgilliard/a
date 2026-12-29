@@ -150,6 +150,23 @@ pub const WAY_KEYS: u32 = 1 << 19;
 pub const SECRET: u32 = 1 << 20;
 pub const LOCK: u32 = 1 << 21;
 
+/// A block of the list of what transactions do ([`crate::list`]): the kind and
+/// the block's number as one element, then its sixteen words.
+pub const ENTRY: u32 = 1 << 22;
+
+/// The hash of that list, as each block leaves it for the next: the kind and
+/// how many blocks there are as one element, then the hash.
+pub const LIST: u32 = 1 << 23;
+
+/// The registers of a list as it's done to the state, as one entry leaves them
+/// for the next ([`crate::doing`]): the kind, then what each part of the list
+/// says.
+pub const DOING: u32 = 1 << 24;
+
+/// A coin that's spent, whose lowest levels are climbed before it's put on the
+/// list ([`crate::coin_climb`]): said as its block of the list is.
+pub const COIN_CLIMB: u32 = 1 << 25;
+
 /// The list that says a signature: the kind (one word), the public key's
 /// seed and root, and the message signed, eight words as two elements.
 /// Allocates: circuits are made once.

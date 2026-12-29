@@ -218,9 +218,11 @@ pub struct Registers {
 	pub spent: u128,
 	pub made: u128,
 	/// The block's height, and how many reveals it has had. (That it has no
-	/// second commit is seen from its slot.)
+	/// second commit is seen from its slot.) Of transactions proven ahead of
+	/// their block, how many blocks the list of what they do has
+	/// ([`crate::list`]).
 	pub height: u32,
-	pub reveals: u32,
+	pub count: u32,
 }
 
 impl Registers {
@@ -239,8 +241,47 @@ impl Registers {
 			spent: new.into(),
 			made: 0,
 			height,
-			reveals: 0,
+			count: 0,
 		})
+	}
+
+	/// Those that transactions begin with that are proven ahead of their
+	/// block, as if in one at `height` whose first output takes `first`: with
+	/// no transaction in hand, and nothing on their list. What they spend and
+	/// make is counted for each alone ([`Registers::settled`]), and what they
+	/// make takes no position: that's for when the block is known.
+	pub fn ahead(height: u32, first: u64) -> Self {
+		Self {
+			id: EMPTY,
+			body: EMPTY,
+			key: [0; 32],
+			below: 0,
+			last: Last::Output,
+			first,
+			next: 0,
+			spent: 0,
+			made: 0,
+			height,
+			count: 0,
+		}
+	}
+
+	/// Those between two transactions proven ahead, `count` blocks on their
+	/// list: the one before let go.
+	pub fn between(&self, count: u32) -> Self {
+		Self {
+			count,
+			..Self::ahead(self.height, self.first)
+		}
+	}
+
+	/// What the transaction before spent and made in all, which the next's
+	/// aren't added to: for a list, where each has its own
+	/// ([`crate::list::Entry::End`]).
+	pub fn settled(&mut self) -> (u128, u128) {
+		let settled = (self.spent, self.made);
+		(self.spent, self.made) = (0, 0);
+		settled
 	}
 
 	/// What the block's beginning does to its own slot, whose leaf is
@@ -270,11 +311,18 @@ impl Registers {
 
 	/// A commit of `commitment`: put in the block's slot, which is `own`.
 	pub fn commit(&mut self, commitment: &Hash, own: &Slot) -> Result<Slotted, Broken> {
+		if self.last != Last::Covered && own.commitment != slots::NOTHING {
+			return Err(Broken::TooMany);
+		}
+		self.committing(commitment)?;
+		Ok(self.own(own, |own| own.committed(commitment)))
+	}
+
+	/// A commit of `commitment`, but for the block's slot: whether it has one
+	/// is for when the block is known.
+	pub fn committing(&mut self, commitment: &Hash) -> Result<(), Broken> {
 		if self.last == Last::Covered {
 			return Err(Broken::OutOfPlace);
-		}
-		if own.commitment != slots::NOTHING {
-			return Err(Broken::TooMany);
 		}
 		self.body = transaction::signed_op(
 			&self.body,
@@ -283,7 +331,7 @@ impl Registers {
 			},
 		);
 		self.last = Last::Output;
-		Ok(self.own(own, |own| own.committed(commitment)))
+		Ok(())
 	}
 
 	/// A reveal of `record` with `salt`, of the commitment of the block whose
@@ -300,31 +348,47 @@ impl Registers {
 		if !name::in_time(slot.height, self.height) {
 			return Err(Broken::OutOfTime);
 		}
-		if self.reveals as usize >= name::REVEALS {
+		if self.count as usize >= name::REVEALS {
 			return Err(Broken::TooMany);
 		}
 		if slot.commitment != record.commit(salt) {
 			return Err(Broken::NotCommitted);
 		}
-		let op = Op::Reveal {
-			record: *record,
-			salt: *salt,
-			height: slot.height,
-		};
-		self.body = transaction::signed_op(&self.body, op);
-		self.reveals += 1;
-		self.last = Last::Output;
+		let named = self.revealing(record, salt, slot.height)?;
+		self.count += 1;
 		let slotted = Slotted {
 			before: *slot,
 			after: slot.revealed(),
 		};
-		let named = Named {
+		Ok((slotted, named))
+	}
+
+	/// A reveal of `record` with `salt`, of the commitment of the block at
+	/// `height`, but for that block's slot: that it keeps the commitment, that
+	/// it's of the reveal's window, and how many a block has, are for when the
+	/// block is known.
+	pub fn revealing(
+		&mut self,
+		record: &Record,
+		salt: &Hash,
+		height: u32,
+	) -> Result<Named, Broken> {
+		if self.last == Last::Covered {
+			return Err(Broken::OutOfPlace);
+		}
+		let op = Op::Reveal {
+			record: *record,
+			salt: *salt,
+			height,
+		};
+		self.body = transaction::signed_op(&self.body, op);
+		self.last = Last::Output;
+		Ok(Named {
 			of: Of::Names,
 			place: record.name.place(),
 			before: EMPTY,
 			after: record.hash(),
-		};
-		Ok((slotted, named))
+		})
 	}
 
 	/// An update of `record`'s name to it, of the signer in hand, whose the
@@ -364,7 +428,7 @@ impl Registers {
 	/// hashed to is its ID, and there's no output to come that a policy
 	/// binds. (Its ID is as whoever makes the block says, so it could be that
 	/// of the parts without those outputs.)
-	fn is_whole(&self) -> bool {
+	pub fn is_whole(&self) -> bool {
 		self.body == self.id && self.last != Last::Covered
 	}
 
@@ -822,7 +886,7 @@ mod tests {
 			.unwrap();
 		let id = signed(&draft).transaction().commitment(&DEV);
 		assert_eq!((registers.id, registers.body), (id, id));
-		assert_eq!((changes.len(), registers.reveals), (3, 1));
+		assert_eq!((changes.len(), registers.count), (3, 1));
 		let own = Slot::begun(30, 20);
 		assert_eq!(*during.own(), own.committed(&commitment));
 		assert_eq!(during.at(10, kept), Some(slot.revealed()));
@@ -917,7 +981,7 @@ mod tests {
 		}
 		assert_eq!(refused(&mut registers, |r| reveal(r, 200)), Broken::TooMany);
 		// Of another name, another salt, or a slot whose commitment is gone.
-		registers.reveals = 0;
+		registers.count = 0;
 		for (record, salt, slot) in [
 			(record("carol", B), [1; 32], kept(100)),
 			(carol, [2; 32], kept(100)),

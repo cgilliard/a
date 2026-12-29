@@ -1,8 +1,8 @@
 //! Nodes: proofs that check proofs. A proof of many leaves is made by
 //! checking each leaf in a node (a **wrap**), and then two nodes in one (a
 //! **join**), again and again, until one node is left. A chain's proof goes
-//! on a block at a time by a **step**: a node and a leaf, checked in one.
-//! The reference's.
+//! on a block at a time by a **step**: a node and a leaf, checked in one. And
+//! what a run of leaves lists is done by a leaf that a **tie** checks with it.
 //!
 //! # One shape
 //!
@@ -34,7 +34,8 @@
 //! what it checks and by nothing a proof holds, so a wrap of one kind of
 //! leaf has one name, a step one, and the join one.
 //!
-//! The set is a Merkle tree of the names a join or a step takes ([`Set`]).
+//! The set is a Merkle tree of the names a join, a step or a tie takes
+//! ([`Set`]).
 //! A node doesn't have the set in its program: it's given the root by
 //! whoever makes its rows, finds each child's name to be under it, finds
 //! each child to have stated the same root, and states it. So a node's own
@@ -58,6 +59,17 @@
 //! and the leaf's end. So the first block of a chain is wrapped, and each
 //! after it is a step from the proof before.
 //!
+//! # The tie
+//!
+//! A tie checks a node and a leaf too, but the leaf doesn't come after what the
+//! node is of: it says what that comes to. The node is of a run of
+//! transactions proven ahead of their block ([`crate::ahead`]), and the leaf
+//! does what they list to the state ([`crate::part`]). So the leaf states two
+//! runs, thirty-two words: where the block had come to and has, and where the
+//! node's begins and ends. The tie finds the node to state the second, and
+//! states the set and the first: it's a node of the block's own run, to be
+//! joined to the rest of it.
+//!
 //! # The join
 //!
 //! A join is given, of each of two nodes, its name and the three hashes it
@@ -71,8 +83,8 @@
 //! Each kind of node is laid out once, from the shapes of what it checks
 //! ([`Node`]), with its name and the commitment to its programs; each time
 //! after, of proofs, its rows go into that room ([`Node::wrapped`],
-//! [`Node::stepped`], [`Node::joined`]), and are proven in room every kind
-//! shares ([`Proving`]). Nothing allocates after setup.
+//! [`Node::stepped`], [`Node::tied`], [`Node::joined`]), and are proven in room
+//! every kind shares ([`Proving`]). Nothing allocates after setup.
 
 use crate::alg::Alg;
 use crate::argument::{Proof, Prover, Stated, Verifier, commit_programs_of};
@@ -126,7 +138,8 @@ impl Said {
 	}
 }
 
-/// The set of the programs a join or a step takes: a tree of their names.
+/// The set of the programs a join, a step or a tie takes: a tree of their
+/// names.
 pub struct Set {
 	names: Vec<Hash>,
 	tree: Tree,
@@ -176,7 +189,8 @@ impl Set {
 /// A kind of leaf: what a proof of it is made with and of, and the state
 /// its transcript begins from. The public values of the first table are
 /// where the leaf begins and where it ends, eight words each, and no other
-/// table has any.
+/// table has any. One that a tie takes has eight more of each: those of the
+/// run it's tied to.
 #[derive(Clone, Copy)]
 pub struct Leaf<'a> {
 	pub template: &'a Params,
@@ -186,12 +200,13 @@ pub struct Leaf<'a> {
 }
 
 impl Leaf<'_> {
-	/// That `stated` is of this kind and says where it begins and ends, and
-	/// no more.
-	fn holds_for(&self, stated: &[Stated]) {
+	/// That `stated` is of this kind and says where it begins and ends, of
+	/// each of `runs` runs, and no more.
+	fn holds_for(&self, stated: &[Stated], runs: usize) {
 		let words = stated.iter().map(|table| table.public.len());
+		let own = std::iter::once(2 * WORDS * runs);
 		assert!(
-			words.eq(std::iter::once(2 * WORDS).chain(std::iter::repeat_n(0, stated.len() - 1))),
+			words.eq(own.chain(std::iter::repeat_n(0, stated.len() - 1))),
 			"a leaf that doesn't say where it begins and ends, and no more"
 		);
 		let shape = |table: &Stated| (table.circuit as *const Circuit, table.rows);
@@ -202,7 +217,7 @@ impl Leaf<'_> {
 	}
 }
 
-/// A node, as a join or a step is given it: its proof, its name, and where
+/// A node, as a join, a step or a tie is given it: its proof, its name, and where
 /// it begins and ends.
 #[derive(Clone, Copy)]
 pub struct Child<'a> {
@@ -239,6 +254,7 @@ fn elements(alg: &mut Compiler, words: &[Sym], out: &mut [Sym]) {
 enum Kind<'n> {
 	Wrap(Leaf<'n>),
 	Step(Leaf<'n>, &'n Nodes),
+	Tie(Leaf<'n>, &'n Nodes),
 	Join([&'n Nodes; 2]),
 }
 
@@ -326,7 +342,7 @@ impl Nodes {
 		let mut siblings = Vec::with_capacity(self.set);
 		let (state, mut checking) = match kind {
 			Kind::Wrap(leaf) => (leaf.state, vec![Checking::new(leaf.template, leaf.stated)]),
-			Kind::Step(leaf, from) => {
+			Kind::Step(leaf, from) | Kind::Tie(leaf, from) => {
 				let leaf = Checking::new(leaf.template, leaf.stated);
 				(Self::state(), vec![from.checking(), leaf])
 			}
@@ -361,7 +377,7 @@ impl Nodes {
 
 	/// The wrap of a leaf of the kind `leaf`. Allocates: made once.
 	pub fn wrap<'n>(&'n self, leaf: Leaf<'n>) -> Node<'n> {
-		leaf.holds_for(leaf.stated);
+		leaf.holds_for(leaf.stated, 1);
 		self.node(Kind::Wrap(leaf))
 	}
 
@@ -370,8 +386,15 @@ impl Nodes {
 	/// steps may be from smaller ones. A step from another kind is another
 	/// program. Allocates: made once.
 	pub fn step<'n>(&'n self, leaf: Leaf<'n>, from: &'n Nodes) -> Node<'n> {
-		leaf.holds_for(leaf.stated);
+		leaf.holds_for(leaf.stated, 1);
 		self.node(Kind::Step(leaf, from))
+	}
+
+	/// The tie of a leaf of the kind `leaf` to a node of the kind `from`: for a
+	/// block's proof, these nodes. Allocates: made once.
+	pub fn tie<'n>(&'n self, leaf: Leaf<'n>, from: &'n Nodes) -> Node<'n> {
+		leaf.holds_for(leaf.stated, 2);
+		self.node(Kind::Tie(leaf, from))
 	}
 
 	/// The join of two nodes that are each of the kind `kinds` gives for
@@ -403,7 +426,10 @@ impl Nodes {
 				wrap(alg, &leaf, &mut checking[0], stated, Some((proof, set)))
 			}
 			(Kind::Step(leaf, from), Shown::Nothing | Shown::Step(..)) => {
-				self.stepping(alg, &leaf, from, checking, siblings, shown)
+				self.with_leaf(alg, (&leaf, from, false), checking, siblings, shown)
+			}
+			(Kind::Tie(leaf, from), Shown::Nothing | Shown::Tie(..)) => {
+				self.with_leaf(alg, (&leaf, from, true), checking, siblings, shown)
 			}
 			(Kind::Join(kinds), Shown::Nothing) => {
 				self.join_of_two(alg, kinds, checking, siblings, None)
@@ -462,43 +488,61 @@ impl Nodes {
 		Some(had)
 	}
 
-	/// What a step checks: see [`Nodes::run`].
-	fn stepping(
+	/// What a step checks, or if it `ties`, a tie: a node of the kind `from`,
+	/// and a leaf of the kind `leaf`. See [`Nodes::run`].
+	fn with_leaf(
 		&self,
 		alg: &mut Compiler,
-		leaf: &Leaf,
-		from: &Nodes,
+		(leaf, from, ties): (&Leaf, &Nodes, bool),
 		checking: &mut [Checking],
 		siblings: &mut Vec<Hash>,
 		shown: Shown,
 	) -> Option<Hash> {
 		let (stated, set, child, proof) = match shown {
-			Shown::Step(stated, set, child, proof) => (stated, Some(set), Some(child), Some(proof)),
+			Shown::Step(stated, set, child, proof) | Shown::Tie(stated, set, child, proof) => {
+				(stated, Some(set), Some(child), Some(proof))
+			}
 			_ => (leaf.stated, None, None, None),
 		};
-		leaf.holds_for(stated);
+		leaf.holds_for(stated, 1 + usize::from(ties));
 		let (node, leafs) = checking.split_at_mut(1);
 		let had = self.child(alg, from, &mut node[0], siblings, set, child)?;
 		// The leaf: its proof verifies against the program that's this
-		// step's own to know, and where it begins and ends is as the check
+		// node's own to know, and where it begins and ends is as the check
 		// took it in.
 		alg.begin(leaf.state);
 		let programs = leaf.programs.as_ref().map(Rooted::fixed);
 		alg.check(&mut leafs[0], stated, programs.as_ref(), proof)?;
-		let mut ends = [Sym::Const(F::ZERO); 4];
-		elements(alg, leafs[0].public(0), &mut ends);
-		// The node ends where the leaf begins.
-		for at in 0..2 {
-			alg.same(&had[4 + at], &ends[at]);
-		}
-		// What the step states: the set, the node's beginning, and the
-		// leaf's end.
+		let mut ends = [Sym::Const(F::ZERO); 8];
+		let ends = &mut ends[..if ties { 8 } else { 4 }];
+		elements(alg, leafs[0].public(0), ends);
+		let public = stated[0].public;
+		let (begin, begins) = match ties {
+			// The node is of the run the leaf says, from beginning to end: and
+			// what's stated is where the leaf begins.
+			true => {
+				for at in 0..4 {
+					alg.same(&had[2 + at], &ends[4 + at]);
+				}
+				(digest(&public[..WORDS]), [ends[0], ends[1]])
+			}
+			// The node ends where the leaf begins: and what's stated is where
+			// the node does.
+			false => {
+				for at in 0..2 {
+					alg.same(&had[4 + at], &ends[at]);
+				}
+				let begin = child.map_or([0; 32], |child| child.begin);
+				(begin, [had[2], had[3]])
+			}
+		};
+		// Then the set, and the leaf's end.
 		let said = Said {
 			set: set.map_or([0; 32], Set::root),
-			begin: child.map_or([0; 32], |child| child.begin),
-			end: digest(&stated[0].public[WORDS..]),
+			begin,
+			end: digest(&public[WORDS..2 * WORDS]),
 		};
-		let held = [had[0], had[1], had[2], had[3], ends[2], ends[3]];
+		let held = [had[0], had[1], begins[0], begins[1], ends[2], ends[3]];
 		Some(stating(alg, &said, &held))
 	}
 
@@ -549,6 +593,7 @@ enum Shown<'a> {
 	Nothing,
 	Wrap(&'a [Stated<'a>], &'a Proof, &'a Hash),
 	Step(&'a [Stated<'a>], &'a Set, &'a Child<'a>, &'a Proof),
+	Tie(&'a [Stated<'a>], &'a Set, &'a Child<'a>, &'a Proof),
 	Join(&'a Set, &'a [Child<'a>; 2]),
 }
 
@@ -572,7 +617,7 @@ fn wrap(
 	stated: &[Stated],
 	shown: Option<(&Proof, &Hash)>,
 ) -> Option<Hash> {
-	leaf.holds_for(stated);
+	leaf.holds_for(stated, 1);
 	let programs = leaf.programs.as_ref().map(Rooted::fixed);
 	let proof = shown.map(|(proof, _)| proof);
 	alg.check(checking, stated, programs.as_ref(), proof)?;
@@ -656,6 +701,20 @@ impl<'n> Node<'n> {
 		proof: &Proof,
 	) -> Option<()> {
 		self.again(Shown::Step(stated, set, child, proof))
+	}
+
+	/// The tie's tables of a leaf whose tables are `stated` and whose proof is
+	/// `proof`, and the node `child`, of the set `set`, which is of the run the
+	/// leaf says. There's nothing, or rows that don't hold, as from a step.
+	/// Nothing allocates.
+	pub fn tied(
+		&mut self,
+		set: &Set,
+		child: &Child,
+		stated: &[Stated],
+		proof: &Proof,
+	) -> Option<()> {
+		self.again(Shown::Tie(stated, set, child, proof))
 	}
 
 	/// The join's tables of the two nodes `children`, the first of which
@@ -803,9 +862,14 @@ pub(crate) mod tests {
 	}
 
 	fn circuit() -> Circuit {
+		circuit_of(1)
+	}
+
+	/// Such a leaf's, that says where each of `runs` runs begins and ends.
+	fn circuit_of(runs: usize) -> Circuit {
 		let mut symbolic = Symbolic::new();
 		row(&mut symbolic);
-		symbolic.finish(0, 2 * WORDS)
+		symbolic.finish(0, 2 * WORDS * runs)
 	}
 
 	/// A hash for a place in a run of leaves.
@@ -816,7 +880,12 @@ pub(crate) mod tests {
 	/// A leaf of four rows that begins at `begin` and ends at `end`: its
 	/// rows and its public values.
 	fn leaf(circuit: &Circuit, begin: u8, end: u8) -> (Vec<u32>, Vec<u32>) {
-		let mut rng = FuzzRng::new(u64::from(begin));
+		leaf_of(circuit, &[begin, end])
+	}
+
+	/// A leaf that states each of `places`.
+	fn leaf_of(circuit: &Circuit, places: &[u8]) -> (Vec<u32>, Vec<u32>) {
+		let mut rng = FuzzRng::new(u64::from(places[0]));
 		let cols = 1 << circuit.log_cols;
 		let mut words = vec![0; 4 * cols];
 		for place in words.chunks_exact_mut(cols) {
@@ -825,7 +894,7 @@ pub(crate) mod tests {
 			row(&mut concrete);
 			concrete.finish();
 		}
-		let stated = public(&at(begin)).into_iter().chain(public(&at(end)));
+		let stated = places.iter().flat_map(|place| public(&at(*place)));
 		(words, stated.collect())
 	}
 
@@ -1050,7 +1119,21 @@ pub(crate) mod tests {
 			rows: 2,
 			..shape[0]
 		}];
-		kind(&shape, &template).holds_for(&said);
+		kind(&shape, &template).holds_for(&said, 1);
+	}
+
+	#[test]
+	#[should_panic(expected = "a leaf that doesn't say where it begins and ends")]
+	fn a_leaf_that_says_nothing_of_another_run() {
+		// One that a step takes, given to a tie.
+		let (circuit, template) = (circuit(), small());
+		let shape = [Stated {
+			circuit: &circuit,
+			rows: 2,
+			public: &[0; 2 * WORDS],
+		}];
+		let nodes = Nodes::new(small(), 15, 8, 2);
+		nodes.tie(kind(&shape, &template), &nodes);
 	}
 
 	#[test]
@@ -1404,6 +1487,87 @@ pub(crate) mod tests {
 		assert_ne!(step.name(), other.name());
 	}
 
+	#[test]
+	fn a_tie() {
+		// A tie of a node to a leaf that says what the node's run comes to: tables
+		// that state the set, and where the leaf begins and ends.
+		let joining = Joining::new();
+		let (circuit, template) = (circuit_of(2), small());
+		let shape = [Stated {
+			circuit: &circuit,
+			rows: 2,
+			public: &[0; 4 * WORDS],
+		}];
+		let mut tie = joining
+			.nodes
+			.tie(kind(&shape, &template), &joining.children);
+		let said = joining.said(1, 2);
+		let proof = joining.prove(&said);
+		let (words, stated) = leaf_of(&circuit, &[5, 6, 1, 2]);
+		let leafs = proven(&template, &circuit, &words, &stated);
+		let leaf_said = [Stated {
+			public: &stated,
+			..shape[0]
+		}];
+		let child = joining.child(&proof, &said);
+		let n = allocations_during(|| {
+			tie.tied(&joining.set, &child, &leaf_said, &leafs).unwrap();
+		});
+		assert_eq!(n, 0);
+		assert_eq!(tie.compiled().stated(), joining.said(5, 6).hash());
+		// A name that isn't in the set, or a leaf's proof that isn't one: seen as
+		// the check runs.
+		let unnamed = Child {
+			name: [6; 32],
+			..child
+		};
+		let refused = tie.tied(&joining.set, &unnamed, &leaf_said, &leafs);
+		assert!(refused.is_none());
+		let mut spoiled = leafs.clone();
+		spoiled.parts[0].sums[0] += F::ONE;
+		let refused = tie.tied(&joining.set, &child, &leaf_said, &spoiled);
+		assert!(refused.is_none());
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_a_tie_holds() {
+		// A tie's rows hold: and a leaf that's of another run than the node, from
+		// where it begins to where it ends, leaves rows that don't, if it isn't
+		// seen as the check runs.
+		let joining = Joining::new();
+		let (circuit, template) = (circuit_of(2), small());
+		let shape = [Stated {
+			circuit: &circuit,
+			rows: 2,
+			public: &[0; 4 * WORDS],
+		}];
+		let mut tie = joining
+			.nodes
+			.tie(kind(&shape, &template), &joining.children);
+		let said = joining.said(1, 2);
+		let proof = joining.prove(&said);
+		let child = joining.child(&proof, &said);
+		let mut tied = |places: [u8; 4]| {
+			let (words, stated) = leaf_of(&circuit, &places);
+			let leafs = proven(&template, &circuit, &words, &stated);
+			let leaf_said = [Stated {
+				public: &stated,
+				..shape[0]
+			}];
+			tie.tied(&joining.set, &child, &leaf_said, &leafs)
+				.is_some_and(|_| holds(&tie))
+		};
+		assert!(tied([5, 6, 1, 2]));
+		for other in [[5, 6, 4, 2], [5, 6, 1, 4], [1, 2, 5, 6], [5, 6, 2, 1]] {
+			assert!(!tied(other), "{other:?}");
+		}
+		// Its name is no join's.
+		let join = joining.nodes.join([&joining.children; 2]);
+		assert_ne!(tie.name(), join.name());
+	}
+
 	/// The nodes of the tests of joins: of a size a join of two such goes
 	/// in, and so of two of the smaller.
 	#[cfg(not(coverage))]
@@ -1500,36 +1664,32 @@ pub(crate) mod tests {
 	/// How many rows of the machine and of the hash table a wrap, a step and
 	/// a join take at full size: of `2^19` and `2^16`.
 	#[cfg(not(coverage))]
-	const FULL: [(usize, usize); 3] = [(315_071, 19_679), (506_599, 37_519), (383_062, 35_682)];
+	const FULL: [(usize, usize); 3] = [(315_119, 19_679), (506_647, 37_519), (383_062, 35_682)];
 
 	#[test]
 	#[ignore = "slow: has its own CI job"]
 	#[cfg(not(coverage))]
-	fn slow_steps_of_every_leaf() {
-		// A step by each kind of leaf of a block, at the main network's
-		// level and rooms: the root's, and each part's. Each goes in a node
-		// of the chain's size.
-		use crate::block_proof::{Circuits, Leaf as Of, PART_ROOMS, Proving, ROOT_ROOM};
+	fn slow_nodes_of_every_leaf() {
+		// A node by each kind of leaf of a block, at the main network's level and
+		// rooms: a step by the root's, a wrap of each ahead, and a tie by each of
+		// the state's. Each goes in a node of the chain's size.
+		use crate::block_proof::{Circuits, Leaf as Of, ROOMS};
 		let network = crate::network::MAIN;
 		let circuits = Circuits::new(&network, crate::work::Params::MAIN);
-		let proving = Proving::with_rooms(&network, &circuits, ROOT_ROOM, &PART_ROOMS);
 		let template = Params::proven(0, 2, 124);
 		let nodes = Nodes::new(template, 19, 16, 5);
-		let nothing = [0; 2 * WORDS];
-		let leaves = [
-			Of::Root,
-			Of::Part(0),
-			Of::Part(1),
-			Of::Part(2),
-			Of::Policies(3),
-		];
-		let used = leaves.map(|of| {
-			let most = proving.most_of(of);
+		let nothing = [0; 4 * WORDS];
+		let used = |of: Of| {
+			let most = ROOMS.most_of(&circuits, of);
+			let public = match of {
+				Of::State(_) => &nothing[..],
+				_ => &nothing[..2 * WORDS],
+			};
 			let stated: Vec<Stated> = (circuits.of(of).zip(most).enumerate())
 				.map(|(at, (circuit, rows))| Stated {
 					circuit,
 					rows,
-					public: if at == 0 { &nothing } else { &[] },
+					public: if at == 0 { public } else { &[] },
 				})
 				.collect();
 			let leaf = Leaf {
@@ -1538,24 +1698,41 @@ pub(crate) mod tests {
 				programs: (of == Of::Root).then_some([0; 32]),
 				state: Transcript::new(b"block").state(),
 			};
-			let (laid, ..) = nodes.laid(Kind::Step(leaf, &nodes));
-			let used = laid.used();
-			println!("{of:?}: {} of the machine, {} of hashing", used.0, used.1);
-			used
+			let (laid, ..) = nodes.laid(match of {
+				Of::Root => Kind::Step(leaf, &nodes),
+				Of::Ahead(_) | Of::AheadPolicies(_) => Kind::Wrap(leaf),
+				Of::State(_) => Kind::Tie(leaf, &nodes),
+			});
+			laid.used()
+		};
+		let leaves: Vec<Of> = ROOMS.leaves().collect();
+		let used: Vec<(usize, usize)> = std::thread::scope(|scope| {
+			let used = &used;
+			let each: Vec<_> = (leaves.iter())
+				.map(|of| scope.spawn(move || used(*of)))
+				.collect();
+			each.into_iter().map(|one| one.join().unwrap()).collect()
 		});
+		for (of, used) in leaves.iter().zip(&used) {
+			println!("{of:?}: {} of the machine, {} of hashing", used.0, used.1);
+		}
 		assert!(used.iter().all(|used| used.0 < 1 << 19 && used.1 < 1 << 16));
-		assert_eq!(used, STEPS, "what a step takes has changed");
+		assert_eq!(used, NODES, "what a node takes has changed");
 	}
 
-	/// How many rows of the machine and of the hash table a step by each
-	/// kind of leaf takes: the root's, and each part's.
+	/// How many rows of the machine and of the hash table a node by each kind of
+	/// leaf takes: a step by the root's, wraps of those ahead, and ties.
 	#[cfg(not(coverage))]
-	const STEPS: [(usize, usize); 5] = [
-		(517_396, 38_294),
-		(498_400, 33_721),
-		(462_387, 28_401),
-		(485_468, 32_912),
-		(510_470, 33_864),
+	const NODES: [(usize, usize); 9] = [
+		(517_444, 38_294),
+		(304_582, 16_947),
+		(319_813, 20_721),
+		(298_125, 16_572),
+		(323_296, 17_053),
+		(334_772, 20_004),
+		(432_381, 32_672),
+		(448_068, 36_369),
+		(452_586, 37_274),
 	];
 
 	/// How many rows of the machine and of the hash table a join of two of

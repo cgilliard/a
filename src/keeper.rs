@@ -901,29 +901,36 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// the reward, and the job's room; or that isn't for the next block, as
 	/// one whose height was undone. Allocates nothing, but to build an error.
 	///
-	/// Policies are proven in parts of their own. One in the middle of the
-	/// rest would close a leaf that has room to spare, and so would what comes
-	/// after it: so they go last, and with them, where their parts have room
-	/// left, what the leaves before them haven't room for.
+	/// The block begins with what the root's leaf has room for: that's a leaf
+	/// with no other. The rest are in leaves ahead, each with another that does
+	/// what it lists. And policies are in leaves ahead of their own. One in the
+	/// middle of the rest would close a leaf that has room to spare, and so would
+	/// what comes after it: so they go last, and with them, where their leaves
+	/// have room left, what those before haven't room for.
 	fn fill(&mut self, job: &mut Job) -> Result<(), Error> {
-		use crate::block_proof::{Leaves, PART_ROOMS, ROOT_ROOM};
+		use crate::block_proof::{Leaves, OUR_ROOMS};
+		use crate::mining::Goes;
 		use crate::state::MAX_BODY;
 		use crate::state_tree::OUTPUT;
 		let mut best = std::mem::take(&mut self.best);
 		self.pool.best(&mut best);
-		// The leaves of the first, and of those after them.
-		let mut leaves = [
-			Leaves::new(ROOT_ROOM, &PART_ROOMS),
-			Leaves::after_others(&PART_ROOMS),
-		];
+		// The root's leaf, and those of what goes ahead, and last.
+		let after = Leaves::after_others(&OUR_ROOMS);
+		let mut leaves = [Leaves::new(&OUR_ROOMS), after, after];
 		let most = self.mine_leaves;
-		let with = |leaves: &[Leaves; 2], transaction: &Transaction, after: bool| {
+		let with = |leaves: &[Leaves; 3], transaction: &Transaction, goes: Goes| {
+			let bound = transaction.has_policies();
+			// (Last, with none there yet, one that isn't bound takes as many leaves
+			// more as ahead: so it's never the first there.)
+			let may = match goes {
+				Goes::First => leaves[0].roots_holds(transaction),
+				Goes::Ahead => !bound,
+				Goes::Last => true,
+			};
 			let mut leaves = *leaves;
-			leaves[usize::from(after)].add(transaction);
-			let mut rewarded = leaves;
-			rewarded[usize::from(leaves[1].count() > 0)].add_reward();
-			let count = rewarded[0].count() + rewarded[1].count();
-			(count <= most).then_some((leaves, after))
+			leaves[goes as usize].add(transaction);
+			let count: usize = leaves.iter().map(Leaves::count).sum();
+			(may && count <= most).then_some((leaves, goes))
 		};
 		// The reward is always there.
 		let mut body = OUTPUT;
@@ -935,13 +942,12 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			if body + more > MAX_BODY || !job.has_room(bytes.len(), spends, outputs) {
 				continue;
 			}
-			let bound = transaction.has_policies();
-			let room = with(&leaves, &transaction, bound);
-			let spare = || (leaves[1].count() > 0).then(|| with(&leaves, &transaction, true));
-			let Some((counted, after)) = room.or_else(|| spare().flatten()) else {
+			let mut places = [Goes::First, Goes::Ahead, Goes::Last].into_iter();
+			let room = places.find_map(|goes| with(&leaves, &transaction, goes));
+			let Some((counted, goes)) = room else {
 				continue;
 			};
-			match job.add_in(after, bytes, self.store.state()) {
+			match job.add_in(goes, bytes, self.store.state()) {
 				Ok(true) => (leaves, body) = (counted, body + more),
 				Ok(false) => {}
 				Err(e) => {
@@ -5886,7 +5892,8 @@ mod tests {
 		assert!(node.keeper.pool().is_empty());
 		assert_eq!(node.keeper.store().state().next_position(), 7);
 		// A payout of 64 outputs fills the root's leaf, which then hasn't
-		// room for the reward's: it takes two leaves.
+		// room for the reward's: it takes two more, one ahead and one of the
+		// state's.
 		node.mine_to(1, key.public_key().to_bytes());
 		let at = 7;
 		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
@@ -5900,6 +5907,9 @@ mod tests {
 		assert!(node.keeper.job(&mut job).unwrap());
 		assert_eq!(job.transactions().count(), 0);
 		node.keeper.world.mine_leaves = 2;
+		assert!(node.keeper.job(&mut job).unwrap());
+		assert_eq!(job.transactions().count(), 0);
+		node.keeper.world.mine_leaves = 3;
 		assert!(node.keeper.job(&mut job).unwrap());
 		assert_eq!(job.transactions().count(), 1);
 	}
@@ -5929,7 +5939,7 @@ mod tests {
 
 	/// What spends from policies goes in blocks as anything does: after what
 	/// fills the leaves before, whatever it pays, and with more of the rest
-	/// where its own part has room.
+	/// where its own leaf has room.
 	#[test]
 	fn policies_go_after_the_rest_in_a_block() {
 		let ways = [Way::OPEN];
@@ -5961,29 +5971,30 @@ mod tests {
 		let mut order = |node: &mut Node, leaves: usize| {
 			node.keeper.world.mine_leaves = leaves;
 			assert!(node.keeper.job(&mut job).unwrap());
-			let mut counted = crate::block_proof::Leaves::new(
-				crate::block_proof::ROOT_ROOM,
-				&crate::block_proof::PART_ROOMS,
-			);
+			let mut counted = crate::block_proof::Leaves::new(&crate::block_proof::OUR_ROOMS);
 			let policies: Vec<bool> = (job.transactions())
 				.map(|signed| {
 					counted.add(&signed.transaction());
 					signed.transaction().has_policies()
 				})
 				.collect();
-			counted.add_reward();
 			assert_eq!(counted.count(), leaves);
 			policies
 		};
-		// The root's leaf alone has no room for a policy; with a part, it's
-		// after the 15 that the root's leaf takes, and 10 more go with it.
+		// The root's leaf alone has no room for a policy. With one of a block's
+		// lists, it's after the 15 that the root's leaf takes, and 12 more go with
+		// it, as many signers as it has room for. With two, those have a leaf of
+		// their own, before it.
 		assert_eq!(order(&mut node, 1), [false; 15]);
-		let mut expected = vec![false; 26];
+		let mut expected = vec![false; 33];
+		expected[32] = true;
+		assert_eq!(order(&mut node, 5), expected);
+		let mut expected = vec![false; 28];
 		expected[15] = true;
-		assert_eq!(order(&mut node, 2), expected);
+		assert_eq!(order(&mut node, 3), expected);
 		// Mined, and gone from the pool.
 		node.mine(1);
-		assert_eq!(node.keeper.pool().len(), 7);
+		assert_eq!(node.keeper.pool().len(), 5);
 		assert_eq!(node.keeper.store().state().get(33).unwrap(), None);
 	}
 

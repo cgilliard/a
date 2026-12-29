@@ -413,6 +413,11 @@ impl Changes {
 		self.rows.is_empty()
 	}
 
+	/// How many changes they are of: the number of the next in the thread.
+	pub fn count(&self) -> u32 {
+		(self.rows.len() / self.tree.levels) as u32
+	}
+
 	/// One more change, the `number`th of the thread: at `place`, the leaf
 	/// `leaves[0]` becoming `leaves[1]`, with `path` the nodes beside its way
 	/// up, as many as the tree has levels, from the lowest. The compressions it

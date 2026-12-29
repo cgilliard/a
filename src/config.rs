@@ -508,7 +508,7 @@ options:
                                   is 10000000000 units (default 25)
       --dust <units>              least value of an output relayed (default 160000)
       --mine-leaves <n>           most leaves of a block's proof mined, each some
-                                  seconds to prove (1 to 16, default 4)
+                                  seconds to prove (1 to 16, default 3)
       --follow <rule>             fetch, keep and serve each block's aux leaves
                                   under a subtree: DEPTH:INDEX[:files][:max=SIZE]
                                   [:keep=BLOCKS], e.g. 4:15:keep=1008 (repeatable,
@@ -567,9 +567,9 @@ options:
 	pub const MAX_MAX_TX: usize = 128 << 10;
 	const _MAX_TX_CARRIED: () = assert!(Self::MAX_MAX_TX <= crate::packet::TX_MOST);
 
-	/// `--mine-leaves`: the root's leaf and three parts. A step by each leaf
-	/// is some seconds of proving.
-	pub const DEFAULT_MINE_LEAVES: usize = 4;
+	/// `--mine-leaves`: the root's leaf; one of more transactions, ahead; and the
+	/// one that does what those list. Each is some seconds of proving.
+	pub const DEFAULT_MINE_LEAVES: usize = 3;
 	pub const MAX_MINE_LEAVES: usize = 16;
 
 	/// The largest `--fetch-rooms`: 256 MB.
@@ -1634,7 +1634,7 @@ mod tests {
 		assert_eq!(parse(&["--pool-size", "64G"]).unwrap().pool_size, 64 << 30);
 		assert_eq!(parse(&["--max-tx", "6320"]).unwrap().relay.max_tx, 6_320);
 		assert_eq!(parse(&["--max-tx", "128K"]).unwrap().relay.max_tx, 131_072);
-		assert_eq!(parse(&[]).unwrap().mine_leaves, 4);
+		assert_eq!(parse(&[]).unwrap().mine_leaves, 3);
 		assert_eq!(parse(&["--mine-leaves", "16"]).unwrap().mine_leaves, 16);
 		for bad in ["0", "17", "x"] {
 			assert_eq!(parse_err(&["--mine-leaves", bad]), Code::InvalidMineLeaves);

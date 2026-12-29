@@ -33,6 +33,15 @@
 //!
 //! Rows are in no order, and none looks at another.
 //!
+//! # From higher up
+//!
+//! The lowest levels from a coin may have been climbed before, by a proof that
+//! says what node they come to ([`crate::coin_climb`]). Then what's asked is the
+//! change of that node, as high as it is, and the rows go on from there. It's as
+//! good only while the node is what it was, and nothing else under it changes
+//! with it: otherwise the coin's own change is asked, and its way up is the
+//! rows' like any other's ([`Shared::climbed`]).
+//!
 //! # A row that's still
 //!
 //! It says a node is what it was, with no hash: true of any node. Where a
@@ -54,8 +63,9 @@ use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
 use crate::block::words_of;
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::compression::{Call, Compressions};
-use crate::domain::{Domain, Hash};
+use crate::domain::{self, Domain, Hash};
 use crate::field::F;
+use crate::list::Climbed;
 use crate::logic::{Change, EMPTY};
 use crate::par;
 use crate::state_tree::HEIGHT;
@@ -260,20 +270,30 @@ pub const fn most(spent: usize, made: usize) -> usize {
 	if rows == 0 { 1 } else { rows }
 }
 
-/// A node that changes, as the rows over it are made: which it is of its
-/// level, and what it was and is; and one of the changes under it.
+/// A node that changes, as the rows over it are made: how high it is, and which
+/// of its level; what it was and is; and one of the changes under it.
 #[derive(Clone, Copy, Debug)]
 struct Changed {
+	height: usize,
 	place: u64,
 	nodes: [Hash; 2],
 	under: usize,
 }
 
+/// A change as it's given: its position, and the nodes beside its way up; and
+/// the node that its lowest levels come to, if they were climbed and it's made
+/// from there.
+#[derive(Clone, Debug)]
+struct Way {
+	position: u64,
+	path: [Hash; LEVELS],
+	climbed: Option<Climbed>,
+}
+
 /// The changes of a proof, as they're gathered; and the rows made of them.
 #[derive(Clone, Debug)]
 pub struct Shared {
-	/// Each change's place, and the nodes beside its way up.
-	paths: Vec<(u64, [Hash; LEVELS])>,
+	ways: Vec<Way>,
 	/// The nodes that change, of the level the rows have come to: the changes
 	/// themselves, at first.
 	level: Vec<Changed>,
@@ -288,7 +308,7 @@ impl Shared {
 	/// Allocates: made once.
 	pub fn with_room(changes: usize, rows: usize) -> Self {
 		Self {
-			paths: Vec::with_capacity(changes),
+			ways: Vec::with_capacity(changes),
 			level: Vec::with_capacity(changes),
 			rows: Vec::with_capacity(rows),
 			least: 0,
@@ -297,7 +317,7 @@ impl Shared {
 
 	/// None, and no fewest rows: the room is kept.
 	pub fn clear(&mut self) {
-		self.paths.clear();
+		self.ways.clear();
 		self.level.clear();
 		self.rows.clear();
 		self.least = 0;
@@ -305,12 +325,12 @@ impl Shared {
 
 	/// How many changes there are.
 	pub fn len(&self) -> usize {
-		self.paths.len()
+		self.ways.len()
 	}
 
 	/// Whether there are none.
 	pub fn is_empty(&self) -> bool {
-		self.paths.is_empty()
+		self.ways.is_empty()
 	}
 
 	/// One more change, with `path` the nodes beside its way up at each level,
@@ -318,15 +338,78 @@ impl Shared {
 	pub fn push(&mut self, change: &Change, path: &[Hash; LEVELS]) {
 		assert!(change.position >> LEVELS == 0, "a position past the tree's");
 		assert!(
-			self.paths.len() < self.paths.capacity(),
+			self.ways.len() < self.ways.capacity(),
 			"more changes than there's room for"
 		);
 		self.level.push(Changed {
+			height: 0,
 			place: change.position,
 			nodes: [change.before, change.after],
-			under: self.paths.len(),
+			under: self.ways.len(),
 		});
-		self.paths.push((change.position, *path));
+		self.ways.push(Way {
+			position: change.position,
+			path: *path,
+			climbed: None,
+		});
+	}
+
+	/// The lowest levels of the last change were climbed, to `climbed`: so it's
+	/// made from there, if the state still has that node, and if nothing else
+	/// that's changed is under it ([`Shared::is_climbed`]).
+	pub fn climbed(&mut self, climbed: &Climbed) {
+		let (way, last) = self
+			.ways
+			.last_mut()
+			.zip(self.level.last())
+			.expect("a change");
+		let levels = climbed.levels as usize;
+		let is_so = levels <= LEVELS && {
+			let nodes = last.nodes.map(|node| {
+				let below = way.path[..levels].iter().enumerate();
+				below.fold(node, |node, (level, beside)| {
+					let (low, high) = match way.position >> level & 1 {
+						0 => (&node, beside),
+						_ => (beside, &node),
+					};
+					domain::hash(Domain::StateNode, &[low, high])
+				})
+			});
+			nodes == climbed.nodes
+		};
+		way.climbed = is_so.then_some(*climbed);
+	}
+
+	/// Whether the change numbered `at`, in the order they were given, is made
+	/// from the node that its lowest levels come to: once the rows are made.
+	pub fn is_climbed(&self, at: usize) -> bool {
+		self.ways[at].climbed.is_some()
+	}
+
+	/// Sorts the changes by their positions, and has each begin where it's made
+	/// from: the node it was climbed to, if no other is under that.
+	fn begin(&mut self) {
+		self.level.sort_unstable_by_key(|changed| changed.place);
+		let twice = (self.level.windows(2)).any(|two| two[0].place == two[1].place);
+		assert!(!twice, "a place changed twice");
+		for (at, changed) in self.level.iter().enumerate() {
+			let climbed = &mut self.ways[changed.under].climbed;
+			let Some(Climbed { levels, .. }) = *climbed else {
+				continue;
+			};
+			// (If any is, one next to it is.)
+			let next = [at.wrapping_sub(1), at + 1].map(|at| self.level.get(at));
+			let mut others = next.into_iter().flatten();
+			if others.any(|other| (other.place ^ changed.place) >> levels == 0) {
+				*climbed = None;
+			}
+		}
+		for changed in &mut self.level {
+			if let Some(Climbed { levels, nodes }) = self.ways[changed.under].climbed {
+				(changed.height, changed.nodes) = (levels as usize, nodes);
+				changed.place >>= levels;
+			}
+		}
 	}
 
 	/// The rows, of all the changes there are, and the compressions they ask
@@ -345,15 +428,20 @@ impl Shared {
 			self.push_row(free);
 			return [*root; 2];
 		}
-		self.level.sort_unstable_by_key(|changed| changed.place);
-		let twice = (self.level.windows(2)).any(|two| two[0].place == two[1].place);
-		assert!(!twice, "a place changed twice");
+		self.begin();
 		for height in 1..=LEVELS {
 			let (mut from, mut above) = (0, 0);
 			while from < self.level.len() {
 				let first = self.level[from];
+				if first.height >= height {
+					// (It begins further up: with nothing else under it.)
+					self.level[above] = first;
+					(from, above) = (from + 1, above + 1);
+					continue;
+				}
 				let place = first.place >> 1;
-				let second = (self.level.get(from + 1)).filter(|next| next.place >> 1 == place);
+				let second = self.level.get(from + 1);
+				let second = second.filter(|next| next.height < height && next.place >> 1 == place);
 				let pair = match (first.place & 1, second) {
 					(0, second) => [Some(first), second.copied()],
 					_ => [None, Some(first)],
@@ -361,7 +449,7 @@ impl Shared {
 				from += pair.iter().flatten().count();
 				// Beside one that changes alone is the node its path has: the same
 				// for every change under it, as none changes that.
-				let beside = self.paths[first.under].1[height - 1];
+				let beside = self.ways[first.under].path[height - 1];
 				let nodes = self.node(
 					place,
 					height,
@@ -370,6 +458,7 @@ impl Shared {
 					asked,
 				);
 				self.level[above] = Changed {
+					height,
 					place,
 					nodes,
 					under: first.under,
@@ -529,11 +618,16 @@ mod tests {
 
 	/// The asker's rows: for `changes`, and the root's change `roots`.
 	fn asking(changes: &[Change], roots: &[Hash; 2]) -> Vec<u32> {
+		let nodes = |change: &Change| (change.position, 0, [change.before, change.after]);
+		asking_for(&changes.iter().map(nodes).collect::<Vec<_>>(), roots)
+	}
+
+	/// The same, for the changes of nodes as high as they're said to be.
+	fn asking_for(nodes: &[(u64, usize, [Hash; 2])], roots: &[Hash; 2]) -> Vec<u32> {
 		let cols = 1usize << asker().log_cols;
-		let mut words = vec![0; cols * changes.len().next_power_of_two()];
-		for (change, row) in changes.iter().zip(words.chunks_exact_mut(cols)) {
-			let nodes = [change.before, change.after];
-			row[..20].copy_from_slice(&said(change.position, 0, &nodes));
+		let mut words = vec![0; cols * nodes.len().next_power_of_two()];
+		for ((place, height, nodes), row) in nodes.iter().zip(words.chunks_exact_mut(cols)) {
+			row[..20].copy_from_slice(&said(*place, *height, nodes));
 		}
 		words[20..40].copy_from_slice(&said(0, LEVELS, roots));
 		words
@@ -668,7 +762,11 @@ mod tests {
 	/// for, from the first of `roots` to the second, what's sent is what's
 	/// received.
 	fn holds(shared: &Shared, asked: &Compressions, changes: &[Change], roots: &[Hash; 2]) -> bool {
-		let (words, done, asks) = (rows_of(shared), hashed(asked), asking(changes, roots));
+		holds_for(shared, asked, asking(changes, roots))
+	}
+
+	fn holds_for(shared: &Shared, asked: &Compressions, asks: Vec<u32>) -> bool {
+		let (words, done) = (rows_of(shared), hashed(asked));
 		let tables = [
 			table(own(), &words),
 			table(hashing(), &done),
@@ -715,6 +813,169 @@ mod tests {
 		let one = self::made(&[7]);
 		assert_eq!(one.shared.rows.len(), LEVELS);
 		assert!(holds(&one.shared, &one.asked, &one.changes, &one.roots));
+	}
+
+	/// What the lowest `levels` from the output at `position` come to, as
+	/// `model` has it.
+	fn climbed(model: &Model, position: u64, levels: usize) -> Climbed {
+		let empty = empty();
+		let base = position >> levels << levels;
+		let mut without = model.clone();
+		assert!(without.remove(&position).is_some());
+		Climbed {
+			levels: levels as u32,
+			nodes: [model, &without].map(|of| node(of, base, levels, &empty)),
+		}
+	}
+
+	/// Changes made to `state`, each at a position, and climbed ahead so many
+	/// levels as `known` had it: no levels, of one that wasn't. Which of them are
+	/// made from there, and how many rows they all take.
+	fn made_from(known: &Model, state: &Model, changes: &[(u64, usize)]) -> (Vec<bool>, usize) {
+		let mut model = state.clone();
+		let mut shared = Shared::with_room(changes.len(), changes.len() * LEVELS);
+		let mut asked = Compressions::with_room(2 * changes.len() * LEVELS);
+		let mut all = Vec::new();
+		for &(position, levels) in changes {
+			let path = path(&model, position);
+			let change = change(&mut model, position);
+			shared.push(&change, &path);
+			let climbed = (levels > 0).then(|| climbed(known, position, levels));
+			if let Some(climbed) = &climbed {
+				shared.climbed(climbed);
+			}
+			all.push((change, climbed));
+		}
+		let roots = shared.close(&EMPTY, &mut asked);
+		assert_eq!(roots, [hash_of(state), hash_of(&model)]);
+		let which: Vec<bool> = (0..changes.len()).map(|at| shared.is_climbed(at)).collect();
+		// What asks says of each the node that it's made from, and no other.
+		let asks = |which: &[bool]| {
+			let all = all.iter().zip(which);
+			let nodes = all.map(|((change, climbed), from)| match climbed {
+				Some(climbed) if *from => {
+					let levels = climbed.levels as usize;
+					(change.position >> levels, levels, climbed.nodes)
+				}
+				_ => (change.position, 0, [change.before, change.after]),
+			});
+			asking_for(&nodes.collect::<Vec<_>>(), &roots)
+		};
+		assert!(holds_for(&shared, &asked, asks(&which)));
+		for at in (0..which.len()).filter(|at| changes[*at].1 > 0) {
+			let mut other = which.clone();
+			other[at] ^= true;
+			assert!(!holds_for(&shared, &asked, asks(&other)));
+		}
+		(which, shared.rows.len())
+	}
+
+	#[test]
+	fn a_change_is_made_from_what_was_climbed() {
+		// From the node its lowest levels come to: so many rows fewer. One made
+		// elsewhere and one that wasn't climbed are as they are.
+		let model = model();
+		for levels in [1, 7, LEVELS - 1, LEVELS] {
+			let one = made_from(&model, &model, &[(900, levels)]);
+			assert_eq!(one, (vec![true], LEVELS - levels));
+		}
+		// (Of those two the ways up join at the level 20.)
+		let two = [(900, 5), (1 << 20, 0), (FIRST - 7, 32)];
+		let rows = (LEVELS - 5) + 20 + (LEVELS - 32);
+		let shared = (LEVELS - 21) + (LEVELS - 34);
+		let (which, all) = made_from(&model, &model, &two);
+		assert_eq!(which, [true, false, true]);
+		assert!(all < rows + shared, "{all}");
+	}
+
+	#[test]
+	fn a_climb_is_no_use_if_whats_under_it_changes() {
+		let model = model();
+		let from = |state: &Model, changes: &[(u64, usize)]| made_from(&model, state, changes).0;
+		// If another block took the coin's neighbour, or put one there, since: as
+		// high as it's under. (3, 4 and 5 are there.)
+		for (other, height) in [(4, 3), (5, 3), (2, 1), (1, 2), (9, 4)] {
+			let mut since = model.clone();
+			change(&mut since, other);
+			assert_eq!(from(&since, &[(3, height)]), [false], "{other}");
+			if height > 1 {
+				assert_eq!(from(&since, &[(3, height - 1)]), [true], "{other}");
+			}
+		}
+		// Or if this one does, before or after: whether or not that was climbed.
+		assert_eq!(from(&model, &[(3, 3), (4, 0)]), [false, false]);
+		assert_eq!(from(&model, &[(4, 0), (3, 3)]), [false, false]);
+		assert_eq!(from(&model, &[(3, 3), (4, 3)]), [false, false]);
+		assert_eq!(
+			from(&model, &[(5, 1), (3, 2), (4, 1)]),
+			[false, true, false]
+		);
+		assert_eq!(from(&model, &[(3, 2), (4, 2)]), [true, true]);
+		// Of one within another's, the inner is.
+		assert_eq!(from(&model, &[(3, 2), (4, 3)]), [true, false]);
+		// Where outputs are put: the last there was, climbed past the first.
+		assert_eq!(from(&model, &[(FIRST - 1, 1), (FIRST, 0)]), [false, false]);
+		let two = [
+			(FIRST - 1, 4),
+			(FIRST - 7, 3),
+			(FIRST + 9, 0),
+			(FIRST + 90, 0),
+		];
+		assert_eq!(from(&model, &two), [false, true, false, false]);
+	}
+
+	#[test]
+	fn any_climbs_come_to_the_same() {
+		// Outputs near one another, spent and made, some from where they were
+		// climbed to so many levels, and another block or none since: the roots
+		// are the same (as each of these is held to), and what's made from there
+		// is what nothing else changed under.
+		let mut rng = FuzzRng::new(72);
+		let mut used = [0; 2];
+		for round in 0..200 {
+			let near = 1 << (3 + round % 5);
+			let known: Model = (0..12)
+				.map(|_| rng.next() % near)
+				.map(|at| (at, output(at)))
+				.collect();
+			let mut state = known.clone();
+			let since: Vec<u64> = (0..round % 3).map(|_| rng.next() % near).collect();
+			for at in &since {
+				change(&mut state, *at);
+			}
+			let mut places: Vec<u64> = (0..5).map(|_| rng.next() % near).collect();
+			let mut seen = Vec::new();
+			places.retain(|at| {
+				let new = !seen.contains(at);
+				seen.push(*at);
+				new
+			});
+			let changes: Vec<(u64, usize)> = (places.iter())
+				.map(|at| {
+					let there = known.contains_key(at) && state.contains_key(at);
+					let levels = 1 + rng.below(if round % 2 == 0 { 3 } else { 9 });
+					(*at, if there { levels } else { 0 })
+				})
+				.collect();
+			let (which, _) = made_from(&known, &state, &changes);
+			for (at, (place, levels)) in changes.iter().enumerate() {
+				let base = place >> levels << levels;
+				let under = |model: &Model| -> Vec<u64> {
+					let range = model.range(base..base + (1 << levels));
+					range.map(|(at, _)| *at).collect()
+				};
+				let mut others = changes.iter().filter(|(other, _)| other != place);
+				let free = *levels > 0
+					&& under(&known) == under(&state)
+					&& !others.any(|(other, _)| other >> levels == place >> levels);
+				// (One taken and put again is another output: of another hash.)
+				if since.is_empty() || !free {
+					assert_eq!(which[at], free, "{changes:?} {since:?}");
+				}
+				used[usize::from(which[at])] += usize::from(*levels > 0);
+			}
+		}
+		assert!(used[0] > 50 && used[1] > 50, "{used:?}");
 	}
 
 	#[test]
@@ -949,6 +1210,7 @@ mod tests {
 		let changes: Vec<_> = [3, 5, FIRST, FIRST + 1]
 			.map(|at| (path(&later, at), change(&mut later, at)))
 			.into();
+		let above = climbed(&model, 900, 6);
 		let rows = most(2, 2);
 		let mut shared = Shared::with_room(4, rows);
 		let mut asked = Compressions::with_room(2 * rows);
@@ -961,6 +1223,7 @@ mod tests {
 				for (path, change) in &changes {
 					shared.push(change, path);
 				}
+				shared.climbed(&above);
 				shared.close(&root, &mut asked);
 				shared.at_least(rows.next_power_of_two().trailing_zeros() as usize);
 				shared.rows(own(), &mut words);

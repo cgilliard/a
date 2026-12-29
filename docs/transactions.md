@@ -506,20 +506,20 @@ signature, 6,208 bytes, is relayed and paid for though it isn't kept in the
 block, and the block keeps 129 bytes of it. The fee comes from the
 transaction's inputs, the owner's or another signer's.
 
-The proof takes all of it in, as it does payments. **[built, 2026-12-27]**
-As the reference has them, the operations on names are in parts of a
-block's proof, the leaves after its first: a leaf is of sixteen tables at
-the most, and the first's has fifteen without them. A table for each kind
-(commit, reveal, update) and the changes of the tree of names, with the
-items of a payment; the changes of the slots in every leaf, as the first
-writes the block's own slot as it begins. So a block with any operation
-on names has two leaves at the least. A row of an operation:
+The proof takes all of it in, as it does payments. **[built, 2026-12-27; in
+two leaves since 2026-12-29]** As the reference has them, the operations on
+names are in leaves of a block's proof after its first: a leaf is of sixteen
+tables at the most, and the first's has fifteen without them. There's a table
+for each kind (commit, reveal, update), with the items of a payment. The leaf
+after does [what they list](proof.md#proving-transactions-before-the-block-is-known-agreed)
+to the trees of names and slots. So a block with any operation on names has
+three leaves at the least. A row of an operation:
 
 - **a commit** is after an output; its commitment is put in the block's
   slot, which has none (so it's the block's first);
 - **a reveal** is of a commitment of a block 6 to 288 before, one of five
   at the most in the block, after an output; it's taken out of that block's
-  slot, whose place the row works out from the height, and the rest of the
+  slot, whose place is worked out from the height, and the rest of the
   slot stays; the record is put at the name's place, which is empty;
 - **an update** is after its signer, or an input or update of theirs; the
   record that was, of the same name, has the signer's key for its owner,

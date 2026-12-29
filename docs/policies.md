@@ -45,8 +45,8 @@ until it's spent, and any wallet can pay it.
 
 - **32 keys a way [agreed, 2026-12-28].** Signatures like ours can't be joined into
   one, so a channel where everyone signs has as many signatures as members. 32 is the
-  most that fits a part of a block's proof without more memory than parts take today.
-  (64 would take 1.6 times today's most.)
+  most that fits a part of a block's proof without more memory than parts took then.
+  (64 would have taken 1.6 times the most.)
 - **Relaying stops at 20 signatures [agreed, 2026-12-28],** as a transaction may have
   128 KiB. So 11 of 15 is relayed, and up to 20 of 32, and a channel of 19 whose fee
   someone else pays. That's not a rule of the chain, so it can be raised without a fork.
@@ -217,20 +217,21 @@ for a second signature a payment. The rules allow either.)
 | An output, a payment | nothing: the same bytes |
 | The state | 5 MB more, fixed |
 | A block with no policy | the same proof |
-| A block with one | one more part to prove, as for names |
+| A block with one | two more proofs to make, as for names |
 | Putting out a channel's last state alone | about 19 KB to relay, three signatures (one for the fee) |
 
-**The proof has room.** Each part of a block's proof is taken in by a step of 524,288
-rows. As built:
+**The proof has room.** Each part of a block's proof is taken in by a proof of 524,288
+rows. As built on 2026-12-29, with the state
+[done apart](proof.md#proving-transactions-before-the-block-is-known-agreed):
 
-| Step by | Before | With policies | To spare |
-|---|---|---|---|
-| The first part, which every block has | 514,536 | 517,396 | 6,892 |
-| The general part, with names | 494,216 | 498,400 | 25,888 |
-| The new part, for policies | | 510,470 | 13,818 |
+| | Rows | To spare |
+|---|---|---|
+| The first part, which every block has | 517,444 | 6,844 |
+| A part for policies | 323,296 | 200,992 |
+| A larger one, for pools | 334,772 | 189,516 |
 
-**The policies' part has 15 tables** of the 16 a part can have: the ones every part has,
-and one each for a way, an output that's held to, a key, and SHA-256.
+**The policies' part has tables of its own:** besides those of any transactions, one each
+for a way, an output that's held to, a key, and SHA-256.
 
 | Table | Rows | |
 |---|---|---|
@@ -239,18 +240,17 @@ and one each for a way, an output that's held to, a key, and SHA-256.
 | A key | One a key a way lists | It's in the list, and signed if it's said to have |
 | SHA-256 (`locks`) | 64 a secret | A round of it a row |
 
-**What fits in one:** 12 policies, 64 keys, 32 signatures, 12 signers, 12 inputs besides
-the policies' first, 16 outputs held to and 12 others. That's ten closings of a
+**What fits in one:** 12 policies, 64 keys, 44 signatures, 12 signers, 64 inputs besides
+the policies' first, 64 outputs held to and 64 others. That's twelve closings of a
 two-party channel, each with a signer who pays the fee. A block has as many parts as it
-needs. A policy of 32 keys that all sign fills one. A transaction with policies begins
-in a part of theirs, signers and all, so that no other part is begun for them alone. A
-policy that owns a name has the name's change in a general part, after its own.
+needs. A policy of 32 keys that all sign leaves room for another's 12 signatures. A
+transaction with policies begins in a part of theirs, signers and all, so that no other
+part is begun for them alone. A policy that owns a name has the name's change in a part
+of payments and names, after its own.
 
-**A part of policies takes no more memory to prove** than the first part, which every
-prover has room for: 26.5 million words in its tables, to 28.9 million. A test holds
-every part to that. A block with policies and a name, proven at the main network's full
-size, took 4.8 GB at the most. The step for policies is laid out the first time a miner
-has one to prove, and keeps about 260 MB from then on.
+**A part of policies takes no more memory to prove** than one of payments, and less than
+the proofs that take them in. What takes policies in is laid out the first time a miner
+has one to prove, and kept from then on.
 
 ## What differs from the reference
 

@@ -1641,16 +1641,24 @@ costs little.
 
 **Decided:** our miner takes the best paying first, as many as a block may
 hold and its prover can prove in time. **Proposed:** `--mine-leaves`, by
-default 4: the root's leaf (16 transactions, 15 signers, 32 inputs, 64
-outputs) and up to three parts ([the proof](proof.md)). A transaction that
-doesn't fit is passed over for the next, and the reward takes the fees.
-The leaves are counted as the prover cuts them, the reward's last.
+default 3. It's how many leaves a block's proof may have
+([the proof](proof.md#proving-transactions-before-the-block-is-known-agreed)):
+
+- **The root's leaf,** which every block has: whole transactions, at most 16, of 15
+  signers, 32 inputs and 64 outputs in all. It has none that change a name or spend from
+  a policy.
+- **Two for each 64 signatures more,** 256 inputs and 256 outputs: one that proves the
+  transactions, and one that does to the state what they do. So a block has 1, 3, 5 or
+  more leaves, and 2 is as 1.
+
+A transaction that doesn't fit is passed over for the next, and the reward takes the
+fees. The leaves are counted as the prover cuts them. The reward always has room.
 
 **What spends from policies goes last in the block [built, 2026-12-28],** as it's proven
-in parts of its own: in the middle of the rest, each would end a leaf that has room to
-spare. If the leaves before have no more room, what's left in the policies' parts goes
+in leaves of its own: in the middle of the rest, each would end a leaf that has room to
+spare. If the leaves before have no more room, what's left in the policies' leaves goes
 to ordinary payments. A miner with `--mine-leaves 1` mines none that spend from
-policies.
+policies or change a name.
 
 The miner has no store: the chain thread puts in its job, with the tip,
 the transactions chosen, the outputs they spend and the paths of every
@@ -3268,8 +3276,9 @@ and correctness comes from always being able to recover from that.
 | `reach`, `block` and `block_proof` modules: how far the chain has come, the root of a block's proof that states it before and after the block, and every table of a block's proof gathered from its transactions, the paths of its changes and the header before; a block proven in about 5 s and 2.4 GB on 12 threads | done, not used yet |
 | `machine`, `hashes` and `recursion` modules: a proof checked by two tables, the machine's operations and the hash table's compressions, laid out once from the proof's shape and then made of each proof with no allocation | done, not used yet |
 | `node` module: proofs that check proofs, the wrap of a leaf, the step from a node by a leaf and the join of two nodes, held to a set of names | done: wrap, step and join fit nodes of 2^19 and 2^16 rows; tested |
-| `part` module and parts of blocks: a block of any size proven in leaves, cut anywhere, each part going on from how far the block has come (`reach::Within`) | done: the root's leaf and four rooms of parts, the last for policies; tested |
-| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each after a step, or a block's leaves each wrapped by itself and joined two by two; in one room for every leaf and node | done: proven and checked at the main network's level, at most 4.7 GB, or 4.8 GB with policies; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
+| `list` and `ahead` modules: transactions proven before their block is known, in parts that put what they do on a hashed list, for a proof that knows the block to do ([proof.md](proof.md)) | done: gathered, proven, wrapped and joined; and used by our own miner for all that its first leaf hasn't room for |
+| `doing` and `part` modules: what such a list says, done to the state in a leaf of a block, which a tie (`node`) holds to the proof of the list | done: tested, and proven in a chain's proof of blocks known only after their transactions were proven |
+| `chained` module: a chain's proof, a leaf at a time, the first wrapped and each block's first after it a step, the rest wrapped, tied and joined, one after another or many at once; in one room for every leaf and node | done: proven and checked at the main network's level, at most 4.7 GB, or 5.3 GB for blocks of more than one leaf; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (7 zero bits, where the difficulty starts) and, apart from it, the floor (6 zero bits, the easiest it may go), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
 | mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
 | `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the chain thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
