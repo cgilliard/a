@@ -539,14 +539,16 @@ the final step on one card:
 
 | A card is | Final step |
 |---|---|
-| 10 times this machine | about 19 s |
+| 10 times this machine | about 21 s |
 | 20 times | about 10 s |
-| 30 times | about 6 s |
+| 30 times | about 7 s |
 
-That's three large state parts, their ties and joins, and the first part: 192 s of this
-machine's time, worked out from their sizes. Without climbing ahead it would be about 390 to
-620 s. On several cards it's less, down to the 69 s of one state part and the nodes above
-it: 7, 3 and 2 s.
+That's three large state parts, their ties and joins, and the first part: about 205 s of
+this machine's time. The large part is worked out from its size. The rest is measured, by
+`tests/pool.rs` (2026-12-29): 19 s for the first part with its step, 34 s for a medium state
+part with its tie, and 11 s for a join. Without climbing ahead it would be about 400 to
+630 s. On several cards it's less, down to the 73 s of one state part and the nodes above
+it: 7, 4 and 2 s.
 
 Ahead of the block, a card of 10 times this machine proves about 22,000 signatures in the
 ten minutes. A full block has 12,600 if each payment has one signer, and 31,500 if every
@@ -574,6 +576,12 @@ has to be timed on a rented one before launch, as it decides whether these sizes
 - **A pool from start to finish,** as a slow test: transactions proven before the block
   exists, some of them then taken by another miner's block, a small block and then a larger
   one from the same parts. An ordinary node takes the result, and our miner builds on it.
+- **A block that only a pool can make** (`tests/pool.rs`), with the main network's circuits,
+  sizes and security: 127 payments, of 128 proven in two parts and joined before there was a
+  block; and one state part, of a size our miner doesn't have. A node takes it by the names
+  of the main network, and our miner builds on it. It uses only what the crate has public,
+  as a pool's software will. CI runs it on every push, in a job of its own. Here it takes 3
+  minutes and 7.9 GB, 65 s of it the final step.
 - The largest block counted out, as now, so the final step doesn't grow unseen.
 
 #### Order of work
@@ -1339,7 +1347,8 @@ What a pool's software can't change after launch, because nodes check it. Each n
 a decision and a test before the network starts:
 
 1. **The list of accepted circuits,** with the wrap and the join for parallel
-   proving, and the parts proven before the block is known.
+   proving, and the parts proven before the block is known. Nothing our own miner does
+   needs those, so `tests/pool.rs` is what keeps them from being lost.
 2. **The circuits themselves,** and what a proof states.
 3. **The proof's format and security parameters.**
 4. **The SPHINCS+ parameters.**
