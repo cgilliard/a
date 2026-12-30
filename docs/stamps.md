@@ -2,10 +2,11 @@
 
 Status: **agreed**, 2026-12-27, and built, as [below](#as-built).
 
-Today only a miner can stamp a document ([Aux leaves](aux-leaves.md#what-its-for)).
-This lets any node do it: the stamp goes along with a transaction, and the miner
-that takes the transaction puts the stamp in its block. Stamping on a miner, or
-through a service that has one, stays as it is **[agreed]**.
+A miner can put a document's stamp in its own block
+([Aux leaves](aux-leaves.md#what-its-for)). This lets any node have one made: the
+stamp goes along with a transaction, and the miner that takes the transaction puts
+the stamp in its block. That's what `stamp` does on every node, one that mines too
+**[agreed, 2026-12-29]**. A block of one's own is asked for (`stamp FILE mine`).
 
 It changes no rule of the chain **[agreed]**: not the block, the proof, the
 genesis or a transaction's id. A miner may leave a stamp out. What changes is
@@ -28,10 +29,17 @@ HASH in block 2214
 
 | Command | Does |
 |---|---|
-| `stamp FILE [FEE]` | on a node that mines: in its own next block, free, as now. On any other: with a transaction (an input, the change, and the stamp), once you agree to the fee: the default, as `send`'s, or the one given **[agreed]** |
-| `stamp FILE pay [FEE]` | with a transaction, on a node that mines too: for a small miner that would wait long for a block. A `FEE` alone means the same. (A path that ends in `pay` or a number goes in quotes, unless there's such a file) |
+| `stamp FILE [FEE]` | with a transaction (an input, the change, and the stamp), once you agree to the fee: the default, as `send`'s, or the one given. Any miner's block may have it, our own too **[agreed]** |
+| `stamp FILE mine` | in the next block this node mines, free, and in nobody else's. A node that doesn't mine says so, and does nothing |
 | `stamp` | what's waiting, and for what |
 | `verify`, `verify-proof` | as now: the proof's format doesn't change |
+
+A path that ends in `mine` or a number goes in quotes, unless there's such a file.
+
+**One way at a time.** Sent, a stamp that waited for a block of ours waits no more:
+two blocks would have it, and the later's proof would take the place of the
+earlier's, which is the better. For the same reason, one that's been sent isn't
+put in a block of ours too: our own miner takes its transaction as any does.
 
 **The fee** is the usual one, by the byte. The smallest payment is 6,320 bytes,
 and a stamp adds 48: 159,200 units at the floor, of which the stamp is 1,200.
@@ -151,7 +159,7 @@ transactions.
 
 **What a miner puts in is up to it [agreed].** The chain's rules don't look. This
 node puts the stamps of its block's transactions under (4, 15), with any its
-operator adds by `stamp`. Pools and large miners can have tools of their own to
+operator adds by `stamp FILE mine`. Pools and large miners can have tools of their own to
 take stamps in other ways. (One leaf can stand for any number of documents: see
 [Many documents, one leaf](aux-leaves.md#what-its-for).)
 
@@ -194,5 +202,5 @@ Both have a test at that size (`slow_a_week_of_the_fullest_blocks_is_held`,
 - **What's waiting** is the wallet's own history: a stamp's row says its hash and
   which block took its payment, so nothing else is kept. A reorg puts the row back
   to waiting, and the stamp with it.
-- **A node with no wallet** can't pay for a stamp, nor one that was told
+- **A node with no wallet** can't send a stamp, nor one that was told
   `unfollow 4 15`: the proof wouldn't get to it.

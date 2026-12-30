@@ -379,17 +379,30 @@ pub fn verify(value: &Hash, at: Position, beside: &[Hash], root: &Hash) -> bool 
 /// The root of the tree that has `value` at `at`, by `beside` (see
 /// [`verify`]), if that's as many hashes as its path has.
 pub fn root_of(value: &Hash, at: Position, beside: &[Hash]) -> Option<Hash> {
+	path_of(value, at, beside, |_, _| {})
+}
+
+/// [`root_of`], telling `each` the path as it's worked out: every position
+/// from the leaf's up to the root's, and the hash there.
+pub fn path_of(
+	value: &Hash,
+	at: Position,
+	beside: &[Hash],
+	mut each: impl FnMut(Position, &Hash),
+) -> Option<Hash> {
 	if beside.len() != usize::from(at.depth) {
 		return None;
 	}
 	let mut hash = leaf_hash(value);
 	let mut pos = at;
+	each(pos, &hash);
 	for other in beside {
 		hash = match pos.index & 1 {
 			0 => node_hash(&hash, other),
 			_ => node_hash(other, &hash),
 		};
 		pos = pos.above(pos.depth - 1);
+		each(pos, &hash);
 	}
 	Some(hash)
 }

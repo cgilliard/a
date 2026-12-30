@@ -131,10 +131,10 @@ follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]
 follow                          What we follow
 unfollow DEPTH INDEX            Stop
 show DEPTH INDEX                What the last 100 blocks name there, and where each file is
-stamp FILE|HASH [pay] [FEE]     Prove a document was there by now: its hash goes in a block. Nobody
-                                sees the document. A node that mines puts it in its own next block;
-                                any other, or with pay, sends it with a payment to yourself, at FEE
+stamp FILE|HASH [FEE]           Prove a document was there by now: its hash goes in a block. Nobody
+                                sees the document. It's sent with a payment to yourself, at FEE
                                 units a byte, once you agree to it (stamps go under (4, 15))
+stamp FILE|HASH mine            The same, free, in the next block this node mines itself
 stamp                           What's being stamped, and what it waits for
 verify FILE|HASH [> PROOF]      Whether a document's stamped, and its proof: shown, or saved to PROOF
 verify-proof PROOF [FILE|HASH]  Check a proof, and that it's of FILE, or of HASH (paths with spaces
@@ -1110,10 +1110,8 @@ fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				Ok(()) => String::new(),
 				Err(e) => format!(" (The wallet's file couldn't be written: {e})"),
 			};
-			let then = match plan.stamp.is_some() && plan.amount == 0 {
-				true => "\nThe stamp is made once a block has it: 'stamp' says how far it is",
-				false => "",
-			};
+			let stamp = plan.stamp.filter(|_| plan.amount == 0);
+			let then = stamp.map_or_else(String::new, |hash| crate::share::sent(keeper, &hash));
 			format!("Sent, as row {row}: {}{saved}{then}", Hex(&id))
 		}
 		Ok(Err(refusal)) => format!("The pool refused it: {refusal:?}"),

@@ -70,9 +70,9 @@ opposite things **[agreed]**:
 
 **Timestamps:**
 
-- `stamp contract.pdf`: the document's hash goes in a block: on a node that
-  mines, its own next one; on any other, whichever takes the payment it's sent
-  with ([Stamps sent with transactions](stamps.md)). The document is neither
+- `stamp contract.pdf`: the document's hash goes in a block: whichever takes the
+  payment it's sent with ([Stamps sent with transactions](stamps.md)). Or, with
+  `mine` after it, the next one this node mines, free. The document is neither
   copied nor served.
 - `verify contract.pdf` (or its hash): whether it's stamped, by the hash of what's in it now,
   and its proof. With `> contract.proof`, the proof is saved there, in place of
@@ -80,7 +80,9 @@ opposite things **[agreed]**:
 - `verify-proof contract.proof contract.pdf`: checks the document against a
   proof from anyone, and the proof against our chain's headers. The document's hash
   does in its place, for whoever has only that. Without the
-  document it says only that something with that hash was stamped.
+  document it says only that something with that hash was stamped, and tells the
+  path up to the block's `aux`: each hash as it's worked out, the one beside it,
+  and where they are, an empty branch as `empty`.
 
 A proof is text, and can be pasted in a mail; what's around it, and a mail's
 quote marks, are passed over:
@@ -104,7 +106,7 @@ leaf goes in another, and the stamp is made again. It's final 1,008 blocks after
 
 **Many documents, one leaf [agreed].** A service can stamp for others: it makes a
 tree of their hashes, by the rules of [the tree](#the-tree), and its miner
-stamps the root (`stamp ROOT`). Each document's proof then has two paths: first its
+stamps the root (`stamp ROOT mine`). Each document's proof then has two paths: first its
 `leaf` and `beside` lines in the service's tree, and then those of the root in the
 block's (up to 4 trees). The service can refuse to stamp, but not lie about when.
 The service itself, and how it's paid, are outside this node.
@@ -169,10 +171,11 @@ leaf cancels it: for when another miner's block already has it. The node knows
 only about its own blocks, so finding out what other miners included is for a
 tool outside the node.
 
-A change counts from the next block the miner starts. The set is kept in the
-data dir, so a restart keeps it **[agreed]**. The miner also keeps the leaves
-of every block it made, as long as it keeps the block, so it can serve them: they
-differ from block to block as once leaves come and go. A node keeps blocks back
+A change counts at once: the miner drops the block it's on, once any proof it has
+begun is done, and starts another.
+The set is kept in the data dir, so a restart keeps it **[agreed]**. The miner also
+keeps the leaves of every block it made, as long as it keeps the block, so it can
+serve them: they differ from block to block as once leaves come and go. A node keeps blocks back
 to the horizon (`state::MAX_REORG`, 1,008 blocks, a week at 10-minute
 blocks), so that's how long.
 
@@ -438,7 +441,8 @@ At the prompt **[agreed]**:
 | `follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]` | fetch the file named there whenever it changes (keep 100, max 1 MiB a block) |
 | `follow` / `unfollow DEPTH INDEX` | what's followed / stop |
 | `show DEPTH INDEX` | what the last 100 blocks name there, and where each file is |
-| `stamp FILE` / `stamp HASH` | put a document's hash in a block |
+| `stamp FILE` / `stamp HASH` | put a document's hash in a block, with a payment |
+| `stamp FILE mine` | in the next block of ours, free |
 | `stamp` | what's being stamped |
 | `verify FILE [> PROOF]` | whether a document's stamped, and its proof: shown, or saved |
 | `verify-proof PROOF [FILE]` | check a proof, and that it's of the document (paths with spaces in quotes) |

@@ -453,21 +453,23 @@ fn show<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	Ok(said.join("\n"))
 }
 
-/// What `stamp FILE|HASH [pay] [FEE]` says.
+const STAMP_USAGE: &str = "stamp FILE|HASH [FEE|mine]";
+
+/// What `stamp FILE|HASH [FEE|mine]` says.
 #[derive(Debug, PartialEq, Eq)]
 struct ToStamp {
 	what: String,
-	pay: bool,
+	mine: bool,
 	fee: Option<u64>,
 }
 
 /// `stamp`'s words: a path in quotes, or all of them if a file of that name
-/// `is_there`, or what's before `pay` and a number at the end.
+/// `is_there`, or what's before `mine` or a number at the end.
 fn stamp_words(text: &str, is_there: impl Fn(&str) -> bool) -> Option<ToStamp> {
 	let text = text.trim();
 	let whole = |what: &str| ToStamp {
 		what: what.to_string(),
-		pay: false,
+		mine: false,
 		fee: None,
 	};
 	if is_there(text) {
@@ -487,13 +489,17 @@ fn stamp_words(text: &str, is_there: impl Fn(&str) -> bool) -> Option<ToStamp> {
 	if let Some(at) = last(rest)
 		&& let Ok(fee) = rest[at..].parse::<u64>()
 	{
-		(said.fee, said.pay) = (Some(fee), true);
+		said.fee = Some(fee);
 		rest = rest[..at].trim_end();
 	}
 	if let Some(at) = last(rest)
-		&& rest[at..].eq_ignore_ascii_case("pay")
+		&& rest[at..].eq_ignore_ascii_case("mine")
 	{
-		said.pay = true;
+		// (A block of our own takes no fee.)
+		if said.fee.is_some() {
+			return None;
+		}
+		said.mine = true;
 		rest = rest[..at].trim_end();
 	}
 	said.what = match path {
@@ -504,31 +510,46 @@ fn stamp_words(text: &str, is_there: impl Fn(&str) -> bool) -> Option<ToStamp> {
 	(!said.what.is_empty()).then_some(said)
 }
 
-/// `stamp`, of `text`: a document's path, or its hash, to go in a block of
-/// ours if we mine and it isn't to be paid for; or else with a payment.
+/// `stamp`, of `text`: a document's path, or its hash, to go with a payment
+/// in whoever's block takes it; or, if it says so, in a block of ours alone.
 fn to_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<D, P>,
 	text: &str,
 ) -> Result<Reply, String> {
 	let is_there = |path: &str| std::path::Path::new(path).is_file();
-	let ToStamp { what, pay, fee } =
-		stamp_words(text, is_there).ok_or("stamp FILE|HASH [pay] [FEE]")?;
-	let pay = pay || !keeper.aux().expect("kept").mines;
-	if pay {
-		// Before a large document is read for nothing.
-		may_pay(keeper)?;
+	let ToStamp { what, mine, fee } = stamp_words(text, is_there).ok_or(STAMP_USAGE)?;
+	// (Before a large document is read for nothing.)
+	match mine {
+		true if !keeper.aux().expect("kept").mines => {
+			return Err(String::from(
+				"This node doesn't mine: 'stamp FILE' sends it with a payment, for any miner",
+			));
+		}
+		true => {}
+		false => may_pay(keeper)?,
 	}
 	match hex(&what) {
-		Some(hash) if pay => pay_stamp(keeper, &hash, None, fee),
-		Some(hash) => stamp(keeper, &hash, None).map(Reply::Text),
+		Some(hash) if mine => stamp(keeper, &hash, None).map(Reply::Text),
+		Some(hash) => pay_stamp(keeper, &hash, None, fee),
 		None => Ok(Reply::Hash {
 			path: what,
-			then: match (pay, fee) {
-				(false, _) => String::from("stamped"),
-				(true, None) => String::from("stamp-paid -"),
-				(true, Some(fee)) => format!("stamp-paid {fee}"),
+			then: match (mine, fee) {
+				(true, _) => String::from("stamped"),
+				(false, None) => String::from("stamp-paid -"),
+				(false, Some(fee)) => format!("stamp-paid {fee}"),
 			},
 		}),
+	}
+}
+
+/// `why` a stamp can't be sent; and, if we mine, what can be done instead.
+fn or_mine<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<D, P>,
+	why: &str,
+) -> String {
+	match keeper.aux().expect("kept").mines {
+		true => format!("{why}. This node mines: 'stamp FILE mine' puts it in its own next block"),
+		false => String::from(why),
 	}
 }
 
@@ -537,15 +558,17 @@ fn may_pay<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<D, P>,
 ) -> Result<(), String> {
 	if keeper.wallet().is_none() {
-		return Err(format!(
-			"{} A stamp is paid for by a wallet, unless the node mines",
+		let why = format!(
+			"{} A stamp is sent with a payment",
 			crate::console::NO_WALLET
-		));
+		);
+		return Err(or_mine(keeper, &why));
 	}
 	let rules = &keeper.aux().expect("kept").rules;
 	match rules.over(BRANCH) {
 		Some(rule) if rule.at.contains(BRANCH) => Ok(()),
-		_ => Err(String::from(
+		_ => Err(or_mine(
+			keeper,
 			"This node doesn't follow (4, 15), where stamps go, so the proof wouldn't get here: 'follow 4 15' first",
 		)),
 	}
@@ -569,14 +592,33 @@ fn pay_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	let (wallet, rules) = (keeper.wallet().expect("one"), keeper.rules());
 	let plan = wallet.plan_stamp(hash, fee.unwrap_or(rules.min_fee), &rules);
 	let mut reply = crate::console::to_sign(wallet, plan);
-	if let Reply::Sign { plan, ask, .. } = &mut reply {
-		let what = name.map_or_else(|| Hex(hash).to_string(), |name| format!("'{name}'"));
-		*ask = format!(
-			"Stamp {what} with a payment to yourself, fee: {}?",
-			crate::console::coins(plan.fee)
-		);
+	match &mut reply {
+		Reply::Sign { plan, ask, .. } => {
+			let what = name.map_or_else(|| Hex(hash).to_string(), |name| format!("'{name}'"));
+			*ask = format!(
+				"Stamp {what} with a payment to yourself, fee: {}?",
+				crate::console::coins(plan.fee)
+			);
+		}
+		Reply::Text(why) => *why = or_mine(keeper, why),
+		_ => {}
 	}
 	Ok(reply)
+}
+
+/// The stamp of `hash` was sent with a payment: it waits for a block of ours
+/// no more, if it did, or a later one would take the place of the one it's
+/// about to have. What there is to say. Allocates.
+pub(crate) fn sent<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<D, P>,
+	hash: &Hash,
+) -> String {
+	let then = "\nThe stamp is made once a block has it: 'stamp' says how far it is";
+	// (Not by `aux_mine`: the miner would begin its block again.)
+	match keeper.aux_mut().map(|aux| aux.mine.unstamp(hash)) {
+		Some(Err(e)) => format!("{then}\n(The file of our leaves couldn't be written: {e})"),
+		_ => String::from(then),
+	}
 }
 
 /// How far the stamp of `hash` last sent with a payment is, if there's one
@@ -662,6 +704,9 @@ fn stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	let proof = verify_text(name, hash);
 	if let Some(said) = stamped_already(keeper, hash, name) {
 		return Ok(said);
+	}
+	if let Some((state, true)) = sent_state(keeper, hash) {
+		return Err(format!("That's being stamped already: {state}"));
 	}
 	let own = Own {
 		value: *hash,
@@ -817,30 +862,51 @@ fn stamp_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// The way from the hash of `stamp`, that holds, up to its block's header:
-/// each position, and the hash the path comes to there.
+/// each hash as it's worked out, and the one beside it that the next takes,
+/// with where they are.
 fn path_text(stamp: &Stamp) -> String {
-	let mut said = format!("Its Merkle path, to the header of block {}:", stamp.block.1);
-	let mut hash = stamp.hash;
+	let mut said = format!(
+		"Its Merkle path, up to the header of block {}. Each node is the hash of the two lines before it:",
+		stamp.block.1
+	);
+	let mut value = stamp.hash;
 	for (k, (at, beside)) in stamp.paths.iter().enumerate() {
 		let tree = match k + 1 == stamp.paths.len() {
 			true => "the block's aux tree",
 			false => "a tree of documents",
 		};
-		let _ = write!(
-			said,
-			"\n  leaf    {} at {} in {tree}",
-			Hex(&hash),
-			place(*at)
-		);
-		for hash in beside {
-			let _ = write!(said, "\n  beside  {}", Hex(hash));
-		}
-		hash = crate::aux_tree::root_of(&hash, *at, beside).expect("it holds");
-		let _ = write!(said, "\n  root    {}", Hex(&hash));
+		let _ = write!(said, "\n  In {tree}:");
+		// (No place above the leaf's is longer.)
+		let wide = place(*at).len();
+		let mut line = |what: &str, at: Position, hash: &Hash| {
+			let at = place(at);
+			let _ = match *hash == [0; 32] {
+				true => write!(said, "\n  {what:<15}{at:<wide$}  empty"),
+				false => write!(said, "\n  {what:<15}{at:<wide$}  {}", Hex(hash)),
+			};
+		};
+		line("value", *at, &value);
+		let mut beside = beside.iter();
+		let root = crate::aux_tree::path_of(&value, *at, beside.as_slice(), |pos, hash| {
+			let what = match pos {
+				Position::ROOT => "root",
+				_ if pos == *at => "leaf",
+				_ => "node",
+			};
+			line(what, pos, hash);
+			if let Some(other) = beside.next() {
+				let side = match pos.index & 1 {
+					0 => "beside, right",
+					_ => "beside, left",
+				};
+				line(side, pos.sibling(), other);
+			}
+		});
+		value = root.expect("it holds");
 	}
 	let _ = write!(
 		said,
-		"\n  which is the aux in the header of block {}",
+		"\n  The root is the aux in the header of block {}",
 		Hex(&stamp.block.0)
 	);
 	said
@@ -872,26 +938,69 @@ pub fn proven<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 mod tests {
 	use super::*;
 
+	/// The path of a document in a tree of them, stamped as one, with where
+	/// each hash is. (The hashes were worked out by another BLAKE3.)
 	#[test]
-	fn a_stamps_document_pay_and_fee_are_told_apart() {
-		let split = |text| {
-			let there = |path: &str| ["report 5", "to pay"].contains(&path);
-			stamp_words(text, there).map(|to| (to.what, to.pay, to.fee))
+	fn a_proofs_path_is_told_line_by_line() {
+		let paths = [(1, 0, vec![2]), (4, 13, vec![0, 4, 0, 3])];
+		let stamp = Stamp {
+			hash: [1; 32],
+			block: ([9; 32], 111),
+			paths: (paths.into_iter())
+				.map(|(depth, index, beside)| {
+					let beside = beside.into_iter().map(|byte| [byte; 32]).collect();
+					(Position::new(depth, index).unwrap(), beside)
+				})
+				.collect(),
 		};
-		let is = |what: &str, pay, fee| Some((what.to_string(), pay, fee));
+		let of = |byte: u8| Hex(&[byte; 32]).to_string();
+		let expected = [
+			"Its Merkle path, up to the header of block 111. Each node is the hash of the two lines before it:",
+			"  In a tree of documents:",
+			&format!("  value          (1, 0)  {}", of(1)),
+			"  leaf           (1, 0)  46eafbf7a20862845bd476f0f4ca1e36307edd4234f0568a144c1da5a728d9b5",
+			&format!("  beside, right  (1, 1)  {}", of(2)),
+			"  root           (0, 0)  5e28cee12b1281c0a16a390149b55a6d4441e3d0d5ca63c8fc56d3cf60368a9d",
+			"  In the block's aux tree:",
+			"  value          (4, 13)  5e28cee12b1281c0a16a390149b55a6d4441e3d0d5ca63c8fc56d3cf60368a9d",
+			"  leaf           (4, 13)  4f9b59b3dc6b9c4d37ef896cd8e4ba661c4b141d787a30e1fbd167574ccb645d",
+			"  beside, left   (4, 12)  empty",
+			"  node           (3, 6)   6629449801f0ca97595d6fa640980198d2799535bc47313b58fda4775555ac44",
+			&format!("  beside, right  (3, 7)   {}", of(4)),
+			"  node           (2, 3)   6f4adb042fb7512e5ed8d61e217e82331669b769664b338205206cd13f061639",
+			"  beside, left   (2, 2)   empty",
+			"  node           (1, 1)   13972052423423f6ca1e7ee30956b25cce0aede008b344efffda979101cb718d",
+			&format!("  beside, left   (1, 0)   {}", of(3)),
+			"  root           (0, 0)   5572779b761d81d998d455a280060df0792410611d45acd144285bb6c527dbbd",
+			&format!("  The root is the aux in the header of block {}", of(9)),
+		];
+		assert_eq!(path_text(&stamp), expected.join("\n"));
+	}
+
+	#[test]
+	fn a_stamps_document_and_how_it_goes_are_told_apart() {
+		let split = |text| {
+			let there = |path: &str| ["report 5", "gold mine"].contains(&path);
+			stamp_words(text, there).map(|to| (to.what, to.mine, to.fee))
+		};
+		let is = |what: &str, mine, fee| Some((what.to_string(), mine, fee));
 		assert_eq!(split("a.pdf"), is("a.pdf", false, None));
 		assert_eq!(split("my file.pdf"), is("my file.pdf", false, None));
-		assert_eq!(split("my file.pdf 30"), is("my file.pdf", true, Some(30)));
-		assert_eq!(split("a.pdf pay"), is("a.pdf", true, None));
-		assert_eq!(split("a.pdf  PAY  30 "), is("a.pdf", true, Some(30)));
+		assert_eq!(split("my file.pdf 30"), is("my file.pdf", false, Some(30)));
+		assert_eq!(split("a.pdf mine"), is("a.pdf", true, None));
+		assert_eq!(split("my file.pdf  MINE "), is("my file.pdf", true, None));
+		// A block of our own takes no fee.
+		assert_eq!(split("a.pdf mine 30"), None);
 		// A file of that name, or in quotes; and one called what they are.
 		assert_eq!(split("report 5"), is("report 5", false, None));
-		assert_eq!(split("to pay"), is("to pay", false, None));
-		assert_eq!(split("report 5 6"), is("report 5", true, Some(6)));
+		assert_eq!(split("gold mine"), is("gold mine", false, None));
+		assert_eq!(split("gold mine mine"), is("gold mine", true, None));
+		assert_eq!(split("report 5 6"), is("report 5", false, Some(6)));
 		assert_eq!(split("\"a 5\""), is("a 5", false, None));
-		assert_eq!(split("\"a 5\" 6"), is("a 5", true, Some(6)));
-		assert_eq!(split("\"a pay\" pay"), is("a pay", true, None));
-		assert_eq!(split("pay"), is("pay", false, None));
+		assert_eq!(split("\"a 5\" 6"), is("a 5", false, Some(6)));
+		assert_eq!(split("\"a mine\" mine"), is("a mine", true, None));
+		assert_eq!(split("\"a\" mine 6"), None);
+		assert_eq!(split("mine"), is("mine", false, None));
 		assert_eq!(split("5"), is("5", false, None));
 		assert_eq!(split("\"a\" b"), None);
 		assert_eq!(split("\"\""), None);

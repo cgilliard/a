@@ -363,6 +363,19 @@ impl Mine {
 		Ok(Ok(self.change(|leaves| leaves.remove(k))?))
 	}
 
+	/// The stamp of `value` waits for a block of ours no more, if it did,
+	/// kept: it goes another way. Allocates only if it did.
+	pub fn unstamp(&mut self, value: &Hash) -> Result<(), Error> {
+		let place = Place::Under(crate::stamp::BRANCH);
+		let waits = |own: &Own| {
+			(own.value, own.place, own.kind) == (*value, place, Kind::Once) && own.went.is_none()
+		};
+		match self.leaves.iter().any(waits) {
+			true => self.change(|leaves| leaves.retain(|own| !waits(own))),
+			false => Ok(()),
+		}
+	}
+
 	/// The block `id` at `height`, ours, committing to `aux`, is the
 	/// chain's: its leaves, if they're known; and its once leaves are in a
 	/// block now, kept. Allocates.

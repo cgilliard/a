@@ -4535,7 +4535,8 @@ mod tests {
 					"follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]: ..",
 				),
 				("stamp", "Nothing's being stamped: stamp FILE\n.."),
-				("stamp \"a\" b", "stamp FILE|HASH [pay] [FEE]"),
+				("stamp \"a\" b", "stamp FILE|HASH [FEE|mine]"),
+				("stamp a mine 30", "stamp FILE|HASH [FEE|mine]"),
 				("stamped", "There's no command 'stamped' like that"),
 				("stamped x y", "not a hash"),
 				("stamp-paid - x y", "not a hash"),
@@ -4715,7 +4716,7 @@ mod tests {
 			&[
 				(&format!("aux keep 5 2 {one}"), leaves),
 				("aux off 5 0", leaves),
-				(&format!("stamp {one}"), leaves),
+				(&format!("stamp {one} mine"), leaves),
 				("aux follow 5 2", rules),
 				("aux unfollow 5 0", rules),
 				(&format!("file get {held}"), index),
@@ -5006,7 +5007,7 @@ mod tests {
 		};
 		let verify = |node: &mut Node| say(node, format!("verify {name}"));
 		assert!(verify(&mut a).contains("has no stamp made here"));
-		let said = say(&mut a, format!("stamp {name}"));
+		let said = say(&mut a, format!("stamp {name} mine"));
 		assert!(
 			said.ends_with(&format!("'verify {name}' gives its proof")),
 			"{said}"
@@ -5015,7 +5016,7 @@ mod tests {
 		assert!(say(&mut a, "stamp".into()).contains("waiting for a block of ours"));
 		// Others in the same block; one by its hash alone.
 		let other = Hex(&[6; 32]).to_string();
-		assert!(say(&mut a, format!("stamp {other}")).starts_with("Stamping "));
+		assert!(say(&mut a, format!("stamp {other} mine")).starts_with("Stamping "));
 		// Nothing's saved while there's no proof.
 		let proof_path = a.dir.join("my own.proof");
 		let proof_name = proof_path.display().to_string();
@@ -5055,7 +5056,7 @@ mod tests {
 		a.mine(1);
 		polled(&mut a);
 		assert_eq!(a.keeper.tip().aux, [0; 32]);
-		assert!(say(&mut a, format!("stamp {name}")).contains("stamped already, in block 1"));
+		assert!(say(&mut a, format!("stamp {name} mine")).contains("stamped already, in block 1"));
 		// Anyone with the chain can check it, having no leaves at all; and
 		// not before they have it.
 		let of_both = format!("verify-proof \"{proof_name}\" \"{name}\"");
@@ -5097,7 +5098,7 @@ mod tests {
 		for line in [
 			format!("verify-proof \"{proof_name}\" \"{missing}\""),
 			format!("verify {missing}"),
-			format!("stamp {missing}"),
+			format!("stamp {missing} mine"),
 		] {
 			let told = say(b, line);
 			let begins = format!("'{missing}' couldn't be read: ");
@@ -5131,10 +5132,19 @@ mod tests {
 		write_stamps(aux, 2 + 1008, &mut node.sent);
 		assert!(aux.mine.leaves().is_empty());
 		assert!(verify(node).starts_with("Proven: "));
-		// A node that doesn't mine, or has no wallet to pay with, can't.
+		// With no wallet to pay with, one can't be sent; nor, by a node that
+		// doesn't mine, put in a block of its own.
+		let sent = say(node, format!("stamp {name}"));
+		assert!(sent.contains("There's no wallet"), "{sent}");
+		assert!(
+			sent.contains("This node mines: 'stamp FILE mine'"),
+			"{sent}"
+		);
 		node.keeper.aux_mut().unwrap().mines = false;
-		let said = say(node, format!("stamp {name}"));
-		assert!(said.contains("A stamp is paid for by a wallet"), "{said}");
+		let sent = say(node, format!("stamp {name}"));
+		assert!(sent.ends_with("A stamp is sent with a payment"), "{sent}");
+		let mined = say(node, format!("stamp {name} mine"));
+		assert!(mined.starts_with("This node doesn't mine: "), "{mined}");
 	}
 
 	#[test]
@@ -5152,7 +5162,7 @@ mod tests {
 			prompted(&mut net.nodes[1], format!("verify {}", path.display())).remove(0)
 		};
 		let b = &mut net.nodes[1];
-		prompted(b, format!("stamp {}", path.display()));
+		prompted(b, format!("stamp {} mine", path.display()));
 		b.mine(1);
 		polled(b);
 		assert!(verify(&mut net).contains("(block 2)"));
@@ -5285,13 +5295,14 @@ mod tests {
 			"{alone}"
 		);
 		for line in [
-			format!("leaf    {hash} at (4, 15) in the block's aux tree"),
-			format!("root    {}", Hex(&first.aux)),
+			format!("value          (4, 15)  {hash}"),
+			format!("root           (0, 0)   {}", Hex(&first.aux)),
 			format!("the header of block {}", Hex(&first.id())),
 		] {
 			assert!(alone.contains(&line), "{alone}");
 		}
-		assert_eq!(alone.matches("\n  beside  ").count(), 4);
+		assert_eq!(alone.matches("\n  beside, left  ").count(), 4);
+		assert_eq!(alone.matches("  empty").count(), 4);
 		let wrong = Hex(&[1; 32]).to_string();
 		assert_eq!(
 			check(&wrong),
@@ -5414,10 +5425,10 @@ mod tests {
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
-		// With `pay`, by a miner too: its own block may have it.
+		// Sent by a miner too: its own block may have it.
 		let hash = Hex(&[5; 32]).to_string();
 		let a = &mut net.nodes[0];
-		let sent = all_prompted(a, &[&format!("stamp {hash} pay"), "y"]);
+		let sent = all_prompted(a, &[&format!("stamp {hash}"), "y"]);
 		assert!(sent.last().unwrap().contains("Sent, as row"), "{sent:?}");
 		assert!(a.keeper.aux().unwrap().mine.leaves().is_empty());
 		a.mine(1);
@@ -5437,13 +5448,61 @@ mod tests {
 		assert!(a.logged(&format!("Stamped {hash} in block 6")));
 		// Cancelled, one isn't made; nor asked for without the leaves.
 		let other = Hex(&[6; 32]).to_string();
-		all_prompted(a, &[&format!("stamp {other} pay"), "y"]);
+		all_prompted(a, &[&format!("stamp {other}"), "y"]);
 		let row = a.keeper.wallet().unwrap().rows().last().unwrap().number;
 		all_prompted(a, &[&format!("cancel {row}"), "y"]);
 		assert!(!said_text(a, "stamp").contains(&other));
 		said_text(a, "unfollow 4 15");
-		let said = said_text(a, &format!("stamp {other} pay"));
+		let said = said_text(a, &format!("stamp {other}"));
 		assert!(said.contains("'follow 4 15' first"), "{said}");
+	}
+
+	/// A stamp goes one way at a time, the last asked for: so the block that
+	/// has it first is the one it's proven by.
+	#[test]
+	fn a_miner_sends_a_stamp_unless_told_to_mine_it() {
+		let mut a = Node::new("keeper-stamp-ways-a");
+		let keys = with_wallet(&mut a, 1);
+		with_aux(&mut a);
+		let hash = Hex(&[5; 32]).to_string();
+		let (send, mine) = (format!("stamp {hash}"), format!("stamp {hash} mine"));
+		// Nothing to pay with yet: it's told what's free.
+		let said = said_text(&mut a, &send);
+		assert!(said.starts_with("There's not enough to be spent"), "{said}");
+		assert!(
+			said.contains("This node mines: 'stamp FILE mine'"),
+			"{said}"
+		);
+		a.mine_to(3, keys.addresses()[0]);
+		assert!(said_text(&mut a, &mine).starts_with("Stamping "));
+		let waits = |a: &Node| a.keeper.aux().unwrap().mine.leaves().len();
+		assert_eq!(waits(&a), 1);
+		// Asked, and not agreed to: it waits for a block of ours still.
+		all_prompted(&mut a, &[&send, "n"]);
+		assert_eq!((waits(&a), a.keeper.pool().len()), (1, 0));
+		// (The block being made is gone on with.)
+		let moves = a.keeper.moves();
+		let sent = all_prompted(&mut a, &[&send, "y"]);
+		assert!(sent.last().unwrap().contains("Sent, as row"), "{sent:?}");
+		assert_eq!((waits(&a), a.keeper.pool().len()), (0, 1));
+		assert_eq!(a.keeper.moves(), moves);
+		let said = said_text(&mut a, &mine);
+		assert!(said.starts_with("That's being stamped already: "), "{said}");
+		assert_eq!(waits(&a), 0);
+		// Another's block has it; and ours, after that one, doesn't.
+		let mut b = Node::new("keeper-stamp-ways-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0) && net.nodes[1].keeper.pool().len() == 1);
+		net.nodes[1].mine(1);
+		net.run(|net| net.nodes[0].logged(&format!("Stamped {hash} in block 4")));
+		let a = &mut net.nodes[0];
+		a.mine(1);
+		polled(a);
+		assert_eq!((a.keeper.tip().height, a.keeper.tip().aux), (5, [0; 32]));
+		assert!(said_text(a, "stamp").contains(&format!("{hash} in block 4")));
+		assert!(said_text(a, &mine).contains("stamped already, in block 4"));
 	}
 
 	#[test]
