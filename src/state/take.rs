@@ -1724,15 +1724,17 @@ mod tests {
 	/// a directory by `name`.
 	fn names_taken_beside(name: &str, from: u32) {
 		use super::super::tests::{NameChain, fill_names, fill_slots, some_names};
-		let begin = |state: &mut State<_>| fill_slots(state, from);
 		let mut rng = FuzzRng::new(12);
 		// The server's chain: from names of its own, a past every 4 blocks.
 		let mut server = load(SimDisk::new(), 64).with_sync_points(4);
-		let records = some_names(900, 600);
+		// (The top is a list, its first part too, and the others pieces.)
+		let records = some_names(300, crate::state_unit::PIECE_NAMES + 20);
 		fill_names(&mut server, &records);
 		let mut chain = NameChain::of(&records);
-		chain.slots = begin(&mut server);
+		chain.slots = fill_slots(&mut server, from);
 		let (mut blocks, mut forked) = (Vec::new(), None);
+		// Its disk after each block.
+		let mut disks = Vec::new();
 		for _ in 0..10 {
 			// Past where ours forks, few names change a block: so most
 			// pages are shared when it swaps.
@@ -1743,17 +1745,14 @@ mod tests {
 			let block = chain.block(server.blocks() as u32 + 1, &mut rng);
 			block.apply(&mut server).unwrap();
 			blocks.push(block);
+			disks.push(server.file.disk().clone());
 		}
 		let past = *server.pasts().max_by_key(|past| past.height).unwrap();
 		assert_eq!(past.height, u64::from(from) + 8);
 		let point = 8;
-		// Its state at the point: undone to it, and on again.
-		let mut at = load(SimDisk::new(), 64).with_sync_points(4);
-		fill_names(&mut at, &records);
-		begin(&mut at);
-		for block in &blocks[..point] {
-			block.apply(&mut at).unwrap();
-		}
+		// Its state at the point, as it was there.
+		let at = load(disks[point - 1].clone(), 64).with_sync_points(4);
+		assert_eq!(at.blocks(), past.height);
 		let want = at.hash();
 		// Ours: the server's chain to just below the point, so most pages
 		// are the point's too, and shared; then a fork of its own, going on
@@ -1761,13 +1760,10 @@ mod tests {
 		// own.
 		let dir = temp_dir(name);
 		let path = dir.join("state.dat");
-		super::super::create(&path).unwrap();
-		let mut state = super::super::open(&path).unwrap().with_sync_points(4);
-		fill_names(&mut state, &records);
-		fill_slots(&mut state, from);
-		for block in &blocks[..7] {
-			block.apply(&mut state).unwrap();
-		}
+		fs::write(&path, disks[7 - 1].bytes()).unwrap();
+		let file = crate::page_file::tests::open_file(&path).unwrap();
+		let mut state = State::load(file, 64).unwrap().with_sync_points(4);
+		assert_eq!(state.blocks(), past.height - 1);
 		let mut live = forked.unwrap();
 		let mut commits = 0;
 		let mut between = |state: &mut State<std::fs::File>| {

@@ -260,6 +260,27 @@ pub fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
 	}
 }
 
+/// Returns once what's written to `file` is on disk, and its length.
+///
+/// Not in the crate's own tests: they'd wait for the disk thousands of times,
+/// and none could tell. (Those that cut the power do it to a simulated disk,
+/// and the programs that `tests/` runs do sync.)
+pub fn sync(file: &File) -> io::Result<()> {
+	if cfg!(test) {
+		return Ok(());
+	}
+	file.sync_all()
+}
+
+/// The same, but for what's not needed to read it back, as when it was last
+/// changed.
+pub fn sync_data(file: &File) -> io::Result<()> {
+	if cfg!(test) {
+		return Ok(());
+	}
+	file.sync_data()
+}
+
 /// Makes the names in directory `dir` durable, so a file just created or
 /// renamed there is still there after a power cut. Windows has no such call
 /// for directories, so there it does nothing.

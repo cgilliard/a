@@ -493,7 +493,7 @@ impl Mine {
 	fn save(&self) -> Result<(), Error> {
 		let bytes = encode(&self.leaves);
 		let written = platform::create(&self.tmp)
-			.and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+			.and_then(|mut file| file.write_all(&bytes).and_then(|()| platform::sync(&file)))
 			.and_then(|()| platform::rename(&self.tmp, &self.path));
 		written.map_err(|e| {
 			let _ = fs::remove_file(&self.tmp);

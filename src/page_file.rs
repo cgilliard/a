@@ -151,7 +151,7 @@ impl Disk for File {
 
 	fn sync(&mut self) -> io::Result<()> {
 		// Data, and the file's length if it changed.
-		self.sync_data()
+		platform::sync_data(self)
 	}
 
 	fn size(&self) -> io::Result<u64> {
@@ -719,6 +719,11 @@ impl<D: Disk> PageFile<D> {
 		self.disk
 	}
 
+	#[cfg(test)]
+	pub(crate) fn disk(&self) -> &D {
+		&self.disk
+	}
+
 	/// The error for a page that isn't as it should be.
 	pub(crate) fn bad_page(&self, page: PageRef) -> Error {
 		problem(&self.path, StoreFileProblem::BadPage(page.offset()))
@@ -1072,6 +1077,11 @@ pub(crate) mod tests {
 		PageFile::open(disk, Path::new("test"), MAGIC)
 	}
 
+	/// The page file at `path`, of a simulated disk's bytes.
+	pub(crate) fn open_file(path: &Path) -> Result<PageFile<File>, Error> {
+		open(path, MAGIC)
+	}
+
 	/// A disk that keeps what isn't synced apart, so a test can cut the power
 	/// and choose how much of it got there.
 	#[derive(Clone, Default)]
@@ -1094,6 +1104,11 @@ pub(crate) mod tests {
 	}
 
 	impl SimDisk {
+		/// All that reads see.
+		pub(crate) fn bytes(&self) -> &[u8] {
+			&self.now
+		}
+
 		pub(crate) fn new() -> Self {
 			let mut disk = Self::default();
 			init(&mut disk, MAGIC).unwrap();
@@ -1193,8 +1208,14 @@ pub(crate) mod tests {
 
 		fn sync(&mut self) -> io::Result<()> {
 			self.operation()?;
-			self.waiting.clear();
-			self.synced = self.now.clone();
+			// What was written since is all that differs.
+			for (offset, data) in std::mem::take(&mut self.waiting) {
+				let end = (offset + data.len()).min(self.now.len());
+				if offset < end {
+					put(&mut self.synced, offset, &self.now[offset..end]);
+				}
+			}
+			debug_assert_eq!(self.synced.len(), self.now.len());
 			Ok(())
 		}
 

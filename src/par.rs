@@ -518,6 +518,15 @@ pub mod tests {
 		panic!("never on a worker");
 	}
 
+	/// Says so when it's dropped.
+	struct Unwinds<'a>(&'a AtomicBool);
+
+	impl Drop for Unwinds<'_> {
+		fn drop(&mut self) {
+			self.0.store(true, Ordering::Release);
+		}
+	}
+
 	#[test]
 	fn the_callers_part_panicking_waits_for_the_others() {
 		started();
@@ -525,13 +534,18 @@ pub mod tests {
 		// Tried until the workers have the others: while they're busy, all
 		// is done here, and nothing after the panic is.
 		let waited = soon(|| {
-			let done = AtomicUsize::new(0);
+			let (done, unwinds) = (AtomicUsize::new(0), AtomicBool::new(false));
 			let caught = catch_unwind(AssertUnwindSafe(|| {
 				ranges(1 << 10, 1, |range| {
 					if range.start == 0 {
+						// None is done before the panic is on its way out.
+						let _sets = Unwinds(&unwinds);
 						panic!("the caller's part");
 					}
-					std::thread::sleep(std::time::Duration::from_millis(5));
+					while !unwinds.load(Ordering::Acquire) {
+						std::thread::yield_now();
+					}
+					(0..100).for_each(|_| std::thread::yield_now());
 					done.fetch_add(1, Ordering::Relaxed);
 				})
 			}));

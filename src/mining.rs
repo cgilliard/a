@@ -474,6 +474,10 @@ struct Desk {
 	fresh: bool,
 	block: Vec<u8>,
 	made: Option<Made>,
+	/// How often a job was waited for. Counted before the lock is let go of,
+	/// which only the wait does: so a test that sees it knows of the wait.
+	#[cfg(test)]
+	waits: usize,
 }
 
 impl Exchange {
@@ -486,6 +490,8 @@ impl Exchange {
 			fresh: false,
 			block,
 			made: None,
+			#[cfg(test)]
+			waits: 0,
 		};
 		let exchange = Self {
 			desk: Mutex::new(desk),
@@ -526,6 +532,8 @@ impl Exchange {
 			if left.is_zero() {
 				return false;
 			}
+			#[cfg(test)]
+			(desk.waits += 1);
 			desk = self.posted.wait_timeout(desk, left).unwrap().0;
 		}
 		true
@@ -535,6 +543,8 @@ impl Exchange {
 	pub(crate) fn take(&self, into: &mut Job) {
 		let mut desk = self.desk.lock().unwrap();
 		while !desk.fresh {
+			#[cfg(test)]
+			(desk.waits += 1);
 			desk = self.posted.wait(desk).unwrap();
 		}
 		into.copy_from(&desk.job);
@@ -939,7 +949,7 @@ pub(crate) mod tests {
 	use crate::state::MAX_CHANGES;
 	use crate::store;
 	use crate::target::{Schedule, Target};
-	use crate::test_support::{HUNG, temp_dir};
+	use crate::test_support::{HUNG, temp_dir, wait_until};
 	use std::fs;
 	use std::path::Path;
 
@@ -1538,7 +1548,7 @@ pub(crate) mod tests {
 			..crate::logger::LogConfig::default()
 		};
 		let logger = Logger::without_stderr(config).unwrap();
-		let every = Duration::from_millis(300);
+		let every = Duration::from_millis(20);
 		let how = How {
 			last: Some(1),
 			every: Some(every),
@@ -1578,20 +1588,27 @@ pub(crate) mod tests {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	impl Exchange {
+		fn waits(&self) -> usize {
+			self.desk.lock().unwrap().waits
+		}
+	}
+
 	#[test]
 	fn a_job_that_comes_ends_the_wait_for_the_next_block() {
 		let exchange = Exchange::new();
 		let start = Instant::now();
 		// None came by then: not before it, and at once if it's past.
-		let due = start + Duration::from_millis(30);
+		let due = start + Duration::from_millis(1);
 		assert!(!exchange.fresh_by(due));
 		assert!(Instant::now() >= due);
 		assert!(!exchange.fresh_by(start));
 		// One comes, or is there: the hour isn't waited out.
 		let long = Instant::now() + Duration::from_secs(60 * 60);
+		let before = exchange.waits();
 		thread::scope(|s| {
 			let waits = s.spawn(|| exchange.fresh_by(long));
-			thread::sleep(Duration::from_millis(5));
+			wait_until("the wait", || exchange.waits() > before);
 			exchange.post(&Job::new());
 			assert!(waits.join().unwrap());
 		});
@@ -1651,7 +1668,7 @@ pub(crate) mod tests {
 			miner.take(&mut job);
 			(job.header.height, job.proof)
 		});
-		thread::sleep(Duration::from_millis(20));
+		wait_until("the wait", || exchange.waits() > 0);
 		assert!(!taken.is_finished());
 		exchange.post(&job);
 		assert_eq!(taken.join().unwrap(), (5, b"proof".to_vec()));

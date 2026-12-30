@@ -363,10 +363,10 @@ fn parent_output(left: [u32; 8], right: [u32; 8], key_words: [u32; 8], flags: u3
 
 /// The compression function: 7 rounds over a 16-word state.
 ///
-/// Written out, the state in variables and the message words taken through
-/// `SCHEDULE`, as BLAKE3's reference code does: that's as quick when
-/// optimized, and several times quicker in the unoptimized builds the tests
-/// use.
+/// Written out, the state in variables and each round's message words those
+/// of `SCHEDULE`, found when it's compiled: that's as quick when optimized,
+/// and several times quicker in the barely optimized builds the tests use,
+/// which hash more than they do anything else.
 pub(crate) fn compress(
 	chaining_value: &[u32; 8],
 	block_words: &[u32; 16],
@@ -402,18 +402,33 @@ pub(crate) fn compress(
 			$b = ($b ^ $c).rotate_right(7);
 		};
 	}
-	for s in &SCHEDULE {
-		// Columns.
-		g!(v0, v4, v8, v12, m[s[0]], m[s[1]]);
-		g!(v1, v5, v9, v13, m[s[2]], m[s[3]]);
-		g!(v2, v6, v10, v14, m[s[4]], m[s[5]]);
-		g!(v3, v7, v11, v15, m[s[6]], m[s[7]]);
-		// Diagonals.
-		g!(v0, v5, v10, v15, m[s[8]], m[s[9]]);
-		g!(v1, v6, v11, v12, m[s[10]], m[s[11]]);
-		g!(v2, v7, v8, v13, m[s[12]], m[s[13]]);
-		g!(v3, v4, v9, v14, m[s[14]], m[s[15]]);
+	// A round, whose words are found when this is compiled.
+	macro_rules! round {
+		($round:literal) => {
+			// Columns.
+			g!(v0, v4, v8, v12, word!($round, 0), word!($round, 1));
+			g!(v1, v5, v9, v13, word!($round, 2), word!($round, 3));
+			g!(v2, v6, v10, v14, word!($round, 4), word!($round, 5));
+			g!(v3, v7, v11, v15, word!($round, 6), word!($round, 7));
+			// Diagonals.
+			g!(v0, v5, v10, v15, word!($round, 8), word!($round, 9));
+			g!(v1, v6, v11, v12, word!($round, 10), word!($round, 11));
+			g!(v2, v7, v8, v13, word!($round, 12), word!($round, 13));
+			g!(v3, v4, v9, v14, word!($round, 14), word!($round, 15));
+		};
 	}
+	macro_rules! word {
+		($round:literal, $at:literal) => {
+			m[const { SCHEDULE[$round][$at] }]
+		};
+	}
+	round!(0);
+	round!(1);
+	round!(2);
+	round!(3);
+	round!(4);
+	round!(5);
+	round!(6);
 	[
 		v0 ^ v8,
 		v1 ^ v9,

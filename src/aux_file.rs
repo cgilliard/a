@@ -355,7 +355,7 @@ fn make_tree(data: &Path, tree: &Path, len: u64) -> io::Result<Hash> {
 	let mut buffer = vec![0; SECTION_BYTES];
 	let of = (&mut File::open(data)?, &made, len);
 	let hash = value(of, Part::root(len), &mut buffer)?;
-	made.sync_all()?;
+	platform::sync(&made)?;
 	Ok(hash)
 }
 
@@ -377,7 +377,7 @@ pub fn import(dir: &Path, from: &Path) -> Result<(Hash, u64), Error> {
 		if copied != len {
 			return Err(io::Error::other("the file changed as it was read"));
 		}
-		data.sync_all()?;
+		platform::sync(&data)?;
 		drop(data);
 		let root = make_tree(&data_path, &tree_path, len)?;
 		let named = name(&root);
@@ -664,7 +664,7 @@ impl Files {
 	fn save(&self) -> Result<(), Error> {
 		let bytes = encode(&self.held);
 		let written = platform::create(&self.tmp)
-			.and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+			.and_then(|mut file| file.write_all(&bytes).and_then(|()| platform::sync(&file)))
 			.and_then(|()| platform::rename(&self.tmp, &self.index));
 		written.map_err(|e| {
 			let _ = fs::remove_file(&self.tmp);
@@ -948,8 +948,8 @@ impl FileGet {
 		let (data, tree) = self.files.take().expect("begun");
 		let named = name(&self.hash);
 		let done = (|| {
-			data.sync_all()?;
-			tree.sync_all()?;
+			platform::sync(&data)?;
+			platform::sync(&tree)?;
 			drop((data, tree));
 			platform::rename(&data_path, &self.dir.join(&named))?;
 			platform::rename(&tree_path, &self.dir.join(format!("{named}.tree")))
@@ -1062,7 +1062,7 @@ mod tests {
 	}
 
 	/// Files of about each size that's another shape.
-	const SIZES: [usize; 11] = [
+	const SIZES: [usize; 9] = [
 		0,
 		1,
 		CHUNK,
@@ -1071,15 +1071,30 @@ mod tests {
 		SECTION_BYTES + 1,
 		2 * SECTION_BYTES,
 		3 * SECTION_BYTES + 5 * CHUNK + 7,
-		(VALUES + 1) * SECTION_BYTES + 9,
-		VALUES * SECTION_BYTES * 2 + 3 * SECTION_BYTES,
 		1_000_000,
 	];
 
 	#[test]
 	fn a_file_added_is_held_and_served_and_fetched_from_that_whole() {
-		let dir = dir("aux-file");
-		for len in SIZES {
+		held_served_and_fetched("aux-file", &SIZES);
+	}
+
+	/// Those with parts whose values are of values, which are 64 MB at the
+	/// least. (`a_lie_is_caught_…` asks for some of one.)
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_large_files_are_held_and_served_and_fetched() {
+		let one_more = (VALUES + 1) * SECTION_BYTES + 9;
+		let three = VALUES * SECTION_BYTES * 2 + 3 * SECTION_BYTES;
+		held_served_and_fetched("aux-file-large", &[one_more, three]);
+	}
+
+	/// A file of each of `sizes` is held, served, and fetched from that; in a
+	/// directory by `name`.
+	fn held_served_and_fetched(name: &str, sizes: &[usize]) {
+		let dir = dir(name);
+		for &len in sizes {
 			let file = bytes(len);
 			let (mut files, hash) = holding(&dir.join(format!("ours-{len}")), &file);
 			// Fetched, by another, from these answers alone.
@@ -1194,7 +1209,7 @@ mod tests {
 	#[test]
 	fn a_lie_is_caught_and_a_file_too_big_is_skipped_as_its_length_is_known() {
 		let dir = dir("aux-file-lie");
-		let len = 2 * VALUES * SECTION_BYTES + 5;
+		let len = VALUES * SECTION_BYTES + 5;
 		let (mut files, hash) = holding(&dir.join("ours"), &bytes(len));
 		let other = dir.join("other");
 		fs::create_dir_all(&other).unwrap();

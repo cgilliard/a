@@ -1889,6 +1889,8 @@ mod tests {
 		let root = root.as_ref();
 		let mut bad = proof.clone();
 		bad.parts[0].sums[3] += F::ONE;
+		// (Made when it's first asked for.)
+		shared();
 		for _ in 0..2 {
 			let n = allocations_during(|| {
 				let run =

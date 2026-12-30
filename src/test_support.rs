@@ -119,6 +119,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
 		// SAFETY: the caller keeps `GlobalAlloc`'s contract, passed on unchanged.
 		unsafe { System.alloc(layout) }
 	}
+	// (Without this, all of it would be written with zeros here.)
+	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+		count_allocation();
+		// SAFETY: the caller keeps `GlobalAlloc`'s contract, passed on unchanged.
+		unsafe { System.alloc_zeroed(layout) }
+	}
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		// SAFETY: the caller keeps `GlobalAlloc`'s contract, passed on unchanged.
 		unsafe { System.dealloc(ptr, layout) }

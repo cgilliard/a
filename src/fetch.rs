@@ -636,12 +636,8 @@ impl Room {
 	/// A room for a block, of `block_bytes::MOST`.
 	fn block() -> Self {
 		// Written all over now, so the memory is the node's from the start.
-		let mut bytes = Vec::with_capacity(block_bytes::MOST);
-		touch::vec(&mut bytes, 0);
-		bytes.resize(block_bytes::MOST, 0);
-		let mut doubt = Vec::with_capacity(SECTION_SIZE);
-		touch::vec(&mut doubt, 0);
-		doubt.resize(SECTION_SIZE, 0);
+		let bytes = touch::zeros(block_bytes::MOST);
+		let doubt = touch::zeros(SECTION_SIZE);
 		Self::of(bytes, Vec::new(), false, block_bytes::MOST, PARTS, doubt)
 	}
 
@@ -856,12 +852,8 @@ impl Fetch {
 		// An ask's ID says which it is in 16 bits.
 		let asks = sizes.peers * ASKS + ALL_UNIT_ASKS;
 		assert!(asks <= 1 << 16, "too many asks to tell apart");
-		let mut pool = Vec::with_capacity(POOL_CHUNKS * CHUNK);
-		touch::vec(&mut pool, 0);
-		pool.resize(POOL_CHUNKS * CHUNK, 0);
-		let mut whole = Vec::with_capacity(state_unit::MOST);
-		touch::vec(&mut whole, 0);
-		whole.resize(state_unit::MOST, 0);
+		let pool = touch::zeros(POOL_CHUNKS * CHUNK);
+		let whole = touch::zeros(state_unit::MOST);
 		Self {
 			sizes,
 			key,
@@ -3362,11 +3354,17 @@ mod tests {
 		(sim, begun)
 	}
 
-	/// How long a file of `len` bytes takes, as [`stamps_took`].
-	fn file_took(len: usize, peers: usize, way: &Way, warm: bool) -> Micros {
-		use crate::aux_file::{FileGet, Files, Part, Why, import};
-		let dir =
-			crate::test_support::temp_dir(&format!("fetch-file-{len}-{peers}-{}-{warm}", way.loss));
+	/// A file, its hash, and all the answers there are of it.
+	struct Kept {
+		file: Vec<u8>,
+		hash: Hash,
+		pieces: Vec<(Hash, Asked, Vec<u8>)>,
+	}
+
+	/// One of `len` bytes.
+	fn kept(len: usize) -> Kept {
+		use crate::aux_file::{Files, Part, Why, import};
+		let dir = crate::test_support::temp_dir(&format!("fetch-kept-{len}"));
 		let file: Vec<u8> = (0..len).map(|k| (k * k % 251) as u8).collect();
 		let source = dir.join("source");
 		std::fs::write(&source, &file).unwrap();
@@ -3388,16 +3386,23 @@ mod tests {
 				next.extend(whole.below());
 			}
 		}
-		let (mut sim, begun) = after_a_block(peers, way, pieces, warm);
-		let other = dir.join("other");
-		std::fs::create_dir_all(&other).unwrap();
-		sim.world.file = Some(FileGet::new(&other, &hash, u64::MAX, 3));
+		std::fs::remove_dir_all(&dir).unwrap();
+		Kept { file, hash, pieces }
+	}
+
+	/// How long the file `kept` takes, as [`stamps_took`].
+	fn file_took(kept: &Kept, peers: usize, way: &Way, warm: bool) -> Micros {
+		let len = kept.file.len();
+		let dir =
+			crate::test_support::temp_dir(&format!("fetch-file-{len}-{peers}-{}-{warm}", way.loss));
+		let (mut sim, begun) = after_a_block(peers, way, kept.pieces.clone(), warm);
+		sim.world.file = Some(crate::aux_file::FileGet::new(&dir, &kept.hash, u64::MAX, 3));
 		let over = sim
 			.run_until(begun + 120 * SECOND, |world| world.over)
 			.expect("it came");
-		assert_eq!(sim.world.file.take().unwrap().finish().unwrap(), hash);
-		let hex = crate::mining::Hex(&hash).to_string();
-		assert_eq!(std::fs::read(other.join(hex)).unwrap(), file);
+		assert_eq!(sim.world.file.take().unwrap().finish().unwrap(), kept.hash);
+		let hex = crate::mining::Hex(&kept.hash).to_string();
+		assert!(std::fs::read(dir.join(hex)).unwrap() == kept.file);
 		std::fs::remove_dir_all(&dir).unwrap();
 		over - begun
 	}
@@ -3408,17 +3413,34 @@ mod tests {
 	fn leaves_and_files_come_as_fast_as_blocks() {
 		let far = Way::new(mbit(100), 100 * MILLI, 10_000);
 		let near = Way::new(mbit(100), 20 * MILLI, 0);
+		let one = kept(1_000_000);
 		for (way, name) in [(&far, "100 ms, 1% lost"), (&near, "20 ms")] {
 			for (peers, warm) in [(1, true), (4, true), (1, false), (4, false)] {
 				let few = stamps_took(40, peers, way, warm);
 				let full = stamps_took((1 << 20) / 37, peers, way, warm);
-				let file = file_took(1_000_000, peers, way, warm);
-				let large = file_took(20_000_000, peers, way, warm);
+				let file = file_took(&one, peers, way, warm);
 				eprintln!(
-					"{name}, {peers} peers, warm {warm}: 40 stamps {few} us, a full 1 MB {full}, a 1 MB file {file}, a 20 MB file {large}"
+					"{name}, {peers} peers, warm {warm}: 40 stamps {few} us, a full 1 MB {full}, a 1 MB file {file}"
 				);
 				assert!(few < 1_500 * MILLI && full < 2 * SECOND);
-				assert!(file < 2 * SECOND && large < 4 * SECOND);
+				assert!(file < 2 * SECOND);
+			}
+		}
+	}
+
+	/// And a file of 20 MB.
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_a_large_file_comes_as_fast_as_blocks() {
+		let far = Way::new(mbit(100), 100 * MILLI, 10_000);
+		let near = Way::new(mbit(100), 20 * MILLI, 0);
+		let large = kept(20_000_000);
+		for (way, name) in [(&far, "100 ms, 1% lost"), (&near, "20 ms")] {
+			for (peers, warm) in [(1, true), (4, true), (1, false), (4, false)] {
+				let took = file_took(&large, peers, way, warm);
+				eprintln!("{name}, {peers} peers, warm {warm}: a 20 MB file {took} us");
+				assert!(took < 4 * SECOND);
 			}
 		}
 	}

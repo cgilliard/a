@@ -773,11 +773,12 @@ impl<D: Disk> Store<D> {
 pub(crate) mod tests {
 	use super::*;
 	use crate::name::Ops;
+	use crate::names::NamesTree;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
-	use crate::slots;
+	use crate::slots::{self, Slot, Slots};
 	use crate::state::StateChange;
-	use crate::state_tree::Output;
 	use crate::state_tree::tests::{Model, output, state_after};
+	use crate::state_tree::{Output, Outputs, Shape};
 	use crate::target::Target;
 	use crate::test_support::{FuzzRng, temp_dir};
 	use std::fs;
@@ -837,10 +838,15 @@ pub(crate) mod tests {
 		pub(crate) headers: Vec<Header>,
 		pub(crate) blocks: Vec<Vec<u8>>,
 		models: Vec<Model>,
+		/// The trees of the state after each block, of outputs and of slots.
+		trees: Vec<(Filling<Outputs>, Filling<Slots>)>,
 		/// The heights with headers but no blocks: those of a chain whose
 		/// state was taken, to its point. (And the first, always.)
 		bare: std::ops::Range<u32>,
 	}
+
+	/// The outputs there are after a block, and the trees.
+	type After = (Model, (Filling<Outputs>, Filling<Slots>));
 
 	/// The first position of each block of a test chain whose outputs are
 	/// `model`: each made one.
@@ -853,9 +859,56 @@ pub(crate) mod tests {
 		state_after(model, &firsts(model))
 	}
 
+	/// A tree whose places are filled one after another, from the first on, as
+	/// a test chain's are. Its root, after each, is by the definition: from the
+	/// full parts that aren't within a larger one, which are kept by height. (So
+	/// a long chain's roots aren't each made of all that's there.)
+	#[derive(Clone)]
+	struct Filling<S> {
+		full: Vec<Option<Hash>>,
+		shape: std::marker::PhantomData<S>,
+	}
+
+	impl<S: Shape> Filling<S> {
+		fn new() -> Self {
+			Self {
+				full: vec![None; S::HEIGHT as usize + 1],
+				shape: Default::default(),
+			}
+		}
+
+		/// `hash` is at the next place.
+		fn add(&mut self, mut hash: Hash) {
+			for full in &mut self.full {
+				let Some(left) = full.take() else {
+					*full = Some(hash);
+					return;
+				};
+				hash = S::node(&left, &hash);
+			}
+		}
+
+		fn root(&self) -> Hash {
+			let (mut empty, mut last) = ([0; 32], None);
+			for full in &self.full[..S::HEIGHT as usize] {
+				last = match (full, last) {
+					(None, None) => None,
+					(None, Some(last)) => Some(S::node(&last, &empty)),
+					(Some(left), last) => Some(S::node(left, &last.unwrap_or(empty))),
+				};
+				empty = S::node(&empty, &empty);
+			}
+			last.unwrap_or(empty)
+		}
+	}
+
 	impl Chain {
 		pub(crate) fn new() -> Self {
+			// (No block has the slot 0 till they go round.)
+			let mut slots = Filling::new();
+			slots.add([0; 32]);
 			Self {
+				trees: vec![(Filling::new(), slots)],
 				headers: vec![first()],
 				blocks: vec![vec![]],
 				models: vec![Model::new()],
@@ -865,13 +918,18 @@ pub(crate) mod tests {
 
 		/// The block after the tip, on the branch `branch`: its header, its
 		/// bytes, and what it adds.
-		fn next(&self, branch: u8) -> (Header, Vec<u8>, Output, Model) {
+		fn next(&self, branch: u8) -> (Header, Vec<u8>, Output, After) {
 			let tip = self.headers.last().unwrap();
 			let height = tip.height + 1;
 			let output = output(u64::from(height) * 10 + u64::from(branch));
 			let mut model = self.models.last().unwrap().clone();
-			model.insert(model.len() as u64, output);
-			let state = state_at(&model);
+			let first = model.len() as u64;
+			model.insert(first, output);
+			let (mut outputs, mut slots) = self.trees.last().unwrap().clone();
+			outputs.add(Outputs::leaf(&output));
+			slots.add(Slot::begun(first, height).leaf());
+			let names = NamesTree::new().empty(crate::name::HEIGHT);
+			let state = crate::reach::state_of(&outputs.root(), &names, &slots.root());
 			let header = Header {
 				before: tip.id(),
 				height,
@@ -881,7 +939,7 @@ pub(crate) mod tests {
 				..Header::default()
 			};
 			let bytes = format!("block {height} of {branch}").into_bytes();
-			(header, bytes, output, model)
+			(header, bytes, output, (model, (outputs, slots)))
 		}
 
 		/// Adds the block after the tip to `store`, and to what it should
@@ -891,7 +949,7 @@ pub(crate) mod tests {
 			store: &mut Store<D>,
 			branch: u8,
 		) -> Result<(), Error> {
-			let (header, bytes, output, model) = self.next(branch);
+			let (header, bytes, output, (model, trees)) = self.next(branch);
 			let outputs = [output];
 			let change = StateChange {
 				spent: &[],
@@ -905,16 +963,18 @@ pub(crate) mod tests {
 			self.headers.push(header);
 			self.blocks.push(bytes);
 			self.models.push(model);
+			self.trees.push(trees);
 			Ok(())
 		}
 
 		/// What it is after the block after the tip.
 		pub(crate) fn after(&self, branch: u8) -> Self {
-			let (header, bytes, _, model) = self.next(branch);
+			let (header, bytes, _, (model, trees)) = self.next(branch);
 			let mut after = self.clone();
 			after.headers.push(header);
 			after.blocks.push(bytes);
 			after.models.push(model);
+			after.trees.push(trees);
 			after
 		}
 
@@ -922,6 +982,7 @@ pub(crate) mod tests {
 			self.headers.pop();
 			self.blocks.pop();
 			self.models.pop();
+			self.trees.pop();
 		}
 	}
 
@@ -1440,6 +1501,7 @@ pub(crate) mod tests {
 		taken.headers.truncate(len);
 		taken.blocks.truncate(len);
 		taken.models.truncate(len);
+		taken.trees.truncate(len);
 		taken.bare = 0..height + 1;
 		taken
 	}

@@ -1846,8 +1846,10 @@ pub(crate) mod tests {
 	use crate::state_tree::tests::{
 		Model, empty_hashes, hash_of, output, records, simple_hash, state_after, state_of,
 	};
-	use crate::state_unit::Form;
+	use crate::state_unit::{Form, Sent};
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
+	use std::cell::RefCell;
+	use std::collections::{BTreeMap, HashMap};
 	use std::fs;
 
 	/// The bytes of `ops`, one after another, in the order given.
@@ -2026,11 +2028,51 @@ pub(crate) mod tests {
 	}
 
 	/// Names, as a test's state has them: by place.
-	pub(super) type NamesModel = std::collections::BTreeMap<u128, Held>;
+	pub(super) type NamesModel = BTreeMap<u128, Held>;
 	/// Slots, by slot.
-	pub(super) type SlotsModel = std::collections::BTreeMap<u64, Kept>;
-	/// What there was of both after each block, by its height.
-	type NamesHistory = std::collections::BTreeMap<u64, (NamesModel, SlotsModel)>;
+	pub(super) type SlotsModel = BTreeMap<u64, Kept>;
+
+	/// What there was of both after a block.
+	struct There {
+		names: NamesModel,
+		slots: SlotsModel,
+		roots: std::cell::OnceCell<(Hash, Hash)>,
+	}
+
+	impl There {
+		/// Their roots, found when they're first asked for.
+		fn roots(&self) -> (Hash, Hash) {
+			*self.roots.get_or_init(|| {
+				let names: Vec<_> = self.names.iter().map(|(p, r)| (*p, *r)).collect();
+				let slots: Vec<_> = self.slots.iter().map(|(s, k)| (*s, *k)).collect();
+				(
+					NamesTree::new().records_hash(0, name::HEIGHT, &names),
+					SlotsTree::new().records_hash(0, SLOTS_HEIGHT, &slots),
+				)
+			})
+		}
+	}
+
+	/// That of each block, by its height. And the units served so far that
+	/// hold: most are served again after the next block as they were, and then
+	/// it's enough that their bytes are the same.
+	#[derive(Default)]
+	struct NamesHistory {
+		there: BTreeMap<u64, There>,
+		names: RefCell<Units<Names>>,
+		slots: RefCell<Units<Slots>>,
+	}
+
+	/// Units of a tree that were read, and are of their hashes.
+	type Units<S> = HashMap<(Unit, Hash), Known<S>>;
+
+	/// What a unit's bytes were, and what was read of them.
+	struct Known<S: Sent> {
+		bytes: Vec<u8>,
+		form: Form,
+		hashes: Vec<Hash>,
+		records: Vec<RecordOf<S>>,
+	}
 
 	/// A name's record: of `name`, its data `data`.
 	pub(super) fn name_record(name: &str, data: u8) -> name::Record {
@@ -2224,41 +2266,21 @@ pub(crate) mod tests {
 
 		/// Has it go on from the names and slots `there`: of names committed
 		/// before, none is revealed.
-		fn back_to(&mut self, there: &(NamesModel, SlotsModel)) {
-			(self.names, self.slots) = there.clone();
+		fn back_to(&mut self, there: &There) {
+			(self.names, self.slots) = (there.names.clone(), there.slots.clone());
 			self.committed.clear();
-		}
-
-		/// The roots of the names and of the slots.
-		pub(super) fn roots(&self) -> (Hash, Hash) {
-			let names: Vec<_> = self.names.iter().map(|(p, r)| (*p, *r)).collect();
-			let slots: Vec<_> = self.slots.iter().map(|(s, k)| (*s, *k)).collect();
-			(
-				NamesTree::new().records_hash(0, name::HEIGHT, &names),
-				SlotsTree::new().records_hash(0, SLOTS_HEIGHT, &slots),
-			)
 		}
 	}
 
 	/// The names and the slots `state` serves at each of its pasts' points
-	/// are the ones it had there (in `history`, by height): the names, unit
-	/// by unit from their top down, each a piece if it has no more than a
-	/// piece can and else a list; the slots likewise; and the outputs' top
-	/// has their roots there.
+	/// are the ones it had there (in `history`, by height), and the outputs'
+	/// top has their roots there.
 	fn assert_names_served(state: &State<SimDisk>, history: &NamesHistory) {
-		let (names_tree, slots_tree) = (NamesTree::new(), SlotsTree::new());
 		let mut room = UnitRoom::new();
 		let mut out = state_unit::unit_room();
-		let (mut hashes, mut records) = (Vec::new(), Vec::new());
 		for past in state.pasts() {
-			let (names, slots) = &history[&past.height];
-			let naming = NameChain {
-				names: names.clone(),
-				slots: slots.clone(),
-				committed: Vec::new(),
-				updates: 0,
-			};
-			let (names_root, slots_root) = naming.roots();
+			let there = &history.there[&past.height];
+			let (names_root, slots_root) = there.roots();
 			// The outputs' top, held to the point's state.
 			assert!(
 				state
@@ -2272,68 +2294,71 @@ pub(crate) mod tests {
 			let (mut list, mut kept) = (Vec::new(), Vec::new());
 			let top = state_unit::take_top(&tree, &header, &out, &mut list, &mut kept).unwrap();
 			assert_eq!((top.head.names, top.head.slots), (names_root, slots_root));
-			// The names.
-			let mut taken = NamesModel::new();
-			let mut asked = vec![(Unit::top(Tree::Names), names_root)];
-			while let Some((unit, hash)) = asked.pop() {
-				let allocated = allocations_during(|| {
-					assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
-				});
-				assert_eq!(allocated, 0);
-				let read = state_unit::read_unit(
-					&names_tree,
-					unit,
-					0,
-					&hash,
-					&out,
-					&mut hashes,
-					&mut records,
-				);
-				let count = names.range(unit.span()).count();
-				assert_eq!(read == Some(Form::Piece), count <= PIECE_NAMES, "{unit:?}");
-				if read == Some(Form::Piece) {
-					assert!(state_unit::piece_holds(&names_tree, unit, &hash, &records));
-					taken.extend(records.iter().copied());
-					continue;
-				}
-				assert_eq!(read, Some(Form::List), "{unit:?}");
-				let below = unit.below().unwrap();
-				for (index, hash) in unit.parts(0).zip(&hashes) {
-					if *hash != names_tree.empty(below) {
-						asked.push((unit.part(index), *hash));
-					}
-				}
-			}
-			assert!(taken == *names, "at {}", past.height);
-			// The slots.
-			let mut taken = SlotsModel::new();
-			let mut asked = vec![(Unit::top(Tree::Slots), slots_root)];
-			let mut records = Vec::new();
-			while let Some((unit, hash)) = asked.pop() {
-				let allocated = allocations_during(|| {
-					assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
-				});
-				assert_eq!(allocated, 0);
-				let (tree, hashes) = (&slots_tree, &mut hashes);
-				let read = state_unit::read_unit(tree, unit, 0, &hash, &out, hashes, &mut records);
-				let count = slots.range(unit.span_of::<Slots>()).count();
-				let form = match count <= PIECE_SLOTS {
-					true => Form::Piece,
-					false => Form::List,
-				};
-				assert_eq!(read, Some(form), "{unit:?} at {}", past.height);
-				if form == Form::Piece {
+			let names = (&NamesTree::new(), names_root, &there.names);
+			assert_served(state, past, names, &mut history.names.borrow_mut());
+			let slots = (&SlotsTree::new(), slots_root, &there.slots);
+			assert_served(state, past, slots, &mut history.slots.borrow_mut());
+		}
+	}
+
+	/// A tree that `state` serves at `past`, of hash `root`, is `there`: unit
+	/// by unit from its top down, each a piece if it has no more than a piece
+	/// can, and else a list. What holds is kept in `read`.
+	fn assert_served<S: Sent>(
+		state: &State<SimDisk>,
+		past: &Past,
+		(tree, root, there): (&TreeOf<S>, Hash, &BTreeMap<S::Key, S::Value>),
+		read: &mut Units<S>,
+	) {
+		let (mut room, mut out) = (UnitRoom::new(), state_unit::unit_room());
+		let mut asked = vec![(Unit::top(S::TREE), root)];
+		while let Some((unit, hash)) = asked.pop() {
+			let allocated = allocations_during(|| {
+				assert!(state.unit(&past.tip, unit, &mut room, &mut out).unwrap());
+			});
+			assert_eq!(allocated, 0);
+			let known = read.get(&(unit, hash));
+			if known.is_none_or(|known| known.bytes != out) {
+				let (mut hashes, mut records) = (Vec::new(), Vec::new());
+				let form =
+					state_unit::read_unit(tree, unit, 0, &hash, &out, &mut hashes, &mut records);
+				if form == Some(Form::Piece) {
 					assert!(state_unit::piece_holds(tree, unit, &hash, &records));
-					taken.extend(records.iter().copied());
-					continue;
 				}
-				for (index, hash) in unit.parts(0).zip(&*hashes) {
-					if *hash != tree.empty(SLOTS_HEIGHT - 6) {
-						asked.push((unit.part(index), *hash));
-					}
+				let known = Known {
+					bytes: out.clone(),
+					form: form.expect("a unit"),
+					hashes,
+					records,
+				};
+				read.insert((unit, hash), known);
+			}
+			let known = &read[&(unit, hash)];
+			let here = there.range(unit.span_of::<S>());
+			let form = match here.clone().count() <= unit.piece() {
+				true => Form::Piece,
+				false => Form::List,
+			};
+			assert_eq!(known.form, form, "{unit:?} at {}", past.height);
+			if form == Form::Piece {
+				let here = here.map(|(at, value)| (*at, *value));
+				assert!(
+					here.eq(known.records.iter().copied()),
+					"{unit:?} at {}",
+					past.height
+				);
+				continue;
+			}
+			let empty = tree.empty(unit.below().unwrap());
+			assert_eq!(known.hashes.len(), unit.parts(0).count());
+			for (index, hash) in unit.parts(0).zip(&known.hashes) {
+				let part = unit.part(index);
+				if *hash != empty {
+					asked.push((part, *hash));
+				} else {
+					assert_eq!(there.range(part.span_of::<S>()).next(), None, "{part:?}");
 				}
 			}
-			assert!(taken == *slots, "the slots at {}", past.height);
 		}
 	}
 
@@ -2346,8 +2371,12 @@ pub(crate) mod tests {
 	) {
 		let block = naming.block(state.blocks() as u32 + 1, rng);
 		block.apply(state).unwrap();
-		let there = (naming.names.clone(), naming.slots.clone());
-		history.insert(state.blocks(), there);
+		let there = There {
+			names: naming.names.clone(),
+			slots: naming.slots.clone(),
+			roots: Default::default(),
+		};
+		history.there.insert(state.blocks(), there);
 	}
 
 	/// At each sync point it keeps a past of, the state serves the names
@@ -2357,10 +2386,11 @@ pub(crate) mod tests {
 	fn the_names_at_a_point_are_served_as_they_were() {
 		let mut rng = FuzzRng::new(11);
 		let mut state = load(SimDisk::new(), 64).with_sync_points(4);
-		let records = some_names(1500, 600);
+		// (The top is a list, its first part too, and the others pieces.)
+		let records = some_names(300, state_unit::PIECE_NAMES + 20);
 		fill_names(&mut state, &records);
 		let mut naming = NameChain::of(&records);
-		let mut history = NamesHistory::new();
+		let mut history = NamesHistory::default();
 		for _ in 0..14 {
 			go_on(&mut state, (&mut naming, &mut rng), &mut history);
 			assert_names_served(&state, &history);
@@ -2370,10 +2400,10 @@ pub(crate) mod tests {
 		// Undone to just after a point, and other blocks applied.
 		for _ in 0..5 {
 			state.undo().unwrap();
-			history.pop_last();
+			history.there.pop_last();
 			assert_names_served(&state, &history);
 		}
-		naming.back_to(&history[&state.blocks()]);
+		naming.back_to(&history.there[&state.blocks()]);
 		for _ in 0..6 {
 			go_on(&mut state, (&mut naming, &mut rng), &mut history);
 			assert_names_served(&state, &history);
@@ -2398,7 +2428,7 @@ pub(crate) mod tests {
 		naming.slots = fill_slots(&mut state, begun);
 		let first = naming.slots.clone();
 		assert!(!first.contains_key(&0));
-		let mut history = NamesHistory::new();
+		let mut history = NamesHistory::default();
 		for _ in 0..11 {
 			go_on(&mut state, (&mut naming, &mut rng), &mut history);
 			assert_names_served(&state, &history);
@@ -2421,7 +2451,7 @@ pub(crate) mod tests {
 		// Undone to before it went round, each is as it was.
 		for _ in 0..8 {
 			state.undo().unwrap();
-			history.pop_last();
+			history.there.pop_last();
 			assert_names_served(&state, &history);
 		}
 		assert_eq!(is(&state, 0, &first), None);
@@ -2430,7 +2460,7 @@ pub(crate) mod tests {
 			assert!(state.slot_of(slot).unwrap().is_some());
 		}
 		state.check(true).unwrap();
-		naming.back_to(&history[&state.blocks()]);
+		naming.back_to(&history.there[&state.blocks()]);
 		for _ in 0..7 {
 			go_on(&mut state, (&mut naming, &mut rng), &mut history);
 			assert_names_served(&state, &history);

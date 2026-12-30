@@ -979,7 +979,7 @@ fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
 	file.write_all(contents)?;
 	// Before the rename: otherwise a power cut could leave `peers.dat`
 	// naming a file whose contents never reached the disk.
-	file.sync_all()
+	platform::sync(&file)
 }
 
 fn peers_file_error(path: &Path, problem: PeersFileProblem) -> Error {

@@ -1797,7 +1797,7 @@ fn tmp(path: &Path) -> PathBuf {
 fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
 	let mut file = platform::create(path)?;
 	file.write_all(contents)?;
-	file.sync_all()
+	platform::sync(&file)
 }
 
 fn io_error(e: &io::Error) -> Error {

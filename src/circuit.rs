@@ -772,17 +772,23 @@ pub fn balanced(tables: &[Table]) -> bool {
 	#[derive(Default)]
 	struct Lists {
 		numbers: Vec<u128>,
-		spans: Vec<std::ops::Range<usize>>,
+		/// Each with its numbers mixed into one, which most often says which
+		/// of two comes first.
+		spans: Vec<(u64, std::ops::Range<usize>)>,
 	}
 	impl Lists {
 		fn add(&mut self, list: &[F]) {
 			let start = self.numbers.len();
 			self.numbers.extend(list.iter().map(|e| e.0));
-			self.spans.push(start..self.numbers.len());
+			let mixed = list.iter().fold(0u64, |mixed, e| {
+				let number = (e.0 as u64) ^ ((e.0 >> 64) as u64).rotate_left(32);
+				(mixed.rotate_left(5) ^ number).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+			});
+			self.spans.push((mixed, start..self.numbers.len()));
 		}
-		fn ordered(&self) -> Vec<&[u128]> {
-			let mut lists: Vec<&[u128]> = (self.spans.iter())
-				.map(|span| &self.numbers[span.clone()])
+		fn ordered(&self) -> Vec<(u64, &[u128])> {
+			let mut lists: Vec<(u64, &[u128])> = (self.spans.iter())
+				.map(|(mixed, span)| (*mixed, &self.numbers[span.clone()]))
 				.collect();
 			lists.sort_unstable();
 			lists

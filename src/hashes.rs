@@ -1211,6 +1211,8 @@ mod tests {
 		let (_, words, siblings) = tree(4, 8, 11);
 		let mut trace = trace();
 		let mut rows = vec![0; 512 * 8];
+		// (Made when it's first asked for.)
+		shared();
 		let n = allocations_during(|| {
 			trace.step(Domain::Absorb, Some(&[7; 32]), &[1; 64], &Sent::default());
 			trace.opening(&words, 11, &siblings, &Opened::default());

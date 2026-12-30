@@ -6605,7 +6605,9 @@ mod tests {
 	#[test]
 	fn taking_a_state_allocates_nothing() {
 		// From the top through the pieces, the swap and freeing what went,
-		// to the blocks after.
+		// to the blocks after. (The prover's threads, which check pieces, are
+		// started when a node first takes a state.)
+		crate::par::tests::started();
 		let mut a = Node::spaced("keeper-alloc-state-a", 4);
 		a.mine(22);
 		let mut b = Node::spaced("keeper-alloc-state-b", 4);

@@ -72,6 +72,8 @@ impl fmt::Display for Entry {
 /// The reader's end of the queue to the request-log thread.
 pub struct RequestLog {
 	queue: SyncSender<Entry>,
+	#[cfg(test)]
+	thread: Option<thread::JoinHandle<()>>,
 }
 
 impl RequestLog {
@@ -80,7 +82,20 @@ impl RequestLog {
 	/// `RequestLog` is dropped (within `POLL_INTERVAL`), after writing what's
 	/// left in the queue.
 	pub fn start(logger: Logger, capacity: usize) -> Self {
-		Self::with_thread(logger, capacity).0
+		let (log, _thread) = Self::with_thread(logger, capacity);
+		#[cfg(test)]
+		let log = Self {
+			thread: Some(_thread),
+			..log
+		};
+		log
+	}
+
+	/// Ends its thread, once all that's to be written is.
+	#[cfg(test)]
+	pub(crate) fn finish(self) {
+		drop(self.queue);
+		self.thread.expect("started").join().unwrap();
 	}
 
 	/// The same, with its thread: joined once every end is dropped, all
@@ -94,7 +109,12 @@ impl RequestLog {
 	/// The queue, without a thread reading it.
 	fn with_capacity(capacity: usize) -> (Self, Receiver<Entry>) {
 		let (queue, entries) = mpsc::sync_channel(capacity);
-		(Self { queue }, entries)
+		let log = Self {
+			queue,
+			#[cfg(test)]
+			thread: None,
+		};
+		(log, entries)
 	}
 
 	/// Hands `entry` to the request-log thread without waiting. Returns

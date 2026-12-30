@@ -166,7 +166,7 @@ fn save(path: &Path, text: &str) -> io::Result<()> {
 	let saved = platform::create(&tmp)
 		.and_then(|mut file| {
 			file.write_all(text.as_bytes())
-				.and_then(|()| file.sync_all())
+				.and_then(|()| platform::sync(&file))
 		})
 		.and_then(|()| platform::rename(&tmp, path));
 	if saved.is_err() {

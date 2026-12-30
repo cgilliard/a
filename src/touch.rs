@@ -13,11 +13,33 @@ use std::hash::Hash;
 use std::hint::black_box;
 
 /// Writes `value` to all of `vec`'s room; leaves it empty.
+///
+/// Not if it's large and this is one of the crate's own tests: they open
+/// thousands of stores and nodes, some at every write there's a power cut at,
+/// and spent more time on writing their rooms than on anything else. No test
+/// could tell. (The programs that `tests/` runs do write them.)
 pub fn vec<T: Clone>(vec: &mut Vec<T>, value: T) {
+	if cfg!(test) && vec.capacity() * size_of::<T>() > 1 << 14 {
+		return vec.clear();
+	}
 	fill(vec, value);
 	// So the compiler can't leave out writes nothing reads.
 	black_box(vec.as_mut_slice());
 	vec.clear();
+}
+
+/// `len` bytes of zeros, written once so they're there (but in the crate's
+/// own tests, as for [`vec`]).
+pub fn zeros(len: usize) -> Vec<u8> {
+	if cfg!(test) {
+		return vec![0; len];
+	}
+	let mut bytes = Vec::with_capacity(len);
+	fill(&mut bytes, 0);
+	// (It may have been given more room than it asked for.)
+	bytes.truncate(len);
+	black_box(bytes.as_mut_slice());
+	bytes
 }
 
 /// Fills all of `vec`'s room with `value`. By doubling: a few large copies,

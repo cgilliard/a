@@ -263,17 +263,12 @@ impl Serve {
 			.collect();
 		// One for each host served at once: each cuts from one at a time.
 		let slots = (0..sizes.at_once)
-			.map(|_| {
-				let mut bytes = Vec::with_capacity(ROOM);
-				touch::vec(&mut bytes, 0);
-				bytes.resize(ROOM, 0);
-				Slot {
-					bytes,
-					len: 0,
-					what: None,
-					used: 0,
-					users: 0,
-				}
+			.map(|_| Slot {
+				bytes: touch::zeros(ROOM),
+				len: 0,
+				what: None,
+				used: 0,
+				users: 0,
 			})
 			.collect();
 		Self {

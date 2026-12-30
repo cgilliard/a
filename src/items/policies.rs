@@ -992,6 +992,24 @@ mod tests {
 		/// tables here is let be: or nothing, if a row isn't true, or
 		/// something here is asked and not done.
 		fn said(&self) -> Option<Lists> {
+			self.with_tables(|tables| said_by(tables, &TAKEN))
+		}
+
+		/// The same, of what differs only in the row `at` of the keys from one
+		/// whose rows are all true: so but for that row and the one after it,
+		/// which goes by it, all are here too.
+		fn said_but_key(&self, at: usize) -> Option<Lists> {
+			self.with_tables(|tables| {
+				let keys = &tables[1];
+				let near = [at, (at + 1) % keys.rows()];
+				let held = near.iter().all(|row| keys.broken_at(*row).is_none());
+				held.then(|| said_past(tables, &TAKEN)).flatten()
+			})
+		}
+
+		/// `then` of its tables: the policy, the keys, what's asked and the
+		/// locks.
+		fn with_tables<R>(&self, then: impl FnOnce(&[Table]) -> R) -> R {
 			let all = circuits();
 			let policy = row_words(Kind::Policy, &self.row);
 			let mut keys = vec![0; (1 << all[2].log_cols) << self.keys.log_rows()];
@@ -1006,16 +1024,22 @@ mod tests {
 				table(&all[3], &hashes),
 				table(&all[4], &locks),
 			];
-			said_by(&tables, &[LOGIC, ENTRY, COIN_CLIMB, SIGNED])
+			then(&tables)
 		}
 	}
+
+	/// The kinds of what the rest of a block takes from these tables.
+	const TAKEN: [u32; 4] = [LOGIC, ENTRY, COIN_CLIMB, SIGNED];
 
 	/// What `tables` say that isn't said between them, each of a kind of
 	/// `known`, if they're true.
 	fn said_by(tables: &[Table], known: &[u32]) -> Option<Lists> {
-		if tables.iter().any(|table| table.broken().is_some()) {
-			return None;
-		}
+		let held = tables.iter().all(|table| table.broken().is_none());
+		held.then(|| said_past(tables, known)).flatten()
+	}
+
+	/// The same of tables that are true.
+	fn said_past(tables: &[Table], known: &[u32]) -> Option<Lists> {
 		let (mut sent, mut received) = (Vec::new(), Vec::new());
 		for table in tables {
 			let (sends, receives) = table.traffic();
@@ -1558,7 +1582,8 @@ mod tests {
 				for word in 0..key_at::FREE {
 					let mut changed = clone(&whole);
 					changed.keys.rows[at][word] ^= 1 << rng.below(32);
-					assert_ne!(changed.said(), said, "{way:?} key {at} word {word}");
+					let now = changed.said_but_key(at);
+					assert_ne!(now, said, "{way:?} key {at} word {word}");
 				}
 			}
 		}
