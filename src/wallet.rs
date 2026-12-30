@@ -671,16 +671,22 @@ impl Wallet {
 	}
 
 	/// What `transactions` (the pool's) pay to the wallet: coming, in no
-	/// block yet, from others and its own change alike.
+	/// block yet, from others and its own change alike. Of one that pays it,
+	/// `waits` says whether it does wait for a block.
 	pub fn unconfirmed(
 		&self,
 		transactions: impl Iterator<Item = impl Deref<Target = [u8]>>,
+		waits: impl Fn(&Transaction) -> bool,
 	) -> Vec<Incoming> {
 		let mut coming = Vec::new();
 		for bytes in transactions {
 			let Ok(transaction) = Transaction::read(&bytes) else {
 				continue;
 			};
+			let mine = |output| self.number(transaction::address(output)).is_some();
+			if !transaction.outputs().iter().any(mine) || !waits(&transaction) {
+				continue;
+			}
 			let own = (self.pending()).any(|sending| sending.bytes == *bytes);
 			for output in transaction.outputs() {
 				if let Some(number) = self.number(transaction::address(output)) {
@@ -1955,15 +1961,19 @@ mod tests {
 			let id = [self.height as u8; 32];
 			self.wallet
 				.taken((self.height, &id), &spent, (first, outputs), 5, 0);
-			self.pool.taken(spent.iter().copied());
+			let state = self.pool.now_at(&id);
+			for position in spent {
+				self.pool.taken(position, state);
+			}
+			self.pool.follows(&id, state);
 		}
 
 		/// A block of what the pool holds, as a miner makes it.
 		fn mine(&mut self) {
 			let mut best = Vec::new();
-			self.pool.best(&mut best);
+			self.pool.texts().best(&mut best);
 			let (mut spent, mut outputs) = (Vec::new(), Vec::new());
-			for id in &best {
+			for (id, _) in &best {
 				let bytes = self.pool.get(id).unwrap();
 				let transaction = Transaction::read(&bytes).unwrap();
 				spent.extend(transaction.positions());
@@ -1984,7 +1994,11 @@ mod tests {
 				.undone((self.height, &id), next, |p| Ok(state.get(&p).copied()))
 				.unwrap();
 			let mut unspent = |p| Ok(state.get(&p).copied());
-			self.pool.undone(next, 0, &mut unspent).unwrap();
+			let now = self.pool.now_at(&id);
+			let looked = self.pool.look_through(0, next, &mut unspent);
+			assert_eq!(looked.unwrap(), None);
+			while self.pool.back(0, &mut unspent).unwrap() {}
+			self.pool.follows(&id, now);
 			again
 		}
 
@@ -3050,18 +3064,21 @@ mod tests {
 		]);
 		let not = paying(&[transaction::output(&[7; 32], 4 * COIN, &[0; 4])]);
 		let pool = [&to_us[..], &not[..], b"not a transaction"];
-		let coming = world.wallet.unconfirmed(pool.into_iter());
+		let coming = world.wallet.unconfirmed(pool.into_iter(), |_| true);
 		let seen: Vec<(u32, u64, bool)> = coming
 			.iter()
 			.map(|c| (c.number, c.value(), c.own))
 			.collect();
 		assert_eq!(seen, [(0, 2 * COIN, false), (1, 3 * COIN, false)]);
-		assert!(
-			world
-				.wallet
-				.unconfirmed(std::iter::empty::<&[u8]>())
-				.is_empty()
-		);
+		// What a block has taken already isn't, though the pool holds it still:
+		// that's asked only of what pays the wallet.
+		let asked = std::cell::Cell::new(0);
+		let coming = world.wallet.unconfirmed(pool.into_iter(), |transaction| {
+			asked.set(asked.get() + 1);
+			assert_eq!(transaction.outputs().len(), 3);
+			false
+		});
+		assert_eq!((coming.len(), asked.get()), (0, 1));
 	}
 
 	#[test]

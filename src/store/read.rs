@@ -130,6 +130,12 @@ impl Store<File> {
 			self.state.file_reader()?,
 		))
 	}
+
+	/// What another thread follows the chain by: the state after the last block,
+	/// and the blocks.
+	pub fn followed_by(&self) -> Result<(state::Reader<File>, blocks::Reader<File>), Error> {
+		Ok((self.state.file_reader()?, self.blocks.file_reader()?))
+	}
 }
 
 impl<D: Disk> Reader<D> {

@@ -1,6 +1,6 @@
 //! The peers a thread sends to: a slot for each while it's connected, as the
-//! peer table has them. The chain thread and the serving thread each have
-//! their own, so neither waits for the other to know who's there.
+//! peer table has them. The chain thread, the serving thread and the mempool
+//! thread each have their own, so none waits for another to know who's there.
 //!
 //! The peer table is looked at every [`LINKS_EVERY`], under its lock (a copy,
 //! [`Peers::links_into`]), and as a packet comes from an address not known
@@ -8,6 +8,7 @@
 
 use crate::fetch::Micros;
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
+use crate::packet::MAX_PACKET_SIZE;
 use crate::peers::{Link, Peers};
 use crate::request_log::PacketLog;
 use crate::serve;
@@ -23,6 +24,28 @@ pub const LINKS_EVERY: Duration = Duration::from_millis(250);
 /// A packet from an address with no slot looks at them again, but no more
 /// often than this.
 const UNKNOWN_EVERY: Micros = 50_000;
+
+/// A packet, as a queue to a thread has it: in the queue's own slot, as boxing
+/// it would allocate.
+pub struct Inbound {
+	pub from: SocketAddrV4,
+	len: u16,
+	bytes: [u8; MAX_PACKET_SIZE],
+}
+
+impl Inbound {
+	/// The packet `packet`, which came from `from`.
+	pub fn new(packet: &[u8], from: SocketAddrV4) -> Self {
+		let mut bytes = [0; MAX_PACKET_SIZE];
+		bytes[..packet.len()].copy_from_slice(packet);
+		let len = packet.len() as u16;
+		Self { from, len, bytes }
+	}
+
+	pub fn bytes(&self) -> &[u8] {
+		&self.bytes[..usize::from(self.len)]
+	}
+}
 
 /// The peers with slots: each slot's link, and each address's slot.
 pub struct Links {
@@ -168,6 +191,19 @@ impl Wire {
 			Change::New(slot, link) => self.addrs[*slot] = Some(link.addr),
 		}
 	}
+
+	/// Bans the peer at `slot`, in `peers`: every thread lets go of it as it looks
+	/// there next.
+	pub fn ban(&mut self, slot: usize, peers: &Weak<Mutex<Peers>>) {
+		let (Some(addr), Some(peers)) = (self.addrs[slot], peers.upgrade()) else {
+			return;
+		};
+		let lasts = peers.lock().unwrap().ban(addr, Instant::now());
+		let (n, unit) = length(lasts);
+		self.logger.log(format_args!(
+			"Banned {addr} for {n} {unit}: it sent what isn't"
+		));
+	}
 }
 
 impl serve::Out for Wire {
@@ -189,6 +225,16 @@ impl serve::Out for Wire {
 	}
 }
 
+/// How long a ban is, as it's told.
+fn length(ban: Duration) -> (u64, &'static str) {
+	let (hours, minutes) = (ban.as_secs() / 3600, ban.as_secs() / 60);
+	match hours {
+		0 => (minutes, "minutes"),
+		1 => (1, "hour"),
+		_ => (hours, "hours"),
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -201,6 +247,15 @@ mod tests {
 			outbound: true,
 			rtt: None,
 		}
+	}
+
+	#[test]
+	fn a_bans_length_is_told_in_minutes_and_then_hours() {
+		let told = |minutes: u64| length(Duration::from_secs(60 * minutes));
+		assert_eq!(
+			[10, 60, 240].map(told),
+			[(10, "minutes"), (1, "hour"), (4, "hours")]
+		);
 	}
 
 	#[test]

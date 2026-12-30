@@ -457,15 +457,9 @@ pub(crate) mod tests {
 
 		/// What `store` has, and nothing else.
 		pub fn of_store(store: &store::Store<File>) -> Self {
-			let rules = crate::pool::Rules::DEFAULT;
-			let pool = crate::pool::Pool::<crate::keeper::Signing>::new(
-				crate::network::MAIN,
-				rules,
-				1 << 20,
-			);
 			Self::new(Reads {
 				store: store.file_reader().unwrap(),
-				texts: pool.texts(),
+				texts: Texts::new(1 << 20),
 				aux: None,
 			})
 		}

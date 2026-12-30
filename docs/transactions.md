@@ -131,9 +131,9 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   sign, for the addresses signing, or when the wallet or `--max-addresses`
   grows. The password is asked for then, and as the node starts only for
   those two.
-- **Who does what:** the chain thread owns the wallet, as it owns the pool,
-  and follows each block taken or undone; it allocates nothing for a block
-  that doesn't touch the wallet. The prompt is a thread of its own, on the
+- **Who does what:** the chain thread owns the wallet, and follows each block
+  taken or undone; it allocates nothing for a block that doesn't touch the
+  wallet. A payment is handed to the [mempool thread](protocol.md#mempool-thread). The prompt is a thread of its own, on the
   node's terminal: it asks the chain thread, and signs (about 250 ms a
   signer) and asks for the password itself, so the chain thread never waits
   for either.

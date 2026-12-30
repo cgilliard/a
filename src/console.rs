@@ -20,7 +20,7 @@ use crate::address;
 use crate::coins::COIN;
 use crate::domain::Hash;
 use crate::error::Code;
-use crate::keeper::Keeper;
+use crate::keeper::{Keeper, Out};
 use crate::mining::Hex;
 use crate::name::{self, Name, Record};
 use crate::network::Network;
@@ -186,9 +186,9 @@ fn memo_text(memo: &Memo) -> u32 {
 
 /// The chain thread's answer to `request`, with `keeper`'s chain, pool and
 /// wallet, at `secs`, and the peer table `peers` if there's one; addresses
-/// given out are those below `give_out`.
+/// given out are those below `give_out`. A payment goes to the mempool by `out`.
 pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+	(keeper, out): (&mut Keeper<D, P>, &mut impl Out),
 	request: Request,
 	secs: u64,
 	give_out: u32,
@@ -205,9 +205,9 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 					peers_text(&report, all)
 				}
 			}),
-			None => line_answer(keeper, &line, secs, give_out),
+			None => line_answer((keeper, out), &line, give_out),
 		},
-		Request::Signed(plan, bytes) => Reply::Text(signed(keeper, &plan, bytes, secs)),
+		Request::Signed(plan, bytes) => Reply::Text(signed((keeper, out), &plan, bytes, secs)),
 		Request::Record(record) => match keeper.wallet_mut() {
 			Some(wallet) => {
 				wallet.set_record(record);
@@ -223,6 +223,9 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		}
 	}
 }
+
+/// The mempool stops only as the chain does, which is logged.
+const NO_POOL: &str = "The pool couldn't take it: it has stopped (see the main log).";
 
 pub(crate) const NO_WALLET: &str = "There's no wallet: the node was started with --no-wallet.";
 
@@ -355,9 +358,8 @@ fn peers_text(report: &Report, all: bool) -> String {
 }
 
 fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+	(keeper, out): (&mut Keeper<D, P>, &mut impl Out),
 	line: &str,
-	secs: u64,
 	give_out: u32,
 ) -> Reply {
 	let words: Vec<&str> = line.split_whitespace().collect();
@@ -493,13 +495,13 @@ fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 					"Row {row} is no payment of the wallet's that isn't in a block"
 				));
 			};
-			text(match keeper.offer(&bytes, secs) {
-				Ok(Ok(_)) | Ok(Err(crate::pool::Refusal::Known)) => {
+			text(match out.offer(&bytes) {
+				Some(Ok(_) | Err(crate::pool::Refusal::Known)) => {
 					keeper.wallet_mut().expect("a wallet").resent(row);
 					format!("Row {row} is in the pool")
 				}
-				Ok(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
-				Err(e) => format!("The pool couldn't take it: {e}"),
+				Some(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
+				None => String::from(NO_POOL),
 			})
 		}
 		"names" => text(names(keeper, wallet)),
@@ -1094,7 +1096,7 @@ fn unpaid_text(unpaid: Unpaid) -> String {
 
 /// `plan`, signed as `bytes`, given to the pool.
 fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+	(keeper, out): (&mut Keeper<D, P>, &mut impl Out),
 	plan: &Plan,
 	bytes: Vec<u8>,
 	secs: u64,
@@ -1102,8 +1104,8 @@ fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	if keeper.wallet().is_none() {
 		return String::from(NO_WALLET);
 	}
-	match keeper.offer(&bytes, secs) {
-		Ok(Ok(id)) => {
+	match out.offer(&bytes) {
+		Some(Ok(id)) => {
 			let wallet = keeper.wallet_mut().expect("a wallet");
 			let row = wallet.sent(plan, bytes, secs);
 			let saved = match wallet.save() {
@@ -1114,8 +1116,8 @@ fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			let then = stamp.map_or_else(String::new, |hash| crate::share::sent(keeper, &hash));
 			format!("Sent, as row {row}: {}{saved}{then}", Hex(&id))
 		}
-		Ok(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
-		Err(e) => format!("The pool couldn't take it: {e}"),
+		Some(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
+		None => String::from(NO_POOL),
 	}
 }
 

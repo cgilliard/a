@@ -4,11 +4,10 @@
 //! takes its blocks ([`crate::mining::Exchange`]).
 //!
 //! - **Packets** come by a queue of [`QUEUE`] slots, a packet each, made
-//!   once: the reader never waits on it, and drops what doesn't fit.
-//!   Transactions' (`HAVE`, `TX_FRAGMENT`) come by one of their own, of
-//!   [`TX_QUEUE`], so they never crowd out blocks': it's emptied after the
-//!   other, 64 at a time. What peers ask for goes to the serving thread
-//!   instead ([`crate::serving`]), which this one starts.
+//!   once: the reader never waits on it, and drops what doesn't fit. What peers
+//!   ask for goes to the serving thread instead ([`crate::serving`]), and
+//!   transactions' (`HAVE`, `TX_FRAGMENT`) to the mempool thread
+//!   ([`crate::mempool`]). This one starts them both.
 //! - **Peers** each have a slot while they're connected ([`Links`]).
 //! - **Its wait** is on the queue, for as long as the keeper has nothing
 //!   due, and no longer than [`links::LINKS_EVERY`].
@@ -25,22 +24,23 @@ use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
 use crate::keeper::{self, Keeper, Mined, Sizes};
-use crate::links::{self, Change, Links};
+use crate::links::{self, Change, Inbound, Links};
 use crate::logger::Logger;
+use crate::mempool;
 use crate::mining::{self, Exchange, Job};
-use crate::packet::{MAX_PACKET_SIZE, Type};
+use crate::packet::Type;
 use crate::panic_log::named_thread;
 use crate::peers::Peers;
+use crate::pool::Refusal;
 use crate::request_log::PacketLog;
-use crate::serve::{self, host_of};
+use crate::serve;
 use crate::serving;
 use crate::store::Store;
 use crate::sync_file::SyncFile;
 use crate::touch;
 use crate::wallet::Wallet;
 use std::fs::File;
-use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddrV4, UdpSocket};
 use std::sync::mpsc::{
 	Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
 };
@@ -51,66 +51,46 @@ use std::time::{Duration, Instant};
 /// Packets that can wait for the chain thread: 1,400 bytes each, so about
 /// 3 MB.
 pub const QUEUE: usize = 2048;
-/// Transactions' packets that can wait: about 1.4 MB.
-pub const TX_QUEUE: usize = 1024;
-/// Transactions' packets taken between looks at the other queue.
-const TX_BATCH: usize = 64;
 
-/// What the chain thread is handed. A packet is in the queue's slot, as
-/// boxing it would allocate.
+/// What the chain thread is handed.
 #[allow(clippy::large_enum_variant)]
 pub enum Message {
 	/// A packet, from a peer that was connected as it came.
 	Packet(Inbound),
 	/// The miner handed a block in.
 	Mined,
-	/// A transaction's packet is in its queue.
-	Tx,
-	/// What's served can't be read: the chain's files fail.
+	/// The mempool has what's for the block after the tip.
+	Followed,
+	/// Another thread can't read the chain: its files fail.
 	Failed(Error),
 	/// What's typed at the prompt, or done there: the answer goes back by
 	/// the sender.
 	Ask(console::Request, Sender<console::Reply>),
 }
 
-/// A packet: the first `len` bytes.
-pub struct Inbound {
-	pub from: SocketAddrV4,
-	pub len: u16,
-	pub bytes: [u8; MAX_PACKET_SIZE],
-}
-
 /// The reader's end of the queue to the chain thread.
 #[derive(Clone)]
 pub struct Queue {
 	blocks: SyncSender<Message>,
-	txs: SyncSender<Inbound>,
-	/// Whether the chain thread is woken for transactions' already, and
-	/// hasn't looked: so one wake waits in the other queue at the most.
-	woken: Arc<AtomicBool>,
-	/// The serving thread's.
+	/// The mempool thread's, and the serving thread's.
+	txs: mempool::Queue,
 	asks: serving::Queue,
 }
 
 /// The other ends of the queues.
 struct Queues {
 	blocks: Receiver<Message>,
-	txs: Receiver<Inbound>,
+	txs: mempool::Inbox,
 	asks: serving::Asks,
 }
 
-/// The queues to the chain thread and the serving thread, and their other ends.
+/// The queues to the chain thread, the mempool thread and the serving thread, and
+/// their other ends.
 fn queues() -> (Queue, Queues) {
 	let (blocks, from_blocks) = sync_channel(QUEUE);
-	let (txs, from_txs) = sync_channel(TX_QUEUE);
+	let (txs, from_txs) = mempool::queue();
 	let (asks, from_asks) = serving::queue();
-	let woken = Arc::new(AtomicBool::new(false));
-	let queue = Queue {
-		blocks,
-		txs,
-		woken,
-		asks,
-	};
+	let queue = Queue { blocks, txs, asks };
 	let others = Queues {
 		blocks: from_blocks,
 		txs: from_txs,
@@ -121,34 +101,24 @@ fn queues() -> (Queue, Queues) {
 
 impl Queue {
 	/// Hands over `packet` from `from`, if there's room: whether there was,
-	/// or why not. A transaction's goes by its own queue, and an ask to the
+	/// or why not. A transaction's goes to the mempool thread, and an ask to the
 	/// serving thread.
 	pub fn packet(&self, packet: &[u8], from: SocketAddrV4) -> Result<(), &'static str> {
 		let kind = packet.get(1).copied().and_then(Type::from_u8);
 		if kind.is_some_and(serving::Queue::takes) {
 			return self.asks.ask(packet, from);
 		}
-		let mut inbound = Inbound {
-			from,
-			len: packet.len() as u16,
-			bytes: [0; MAX_PACKET_SIZE],
-		};
-		inbound.bytes[..packet.len()].copy_from_slice(packet);
-		if matches!(kind, Some(Type::Have | Type::TxFragment)) {
-			return match self.txs.try_send(inbound) {
-				Ok(()) => {
-					// If the other's full, it's looked at soon anyway.
-					if !self.woken.swap(true, Ordering::AcqRel) {
-						let _ = self.blocks.try_send(Message::Tx);
-					}
-					Ok(())
-				}
-				Err(TrySendError::Full(_)) => Err("the chain's queue of transactions is full"),
-				Err(TrySendError::Disconnected(_)) => Err("the chain has stopped"),
-			};
+		if kind.is_some_and(mempool::Queue::takes) {
+			return self.txs.packet(Inbound::new(packet, from));
 		}
-		match self.blocks.try_send(Message::Packet(inbound)) {
-			Ok(()) => Ok(()),
+		// (Only who asked can say whether it's theirs.)
+		let told = match kind {
+			Some(Type::NoBlock) => self.txs.packet(Inbound::new(packet, from)),
+			_ => Ok(()),
+		};
+		let packet = Message::Packet(Inbound::new(packet, from));
+		match self.blocks.try_send(packet) {
+			Ok(()) => told,
 			Err(TrySendError::Full(_)) => Err("the chain's queue is full"),
 			Err(TrySendError::Disconnected(_)) => Err("the chain has stopped"),
 		}
@@ -178,9 +148,10 @@ pub struct ChainThread {
 	serving: serving::Sizes,
 	key: [u8; 32],
 	queues: Queues,
-	/// For the serving thread to say that the chain can't be read.
+	/// For the threads it starts to say that the chain can't be read, or that the
+	/// mempool has followed it.
 	blocks: SyncSender<Message>,
-	woken: Arc<AtomicBool>,
+	mempool: mempool::Handle,
 	socket: UdpSocket,
 	peers: Weak<Mutex<Peers>>,
 	logger: Logger,
@@ -228,7 +199,7 @@ impl ChainThread {
 		let (send, queues) = queues();
 		let thread = Self {
 			blocks: send.blocks.clone(),
-			woken: send.woken.clone(),
+			mempool: send.txs.handle(),
 			store: parts.store,
 			sync: parts.sync,
 			rules: parts.rules,
@@ -258,18 +229,19 @@ impl ChainThread {
 
 	fn run(self) {
 		let mut logger = self.logger.try_clone().expect("a logger that's open");
-		let mut serving = None;
-		if let Err(error) = self.keep(&mut serving) {
+		let mut others = Vec::with_capacity(2);
+		if let Err(error) = self.keep(&mut others) {
 			logger.log(format_args!("Chain stopped: {error}"));
 		}
 		// (If this stopped alone, what's there goes on being served.)
-		if let Some(serving) = serving {
-			let _ = serving.join();
+		for other in others {
+			let _ = other.join();
 		}
 	}
 
-	/// The thread's loop. The serving thread it starts is left in `serving`.
-	fn keep(self, serving: &mut Option<thread::JoinHandle<()>>) -> Result<(), Error> {
+	/// The thread's loop. The serving thread and the mempool thread, which it
+	/// starts, are left in `others`.
+	fn keep(self, others: &mut Vec<thread::JoinHandle<()>>) -> Result<(), Error> {
 		let nodes = main_nodes();
 		let mut checking = Checking::new(&nodes, &chained::MAIN);
 		let mut into = Chained::of(&nodes);
@@ -311,13 +283,35 @@ impl ChainThread {
 			reads: keeper.reads()?,
 			disk: disk.collect::<Result<_, _>>()?,
 		};
-		let chain = self.blocks;
-		*serving = Some(serving::spawn(parts, move |error| {
+		let chain = self.blocks.clone();
+		others.push(serving::spawn(parts, move |error| {
 			let _ = chain.send(Message::Failed(error));
 		}));
+		let parts = mempool::Parts {
+			inbox: txs,
+			mempool: keeper.mempool(&self.key)?,
+			links: Links::new(peers, self.peers.clone()),
+			wire: links::Wire::new(
+				peers,
+				self.socket.try_clone().map_err(another)?,
+				self.logger.try_clone()?,
+				self.verbose.as_ref().map(PacketLog::another),
+			),
+			peers: self.peers.clone(),
+		};
+		let (chain, failed) = (self.blocks.clone(), self.blocks);
+		// (If the queue's full, that's seen soon anyway.)
+		let followed = move || {
+			let _ = chain.try_send(Message::Followed);
+		};
+		others.push(mempool::spawn(parts, followed, move |error| {
+			let _ = failed.send(Message::Failed(error));
+		}));
+		let mempool = self.mempool;
 		let mut wire = Wire {
 			to: links::Wire::new(peers, self.socket, self.logger, self.verbose),
 			peers: self.peers.clone(),
+			mempool: mempool.clone(),
 		};
 		if let Some(wallet) = self.wallet {
 			keeper.with_wallet(wallet, mining::now(), &mut wire)?;
@@ -330,15 +324,10 @@ impl ChainThread {
 		let mut mined = Vec::with_capacity(block_bytes::MOST);
 		touch::vec(&mut mined, 0);
 		let mut exchange = self.exchange;
-		let mut moves = None;
+		let (mut moves, mut told) = (None, keeper.moves());
 		let mut wake: Micros = 0;
-		let mut txs_left = false;
 		loop {
-			let now = clock();
-			let until = match txs_left {
-				true => 0,
-				false => wake.min(links.next()).saturating_sub(now),
-			};
+			let until = wake.min(links.next()).saturating_sub(clock());
 			let message = match blocks.recv_timeout(Duration::from_micros(until)) {
 				Ok(message) => Some(message),
 				Err(RecvTimeoutError::Timeout) => None,
@@ -352,10 +341,7 @@ impl ChainThread {
 			let mut give = |packet: &Inbound, keeper: &mut Keeper<_, _>, wire: &mut Wire| {
 				let change = |change: Change| apply(change, keeper, wire);
 				match links.slot(&packet.from, now, change) {
-					Some(slot) => {
-						let bytes = &packet.bytes[..usize::from(packet.len)];
-						keeper.packet(slot, bytes, at, wire)
-					}
+					Some(slot) => keeper.packet(slot, packet.bytes(), at, wire),
 					None => Ok(false),
 				}
 			};
@@ -364,28 +350,18 @@ impl ChainThread {
 					Message::Packet(packet) => soon |= give(&packet, &mut keeper, &mut wire)?,
 					Message::Ask(request, reply) => {
 						let peers = self.peers.upgrade();
-						let answer =
-							console::answer(&mut keeper, request, at.1, give_out, peers.as_deref());
+						let to = (&mut keeper, &mut wire);
+						let answer = console::answer(to, request, at.1, give_out, peers.as_deref());
 						let _ = reply.send(answer);
 						soon = true;
 					}
-					Message::Mined | Message::Tx => {}
+					Message::Mined | Message::Followed => {}
 					Message::Failed(error) => return Err(error),
 				}
 				// A few at a time, between polls.
 				if !soon {
 					next = blocks.try_recv().ok();
 				}
-			}
-			// Then transactions', a few.
-			self.woken.store(false, Ordering::Release);
-			txs_left = false;
-			for _ in 0..TX_BATCH {
-				let Ok(packet) = txs.try_recv() else {
-					break;
-				};
-				soon |= give(&packet, &mut keeper, &mut wire)?;
-				txs_left = true;
 			}
 			if let Some(on) = &exchange
 				&& let Some(made) = on.take_block(&mut mined)
@@ -398,8 +374,14 @@ impl ChainThread {
 			if soon || now >= wake {
 				wake = keeper.poll(at, &mut wire)?;
 			}
+			if told != keeper.moves() {
+				told = keeper.moves();
+				mempool.moved();
+			}
+			// Once the mempool has what's for the block after the tip.
 			if let Some(on) = &exchange
 				&& moves != Some(keeper.moves())
+				&& keeper.may_choose()
 			{
 				moves = Some(keeper.moves());
 				match keeper.job(&mut job)? {
@@ -420,17 +402,16 @@ where
 	wire.to.change(&change);
 	match change {
 		Change::Gone(slot) => keeper.disconnect(slot),
-		Change::New(slot, link) => {
-			let host = host_of(&SocketAddr::V4(link.addr));
-			keeper.connect(slot, (&link, host), wire);
-		}
+		Change::New(slot, link) => keeper.connect(slot, &link, wire),
 	}
 }
 
-/// Where the keeper sends and logs; and the peer table, where bans are kept.
+/// Where the keeper sends and logs; the peer table, where bans are kept; and the
+/// mempool, for the wallet's own transactions.
 struct Wire {
 	to: links::Wire,
 	peers: Weak<Mutex<Peers>>,
+	mempool: mempool::Handle,
 }
 
 impl serve::Out for Wire {
@@ -439,32 +420,21 @@ impl serve::Out for Wire {
 	}
 }
 
-/// How long a ban is, as it's told.
-fn length(ban: Duration) -> (u64, &'static str) {
-	let (hours, minutes) = (ban.as_secs() / 3600, ban.as_secs() / 60);
-	match hours {
-		0 => (minutes, "minutes"),
-		1 => (1, "hour"),
-		_ => (hours, "hours"),
+impl mempool::Out for Wire {
+	fn ban(&mut self, peer: usize) {
+		self.to.ban(peer, &self.peers);
 	}
 }
 
 impl keeper::Out for Wire {
-	fn ban(&mut self, peer: usize) {
-		let (Some(addr), Some(peers)) = (self.to.addr(peer), self.peers.upgrade()) else {
-			return;
-		};
-		let lasts = peers.lock().unwrap().ban(addr, Instant::now());
-		let (n, unit) = length(lasts);
-		(self.to.logger).log(format_args!(
-			"Banned {addr} for {n} {unit}: it sent what isn't"
-		));
-	}
-
 	fn dial(&mut self, from: usize, addr: SocketAddrV4) {
 		if let (Some(from), Some(peers)) = (self.to.addr(from), self.peers.upgrade()) {
 			peers.lock().unwrap().suggest(&from, addr, Instant::now());
 		}
+	}
+
+	fn offer(&mut self, bytes: &[u8]) -> Option<Result<Hash, Refusal>> {
+		self.mempool.offer(bytes)
 	}
 
 	fn log(&mut self, line: std::fmt::Arguments) {
@@ -505,7 +475,7 @@ mod tests {
 		let long = [&packet(Type::GetBlock)[..], &[0; 200]].concat();
 		assert_eq!(queue.packet(&long, from), Err("longer than any ask"));
 		assert_eq!(queues.blocks.try_iter().count(), 1);
-		assert_eq!(queues.txs.try_iter().count(), 0);
+		assert_eq!(queues.txs.count(), 0);
 		// Whether or not the chain thread is there.
 		let Queues { blocks, txs, asks } = queues;
 		drop((blocks, txs));
@@ -517,8 +487,8 @@ mod tests {
 
 	#[test]
 	fn transactions_go_by_a_queue_of_their_own() {
-		// So however many come, blocks' have their room: the other queue
-		// is only woken, once till it's looked at.
+		// So however many come, blocks' have their room; and the chain thread
+		// has nothing to do with them.
 		let (
 			queue,
 			Queues {
@@ -530,27 +500,27 @@ mod tests {
 		let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
 		let packet = |kind: Type| crate::packet::Header::single(kind, [1; 16]).to_bytes();
 		for kind in [Type::Have, Type::TxFragment] {
-			for _ in 0..TX_QUEUE / 2 {
+			for _ in 0..mempool::QUEUE / 2 {
 				queue.packet(&packet(kind), from).unwrap();
 			}
 		}
 		assert_eq!(
 			queue.packet(&packet(Type::Have), from),
-			Err("the chain's queue of transactions is full")
+			Err("the mempool's queue is full")
 		);
 		queue.packet(&packet(Type::Tip), from).unwrap();
-		assert!(matches!(blocks.try_recv(), Ok(Message::Tx)));
-		assert!(
-			matches!(blocks.try_recv(), Ok(Message::Packet(p)) if p.bytes[1] == Type::Tip as u8)
-		);
+		let is = |message, kind: Type| matches!(message, Ok(Message::Packet(p)) if p.bytes()[1] == kind as u8);
+		assert!(is(blocks.try_recv(), Type::Tip));
 		assert!(blocks.try_recv().is_err());
-		assert_eq!(txs.try_iter().count(), TX_QUEUE);
-		// Looked at, it's woken again.
-		queue.woken.store(false, Ordering::Release);
-		queue.packet(&packet(Type::Have), from).unwrap();
-		queue.packet(&packet(Type::Have), from).unwrap();
-		assert!(matches!(blocks.try_recv(), Ok(Message::Tx)));
-		assert!(blocks.try_recv().is_err());
+		// That something asked for isn't had is for whoever asked: only that
+		// one can say.
+		let none = queue.packet(&packet(Type::NoBlock), from);
+		assert_eq!(none, Err("the mempool's queue is full"));
+		assert!(is(blocks.try_recv(), Type::NoBlock));
+		assert_eq!(txs.count(), mempool::QUEUE);
+		queue.packet(&packet(Type::NoBlock), from).unwrap();
+		assert!(is(blocks.try_recv(), Type::NoBlock));
+		assert_eq!(txs.count(), 1);
 	}
 
 	const SERVING: serving::Sizes = serving::Sizes {
@@ -593,18 +563,10 @@ mod tests {
 		drop((blocks, txs));
 		let stopped = Err("the chain has stopped");
 		assert_eq!(queue.packet(&packet(Type::Tip), from), stopped);
-		assert_eq!(queue.packet(&packet(Type::Have), from), stopped);
+		let without = Err("the mempool has stopped");
+		assert_eq!(queue.packet(&packet(Type::Have), from), without);
 		let line = console::Request::Line("status".into());
 		assert!(queue.ask(line).is_none());
-	}
-
-	#[test]
-	fn a_bans_length_is_told_in_minutes_and_then_hours() {
-		let told = |minutes: u64| length(Duration::from_secs(60 * minutes));
-		assert_eq!(
-			[10, 60, 240].map(told),
-			[(10, "minutes"), (1, "hour"), (4, "hours")]
-		);
 	}
 
 	#[test]
@@ -704,17 +666,23 @@ mod tests {
 			.packet(&[0; 22], SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
 			.unwrap();
 		queue.mined();
+		// The next job is of it, once the mempool is there too.
+		let taken = line.starts_with("Mined");
+		if taken {
+			exchange.take(&mut job);
+			assert_eq!(job.header.before, begins.first().id());
+		}
 		// It goes through what's queued, and then ends.
 		drop(queue);
 		running.join().unwrap();
 		let log = std::fs::read_to_string(&log).unwrap();
 		assert!(log.contains(line), "not logged: {line}: {log}");
-		assert_eq!(exchange.fresh(), line.starts_with("Mined"));
+		assert!(!exchange.fresh());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
-	fn peers_are_served_whatever_the_chain_thread_does() {
+	fn peers_are_served_and_payments_taken_whatever_the_chain_thread_does() {
 		use crate::serving::tests::{Asker, asking};
 		let dir = crate::test_support::temp_dir("chain-serves");
 		let begins = crate::mining::tests::begins();
@@ -761,6 +729,23 @@ mod tests {
 			queue.packet(&ask, asker.address()).unwrap();
 			assert_eq!(asker.next(), crate::packet::no_block([n; 16]));
 		}
+		// Told of a transaction, it asks for it, and sees what it's sent: here,
+		// what isn't one, whose sender it bans.
+		let sent = [3; 200];
+		let mut packet = [0; crate::packet::MAX_PACKET_SIZE];
+		let told = [([4; 32], sent.len() as u32)];
+		let len = crate::packet::have(Asker::OURS, &told, &mut packet);
+		queue.packet(&packet[..len], asker.address()).unwrap();
+		let ask = asker.next();
+		let get = crate::packet::read_get_block(&ask).expect("an ask");
+		assert_eq!((get.asked, get.block), (Asked::Tx, [4; 32]));
+		let id = crate::packet::Header::parse(&ask).unwrap().id;
+		let len = crate::packet::tx_fragment(id, &sent, 0, &mut packet);
+		queue.packet(&packet[..len], asker.address()).unwrap();
+		crate::test_support::wait_until("the ban", || {
+			let table = asker.table.lock().unwrap();
+			table.is_banned(&asker.address(), Instant::now())
+		});
 		drop((held, queue));
 		running.join().unwrap();
 		std::fs::remove_dir_all(&dir).unwrap();
@@ -858,15 +843,16 @@ mod tests {
 				Some(packets),
 			),
 			peers: Arc::downgrade(&table),
+			mempool: mempool::queue().0.handle(),
 		};
 		let peer = link(1, 1);
 		apply(Change::New(1, peer), &mut keeper, &mut wire);
 		assert!(keeper.connected(1) && !keeper.connected(0));
 		assert_eq!((wire.to.addr(0), wire.to.addr(1)), (None, Some(peer.addr)));
 		// A ban is the peer table's, and logged: 10 minutes, then an hour.
-		keeper::Out::ban(&mut wire, 1);
-		keeper::Out::ban(&mut wire, 1);
-		keeper::Out::ban(&mut wire, 0);
+		mempool::Out::ban(&mut wire, 1);
+		mempool::Out::ban(&mut wire, 1);
+		mempool::Out::ban(&mut wire, 0);
 		// What a peer says to dial is known of then; what nobody does isn't.
 		let told = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
 		keeper::Out::dial(&mut wire, 1, told(997));
@@ -883,6 +869,8 @@ mod tests {
 		assert!(table.lock().unwrap().is_banned(&peer.addr, Instant::now()));
 		serve::Out::send(&mut wire, 1, &crate::packet::no_block([3; 16]));
 		serve::Out::send(&mut wire, 0, &crate::packet::no_block([4; 16]));
+		// (There's no mempool: it has stopped.)
+		assert_eq!(keeper::Out::offer(&mut wire, &[1]), None);
 		apply(Change::Gone(1), &mut keeper, &mut wire);
 		assert!(!keeper.connected(1));
 		assert_eq!((wire.to.addr(0), wire.to.addr(1)), (None, None));

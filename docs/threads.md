@@ -1,7 +1,7 @@
 # Threads, and the node under load: design
 
-Status, 2026-12-29: being built, in the [order below](#order-of-work); steps 1 to
-3 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
+Status, 2026-12-30: being built, in the [order below](#order-of-work); steps 1 to
+3 and 5 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
 forward here and still needs a decision, **[built]** what's in the node. Once
 agreed, it replaces "Threads" in [the protocol](protocol.md#threads).
 
@@ -15,7 +15,8 @@ not taken as given.
 
 ## What was wrong
 
-This is as it was on 2026-12-28. (Serving is on threads of its own since.)
+This is as it was on 2026-12-28. (Serving and the mempool are on threads of their
+own since.)
 
 One thread, the chain thread, applies blocks and also does nearly all the
 networking. While it does one thing it does nothing else. Only `HELLO`, `PING` and
@@ -68,7 +69,7 @@ not what the rest of the node does meanwhile.
 
 ```text
               ┌─ GET_* ──────────► serving thread ◄──► disk readers
-UDP ─► reader ┼─ transactions ───► pool thread
+UDP ─► reader ┼─ transactions ───► mempool thread
               └─ all else ───────► network thread ──► chain thread
                                                         │ writes the chain
                        wallet, files and miner threads ◄┘ (all read by views)
@@ -81,7 +82,7 @@ UDP ─► reader ┼─ transactions ───► pool thread
 | **Network** | Headers, `TIP`s, fetching blocks, state, leaves and files, how fast to ask, passing on new blocks | Applies blocks, syncs files |
 | **Serving** [built] | Sends what peers ask for | Reads what it sends from the disk |
 | **Disk readers** (4) [built] | Read what serving asks for | |
-| **Pool** | Checks, keeps and relays transactions | |
+| **Mempool** [built] | Checks, keeps and relays transactions | Waits for the chain thread |
 | **Chain** | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
 | **Wallet** | Follows blocks, reads the state when restoring, answers the prompt | |
 | **Files** | Syncs and names finished files and leaves, `sync.dat`, lets old ones go | |
@@ -92,8 +93,8 @@ that none waits for another.
 
 ### How the others read the chain while it's written
 
-**[built]** (`src/views.rs`, `page_file`, `space_map`. The serving thread and the disk
-readers use it.)
+**[built]** (`src/views.rs`, `page_file`, `space_map`. The serving thread, the disk
+readers and the mempool thread use it.)
 
 A page of `state.dat` or `blocks.dat` is never changed in place: a commit writes
 new pages, and then a root record that says which are current. So whoever has a
@@ -117,7 +118,7 @@ same: one writer, any number of readers, and neither waits.
   for 13 GB, 13 MB in all. Nothing changes on disk. After a crash there are no
   readers, so the map on disk is right as it is.
 - **A view held for long makes the file grow,** as nothing is freed meanwhile. The
-  serving and pool threads take a new one for each piece of work. Only a wallet
+  serving and mempool threads take a new one for each piece of work. Only a wallet
   reading the whole state holds one for minutes. **[measure]** how much that
   adds under full blocks.
 
@@ -141,6 +142,8 @@ has, undoing and following the blocks between, which are kept for a week. So a
 wake that's lost or late does no harm, the chain thread never waits for anyone,
 and a thread that was slow catches up the same way as one that just started.
 
+**[built]** for the mempool thread, the first to need it.
+
 ### Passing a block on before it's applied
 
 **[proposed]** A node offers a block to its peers as soon as its header's work and
@@ -160,7 +163,8 @@ block is applied.
 Each block undone or applied is a commit, and is published, so readers go along
 with it and freed space is used again. Peers are told of a new tip only at the
 end. The pool takes no new transactions into account for mining until then, but
-goes on relaying.
+goes on relaying. **[built, for the pool]** It goes on taking them in too, each held
+to the state there is as it comes, and once more if the chain has moved on since.
 
 ### Serving
 
@@ -321,15 +325,16 @@ last), then this, so that it's measured with all of them in.
    reading while it's written.
 3. **[built] The serving thread** and its disk readers: see
    [what it does](protocol.md#serving-threads). While full blocks are applied, the
-   longest wait for a payment asked for fell from 2.05 s to 36 to 45 ms. A payment
-   *sent to* the node still waits for the chain thread, up to 2 to 3.5 s, until
-   step 5.
+   longest wait for a payment asked for fell from 2.05 s to 36 to 45 ms. (A payment
+   *sent to* the node still waited for the chain thread, until step 5.)
 4. **The network and chain threads parted,** and blocks passed on before they're
    applied.
-5. **The pool thread.** With it, a full pool that makes room without moving all it
-   holds. Today each payment put in a full pool of 128 MiB moves the others up: 24 ms
-   half the time and 61 ms at the most, against 0.03 ms while there's room (a laptop,
-   2026-12-30).
+5. **[built, before step 4] The mempool thread:** see
+   [what it does](protocol.md#mempool-thread). While full blocks are applied, 99 of
+   100 payments are passed on within 0.25 s, as when no block is, where it was 1.6 s.
+   With it, a full pool makes room without moving what it holds: 0.035 ms for each
+   payment put in a full 128 MiB, where it was 24 ms half the time and 61 ms at the
+   most (a laptop, 2026-12-30).
 6. **The wallet and files threads,** and the miner reading its own job.
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**

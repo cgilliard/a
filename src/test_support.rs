@@ -57,6 +57,13 @@ impl FuzzRng {
 	pub fn one_in(&mut self, n: usize) -> bool {
 		self.below(n) == 0
 	}
+
+	/// Any bytes, as many as `out` has.
+	pub fn fill(&mut self, out: &mut [u8]) {
+		for part in out.chunks_mut(8) {
+			part.copy_from_slice(&self.next().to_le_bytes()[..part.len()]);
+		}
+	}
 }
 
 /// Runs `round` with one seed after another, for as long as a slow fuzz test

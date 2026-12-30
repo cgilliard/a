@@ -433,9 +433,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			return;
 		}
 		self.taking.stop(fetch);
-		// What the pool held was held to the state before; and the wallet
-		// reads what it holds of this one.
-		self.pool.clear();
+		// The wallet reads what it holds of this one. (And the mempool lets go of
+		// all it held, which was held to the state before.)
 		let scanned = self.scan_wallet(out);
 		self.kept(scanned, ());
 		out.log(format_args!(

@@ -25,7 +25,7 @@ log, is sent to a real node. What the node is to stand up to is in
 ### What it adds
 
 Without it a line is written for each packet the reader acts on itself: a `PING`, a
-`HELLO`. Blocks, transactions, leaves and files go to the chain thread and aren't
+`HELLO`. Blocks, transactions, leaves and files go to other threads and aren't
 logged, and no line has the packet. With it:
 
 ```
@@ -53,7 +53,7 @@ logged, and no line has the packet. With it:
 
 **[done]** Without the option, the server does what it did before. How:
 
-- The reader, the timer and the chain thread each hold an `Option`, which is `None`. All
+- The reader, the timer and the threads that send each hold an `Option`, which is `None`. All
   there is to pay is looking at it, once a packet.
 - The entries there are (24 bytes) and their queue don't change. The verbose entries,
   which hold a packet, have a queue of their own, made only if the option is given
@@ -383,6 +383,22 @@ of payments, with two full blocks in it (`make blocks`, 2 million outputs):
 These 2 s are with the whole state in the system's memory, on a fast disk. With 180 million
 outputs that don't fit there, a full block takes 5 to 8 s. That nothing waits for it is
 what the [threads](threads.md) are for.
+
+**[2026-12-30] Payments no longer wait for a full block.** Serving and the mempool have
+threads of their own since. The same minute, with full blocks:
+
+| | One thread for all | Serving apart | The mempool too |
+|---|---|---|---|
+| A payment asked for, 99 of 100 within | 17 ms | 10 ms | 6 ms |
+| The longest | 2.05 s | 36 to 45 ms | 19 to 20 ms |
+| A payment sent to the node and passed on, 99 of 100 within | | 1.54 to 1.62 s | 0.25 s |
+| All | | 2.08 to 3.51 s | 0.25 s; 2.07 s in one run of two |
+| Packets lost, as the node didn't take them in | 183 | 30 to 377 | 375 to 437 |
+| The node's memory at its peak | 253 MB | 259 MB | 267 MB |
+
+What's left: the packets lost, while a block's parts come from many peers at once. In the
+run with the 2.07 s, an answer the node waited for never reached it, most likely one of
+those, and it asks again only after 2 s.
 
 ## Order of work
 

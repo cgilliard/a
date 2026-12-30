@@ -29,7 +29,9 @@ scenario=mempool
 limits=(--longest-wait 3s --block-told 2s --tx-told 2s --lost 0 --ended 0 --unanswered 50)
 
 # With full blocks, 24 hosts take 2 MB each, 8 at a time, a second or two each. And
-# the node does nothing else for 2 s as it applies one, so all it's to pass on waits.
+# the node tells of one once it has applied it, which takes about 2 s. Payments don't
+# wait for that; but packets are lost as a block comes in, and the node asks again for
+# what doesn't come only after 2 s.
 full_limits=(--longest-wait 15s --block-told 6s --tx-told 6s "${limits[@]:6}")
 
 against="" length=""

@@ -4,7 +4,8 @@
 //! fetching ([`Fetch`]); takes the blocks mined here as any block; and tells
 //! peers of its tip. See `docs/protocol.md`, "Following a chain". What peers
 //! ask for is served on other threads ([`crate::serving`]), which read it by
-//! what [`Keeper::reads`] gives them.
+//! what [`Keeper::reads`] gives them; and the transactions that wait for a block
+//! are another's ([`crate::mempool`], by [`Keeper::mempool`]).
 //!
 //! Only the logic: no sockets, no threads and no clock, as fetching has it.
 //! It's told of peers as they come and go, of what they send, and when;
@@ -21,7 +22,9 @@
 //!   the store's, the store's blocks are undone first, once the first of
 //!   the other's has come. With the last, `sync.dat` goes.
 //! - **A block mined here** is taken as any is, if it's after the tip and
-//!   nothing is being synced; and a job ([`Job`]) is to be had only then.
+//!   nothing is being synced; and a job ([`Job`]) is to be had only then. Its
+//!   transactions are the mempool's, once that has followed the chain to our tip
+//!   ([`Keeper::may_choose`]).
 //! - **A `TIP`** of our tip goes to each peer as it connects, to all when
 //!   the tip moves, and to all every [`TIPS_EVERY`].
 
@@ -40,13 +43,12 @@ use crate::error::Error;
 use crate::fetch::{self, Batch, FIRST_RTT, Fetch, Micros, SECOND};
 use crate::header::{Header, MEDIAN};
 use crate::header_sync::{HeaderSync, Told};
+use crate::mempool::{self, Mempool};
 use crate::mining::{Hex, Job, Made};
 use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
 use crate::page_file::Disk;
 use crate::peers::Link;
-use crate::pool::{self, AtTip, Pool};
-use crate::relay::{Came, Relay};
-use crate::serve::{self, Host};
+use crate::pool::{self, Pool, Refusal, Texts, Worth};
 use crate::serving::Reads;
 use crate::stamp::BRANCH;
 use crate::state::MAX_CHANGES;
@@ -85,13 +87,15 @@ const BUSY: Micros = 10 * fetch::MILLI;
 /// Batches of headers fetched at once, in header sync.
 const AHEAD: u32 = 4;
 
-/// What the keeper does to the world: sends, as serving does; bans; and
-/// logs, to the main log.
-pub trait Out: serve::Out {
-	/// The peer `peer` sent what isn't: it's let go for a while.
-	fn ban(&mut self, peer: usize);
+/// What the keeper does to the world: sends and bans, as the mempool does;
+/// gives that transactions of our own; and logs, to the main log.
+pub trait Out: mempool::Out {
 	/// The peer `from` told of `addr`, whom we'd be connected to.
 	fn dial(&mut self, from: usize, addr: SocketAddrV4);
+	/// The transaction `bytes`, made here (or handed to us to send on), to the
+	/// mempool, which holds it to the state at our tip: what came of it; none if
+	/// the mempool has stopped.
+	fn offer(&mut self, bytes: &[u8]) -> Option<Result<Hash, Refusal>>;
 	fn log(&mut self, line: fmt::Arguments);
 }
 
@@ -161,7 +165,6 @@ struct Peer {
 	banned: bool,
 	/// Its address, as we reach it: for `FOLLOWERS`.
 	addr: std::net::SocketAddrV4,
-	host: Host,
 	ours: [u8; 16],
 	theirs: [u8; 16],
 	/// When it was last told our tip for telling one of less work.
@@ -175,7 +178,6 @@ impl Peer {
 		on: false,
 		banned: false,
 		addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
-		host: (std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
 		ours: [0; 16],
 		theirs: [0; 16],
 		answered: None,
@@ -235,22 +237,25 @@ struct World<D: Disk, P> {
 	/// The state being taken at a sync point, if one is.
 	taking: take::Taking,
 	spent: Vec<u64>,
-	/// The transactions waiting for a block, held to the state at the tip.
-	pool: Pool<Signing>,
+	/// The transactions waiting for a block, which the mempool's thread keeps;
+	/// and the rules it holds them to.
+	texts: Texts,
+	relay: pool::Rules,
 	/// Their IDs, the best paying first, as a block is chosen; and how many
 	/// leaves a block's proof may take.
-	best: Vec<Hash>,
+	best: Vec<(Hash, Worth)>,
 	mine_leaves: usize,
-	/// Telling peers of the pool's, and fetching what they tell of.
-	relay: Relay,
 	/// The node's wallet, if it has one; and when its file was written
 	/// last, in seconds.
 	wallet: Option<Wallet>,
 	wallet_saved: u64,
+	/// Its transactions that were in blocks undone, to be given to the mempool
+	/// again.
+	again: Vec<Vec<u8>>,
 	/// The node's aux leaves, if it keeps them.
 	aux: Option<Aux>,
-	/// The second the pool was last let expire, and the wallet told.
-	expired: u64,
+	/// The second the wallet was last told what the pool holds.
+	told_wallet: u64,
 	/// Room for a block.
 	block: Vec<u8>,
 	packet: [u8; MAX_PACKET_SIZE],
@@ -263,9 +268,18 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<File, P> {
 		let aux = self.world.aux.as_ref();
 		Ok(Reads {
 			store: self.world.store.file_reader()?,
-			texts: self.world.pool.texts(),
+			texts: self.world.texts.clone(),
 			aux: aux.map(|aux| (aux.kept.reader(), aux.files.reader())),
 		})
+	}
+
+	/// What the mempool's thread keeps the transactions by that wait for a block,
+	/// with the ids of what it asks for made with the secret `key`. There's to be
+	/// one of it. Allocates.
+	pub fn mempool(&self, key: &[u8; 32]) -> Result<Mempool<File>, Error> {
+		let world = &self.world;
+		let pool = Pool::of(crate::network::MAIN, world.relay, world.texts.clone());
+		Mempool::new(pool, world.peers.len(), world.store.followed_by()?, key)
 	}
 }
 
@@ -340,18 +354,19 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			failed: None,
 			taking: take::Taking::new(fetch::UNIT_ROOMS),
 			spent,
-			pool: Pool::new(crate::network::MAIN, sizes.relay, sizes.pool),
+			texts: Texts::new(sizes.pool),
+			relay: sizes.relay,
 			best: Vec::new(),
 			mine_leaves: sizes.mine_leaves,
-			relay: Relay::new(sizes.peers, &key),
 			wallet: None,
 			wallet_saved: 0,
+			again: Vec::new(),
 			aux: None,
-			expired: 0,
+			told_wallet: 0,
 			block: vec![0; block_bytes::MOST],
 			packet: [0; MAX_PACKET_SIZE],
 		};
-		world.best.reserve_exact(world.pool.most());
+		world.best.reserve_exact(world.texts.most());
 		world.refresh_tip()?;
 		world.syncing = world.is_syncing();
 		Ok(Self { fetch, world })
@@ -370,7 +385,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 	/// Gives it `wallet`, caught up with the chain: from the blocks kept
 	/// since the one it followed last, if they are; else by reading the
 	/// state. Its payments that were in the pool are given to it again, as
-	/// the pool isn't kept, as arriving at `secs`. Allocates.
+	/// the pool isn't kept. Allocates.
 	pub fn with_wallet(
 		&mut self,
 		wallet: Wallet,
@@ -382,13 +397,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		world.wallet = Some(wallet);
 		world.catch_up(out)?;
 		let wallet = world.wallet.as_ref().expect("given");
-		let (state, next) = (world.store.state(), world.store.tip().height + 1);
 		for bytes in wallet.pending_bytes() {
-			let mut unspent = AtTip { state, next };
-			// One that isn't taken is let go, as the pool's dropped are.
-			if let Ok(id) = world.pool.offer(bytes, None, world.secs, &mut unspent)? {
-				world.relay.taken(&id, bytes.len() as u32);
-			}
+			// (One that isn't taken is let go, as the pool's dropped are.)
+			out.offer(bytes);
 		}
 		world.save_wallet(true, out);
 		Ok(())
@@ -477,18 +488,23 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 
 	/// The relay rules the pool holds transactions to.
 	pub fn rules(&self) -> pool::Rules {
-		self.world.pool.rules()
+		self.world.relay
 	}
 
 	/// How many transactions the pool holds, and how many bytes.
 	pub fn pool_size(&self) -> (usize, usize) {
-		(self.world.pool.len(), self.world.pool.held())
+		self.world.texts.held()
 	}
 
-	/// What the pool's transactions pay the wallet, if there's one.
+	/// What the pool's transactions pay the wallet, if there's one. Allocates.
 	pub fn unconfirmed(&self) -> Option<Vec<Incoming>> {
-		let world = &self.world;
-		Some(world.wallet.as_ref()?.unconfirmed(world.pool.each()))
+		let (wallet, texts) = (self.world.wallet.as_ref()?, &self.world.texts);
+		// (One at a time, so the pool can change meanwhile.)
+		let held = texts.ids().into_iter().filter_map(|id| texts.get(&id));
+		// Those our tip's block took may be in the pool for a moment more.
+		let state = self.world.store.state();
+		let there = |position| matches!(state.get(position), Ok(Some(_)));
+		Some(wallet.unconfirmed(held, |transaction| transaction.positions().all(there)))
 	}
 
 	/// The height synced to, if a chain is being synced past the block
@@ -509,27 +525,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		}
 	}
 
-	/// The transactions waiting for a block.
-	#[cfg(test)]
-	pub(crate) fn pool(&self) -> &Pool<Signing> {
-		&self.world.pool
-	}
-
-	/// The transaction `bytes`, made here (or handed to us to send on), at
-	/// `secs`: into the pool, held to the state at the tip, if it holds to
-	/// the rules; or why not. Allocates nothing, but to build an error.
-	pub fn offer(&mut self, bytes: &[u8], secs: u64) -> Result<Result<Hash, pool::Refusal>, Error> {
-		let world = &mut self.world;
-		world.secs = secs;
-		let (state, next) = (world.store.state(), world.store.tip().height + 1);
-		let mut unspent = AtTip { state, next };
-		let offered = world.pool.offer(bytes, None, secs, &mut unspent)?;
-		if let Ok(id) = offered {
-			world.relay.taken(&id, bytes.len() as u32);
-		}
-		Ok(offered)
-	}
-
 	/// Whether a chain is being synced: then nothing's to be mined.
 	pub fn syncing(&self) -> bool {
 		self.world.syncing
@@ -541,28 +536,32 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		self.world.moves
 	}
 
+	/// Whether it's time to choose what the next block has ([`Keeper::job`]): not
+	/// until the mempool has done all that our tip asks, unless there's to be no
+	/// block.
+	pub fn may_choose(&self) -> bool {
+		self.world.syncing || self.world.followed()
+	}
+
 	/// Whether the peer `peer` is connected.
 	pub fn connected(&self, peer: usize) -> bool {
 		self.world.peers[peer].on
 	}
 
-	/// The peer `peer`, of `host`, is connected by `link`, at `now`: it's
-	/// told of our tip.
-	pub fn connect(&mut self, peer: usize, (link, host): (&Link, Host), out: &mut impl Out) {
+	/// The peer `peer` is connected by `link`: it's told of our tip.
+	pub fn connect(&mut self, peer: usize, link: &Link, out: &mut impl Out) {
 		self.disconnect(peer);
 		let rtt = link.rtt.map_or(FIRST_RTT, |rtt| rtt.as_micros() as Micros);
 		self.world.peers[peer] = Peer {
 			on: true,
 			banned: false,
 			addr: link.addr,
-			host,
 			ours: link.ours,
 			theirs: link.theirs,
 			answered: None,
 			owed: false,
 		};
 		self.fetch.connect(peer, link.theirs, link.outbound, rtt);
-		self.world.relay.connect(peer, link.theirs);
 		self.world.tell(peer, out);
 		self.world.tell_follows(peer, false, out);
 	}
@@ -574,7 +573,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		}
 		self.fetch.disconnect(peer);
 		self.world.headers.disconnect(peer);
-		self.world.relay.disconnect(peer);
 		if let Some(aux) = &mut self.world.aux {
 			aux.disconnect(peer);
 		}
@@ -608,49 +606,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				}
 				true
 			}
-			Type::Have => {
-				if header.id == from.ours
-					&& let Some(entries) = packet::read_have(bytes)
-				{
-					let pool = &world.pool;
-					let max_tx = pool.rules().max_tx;
-					world.relay.have(peer, entries, |id| pool.knows(id), max_tx);
-				}
-				true
-			}
-			Type::TxFragment => match world.relay.fragment(peer, &header, bytes, now) {
-				Came::Nothing => false,
-				Came::Whole(room) => {
-					let (id, tx) = world.relay.whole(room);
-					let (state, next) = (world.store.state(), world.store.tip().height + 1);
-					let mut unspent = AtTip { state, next };
-					let offered =
-						world
-							.pool
-							.offer(tx, Some((id, from.host)), secs, &mut unspent)?;
-					let len = tx.len() as u32;
-					let stamped = Transaction::read(tx).is_ok_and(|tx| tx.stamp().is_some());
-					let another = offered.is_err_and(|r| r.is_of_this_copy(stamped));
-					match offered {
-						Ok(id) => world.relay.taken(&id, len),
-						Err(refused) if refused.bans() => {
-							self.fetch.disconnect(peer);
-							world.ban(peer, out);
-						}
-						Err(_) => {}
-					}
-					match another {
-						true => world.relay.ask_another(room),
-						false => world.relay.offered(room),
-					}
-					true
-				}
-				Came::Ban => {
-					self.fetch.disconnect(peer);
-					world.ban(peer, out);
-					false
-				}
-			},
 			Type::Follows => {
 				if header.id == from.ours
 					&& let Some(follows) = packet::read_follows(bytes)
@@ -684,7 +639,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 				}
 				true
 			}
-			Type::NoBlock if world.relay.no_block(peer, &header.id) => true,
 			Type::BlockFragment | Type::Headers | Type::State | Type::Leaves | Type::File => {
 				let mut acting = Acting { world, out };
 				self.fetch.fragment(peer, &header, bytes, now, &mut acting)
@@ -718,7 +672,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			wake = wake.min(now + BUSY);
 		}
 		let world = &mut self.world;
-		wake = wake.min(world.relay.poll(now, &world.pool, out));
 		if world.told_at.is_none_or(|at| now >= at + TIPS_EVERY) {
 			for peer in 0..world.peers.len() {
 				world.tell(peer, out);
@@ -732,7 +685,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		if let Some(at) = aux_wake {
 			wake = wake.min(at);
 		}
-		world.expire();
+		world.tell_wallet();
 		world.save_wallet(false, out);
 		world.after()?;
 		Ok(wake)
@@ -841,7 +794,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		use crate::state::MAX_BODY;
 		use crate::state_tree::OUTPUT;
 		let mut best = std::mem::take(&mut self.best);
-		self.pool.best(&mut best);
+		self.texts.best(&mut best);
 		// The root's leaf, and those of what goes ahead, and last.
 		let after = Leaves::after_others(&OUR_ROOMS);
 		let mut leaves = [Leaves::new(&OUR_ROOMS), after, after];
@@ -862,9 +815,13 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		};
 		// The reward is always there.
 		let mut body = OUTPUT;
-		for id in &best {
-			let bytes = self.pool.get(id).expect("an ID of the pool's");
-			let transaction = Transaction::read(&bytes).expect("held");
+		for (id, _) in &best {
+			// (It may have gone since they were listed.)
+			let Some(len) = self.texts.read(id, &mut self.block) else {
+				continue;
+			};
+			let bytes = &self.block[..len];
+			let transaction = Transaction::read(bytes).expect("held");
 			let (spends, outputs) = (transaction.positions().len(), transaction.outputs().len());
 			let more = block_body::body_bytes(&transaction);
 			if body + more > MAX_BODY || !job.has_room(bytes.len(), spends, outputs) {
@@ -875,7 +832,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			let Some((counted, goes)) = room else {
 				continue;
 			};
-			match job.add_in(goes, &bytes, self.store.state()) {
+			match job.add_in(goes, bytes, self.store.state()) {
 				Ok(true) => (leaves, body) = (counted, body + more),
 				Ok(false) => {}
 				Err(e) => {
@@ -1372,23 +1329,28 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		Ok(())
 	}
 
-	/// Notes what of the wallet's the pool let go, once a second; and writes
-	/// its file if it's changed, or if `now`, or a while after it followed
-	/// another block. A write that fails is told of, and tried again.
-	/// Once a second: the pool lets go of what it's held too long, and the
-	/// wallet notes which of its own the pool no longer has.
-	fn expire(&mut self) {
-		if self.secs == self.expired {
+	/// Whether the mempool is where our chain is: all that the tip asks of what
+	/// it holds is done.
+	fn followed(&self) -> bool {
+		self.texts.follows() == self.store.state().tip()
+	}
+
+	/// Once a second: the wallet notes which of its own the pool no longer has.
+	fn tell_wallet(&mut self) {
+		// (Till the mempool is where the chain is, what a block that's undone had
+		// may be in neither.)
+		if self.secs == self.told_wallet || !self.followed() {
 			return;
 		}
-		self.expired = self.secs;
-		self.pool.expire(self.secs);
+		self.told_wallet = self.secs;
 		if let Some(wallet) = &mut self.wallet {
-			let pool = &self.pool;
-			wallet.dropped(|id| pool.get(id).is_some());
+			let texts = &self.texts;
+			wallet.dropped(|id| texts.has(id));
 		}
 	}
 
+	/// Writes the wallet's file if it's changed, or if `now`, or a while after it
+	/// followed another block. A write that fails is told of, and tried again.
 	fn save_wallet(&mut self, now: bool, out: &mut impl Out) {
 		let Some(wallet) = &mut self.wallet else {
 			return;
@@ -1743,40 +1705,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			if !self.kept(undone.map(|()| true), false) {
 				return true;
 			}
-			// What the block took can come back, and what spent its outputs
-			// goes.
-			let (state, next) = (self.store.state(), self.store.tip().height + 1);
-			let mut unspent = AtTip { state, next };
-			let followed = self
-				.pool
-				.undone(state.next_position(), self.secs, &mut unspent);
-			if !self.kept(followed.map(|()| true), false) {
-				return true;
-			}
 			// What of the wallet's was in it is given to the pool again.
 			if let Some(wallet) = &mut self.wallet {
 				let tip = self.store.tip();
 				let at = (u64::from(tip.height), &tip.id());
 				let state = self.store.state();
 				let again = wallet.undone(at, state.next_position(), |p| state.get(p));
-				let again = match again {
-					Ok(again) => again,
+				match again {
+					Ok(again) => self.again.extend(again),
 					Err(error) => {
 						self.failed.get_or_insert(error);
 						return true;
-					}
-				};
-				for bytes in again {
-					let next = self.store.tip().height + 1;
-					let mut unspent = AtTip { state, next };
-					let offered = self.pool.offer(&bytes, None, self.secs, &mut unspent);
-					match offered {
-						Ok(Ok(id)) => self.relay.taken(&id, bytes.len() as u32),
-						Ok(Err(_)) => {}
-						Err(error) => {
-							self.failed.get_or_insert(error);
-							return true;
-						}
 					}
 				}
 			}
@@ -1787,6 +1726,10 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			));
 		}
 		let taken = self.take(bytes, true);
+		// (Those that the block has too are refused.)
+		for bytes in std::mem::take(&mut self.again) {
+			out.offer(&bytes);
+		}
 		match self.kept(taken, Ok((Header::default(), 0))) {
 			Ok((header, _)) if header.height == 0 => true,
 			Err(Refused::Change) => {
@@ -1836,20 +1779,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			Ok(checked) => checked,
 			Err(refused) => return Ok(Err(refused)),
 		};
-		let (header, outputs, ops) = (checked.header, checked.outputs.len(), checked.ops);
+		let (header, outputs) = (checked.header, checked.outputs.len());
 		match self.store.extend(&header, bytes, checked.change) {
 			Err(e) if block_check::is_false_change(&e) => return Ok(Err(Refused::Change)),
 			extended => extended?,
 		}
-		self.pool.named(ops);
-		self.pool.taken(self.spent.iter().copied());
-		// What came before this block, of what follows from it: it's for the
-		// next, and for peers to be told of.
-		let (state, next) = (self.store.state(), header.height + 1);
-		let relay = &mut self.relay;
-		(self.pool).ready(self.secs, &mut AtTip { state, next }, |id, len| {
-			relay.taken(id, len);
-		})?;
 		if let Some(wallet) = &mut self.wallet {
 			// (Read again for its outputs: what was checked held `spent`.)
 			let block = block_bytes::read(bytes, &mut self.spent).expect("read as it was checked");
@@ -2404,6 +2338,8 @@ mod tests {
 	/// the room for it made at the start. Lines are only counted while
 	/// `quiet`.
 	struct Sent {
+		/// The node's mempool: none while it's at work itself.
+		mempool: Option<Box<Mempool<File>>>,
 		packets: Vec<(usize, usize, [u8; MAX_PACKET_SIZE])>,
 		bans: Vec<usize>,
 		dials: Vec<SocketAddrV4>,
@@ -2417,6 +2353,7 @@ mod tests {
 			let mut packets = Vec::with_capacity(SENDS);
 			touch::vec(&mut packets, (0, 0, [0; MAX_PACKET_SIZE]));
 			Self {
+				mempool: None,
 				packets,
 				bans: Vec::with_capacity(16),
 				dials: Vec::with_capacity(64),
@@ -2434,7 +2371,7 @@ mod tests {
 		}
 	}
 
-	impl serve::Out for Sent {
+	impl crate::serve::Out for Sent {
 		fn send(&mut self, peer: usize, packet: &[u8]) {
 			assert!(
 				self.packets.len() < SENDS,
@@ -2446,9 +2383,15 @@ mod tests {
 		}
 	}
 
-	impl Out for Sent {
+	impl mempool::Out for Sent {
 		fn ban(&mut self, peer: usize) {
 			self.bans.push(peer);
+		}
+	}
+
+	impl Out for Sent {
+		fn offer(&mut self, bytes: &[u8]) -> Option<Result<Hash, Refusal>> {
+			Some(self.mempool.as_mut()?.offer(bytes, now()).unwrap())
 		}
 
 		fn dial(&mut self, _: usize, addr: SocketAddrV4) {
@@ -2464,7 +2407,8 @@ mod tests {
 	}
 
 	/// A node: its keeper, of a store in `dir`, and what it sent. What it
-	/// serves is by what its serving thread does, read from the same files.
+	/// serves is by what its serving thread does, read from the same files; and
+	/// its pool is what its mempool thread's is, which follows its chain.
 	struct Node {
 		keeper: Keeper<File, Proof>,
 		serving: Serving,
@@ -2557,11 +2501,13 @@ mod tests {
 				rate: None,
 				disk_readers: 0,
 			};
+			let mut sent = Sent::new();
+			sent.mempool = Some(Box::new(keeper.mempool(&[7; 32]).unwrap()));
 			Self {
 				reads: AtOnce::new(keeper.reads().unwrap()),
 				serving: Serving::new(SIZES.peers, &sizes),
 				keeper,
-				sent: Sent::new(),
+				sent,
 				dir,
 				wake: 0,
 				rules,
@@ -2570,11 +2516,51 @@ mod tests {
 
 		fn connect(&mut self, peer: usize, link: &Link) {
 			self.serving.connect(peer, link, host(peer));
-			(self.keeper).connect(peer, (link, host(peer)), &mut self.sent);
+			self.mempool(|mempool, _| mempool.connect(peer, link, host(peer)));
+			self.keeper.connect(peer, link, &mut self.sent);
+		}
+
+		/// `f`, on its mempool, and where that sends.
+		fn mempool<T>(&mut self, f: impl FnOnce(&mut Mempool<File>, &mut Sent) -> T) -> T {
+			let mut mempool = self.sent.mempool.take().unwrap();
+			let result = f(&mut mempool, &mut self.sent);
+			self.sent.mempool = Some(mempool);
+			result
+		}
+
+		/// The transactions waiting for a block, as far as the mempool has
+		/// followed the chain.
+		fn pool(&self) -> &Pool<Signing> {
+			self.sent.mempool.as_ref().unwrap().pool()
+		}
+
+		/// The same, once the mempool is where the chain is.
+		fn pool_at_tip(&mut self) -> &Pool<Signing> {
+			self.mempool(|mempool, _| mempool.follow_all(now()).unwrap());
+			self.pool()
+		}
+
+		/// The job the miner is given, into `job`: whether there's one.
+		fn job(&mut self, job: &mut Job) -> bool {
+			self.pool_at_tip();
+			assert!(self.keeper.may_choose());
+			self.keeper.job(job).unwrap()
+		}
+
+		/// What its prompt is answered: to `request`.
+		fn asked(&mut self, request: crate::console::Request) -> crate::console::Reply {
+			let to = (&mut self.keeper, &mut self.sent);
+			crate::console::answer(to, request, now(), 3, None)
+		}
+
+		/// The transaction `bytes`, made here, to the mempool.
+		fn offer(&mut self, bytes: &[u8], secs: u64) -> Result<Hash, Refusal> {
+			self.mempool(|mempool, _| mempool.offer(bytes, secs).unwrap())
 		}
 
 		fn disconnect(&mut self, peer: usize) {
 			self.serving.disconnect(peer);
+			self.mempool(|mempool, _| mempool.disconnect(peer));
 			self.keeper.disconnect(peer);
 		}
 
@@ -2587,12 +2573,24 @@ mod tests {
 				(self.serving.packet(peer, bytes, at.0, reads, sent)).unwrap();
 				return true;
 			}
-			(self.keeper.packet(peer, bytes, at, &mut self.sent)).unwrap()
+			let its = kind.is_ok_and(mempool::Queue::takes);
+			if its || kind.is_ok_and(|kind| kind == Type::NoBlock) {
+				self.mempool(|mempool, sent| mempool.packet(peer, bytes, at, sent).unwrap());
+			}
+			if its {
+				return true;
+			}
+			let moves = self.keeper.moves();
+			let soon = (self.keeper.packet(peer, bytes, at, &mut self.sent)).unwrap();
+			// (The mempool is woken as the tip moves.)
+			soon || self.keeper.moves() != moves
 		}
 
 		/// What's due: when more is.
 		fn poll(&mut self, at: (Micros, u64)) -> Micros {
 			let wake = self.keeper.poll(at, &mut self.sent).unwrap();
+			// (It looks at the tip each time it's woken.)
+			let wake = wake.min(self.mempool(|mempool, sent| mempool.poll(at, sent).unwrap()));
 			let (reads, sent) = (&mut self.reads, &mut self.sent);
 			let serves = self.serving.poll(at.0, reads, sent).unwrap();
 			if let Some(e) = reads.trouble.take() {
@@ -2630,7 +2628,7 @@ mod tests {
 			let mut ids = Vec::new();
 			for _ in 0..blocks {
 				// Handed over as the node hands it to its miner's thread.
-				assert!(self.keeper.job(&mut given).unwrap());
+				assert!(self.job(&mut given));
 				exchange.post(&given);
 				exchange.take(&mut job);
 				let to = (to, &mut rng);
@@ -2649,8 +2647,13 @@ mod tests {
 					.mined(&bytes, made, now(), &mut self.sent)
 					.unwrap();
 				assert_eq!(mined, Mined::Taken(job.header.height + 1));
+				// The next job waits till the mempool has followed.
+				assert!(!self.keeper.may_choose());
 				ids.push(self.keeper.tip().id());
 			}
+			self.pool_at_tip();
+			// (What's mined wakes it.)
+			self.wake = 0;
 			ids
 		}
 
@@ -2683,7 +2686,7 @@ mod tests {
 	const MANY: u64 = 5_000;
 
 	/// Each a host of its own, as nodes on one machine are.
-	fn host(of: usize) -> Host {
+	fn host(of: usize) -> crate::serve::Host {
 		(IpAddr::V4(Ipv4Addr::LOCALHOST), 1000 + of as u16)
 	}
 
@@ -2894,7 +2897,7 @@ mod tests {
 		assert!(!net.nodes[1].logged("Taking the state"));
 		// What it holds for a block is of its state: one taken, it's let go.
 		let paying = payment(&net.nodes[1], &key, 0, [9; 32], 1_000_000);
-		net.nodes[1].keeper.offer(&paying, now()).unwrap().unwrap();
+		net.nodes[1].offer(&paying, now()).unwrap();
 		// Far behind: it has 5, and the chain goes on to 22 without it. A
 		// block it was fetching is let go as it takes the state.
 		net.nodes[0].disconnect(1);
@@ -2909,17 +2912,25 @@ mod tests {
 		let state = (b.keeper.store().state(), a.keeper.store().state());
 		assert_eq!(state.0.hash(), state.1.hash());
 		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
-		assert!(b.keeper.pool().is_empty());
+		assert!(b.pool().is_empty());
 	}
 
 	/// `key`'s coin at `at` spent, less a fee, back to it, for `ops`.
 	fn naming(node: &Node, key: &SecretKey<Signing>, at: u64, ops: &[crate::name::Op]) -> Vec<u8> {
+		use crate::name::Op;
 		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
 		let from = key.public_key().to_bytes();
 		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
 		let paid = output(&from, value - 1_000_000, &[1, 2, 3, 4]);
 		let inputs = [(from, Input::of(at, &coin))];
-		let mut draft = Draft::with_names(&inputs, &[paid], ops, &[]).unwrap();
+		let updates = ops.iter().filter_map(|op| match op {
+			Op::Update { record } => Some((from, *record)),
+			_ => None,
+		});
+		let updates: Vec<_> = updates.collect();
+		let others = ops.iter().filter(|op| !matches!(op, Op::Update { .. }));
+		let others: Vec<_> = others.copied().collect();
+		let mut draft = Draft::with_names(&inputs, &[paid], &others, &updates).unwrap();
 		assert!(draft.sign(&MAIN, key));
 		draft.as_bytes().to_vec()
 	}
@@ -2938,7 +2949,7 @@ mod tests {
 		let (alice, bob, salt) = (record("alice", me), record("bob", me), [8; 32]);
 		let offer = |a: &mut Node, at, op| {
 			let bytes = naming(a, &key, at, &[op]);
-			a.keeper.offer(&bytes, now()).unwrap().unwrap();
+			a.offer(&bytes, now()).unwrap();
 			a.mine(1);
 		};
 		let commitment = alice.commit(&salt);
@@ -3479,7 +3490,7 @@ mod tests {
 		let plan = wallet.plan(to, &[1, 2, 3, 4], Amount::Units(amount), 30, &rules);
 		let plan = plan.unwrap();
 		let bytes = keys.sign(&plan, &MAIN);
-		node.keeper.offer(&bytes, now()).unwrap().unwrap();
+		node.offer(&bytes, now()).unwrap();
 		node.keeper.wallet_mut().unwrap().sent(&plan, bytes, now())
 	}
 
@@ -3512,7 +3523,7 @@ mod tests {
 	/// What `node`'s prompt answers `line`.
 	fn said(node: &mut Node, line: &str) -> crate::console::Reply {
 		let request = crate::console::Request::Line(line.into());
-		crate::console::answer(&mut node.keeper, request, now(), 3, None)
+		node.asked(request)
 	}
 
 	/// The text `node`'s prompt answers `line`.
@@ -3533,13 +3544,7 @@ mod tests {
 			_ => panic!("{line}: not a plan"),
 		};
 		let bytes = keys.sign(&plan, &MAIN);
-		match crate::console::answer(
-			&mut node.keeper,
-			Request::Signed(plan, bytes),
-			now(),
-			3,
-			None,
-		) {
+		match node.asked(Request::Signed(plan, bytes)) {
 			Reply::Text(text) => format!("{ask}\n{text}"),
 			_ => panic!("not text"),
 		}
@@ -4170,8 +4175,7 @@ mod tests {
 		let typed = typed.iter().map(|line| line.to_string()).collect();
 		let mut lines = Lines(typed, Vec::new());
 		crate::console::prompt::<Signing>(&mut lines, &MAIN, &mut |request| {
-			let keeper = &mut node.keeper;
-			Some(crate::console::answer(keeper, request, now(), 3, None))
+			Some(node.asked(request))
 		});
 		lines.1
 	}
@@ -4329,12 +4333,12 @@ mod tests {
 		};
 		let bytes = keys.sign(&plan, &MAIN);
 		for request in [Request::Signed(plan, bytes), Request::Record(vec![1])] {
-			match answer(&mut a.keeper, request, now(), 3, None) {
+			match answer((&mut a.keeper, &mut a.sent), request, now(), 3, None) {
 				Reply::Text(said) => assert_eq!(said, no_wallet),
 				_ => panic!("not text"),
 			}
 		}
-		assert!(a.keeper.pool().is_empty());
+		assert!(a.pool_at_tip().is_empty());
 		// With a peer table, what's in it.
 		let table = std::sync::Mutex::new(crate::peers::Peers::new(
 			crate::config::NodeConfig::default().peer_limits(),
@@ -4343,7 +4347,13 @@ mod tests {
 			&std::sync::Arc::default(),
 		));
 		let request = Request::Line("peers".into());
-		match answer(&mut a.keeper, request, now(), 3, Some(&table)) {
+		match answer(
+			(&mut a.keeper, &mut a.sent),
+			request,
+			now(),
+			3,
+			Some(&table),
+		) {
 			Reply::Text(said) => assert!(said.starts_with("0 connected"), "{said}"),
 			_ => panic!("not text"),
 		}
@@ -4704,7 +4714,7 @@ mod tests {
 		);
 		let record = wallet::seal(&[1; 16], "new", &mut Rng::new().unwrap());
 		let request = crate::console::Request::Record(record);
-		match crate::console::answer(&mut a.keeper, request, now(), 3, None) {
+		match a.asked(request) {
 			crate::console::Reply::Text(said) => {
 				assert!(said.starts_with("The wallet's file couldn't be written: "));
 			}
@@ -5176,7 +5186,7 @@ mod tests {
 		let ask = |net: &mut Net, line: String| all_prompted(&mut net.nodes[0], &[&line, "n"]);
 		let said = ask(&mut net, format!("stamp {name}"));
 		assert_eq!(said.last().unwrap(), "Not sent.");
-		assert!(net.nodes[0].keeper.pool().is_empty());
+		assert!(net.nodes[0].pool_at_tip().is_empty());
 		let fee_of = |net: &Net, line: &str| match net.nodes[0].keeper.wallet() {
 			Some(wallet) => {
 				let rate = line.parse().unwrap();
@@ -5213,7 +5223,7 @@ mod tests {
 
 		// b mines it: a finds its proof among the leaves, and c, that has
 		// them from a, checks it.
-		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.run(|net| net.nodes[1].pool().len() == 1);
 		net.nodes[1].mine(1);
 		let first = *net.nodes[1].keeper.tip();
 		net.run(|net| net.nodes[0].logged(&format!("Stamped {hash} in block 7")));
@@ -5276,9 +5286,14 @@ mod tests {
 		// it may be sent again.
 		let other = Hex(&[5; 32]).to_string();
 		all_prompted(&mut net.nodes[0], &[&format!("stamp {other}"), "y"]);
-		net.run(|net| net.nodes[3].keeper.pool().len() == 1 && net.synced(3, 0));
+		net.run(|net| net.nodes[3].pool().len() == 1 && net.synced(3, 0));
 		net.nodes[3].mine(1);
 		net.run(|net| net.synced(0, 3) && net.synced(1, 3) && net.synced(2, 3));
+		assert!(
+			net.nodes
+				.iter_mut()
+				.all(|node| node.pool_at_tip().is_empty())
+		);
 		let said = state(&mut net);
 		assert!(
 			said.contains(&format!(
@@ -5288,7 +5303,7 @@ mod tests {
 		);
 		let sent = all_prompted(&mut net.nodes[0], &[&format!("stamp {other}"), "y"]);
 		assert!(sent.last().unwrap().contains("Sent, as row"), "{sent:?}");
-		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.run(|net| net.nodes[1].pool().len() == 1);
 		net.nodes[1].mine(1);
 		net.run(|net| net.nodes[0].logged(&format!("Stamped {other} in block 9")));
 
@@ -5329,7 +5344,7 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		let hash = Hex(&[5; 32]).to_string();
 		all_prompted(&mut net.nodes[0], &[&format!("stamp {hash}"), "y"]);
-		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.run(|net| net.nodes[1].pool().len() == 1);
 		// b's block has it, but b doesn't serve its leaves: a gives up.
 		net.nodes[1].mine(1);
 		let aux = net.nodes[1].keeper.world.aux.take();
@@ -5442,12 +5457,12 @@ mod tests {
 		assert_eq!(waits(&a), 1);
 		// Asked, and not agreed to: it waits for a block of ours still.
 		all_prompted(&mut a, &[&send, "n"]);
-		assert_eq!((waits(&a), a.keeper.pool().len()), (1, 0));
+		assert_eq!((waits(&a), a.pool_at_tip().len()), (1, 0));
 		// (The block being made is gone on with.)
 		let moves = a.keeper.moves();
 		let sent = all_prompted(&mut a, &[&send, "y"]);
 		assert!(sent.last().unwrap().contains("Sent, as row"), "{sent:?}");
-		assert_eq!((waits(&a), a.keeper.pool().len()), (0, 1));
+		assert_eq!((waits(&a), a.pool_at_tip().len()), (0, 1));
 		assert_eq!(a.keeper.moves(), moves);
 		let said = said_text(&mut a, &mine);
 		assert!(said.starts_with("That's being stamped already: "), "{said}");
@@ -5457,7 +5472,7 @@ mod tests {
 		with_aux(&mut b);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
-		net.run(|net| net.synced(1, 0) && net.nodes[1].keeper.pool().len() == 1);
+		net.run(|net| net.synced(1, 0) && net.nodes[1].pool().len() == 1);
 		net.nodes[1].mine(1);
 		net.run(|net| net.nodes[0].logged(&format!("Stamped {hash} in block 4")));
 		let a = &mut net.nodes[0];
@@ -5913,10 +5928,10 @@ mod tests {
 		// (One of address 0's pays it; the other stays spendable.)
 		assert_eq!(wallet.balance(), (2 * reward, reward));
 		// Passed on: pending for each, the change and what it pays.
-		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		net.run(|net| net.nodes[1].pool().len() == 1);
 		let lines = |net: &mut Net, node: usize, line: &str| -> Vec<String> {
 			let request = console::Request::Line(line.into());
-			match console::answer(&mut net.nodes[node].keeper, request, now(), 3, None) {
+			match net.nodes[node].asked(request) {
 				console::Reply::Text(text) => text.lines().map(String::from).collect(),
 				_ => panic!("not text"),
 			}
@@ -6010,13 +6025,9 @@ mod tests {
 		assert_eq!(read().followed(), Some((2, second)));
 		// A block not of the wallet's: written no sooner than a minute on.
 		a.mine(1);
-		a.keeper
-			.poll((0, at + WALLET_SAVE_EVERY - 1), &mut a.sent)
-			.unwrap();
+		a.poll((0, at + WALLET_SAVE_EVERY - 1));
 		assert_eq!(read().followed(), Some((2, second)));
-		a.keeper
-			.poll((0, at + WALLET_SAVE_EVERY), &mut a.sent)
-			.unwrap();
+		a.poll((0, at + WALLET_SAVE_EVERY));
 		assert_eq!(read().followed(), Some((3, a.keeper.tip().id())));
 		// A payment: written at once. Held by the pool as long as it may be;
 		// then let go, and dropped.
@@ -6024,14 +6035,12 @@ mod tests {
 		let row = pay(&mut a, &keys, &[9; 32], 1_000_000_000);
 		a.poll((0, at));
 		assert_eq!(read().row(row).unwrap().stage, Stage::Pending);
-		a.keeper
-			.poll((0, at + pool::EXPIRY - 1), &mut a.sent)
-			.unwrap();
-		assert_eq!(a.keeper.pool().len(), 1);
-		a.keeper
-			.poll((0, at + pool::EXPIRY + 2), &mut a.sent)
-			.unwrap();
-		assert!(a.keeper.pool().is_empty());
+		a.poll((0, at + pool::EXPIRY - 1));
+		assert_eq!(a.pool_at_tip().len(), 1);
+		a.poll((0, at + pool::EXPIRY + 2));
+		assert!(a.pool_at_tip().is_empty());
+		// (The wallet looks once a second.)
+		a.poll((0, at + pool::EXPIRY + 3));
 		let wallet = a.keeper.wallet().unwrap();
 		assert_eq!(wallet.row(row).unwrap().stage, Stage::Dropped);
 		assert_eq!(wallet.balance(), (2 * reward, 2 * reward));
@@ -6067,9 +6076,9 @@ mod tests {
 		let dir = a.dir.clone();
 		std::mem::forget(a);
 		let mut a = Node::open(dir);
-		assert!(a.keeper.pool().is_empty());
+		assert!(a.pool_at_tip().is_empty());
 		with_wallet(&mut a, 1);
-		assert_eq!(a.keeper.pool().len(), 1);
+		assert_eq!(a.pool_at_tip().len(), 1);
 		a.poll((0, now()));
 		assert_eq!(
 			a.keeper.wallet().unwrap().row(row).unwrap().stage,
@@ -6138,9 +6147,7 @@ mod tests {
 		let ours = keys.addresses();
 		a.mine_to(2, ours[0]);
 		let reward = a.keeper.wallet().unwrap().outputs()[0].value();
-		let ask = |a: &mut Node, line: &str| {
-			console::answer(&mut a.keeper, Request::Line(line.into()), now(), 3, None)
-		};
+		let ask = |a: &mut Node, line: &str| a.asked(Request::Line(line.into()));
 		let text = |a: &mut Node, line: &str| match ask(a, line) {
 			Reply::Text(text) => text,
 			_ => panic!("not text: {line}"),
@@ -6201,18 +6208,12 @@ mod tests {
 			([7, 0, 0, 0], a.keeper.wallet().unwrap().record())
 		);
 		let bytes = keys.sign(&plan, &MAIN);
-		let sent = match console::answer(
-			&mut a.keeper,
-			Request::Signed(plan.clone(), bytes.clone()),
-			now(),
-			3,
-			None,
-		) {
+		let sent = match a.asked(Request::Signed(plan.clone(), bytes.clone())) {
 			Reply::Text(text) => text,
 			_ => panic!("not text"),
 		};
 		assert!(sent.starts_with("Sent, as row 2: "), "{sent}");
-		let again = console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3, None);
+		let again = a.asked(Request::Signed(plan, bytes));
 		assert!(matches!(again, Reply::Text(text) if text == "The pool refused it: Known"));
 		// One of address 0's spent, the change coming: in no block yet.
 		let fee = a.keeper.wallet().unwrap().row(2).unwrap().fee;
@@ -6237,9 +6238,7 @@ mod tests {
 				panic!("nothing to sign: {line}");
 			};
 			let bytes = keys.sign(&plan, &MAIN);
-			let Reply::Text(sent) =
-				console::answer(&mut a.keeper, Request::Signed(plan, bytes), now(), 3, None)
-			else {
+			let Reply::Text(sent) = a.asked(Request::Signed(plan, bytes)) else {
 				panic!("not text");
 			};
 			(ask, sent)
@@ -6315,13 +6314,7 @@ mod tests {
 		};
 		let entropy = wallet::unseal(&record, "").unwrap();
 		let locked = wallet::seal(&entropy, "pass", &mut Rng::new().unwrap());
-		let set = console::answer(
-			&mut a.keeper,
-			Request::Record(locked.clone()),
-			now(),
-			3,
-			None,
-		);
+		let set = a.asked(Request::Record(locked.clone()));
 		assert!(matches!(set, Reply::Text(text) if text == "The wallet's password is set."));
 		assert_eq!(a.keeper.wallet().unwrap().record(), locked);
 		let path = a.dir.join(wallet::FILE);
@@ -6338,7 +6331,7 @@ mod tests {
 				"There's no wallet: the node was started with --no-wallet."
 			);
 		}
-		let none = console::answer(&mut b.keeper, Request::Record(locked), now(), 3, None);
+		let none = b.asked(Request::Record(locked));
 		assert!(matches!(none, Reply::Text(text) if text.starts_with("There's no wallet")));
 		assert!(text(&mut b, "x").starts_with("There's no command 'x'"));
 	}
@@ -6369,11 +6362,11 @@ mod tests {
 		net.run(|net| net.synced(0, 1));
 		let b = &mut net.nodes[1];
 		let paying = payment(b, &key, 0, [9; 32], 1_000_000);
-		let id = b.keeper.offer(&paying, now()).unwrap().unwrap();
-		assert_eq!(b.keeper.offer(&paying, now()).unwrap(), Err(Refusal::Known));
-		assert_eq!(b.keeper.pool().len(), 1);
+		let id = b.offer(&paying, now()).unwrap();
+		assert_eq!(b.offer(&paying, now()), Err(Refusal::Known));
+		assert_eq!(b.pool_at_tip().len(), 1);
 		b.mine(1);
-		assert!(b.keeper.pool().is_empty());
+		assert!(b.pool_at_tip().is_empty());
 		let state = b.keeper.store().state();
 		assert_eq!(state.next_position(), 4);
 		let paid = state.get(2).unwrap().unwrap();
@@ -6382,16 +6375,87 @@ mod tests {
 		// Meanwhile a mines two, of more work than b's one.
 		net.nodes[0].mine(2);
 		net.run(|net| net.synced(1, 0));
-		let b = &net.nodes[1];
+		let b = &mut net.nodes[1];
 		assert!(b.logged("Undid 1 blocks, to 2"), "{:?}", b.sent.lines);
-		assert_eq!(b.keeper.pool().len(), 1);
-		assert_eq!(b.keeper.pool().get(&id).as_deref(), Some(&paying[..]));
+		assert_eq!(b.pool_at_tip().len(), 1);
+		assert_eq!(b.pool_at_tip().get(&id).as_deref(), Some(&paying[..]));
 		net.nodes[1].mine(1);
-		assert!(net.nodes[1].keeper.pool().is_empty());
+		assert!(net.nodes[1].pool_at_tip().is_empty());
 		net.run(|net| net.synced(0, 1));
-		let a = &net.nodes[0];
+		let a = &mut net.nodes[0];
 		assert_eq!(a.keeper.store().state().get(0).unwrap(), None);
-		assert!(a.keeper.pool().is_empty());
+		assert!(a.pool_at_tip().is_empty());
+	}
+
+	/// While the mempool follows the chain to where it's gone, what an undone block
+	/// had may be in neither: so the wallet isn't told that the pool dropped it.
+	#[test]
+	fn a_payment_undone_isnt_dropped_as_the_mempool_follows() {
+		let mut a = Node::new("keeper-undone-pays");
+		let keys = with_wallet(&mut a, 1);
+		a.mine_to(2, keys.addresses()[0]);
+		let b = Node::new("keeper-undone-more-work");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let a = &mut net.nodes[0];
+		let row = pay(a, &keys, &[9; 32], 1_000_000_000);
+		a.mine(1);
+		let stage = |a: &Node| a.keeper.wallet().unwrap().row(row).unwrap().stage;
+		assert_eq!(stage(a), Stage::Confirmed(3));
+		net.nodes[1].mine(2);
+		net.run(|net| net.nodes[0].logged("Undid 1 blocks, to 2"));
+		let at = net.now;
+		let a = &mut net.nodes[0];
+		assert!(a.pool().is_empty() && !a.keeper.world.followed());
+		// (It looks once a second.)
+		a.keeper.poll((at, now() + 2), &mut a.sent).unwrap();
+		assert_eq!(stage(a), Stage::Pending);
+		assert_eq!(a.pool_at_tip().len(), 1);
+		a.keeper.poll((at, now() + 4), &mut a.sent).unwrap();
+		assert_eq!(stage(a), Stage::Pending);
+	}
+
+	/// A block that changes a name takes from the pool what changes it too, though
+	/// they spend nothing alike.
+	#[test]
+	fn a_name_changed_in_a_block_is_changed_by_no_other_in_the_pool() {
+		use crate::block_proof::tests::record;
+		use crate::name::Op;
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let me = key.public_key().to_bytes();
+		let mut a = Node::new("keeper-names-pool-a");
+		a.mine_to(6, me);
+		let (record, salt) = (record("alice", me), [8; 32]);
+		let commitment = record.commit(&salt);
+		let commit = naming(&a, &key, 0, &[Op::Commit { commitment }]);
+		a.offer(&commit, now()).unwrap();
+		a.mine(7);
+		let reveal = Op::Reveal {
+			record,
+			salt,
+			height: 7,
+		};
+		let reveal = naming(&a, &key, 1, &[reveal]);
+		a.offer(&reveal, now()).unwrap();
+		a.mine(1);
+		let b = Node::new("keeper-names-pool-b");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let [ours, its] =
+			[2, 3].map(|at| naming(&net.nodes[0], &key, at, &[Op::Update { record }]));
+		let b = &mut net.nodes[1];
+		b.offer(&ours, now()).unwrap();
+		let pays = naming(b, &key, 4, &[]);
+		b.offer(&pays, now()).unwrap();
+		net.nodes[0].offer(&its, now()).unwrap();
+		net.nodes[0].mine(1);
+		assert!(net.nodes[0].pool().is_empty());
+		net.run(|net| net.synced(1, 0));
+		let pool = net.nodes[1].pool_at_tip();
+		let id = Transaction::read(&pays).unwrap().commitment(&MAIN);
+		assert!(pool.len() == 1 && pool.get(&id).is_some());
 	}
 
 	#[test]
@@ -6407,24 +6471,21 @@ mod tests {
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
 		let paying = payment(&net.nodes[0], &key, 0, [9; 32], 1_000_000);
-		let id = net.nodes[0].keeper.offer(&paying, now()).unwrap().unwrap();
-		let took = net.run(|net| net.nodes[1].keeper.pool().len() == 1);
+		let id = net.nodes[0].offer(&paying, now()).unwrap();
+		let took = net.run(|net| net.nodes[1].pool().len() == 1);
 		assert!(took < SECOND, "{took}");
-		assert_eq!(
-			net.nodes[1].keeper.pool().get(&id).as_deref(),
-			Some(&paying[..])
-		);
+		assert_eq!(net.nodes[1].pool().get(&id).as_deref(), Some(&paying[..]));
 		// One that connects later is told of the pool, and passes it on.
 		net.connect(1, 2);
-		net.run(|net| net.synced(2, 1) && net.nodes[2].keeper.pool().len() == 1);
+		net.run(|net| net.synced(2, 1) && net.nodes[2].pool().len() == 1);
 		net.nodes[1].mine(1);
-		assert!(net.nodes[1].keeper.pool().is_empty());
+		assert!(net.nodes[1].pool_at_tip().is_empty());
 		net.run(|net| net.synced(0, 1) && net.synced(2, 1));
-		assert!(net.nodes.iter().all(|n| n.keeper.pool().is_empty()));
+		assert!(net.nodes.iter_mut().all(|n| n.pool_at_tip().is_empty()));
 		assert!(net.nodes.iter().all(|n| n.sent.bans.is_empty()));
 		// Nor is it told again, or fetched: what's mined is seen.
 		net.run(|net| net.now >= 5 * SECOND);
-		assert!(net.nodes[0].keeper.pool().is_empty());
+		assert!(net.nodes[0].pool_at_tip().is_empty());
 	}
 
 	#[test]
@@ -6447,12 +6508,9 @@ mod tests {
 		let mut draft = draft.stamped(&[5; 32]);
 		assert!(draft.sign(&MAIN, &key));
 		let bytes = draft.as_bytes().to_vec();
-		let id = net.nodes[0].keeper.offer(&bytes, now()).unwrap().unwrap();
-		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
-		assert_eq!(
-			net.nodes[1].keeper.pool().get(&id).as_deref(),
-			Some(&bytes[..])
-		);
+		let id = net.nodes[0].offer(&bytes, now()).unwrap();
+		net.run(|net| net.nodes[1].pool().len() == 1);
+		assert_eq!(net.nodes[1].pool().get(&id).as_deref(), Some(&bytes[..]));
 		let b = &mut net.nodes[1];
 		b.mine(1);
 		let tip = *b.keeper.tip();
@@ -6491,12 +6549,10 @@ mod tests {
 			let mut have = [0; MAX_PACKET_SIZE];
 			let entry = [(id, paying.len() as u32)];
 			let len = packet::have(challenge(0, peer), &entry, &mut have);
-			a.keeper
-				.packet(peer, &have[..len], at, &mut a.sent)
-				.unwrap();
+			a.packet(peer, &have[..len], at);
 		}
 		for (peer, copy) in [(1, &longer), (2, &paying)] {
-			assert!(a.keeper.pool().is_empty());
+			assert!(a.pool_at_tip().is_empty());
 			a.sent.packets.clear();
 			a.poll(at);
 			let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
@@ -6508,12 +6564,10 @@ mod tests {
 			for seq in 0..packet::parts_of(copy.len()) {
 				let mut part = [0; MAX_PACKET_SIZE];
 				let len = packet::tx_fragment(asked, copy, seq, &mut part);
-				a.keeper
-					.packet(peer, &part[..len], at, &mut a.sent)
-					.unwrap();
+				a.packet(peer, &part[..len], at);
 			}
 		}
-		assert_eq!(a.keeper.pool().get(&id).as_deref(), Some(&paying[..]));
+		assert_eq!(a.pool_at_tip().get(&id).as_deref(), Some(&paying[..]));
 		assert!(a.sent.bans.is_empty());
 	}
 
@@ -6549,7 +6603,7 @@ mod tests {
 			a.packet(1, &part[..len], at);
 		}
 		assert_eq!(a.sent.bans, [1]);
-		assert!(a.keeper.pool().is_empty());
+		assert!(a.pool_at_tip().is_empty());
 		// Nor does a part that isn't one go unbanned.
 		net.connect(0, 1);
 		let a = &mut net.nodes[0];
@@ -6563,9 +6617,7 @@ mod tests {
 		});
 		let mut part = [0; MAX_PACKET_SIZE];
 		let len = packet::tx_fragment(asked.expect("asked again"), &said, 0, &mut part);
-		a.keeper
-			.packet(1, &part[..len - 1], at, &mut a.sent)
-			.unwrap();
+		a.packet(1, &part[..len - 1], at);
 		assert_eq!(a.sent.bans, [1, 1]);
 	}
 
@@ -6580,9 +6632,9 @@ mod tests {
 		let mut offered = Vec::new();
 		for (at, fee) in [(0, 1_000_000), (1, 3_000_000), (2, 2_000_000)] {
 			let paying = payment(&node, &key, at, [9; 32], fee);
-			offered.push(node.keeper.offer(&paying, now()).unwrap().unwrap());
+			offered.push(node.offer(&paying, now()).unwrap());
 		}
-		let n = allocations_during(|| assert!(node.keeper.job(&mut job).unwrap()));
+		let n = allocations_during(|| assert!(node.job(&mut job)));
 		assert_eq!(n, 0);
 		let ids: Vec<Hash> = job
 			.transactions()
@@ -6592,10 +6644,10 @@ mod tests {
 		// Of one leaf: the root's room is of 16 heads and 15 signers, and
 		// the reward is a head.
 		node.keeper.world.mine_leaves = 1;
-		assert!(node.keeper.job(&mut job).unwrap());
+		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 3);
 		node.mine(1);
-		assert!(node.keeper.pool().is_empty());
+		assert!(node.pool_at_tip().is_empty());
 		assert_eq!(node.keeper.store().state().next_position(), 7);
 		// A payout of 64 outputs fills the root's leaf, which then hasn't
 		// room for the reward's: it takes two more, one ahead and one of the
@@ -6609,14 +6661,14 @@ mod tests {
 		let from = (key.public_key().to_bytes(), Input::of(at, &coin));
 		let mut draft = Draft::new(&[from], &paid).unwrap();
 		assert!(draft.sign(&MAIN, &key));
-		node.keeper.offer(draft.as_bytes(), now()).unwrap().unwrap();
-		assert!(node.keeper.job(&mut job).unwrap());
+		node.offer(draft.as_bytes(), now()).unwrap();
+		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 0);
 		node.keeper.world.mine_leaves = 2;
-		assert!(node.keeper.job(&mut job).unwrap());
+		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 0);
 		node.keeper.world.mine_leaves = 3;
-		assert!(node.keeper.job(&mut job).unwrap());
+		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 1);
 	}
 
@@ -6662,21 +6714,21 @@ mod tests {
 			.collect();
 		let mut draft = Draft::new(&[(me, Input::of(0, &coin))], &paid).unwrap();
 		assert!(draft.sign(&MAIN, &key));
-		node.keeper.offer(draft.as_bytes(), now()).unwrap().unwrap();
+		node.offer(draft.as_bytes(), now()).unwrap();
 		node.mine(1);
-		assert!(node.keeper.pool().is_empty());
+		assert!(node.pool_at_tip().is_empty());
 		// One of the policy's pays the most.
 		let coin = node.keeper.store().state().get(33).unwrap().unwrap();
 		let best = from_policy(policy, (33, &coin), [9; 32], 9_000_000);
-		node.keeper.offer(&best, now()).unwrap().unwrap();
+		node.offer(&best, now()).unwrap();
 		for at in 1..33 {
 			let paying = payment(&node, &key, at, [9; 32], 1_000_000 + at);
-			node.keeper.offer(&paying, now()).unwrap().unwrap();
+			node.offer(&paying, now()).unwrap();
 		}
 		let mut job = Job::new();
 		let mut order = |node: &mut Node, leaves: usize| {
 			node.keeper.world.mine_leaves = leaves;
-			assert!(node.keeper.job(&mut job).unwrap());
+			assert!(node.job(&mut job));
 			let mut counted = crate::block_proof::Leaves::new(&crate::block_proof::OUR_ROOMS);
 			let policies: Vec<bool> = (job.transactions())
 				.map(|signed| {
@@ -6700,7 +6752,7 @@ mod tests {
 		assert_eq!(order(&mut node, 3), expected);
 		// Mined, and gone from the pool.
 		node.mine(1);
-		assert_eq!(node.keeper.pool().len(), 5);
+		assert_eq!(node.pool_at_tip().len(), 5);
 		assert_eq!(node.keeper.store().state().get(33).unwrap(), None);
 	}
 
@@ -6725,29 +6777,33 @@ mod tests {
 		let a = &mut net.nodes[0];
 		let coin = a.keeper.store().state().get(0).unwrap().unwrap();
 		let locked = from_policy(policy, (0, &coin), [9; 32], 1_000_000);
-		let early = a.keeper.offer(&locked, now()).unwrap();
+		let early = a.offer(&locked, now());
 		assert_eq!(early, Err(Refusal::TooEarly));
 		a.mine(1);
-		let id = a.keeper.offer(&locked, now()).unwrap().unwrap();
+		let id = a.offer(&locked, now()).unwrap();
 		// b has it before it's told of the block.
 		for _ in 0..10_000 {
-			if net.nodes[1].keeper.pool().knows(&id) {
+			if net.nodes[1].pool().knows(&id) {
 				break;
 			}
 			(net.nodes[0].sent.packets)
 				.retain(|(_, _, bytes)| packet::Header::parse(bytes).unwrap().kind != Type::Tip);
 			net.step();
 		}
-		let b = &net.nodes[1].keeper;
-		assert_eq!(b.pool().waits_from(&id), Some(host(0)), "a's share");
-		assert_eq!((b.tip().height, b.pool().len()), (3, 0));
-		net.run(|net| net.nodes[1].keeper.pool().get(&id).is_some());
+		let b = &mut net.nodes[1];
+		assert_eq!(b.pool_at_tip().waits_from(&id), Some(host(0)), "a's share");
+		assert_eq!((b.keeper.tip().height, b.pool_at_tip().len()), (3, 0));
+		net.run(|net| net.nodes[1].pool().get(&id).is_some());
 		assert_eq!(net.nodes[1].keeper.tip().height, 4);
-		net.run(|net| net.nodes[2].keeper.pool().get(&id).is_some());
+		net.run(|net| net.nodes[2].pool().get(&id).is_some());
 		assert_eq!(net.nodes[2].keeper.tip().height, 4);
 		net.nodes[2].mine(1);
 		net.run(|net| net.synced(0, 2) && net.synced(1, 2));
-		assert!(net.nodes.iter().all(|node| node.keeper.pool().is_empty()));
+		assert!(
+			net.nodes
+				.iter_mut()
+				.all(|node| node.pool_at_tip().is_empty())
+		);
 	}
 
 	#[test]
@@ -6789,7 +6845,7 @@ mod tests {
 		let mut job = Job::new();
 		let mut bytes = Vec::with_capacity(block_bytes::MOST);
 		let mut rng = Rng::new().unwrap();
-		assert!(b.keeper.job(&mut job).unwrap());
+		assert!(b.job(&mut job));
 		let to = ([7; 32], &mut rng);
 		let made = mine_on(
 			&job,
@@ -6814,13 +6870,13 @@ mod tests {
 		net.run(|net| net.nodes[1].keeper.syncing());
 		let b = &mut net.nodes[1];
 		assert_ne!(b.keeper.moves(), moves);
-		assert!(!b.keeper.job(&mut job).unwrap());
+		assert!(!b.job(&mut job));
 		assert_eq!(
 			b.keeper.mined(&bytes, made, now(), &mut b.sent).unwrap(),
 			Mined::Syncing
 		);
 		net.run(|net| net.synced(1, 0));
-		assert!(net.nodes[1].keeper.job(&mut job).unwrap());
+		assert!(net.nodes[1].job(&mut job));
 		assert_eq!(job.header, *net.nodes[0].keeper.tip());
 	}
 
@@ -7300,9 +7356,9 @@ mod tests {
 		// And payments passed on: told of, asked for, sent and taken.
 		for at in 0..3 {
 			let paying = payment(&net.nodes[0], &key, at, [9; 32], 1_000_000);
-			net.nodes[0].keeper.offer(&paying, now()).unwrap().unwrap();
+			net.nodes[0].offer(&paying, now()).unwrap();
 		}
-		net.run(|net| net.nodes[1].keeper.pool().len() == 3);
+		net.run(|net| net.nodes[1].pool().len() == 3);
 		assert_eq!(net.allocations, 0);
 	}
 

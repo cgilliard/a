@@ -98,6 +98,11 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
 		self.len == 0
 	}
 
+	/// Each key there is, with what's there, in no order.
+	pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+		self.slots.iter().flatten().map(|(key, value)| (key, value))
+	}
+
 	pub fn is_full(&self) -> bool {
 		self.len == self.most
 	}
@@ -126,6 +131,9 @@ mod tests {
 		assert!(table.insert(1, 'd') && table.is_full());
 		assert!(!table.insert(2, 'e') && !table.contains(&2));
 		assert!(table.insert(1, 'f'), "a key there is changed when full");
+		let mut there: Vec<_> = table.iter().map(|(key, value)| (*key, *value)).collect();
+		there.sort_unstable();
+		assert_eq!(there, [(1, 'f'), (5, 'c'), (9, 'b')]);
 		assert_eq!(table.remove(&9), Some('b'));
 		assert_eq!(
 			(table.remove(&9), table.get(&9), table.len()),

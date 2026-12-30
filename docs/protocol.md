@@ -176,7 +176,7 @@ any state:
 | 15 | `GET_STATE` | 1, 99 to 159 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's tree, height and index in place of the height; see [State download](#state-download). *(Implemented: served.)* |
 | 16 | `STATE` | 1..75 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
 | 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
-| 18 | `HAVE` | 1, at most 1,390 bytes | Chain thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
+| 18 | `HAVE` | 1, at most 1,390 bytes | Mempool thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
 | 19 | `GET_TX` | 1, 85 to 145 bytes | The asker sends; the responder sends `TX_FRAGMENT`s | Asks for runs of parts of a transaction, laid out as `GET_BLOCK` is. *(Proposed.)* |
 | 20 | `GET_LEAVES` | 1, 86 to 146 bytes | The asker sends, for a fetch the operator asked for (`aux get`), and for each block under the follow rules, that for stamps among them; the responder sends `LEAVES` | Asks for runs of parts of the answer for a position of a block's aux tree, laid out as `GET_BLOCK` is but for the position's depth (1) and index (4, little-endian) in place of the height. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
 | 21 | `LEAVES` | 1..75 | The asker | A part of the answer, as `STATE` is of a unit: up to 2,048 leaves, or 16 hashes and up to 8 leaves above them, checked whole against the hash the asker holds. *(Implemented.)* |
@@ -1504,8 +1504,8 @@ calls for it, without a fork.
 
 ### The pool
 
-**Decided:** on the chain thread, which owns the state the pool is held
-to; all its memory made at startup.
+**Decided:** on a thread of its own, the [mempool thread](#mempool-thread), so a
+payment never waits for a block being applied; all its memory made at startup.
 
 - **Size:** `--pool-size`, by default 128 MiB of transactions' bytes: about
   20,000 payments, more than a full block. **Proposed:** besides it, room
@@ -1514,7 +1514,10 @@ to; all its memory made at startup.
   256 bytes of it (524,288 by default), indexed by the position they spend.
   **[agreed 2026-12-27]** And for the names its transactions reveal or
   update, at most one for every 1 KiB of it (131,072 by default), indexed
-  by the name. The pool is full when any is.
+  by the name. The pool is full when any is. **[built, 2026-12-30]** The bytes are
+  kept in cells of 256, each transaction's wherever there are free ones, so none is
+  ever moved and a full pool is as quick as an empty one: 0.035 ms for each payment
+  put in, where moving the others up took 24 ms and 61 at the most.
 - **Admission,** cheapest first:
   1. not known already: in the pool, or seen lately (**Proposed:** one id
      for every 2 KiB of the pool, 65,536 by default, of those taken,
@@ -1532,7 +1535,7 @@ to; all its memory made at startup.
      changed again only once a block has the first, as the record it
      changes is the one the state has. Commits don't stand in each
      other's way: a block takes one, the best paying;
-  5. its signatures: 0.06 ms each, so checked on the chain thread. **[2026-12-28]**
+  5. its signatures: 0.06 ms each, so checked on the mempool thread. **[2026-12-28]**
      Before the state, as anyone may list thousands of other people's outputs:
      3,290 of them, 64 KiB, took 117 ms to look up. Now only their owner can have
      that done;
@@ -1553,7 +1556,8 @@ to; all its memory made at startup.
   again, and what holds comes back. Our miner's transactions undone with a
   block can come back only that way, or by their sender sending them again.
   What's held for a height that an undone block takes back stays, and our
-  miner passes it over until the chain is as high again.
+  miner passes it over until the chain is as high again. How the pool follows
+  the chain while more comes in is under [Mempool thread](#mempool-thread).
 - **What comes early waits [proposed, built 2026-12-28].** A transaction is
   quicker to pass on than a block, so one sent as soon as a block allows it
   gets to other nodes before the block does. Each would refuse it, and as no
@@ -1581,7 +1585,7 @@ to; all its memory made at startup.
     out is still held by its sender, and by every node that has the block
     already.
 - **Expiry:** 14 days in the pool, as in Bitcoin and the reference
-  (looked for once a second, on the chain thread); then
+  (looked for once a second); then
   the id is refused for 14 days more (**Proposed:** kept with the others
   seen, so for as long as they're kept).
 - **Not saved** when the node stops: the wallet gives it its own again as
@@ -1638,12 +1642,11 @@ new to it. **Proposed:**
   96 parts, 4.2 MB in all. At most 4,096 ids wait to be asked for, 64
   first told of by any one peer. Of a length below the smallest
   transaction (178 bytes), or above `--max-tx`, an id isn't asked for.
-- **The chain thread's queue:** transactions' messages (`HAVE`,
-  `TX_FRAGMENT`) come by a queue of their own (1,024 packets), so they
-  never crowd out blocks': the chain thread is woken for them once until
-  it looks, and takes 64 at a time after the blocks' queue. `GET_TX` is
-  answered by the [serving thread](#serving-threads), as `GET_BLOCK` is, at the
-  asker's pace, from the pool.
+- **The queue:** transactions' messages (`HAVE`, `TX_FRAGMENT`) go to the
+  [mempool thread](#mempool-thread) by a queue of its own (1,024 packets), so they
+  never crowd out blocks', nor wait for them. `GET_TX` is answered by the
+  [serving thread](#serving-threads), as `GET_BLOCK` is, at the asker's pace, from the
+  pool.
 
 ### Penalties
 
@@ -1688,8 +1691,8 @@ prover is for small blocks, and a block of more is any other miner's to make.
 
 ### The order of the work
 
-1. The pool, with the relay rules and admission, on the chain thread.
-   (Done.)
+1. The pool, with the relay rules and admission. (Done, on the chain thread;
+   on a thread of its own since 2026-12-30.)
 2. Taking blocks and undoing them: the pool and its shelf follow. (Done.)
 3. `HAVE`, `GET_TX` and `TX_FRAGMENT`, the queue, and fetching. (Done.)
 4. Our miner filling blocks from the pool. (Done.)
@@ -2046,7 +2049,8 @@ socket      │   HELLO, PING, PONG: handled here              │◄──►�
 
 Today, beside the reader, the timer, the stat and the request-log
 threads: a **chain thread**, which owns the chain ([Chain
-thread](#chain-thread)); a **serving thread** and its four **disk readers**
+thread](#chain-thread)); a **mempool thread**, which owns the pool ([Mempool
+thread](#mempool-thread)); a **serving thread** and its four **disk readers**
 ([Serving threads](#serving-threads)); and unless `--no-mine`, a **miner thread**, and the
 prover's threads it works on (see [Mining, for trying the node
 out](#mining-for-trying-the-node-out)). The workers and the state thread
@@ -2576,6 +2580,54 @@ chain allocates nothing, from the headers synced to the blocks taken
 undone. With `--debug`, the parts of blocks and of batches aren't logged as
 they come, as other packets are: a block is up to 1,463 of them.
 
+### Mempool thread
+
+**Decided, implemented** (`src/mempool.rs`). One thread owns the pool: it takes in
+the transactions that peers tell of, checks them, keeps them, and tells other peers.
+It never waits for the chain thread. While a block is applied, it goes on holding
+transactions to the state as it was just before that block.
+
+- **It gets** `HAVE` and `TX_FRAGMENT` from the reader, by a queue of its own of 1,024
+  (about 1.5 MB), and `NO_BLOCK`, which goes to the chain thread too, as it may answer
+  either's ask. The wallet's own payments come by the same queue from the chain thread,
+  which waits for the answer.
+- **It has its own way to the chain's files,** a view of them after the last block
+  applied, as the disk readers have.
+- **It follows the chain by itself.** It looks which block the state is after, and
+  goes there from the last one it followed: down to where the two chains part, if they
+  do, and up through the blocks. Being woken only makes it look sooner.
+- **A block's payments go a few at a time:** 128, about a millisecond, and then it
+  looks for packets again. What comes meanwhile was held to the state after the block,
+  so it isn't touched by what's left to do.
+- **For that moment** the pool still has what the block took, which may stand in the
+  way of what comes: an update of a name, when the block has the one before; or
+  anything, if the pool is full. Those wait, in the room for what comes early, till
+  it's done.
+- **If the tip moves again before it's done,** it goes on from where it is. What came
+  in between may have been held to a block that's since been undone, so it's held to
+  the state again.
+- **If there's no way there,** as when the state was taken from peers, the pool begins
+  anew.
+- **Mining waits for it:** the miner's next job is made once the pool has followed the
+  tip, so that it's of what the next block can have.
+- **An error** reading the chain's files stops the chain thread as one of its own does,
+  and this one with it.
+
+Measured (a laptop, 2026-12-30), as for the serving threads below: 30 payments a second
+from 241 peers, with a full block four times a minute. The time is from a payment being
+told of to the node telling others of it; new ones are told of every 250 ms, so half of
+that is waiting for the next `HAVE`.
+
+| Payments passed on | On the chain thread | On the mempool thread |
+|---|---|---|
+| Half within | 0.13 s | 0.13 s |
+| 99 of 100 within | 1.54 to 1.62 s | 0.25 s |
+| All within | 2.08 to 3.51 s | 0.25 s; 2.07 s in one run of two |
+
+That's as it is with nearly empty blocks (all within 0.25 s). The one payment that took
+2.07 s was asked for as a block's parts were coming in. No answer reached the node, so
+it asked again after its 2 s.
+
 ### Serving threads
 
 **Decided, implemented** (`src/serving.rs`, by the rules of
@@ -2589,7 +2641,7 @@ minutes. So what peers ask for doesn't go by it.
   that's under 400 KB. It has its own copies of the socket and of who's connected,
   so it waits for no other thread. Each ask must carry our challenge to its sender.
 - **Transactions are in memory,** in the pool's room, and it reads them there. The
-  lock on that is held by the pool only while one transaction is put in, moved or
+  lock on that is held by the mempool thread only while one transaction is put in or
   taken out.
 - **The rest is on the disk,** and is read by four **disk readers**, each a
   block or a piece at a time. The serving thread hands them what to read and
@@ -2718,7 +2770,8 @@ Messages with `count == 1` take the same path and are complete on arrival.
 ### State thread
 
 **Proposed.** Workers do checks that don't need shared state in parallel. A
-single thread owns the chain and mempool and applies results in order. Every
+single thread owns the chain and applies results in order. (The mempool has a thread
+of its own: see [Mempool thread](#mempool-thread).) Every
 piece of mutable state has exactly one owning thread; data moves between
 threads as messages.
 
@@ -3361,6 +3414,7 @@ and correctness comes from always being able to recover from that.
 | `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; keyed hashes of any length gathered as BLAKE3 does them, a compression a block or parent; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the chain thread (`chain`, `keeper`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
+| The mempool on a thread of its own, whatever the chain thread does: `mempool`, with `pool` and `relay`; see [Mempool thread](#mempool-thread) | done: it follows the chain by itself, and a full pool is as quick as an empty one |
 | Serving on threads of its own, whatever the chain thread does: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the chain thread; state download next |
 | Workers, routing | later |
