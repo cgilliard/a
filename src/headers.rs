@@ -113,6 +113,42 @@ fn problem(path: &Path, problem: StoreFileProblem) -> Error {
 	})
 }
 
+/// The headers from the height `first` into `out`, a whole number of them, of
+/// the file at `path`, which `disk` is.
+fn read_run((disk, path): (&impl Disk, &Path), first: u32, out: &mut [u8]) -> Result<(), Error> {
+	let offset = HEAD + u64::from(first) * BYTES;
+	(disk.read_at(out, offset)).map_err(|e| io_error(path, &e))?;
+	for (at, line) in out.as_chunks::<{ header::BYTES }>().0.iter().enumerate() {
+		if Header::from_bytes(line).height != first + at as u32 {
+			let offset = offset + at as u64 * BYTES;
+			return Err(problem(path, StoreFileProblem::BadPage(offset)));
+		}
+	}
+	Ok(())
+}
+
+/// What a thread other than the one that appends reads the headers by.
+pub struct Reader<D> {
+	disk: D,
+	path: PathBuf,
+}
+
+impl<D: Disk> Reader<D> {
+	/// See [`Headers::read_run`]. Whether they're there is for the caller to
+	/// know.
+	pub fn read_run(&self, first: u32, out: &mut [u8]) -> Result<(), Error> {
+		read_run((&self.disk, &self.path), first, out)
+	}
+}
+
+impl Headers<File> {
+	/// What another thread reads these by: their file, opened once more.
+	pub fn file_reader(&self) -> Result<Reader<File>, Error> {
+		let file = File::open(&self.path).map_err(|e| io_error(&self.path, &e))?;
+		Ok(self.reader(file))
+	}
+}
+
 /// The final headers, on a disk.
 pub struct Headers<D> {
 	disk: D,
@@ -161,15 +197,16 @@ impl<D: Disk> Headers<D> {
 			u64::from(first) + lines.len() as u64 <= self.len,
 			"headers that are there"
 		);
-		let offset = HEAD + u64::from(first) * BYTES;
-		(self.disk.read_at(out, offset)).map_err(|e| io_error(&self.path, &e))?;
-		for (at, line) in out.as_chunks::<{ header::BYTES }>().0.iter().enumerate() {
-			if Header::from_bytes(line).height != first + at as u32 {
-				let offset = offset + at as u64 * BYTES;
-				return Err(problem(&self.path, StoreFileProblem::BadPage(offset)));
-			}
+		read_run((&self.disk, &self.path), first, out)
+	}
+
+	/// What another thread reads these by, while more are appended. `disk` is
+	/// their file, opened once more.
+	pub fn reader<R: Disk>(&self, disk: R) -> Reader<R> {
+		Reader {
+			disk,
+			path: self.path.clone(),
 		}
-		Ok(())
 	}
 
 	/// Appends `header`, the next one, and syncs: it's there for good when
@@ -226,6 +263,11 @@ impl<D: Disk> Headers<D> {
 	pub fn cut(&mut self, len: u64) {
 		assert!(len <= self.len, "only headers that are there");
 		self.len = len;
+	}
+
+	#[cfg(test)]
+	pub(crate) fn disk(&self) -> &D {
+		&self.disk
 	}
 
 	#[cfg(test)]

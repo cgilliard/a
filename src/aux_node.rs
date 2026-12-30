@@ -103,8 +103,6 @@ pub struct Aux {
 	pub file_follow: Option<(FileGet, FileWanted)>,
 	/// Files to be fetched under rules next, the oldest first.
 	pub file_queue: VecDeque<FileWanted>,
-	/// What went wrong as an answer was read to serve, to be logged.
-	pub trouble: Option<Error>,
 	pub mine: Mine,
 	/// Whether the node mines: if not, no block will have our leaves.
 	pub mines: bool,
@@ -161,7 +159,6 @@ impl Aux {
 			file_get: None,
 			file_follow: None,
 			file_queue: VecDeque::with_capacity(QUEUE),
-			trouble: None,
 			mine: Mine::open(dir)?,
 			mines: true,
 			stamps: Stamps::open(dir)?,

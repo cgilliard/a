@@ -43,9 +43,13 @@
 //! are small ([`SMALL_EACH`]). With all of those in use, a line waits for one.
 //! A transaction is in memory, so it waits for none.
 //!
+//! Reading from a disk may take long, so it's not done here: what's to be read
+//! is handed over with the room for it ([`Source::read`]), and is given back
+//! once it is ([`Serve::came`]). Only the lines that send that wait for it.
+//!
 //! Nothing here has a clock or a socket: what's asked is given, and what's
 //! due is sent at a time, in microseconds. Nothing is allocated after it's
-//! made.
+//! made. The threads are in [`crate::serving`].
 
 use crate::block_bytes;
 use crate::domain::Hash;
@@ -53,9 +57,6 @@ use crate::error::Error;
 use crate::fetch::{Micros, SECOND};
 use crate::header;
 use crate::packet::{self, Asked, BATCH, GetBlock, MAX_PACKET_SIZE, MAX_RUNS, Run, TX_MOST};
-use crate::page_file::Disk;
-use crate::state_unit::Unit;
-use crate::store::Store;
 use crate::touch;
 use std::net::{IpAddr, SocketAddr};
 
@@ -103,9 +104,33 @@ pub fn host_of(addr: &SocketAddr) -> Host {
 pub trait Source {
 	/// Whether there's what `what` names, now.
 	fn has(&mut self, what: &What) -> Result<bool, Error>;
-	/// Its bytes, into the front of `buf` (room for the longest of its kind):
-	/// how many, or `None` if it isn't there now.
-	fn read(&mut self, what: &What, buf: &mut [u8]) -> Result<Option<usize>, Error>;
+	/// Reads what `read` names. It's given back read, if that takes no time
+	/// worth the name, as a transaction has to be; else it's kept, and given
+	/// to [`Serve::came`] later.
+	fn read(&mut self, read: Read) -> Result<Option<Read>, Error>;
+}
+
+/// Something to be read whole, or that has been, and the room for it.
+pub struct Read {
+	pub what: What,
+	/// Its bytes go into the front: it's room for the longest of its kind.
+	pub bytes: Vec<u8>,
+	/// How many there are, once it's read: `None` if it isn't there now.
+	pub len: Option<usize>,
+	slot: usize,
+}
+
+#[cfg(test)]
+impl Read {
+	/// One of `what`, into room for `size` bytes.
+	pub(crate) fn of(what: What, size: usize) -> Self {
+		Self {
+			what,
+			bytes: vec![0; size],
+			len: None,
+			slot: 0,
+		}
+	}
 }
 
 /// Where packets go: to the peer at a slot.
@@ -148,40 +173,6 @@ impl What {
 			Asked::Tx => Size::Tx,
 		}
 	}
-}
-
-/// The store serves the blocks it keeps, of any branch, batches of the
-/// chain to its last headers, and the state at the sync points it keeps
-/// pasts of; but no transactions, which are the pool's.
-impl<D: Disk> Source for Store<D> {
-	fn has(&mut self, what: &What) -> Result<bool, Error> {
-		match what.asked {
-			Asked::Block => self.has_block(what.height, &what.id),
-			Asked::Headers => Ok(self.has_batch(&what.id, what.height)),
-			Asked::State(_) => Ok(self.serves_state(&what.id, unit_of(what))),
-			// (The pool's, and the aux leaves' and files'.)
-			Asked::Tx | Asked::Leaves(_) | Asked::File(_) => Ok(false),
-		}
-	}
-
-	fn read(&mut self, what: &What, buf: &mut [u8]) -> Result<Option<usize>, Error> {
-		let read = match what.asked {
-			Asked::Block => self.block_of(what.height, &what.id, buf)?,
-			Asked::Headers => self.batch(&what.id, what.height, buf)?,
-			Asked::State(_) => return self.state_unit(&what.id, unit_of(what), buf),
-			Asked::Tx | Asked::Leaves(_) | Asked::File(_) => None,
-		};
-		Ok(read.map(<[u8]>::len))
-	}
-}
-
-/// The unit of the state `what` names. It's one there is: the ask was
-/// checked (`GetBlock::holds`).
-pub fn unit_of(what: &What) -> Unit {
-	let Asked::State(unit) = what.asked else {
-		panic!("a unit of the state");
-	};
-	unit
 }
 
 /// Which of the slots something's read into.
@@ -275,8 +266,9 @@ struct Slot {
 	bytes: Vec<u8>,
 	len: usize,
 	what: Option<What>,
-	/// Whether it's been read.
+	/// Whether it's been read; or is being, and its bytes are away.
 	read: bool,
+	away: bool,
 	/// When it was last used, for which to read over.
 	used: u64,
 	/// How many lines cut parts from it now.
@@ -340,6 +332,7 @@ impl Serve {
 				len: 0,
 				what: None,
 				read: false,
+				away: false,
 				used: 0,
 				users: 0,
 			})
@@ -357,6 +350,11 @@ impl Serve {
 			turn: 0,
 			refused: 0,
 		}
+	}
+
+	/// How many reads can be asked for and not have come, at the most.
+	pub fn rooms(&self) -> usize {
+		self.slots.len()
 	}
 
 	/// How many asks weren't answered, as there was no room.
@@ -387,8 +385,8 @@ impl Serve {
 			height: ask.height,
 		};
 		let mut slots = self.slots.iter();
-		let cached = slots.any(|slot| slot.read && slot.what == Some(what));
-		if !cached && !source.has(&what)? {
+		let here = slots.any(|slot| (slot.read || slot.away) && slot.what == Some(what));
+		if !here && !source.has(&what)? {
 			out.send(peer, &packet::no_block(id));
 			return Ok(());
 		}
@@ -537,7 +535,8 @@ impl Serve {
 		let has = |slot: &Slot| slot.what == Some(*what);
 		self.slots.iter().position(has).or_else(|| {
 			let slots = self.slots.iter().enumerate();
-			let free = slots.filter(|(_, slot)| slot.size == what.size() && slot.users == 0);
+			let free = |slot: &Slot| slot.size == what.size() && slot.users == 0 && !slot.away;
+			let free = slots.filter(|(_, slot)| free(slot));
 			free.min_by_key(|(_, slot)| slot.used).map(|(at, _)| at)
 		})
 	}
@@ -645,7 +644,7 @@ impl Serve {
 			for k in 0..n {
 				let l = (start + k) % n;
 				let line = &self.lines[l];
-				if !line.serving || line.jobs.is_empty() || line.next_at > now {
+				if !self.may_send(line) || line.next_at > now {
 					continue;
 				}
 				if self.cap.is_some() && self.cap_at > now {
@@ -661,7 +660,14 @@ impl Serve {
 		}
 	}
 
-	/// When something is due next, if anything waits: 0 if it's due now.
+	/// Whether `line` has something to send: not while it's being read.
+	fn may_send(&self, line: &Line) -> bool {
+		line.serving && line.slot.is_none_or(|slot| !self.slots[slot].away)
+	}
+
+	/// When something is due next, if anything waits: 0 if it's due now. What
+	/// waits for something to be read isn't: that it's come is another reason to
+	/// look.
 	pub fn wake(&self) -> Option<Micros> {
 		if self.look {
 			return Some(0);
@@ -670,6 +676,7 @@ impl Serve {
 		let serving = self.lines.iter().filter(|line| line.serving);
 		let due = serving.map(|line| {
 			let next = match self.cap {
+				_ if !self.may_send(line) => Micros::MAX,
 				Some(_) => line.next_at.max(self.cap_at),
 				None => line.next_at,
 			};
@@ -679,7 +686,34 @@ impl Serve {
 				None => next,
 			}
 		});
-		due.min()
+		due.min().filter(|&at| at < Micros::MAX)
+	}
+
+	/// What was to be read has been, at `now`. If it wasn't there, whoever
+	/// waits for it is told so.
+	pub fn came(&mut self, read: Read, now: Micros, out: &mut impl Out) {
+		let slot = &mut self.slots[read.slot];
+		(slot.bytes, slot.away) = (read.bytes, false);
+		if let Some(len) = read.len {
+			(slot.len, slot.read) = (len, true);
+		} else {
+			// It went since it was asked for.
+			slot.what = None;
+			for l in 0..self.lines.len() {
+				let line = &self.lines[l];
+				if line.serving && line.slot == Some(read.slot) {
+					let job = line.jobs[0];
+					out.send(usize::from(job.peer), &packet::no_block(job.id));
+					self.drop_job(l, 0, now);
+				}
+			}
+		}
+		// If nobody wants it any more, it's another's to use.
+		let slot = &self.slots[read.slot];
+		if slot.users == 0 {
+			let size = slot.size;
+			self.look |= (self.lines.iter()).any(|line| line.waits() && line.of.size() == size);
+		}
 	}
 
 	/// A burst of line `l`'s first job, at `now`.
@@ -691,20 +725,35 @@ impl Serve {
 		out: &mut impl Out,
 	) -> Result<(), Error> {
 		let job = self.lines[l].jobs[0];
-		let slot = match self.lines[l].slot {
+		let at = match self.lines[l].slot {
 			Some(slot) => slot,
 			None => self.take_slot(&job.what),
 		};
-		let slot = &mut self.slots[slot];
+		let slot = &mut self.slots[at];
 		if !slot.read {
-			let Some(len) = source.read(&job.what, &mut slot.bytes)? else {
-				// It went since it was asked for.
-				out.send(usize::from(job.peer), &packet::no_block(job.id));
-				self.drop_job(l, 0, now);
+			slot.away = true;
+			let read = source.read(Read {
+				what: job.what,
+				bytes: std::mem::take(&mut slot.bytes),
+				len: None,
+				slot: at,
+			})?;
+			let Some(read) = read else {
+				assert!(job.what.size() != Size::Tx, "a transaction is in memory");
 				return Ok(());
 			};
-			(slot.len, slot.read) = (len, true);
+			let there = read.len.is_some();
+			self.came(read, now, out);
+			if !there {
+				if job.what.size() == Size::Tx {
+					// (No line keeps the slot for transactions.)
+					out.send(usize::from(job.peer), &packet::no_block(job.id));
+					self.drop_job(l, 0, now);
+				}
+				return Ok(());
+			}
 		}
+		let slot = &self.slots[at];
 		let bytes = &slot.bytes[..slot.len];
 		let count = match job.what.asked {
 			Asked::Headers => packet::headers_parts_of(bytes.len() / header::BYTES),
@@ -784,6 +833,8 @@ const EMPTY_JOB: Job = Job {
 mod tests {
 	use super::*;
 	use crate::fetch::MILLI;
+	use crate::serving::tests::AtOnce;
+	use crate::state_unit::Unit;
 	use crate::test_support::allocations_during;
 	use std::net::Ipv4Addr;
 
@@ -800,16 +851,48 @@ mod tests {
 			Ok(self.items.iter().any(|(w, _)| w == what))
 		}
 
-		fn read(&mut self, what: &What, buf: &mut [u8]) -> Result<Option<usize>, Error> {
+		fn read(&mut self, mut read: Read) -> Result<Option<Read>, Error> {
 			self.reads += 1;
-			if self.gone.contains(what) {
-				return Ok(None);
-			}
-			let found = self.items.iter().find(|(w, _)| w == what);
-			Ok(found.map(|(_, bytes)| {
-				buf[..bytes.len()].copy_from_slice(bytes);
+			let there = |what: &What| *what == read.what && !self.gone.contains(what);
+			let found = self.items.iter().find(|(what, _)| there(what));
+			read.len = found.map(|(_, bytes)| {
+				read.bytes[..bytes.len()].copy_from_slice(bytes);
 				bytes.len()
-			}))
+			});
+			Ok(Some(read))
+		}
+	}
+
+	/// What's kept, as if on a disk: what's read comes back when the test says.
+	struct Later {
+		kept: Kept,
+		away: Vec<Read>,
+	}
+
+	impl Source for Later {
+		fn has(&mut self, what: &What) -> Result<bool, Error> {
+			self.kept.has(what)
+		}
+
+		fn read(&mut self, read: Read) -> Result<Option<Read>, Error> {
+			if read.what.size() == Size::Tx {
+				return self.kept.read(read);
+			}
+			self.away.push(read);
+			Ok(None)
+		}
+	}
+
+	impl Later {
+		fn new(kept: Kept) -> Self {
+			let away = Vec::with_capacity(16);
+			Self { kept, away }
+		}
+
+		/// What was asked for `at`-th of those still away, read.
+		fn back(&mut self, at: usize) -> Read {
+			let read = self.away.remove(at);
+			self.kept.read(read).unwrap().unwrap()
 		}
 	}
 
@@ -1017,7 +1100,7 @@ mod tests {
 	/// `peer`, a host of its own, asks for `parts` of `what` now.
 	fn give(
 		serve: &mut Serve,
-		(kept, sent): (&mut Kept, &mut Sent),
+		(kept, sent): (&mut impl Source, &mut Sent),
 		peer: usize,
 		what: &What,
 		parts: (u16, u16),
@@ -1361,6 +1444,7 @@ mod tests {
 		for _ in 0..3 {
 			chain.extend(&mut store, 0).unwrap();
 		}
+		let mut source = AtOnce::of_store(&store);
 		let mut serve = Serve::new(SIZES, None);
 		let mut sent = Sent::default();
 		let header = chain.headers[2];
@@ -1383,7 +1467,7 @@ mod tests {
 					[n as u8; 16],
 					&ask,
 					0,
-					&mut store,
+					&mut source,
 					&mut sent,
 				)
 				.unwrap();
@@ -1393,7 +1477,7 @@ mod tests {
 			to.map(|(_, _, packet)| packet.clone()).unwrap_or_default()
 		};
 		assert_eq!(packet_of(2), packet::no_block([2; 16]));
-		run(&mut serve, &mut store, &mut sent, u64::MAX);
+		run(&mut serve, &mut source, &mut sent, u64::MAX);
 		let packet_of = |n: usize| {
 			sent.packets
 				.iter()
@@ -1410,7 +1494,7 @@ mod tests {
 		let mut out = [0; MAX_PACKET_SIZE];
 		let len = packet::headers_fragment([1; 16], &headers, 0, &mut out);
 		assert_eq!(packet_of(1), out[..len]);
-		drop(store);
+		drop((store, source));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -1435,6 +1519,10 @@ mod tests {
 			id: point,
 			height: 0,
 		};
+		let unit = |what: &What| match what.asked {
+			Asked::State(unit) => unit,
+			_ => panic!("a unit of the state"),
+		};
 		let asks = [
 			state(Tree::Outputs, 41, 0),
 			state(Tree::Outputs, 11, 0),
@@ -1451,6 +1539,7 @@ mod tests {
 				..state(Tree::Outputs, 41, 0)
 			},
 		];
+		let mut source = AtOnce::of_store(&store);
 		let mut serve = Serve::new(SIZES, None);
 		let mut sent = Sent::default();
 		for (n, what) in asks.iter().enumerate() {
@@ -1458,10 +1547,10 @@ mod tests {
 			assert!(ask.holds());
 			let n8 = n as u8;
 			serve
-				.ask((n, host(n8)), [n8; 16], &ask, 0, &mut store, &mut sent)
+				.ask((n, host(n8)), [n8; 16], &ask, 0, &mut source, &mut sent)
 				.unwrap();
 		}
-		run(&mut serve, &mut store, &mut sent, u64::MAX);
+		run(&mut serve, &mut source, &mut sent, u64::MAX);
 		let mut room = UnitRoom::new();
 		for (n, what) in asks.iter().enumerate() {
 			let packets: Vec<_> = sent.packets.iter().filter(|(_, p, _)| *p == n).collect();
@@ -1472,14 +1561,14 @@ mod tests {
 				assert_eq!(*packet, packet::no_block([n as u8; 16]), "{n}");
 				continue;
 			}
-			let mut unit = state_unit::unit_room();
-			unit.clear();
+			let mut bytes = state_unit::unit_room();
+			bytes.clear();
 			let served = store
 				.state()
-				.unit(&point, unit_of(what), &mut room, &mut unit);
+				.unit(&point, unit(what), &mut room, &mut bytes);
 			assert!(served.unwrap());
 			let mut out = [0; MAX_PACKET_SIZE];
-			let len = packet::state_fragment([n as u8; 16], &unit, 0, &mut out);
+			let len = packet::state_fragment([n as u8; 16], &bytes, 0, &mut out);
 			assert_eq!(*packet, out[..len], "{n}");
 		}
 		// A point that goes while its ask waits (a reorg undid its block):
@@ -1488,28 +1577,24 @@ mod tests {
 		let mut sent = Sent::default();
 		let mut serve = Serve::new(SIZES, None);
 		serve
-			.ask((0, host(0)), [9; 16], &ask, 0, &mut store, &mut sent)
+			.ask((0, host(0)), [9; 16], &ask, 0, &mut source, &mut sent)
 			.unwrap();
 		store.undo().unwrap();
 		store.undo().unwrap();
-		assert!(!store.serves_state(&point, Unit::TOP));
-		run(&mut serve, &mut store, &mut sent, u64::MAX);
+		assert!(!source.reads.store.has_unit(&point, Unit::TOP).unwrap());
+		run(&mut serve, &mut source, &mut sent, u64::MAX);
 		assert_eq!(sent.packets.len(), 1);
 		assert_eq!(sent.packets[0].2, packet::no_block([9; 16]));
 		// Reading a unit to serve allocates nothing.
 		let mut buf = vec![0; ROOM];
-		let full = unit_of(&state(Tree::Outputs, 23, 0));
+		let full = unit(&state(Tree::Outputs, 23, 0));
 		let earlier = chain.headers[2].id();
 		let allocated = crate::test_support::allocations_during(|| {
-			assert!(
-				store
-					.state_unit(&earlier, full, &mut buf)
-					.unwrap()
-					.is_some()
-			);
+			let store = &mut source.reads.store;
+			assert!(store.unit(&earlier, full, &mut buf).unwrap().is_some());
 		});
 		assert_eq!(allocated, 0);
-		drop(store);
+		drop((store, source));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -1808,6 +1893,203 @@ mod tests {
 	}
 
 	#[test]
+	fn what_s_read_later_is_sent_as_it_comes() {
+		let len = 10 * packet::PART_SIZE;
+		let mut later = Later::new(kept(2, len));
+		let mut serve = Serve::new(SIZES, None);
+		let mut sent = Sent::default();
+		for (peer, n) in [(0, 1), (1, 1), (2, 2)] {
+			give(
+				&mut serve,
+				(&mut later, &mut sent),
+				peer,
+				&block(n),
+				(0, 10),
+			);
+		}
+		serve.poll(0, &mut later, &mut sent).unwrap();
+		// Each is read once, for all who want it; and nothing's due, so nobody
+		// looks again and again.
+		let away: Vec<What> = later.away.iter().map(|read| read.what).collect();
+		assert_eq!(away, [block(1), block(2)]);
+		assert_eq!((sent.packets.len(), serve.wake()), (0, None));
+		// What comes first goes first, whatever was asked for first.
+		sent.now = 5 * MILLI;
+		serve.came(later.back(1), sent.now, &mut sent);
+		run(&mut serve, &mut later, &mut sent, u64::MAX);
+		assert_eq!(of(&sent, 2), parts([2; 16], &bytes_of(2, len), 0..10));
+		assert_eq!((sent.packets.len(), serve.wake()), (10, None));
+		serve.came(later.back(0), sent.now, &mut sent);
+		run(&mut serve, &mut later, &mut sent, u64::MAX);
+		for peer in [0, 1] {
+			let expected = parts([peer as u8; 16], &bytes_of(1, len), 0..10);
+			assert_eq!(of(&sent, peer), expected);
+		}
+		assert_eq!((later.kept.reads, serve.jobs()), (2, 0));
+	}
+
+	#[test]
+	fn a_peer_gone_as_its_block_is_read_leaves_the_room_to_the_next() {
+		let mut later = Later::new(kept(2, 1000));
+		let sizes = Sizes {
+			at_once: 1,
+			..SIZES
+		};
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		give(&mut serve, (&mut later, &mut sent), 0, &block(1), (0, 1));
+		serve.poll(0, &mut later, &mut sent).unwrap();
+		serve.disconnect(0);
+		// There's one room, and it's still being read into.
+		give(&mut serve, (&mut later, &mut sent), 1, &block(2), (0, 1));
+		serve.poll(0, &mut later, &mut sent).unwrap();
+		assert_eq!((later.away.len(), serve.wake()), (1, None));
+		serve.came(later.back(0), 0, &mut sent);
+		run(&mut serve, &mut later, &mut sent, u64::MAX);
+		assert_eq!(later.away[0].what, block(2));
+		// Another who wants what's being read has it.
+		serve.disconnect(1);
+		give(&mut serve, (&mut later, &mut sent), 2, &block(2), (0, 1));
+		serve.poll(0, &mut later, &mut sent).unwrap();
+		assert_eq!(later.away.len(), 1);
+		serve.came(later.back(0), 0, &mut sent);
+		run(&mut serve, &mut later, &mut sent, u64::MAX);
+		assert_eq!(of(&sent, 2), parts([2; 16], &bytes_of(2, 1000), 0..1));
+		assert_eq!((sent.packets.len(), later.kept.reads), (1, 2));
+	}
+
+	#[test]
+	fn what_went_before_it_was_read_is_answered_no_block_to_all() {
+		let mut later = Later::new(kept(2, 1000));
+		let mut serve = Serve::new(SIZES, None);
+		let mut sent = Sent::default();
+		for peer in [0, 1] {
+			give(&mut serve, (&mut later, &mut sent), peer, &block(1), (0, 1));
+		}
+		serve.poll(0, &mut later, &mut sent).unwrap();
+		later.kept.gone.push(block(1));
+		serve.came(later.back(0), 0, &mut sent);
+		assert_eq!(of(&sent, 0), [packet::no_block([0; 16])]);
+		assert_eq!(of(&sent, 1), [packet::no_block([1; 16])]);
+		assert_eq!((serve.jobs(), serve.wake()), (0, None));
+		// It isn't taken for one that was read: if it's there again, it's read.
+		later.kept.gone.clear();
+		give(&mut serve, (&mut later, &mut sent), 2, &block(1), (0, 1));
+		serve.poll(0, &mut later, &mut sent).unwrap();
+		serve.came(later.back(0), 0, &mut sent);
+		run(&mut serve, &mut later, &mut sent, u64::MAX);
+		assert_eq!(of(&sent, 2), parts([2; 16], &bytes_of(1, 1000), 0..1));
+	}
+
+	/// Asks, peers that go, what's read coming back, all in any order: every ask
+	/// of a peer that stays is answered, whole and once.
+	fn round(seed: u64) {
+		let mut rng = crate::test_support::FuzzRng::new(seed);
+		let len = 4 * packet::PART_SIZE;
+		let mut later = Later::new(kept(6, len));
+		let tx = What {
+			asked: Asked::Tx,
+			id: [9; 32],
+			height: 0,
+		};
+		later.kept.items.push((tx, bytes_of(9, len)));
+		let sizes = Sizes {
+			at_once: 1 + rng.below(3),
+			..SIZES
+		};
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		// Each peer's asks: the id, and what it's of.
+		let mut asks: Vec<Vec<(u8, What)>> = vec![Vec::new(); 6];
+		let mut id = 0;
+		for _ in 0..60 {
+			let (peer, now) = (rng.below(6), sent.now);
+			match rng.below(8) {
+				0..3 if asks[peer].len() < 4 && id < 250 => {
+					let what = match rng.below(4) {
+						0 => tx,
+						_ => block(1 + rng.below(7) as u8),
+					};
+					id += 1;
+					asks[peer].push((id, what));
+					let asked = ask(&what, &[(0, 2), (3, 1)], 1_000_000, 1);
+					let asker = (peer, host(peer as u8));
+					(serve.ask(asker, [id; 16], &asked, now, &mut later, &mut sent)).unwrap();
+				}
+				3 if rng.one_in(3) => {
+					serve.disconnect(peer);
+					asks[peer].clear();
+				}
+				4 => {
+					let n = 1 + rng.below(6) as u8;
+					match later.kept.gone.pop() {
+						Some(_) => {}
+						None => later.kept.gone.push(block(n)),
+					}
+				}
+				5 | 6 if !later.away.is_empty() => {
+					let at = rng.below(later.away.len());
+					serve.came(later.back(at), now, &mut sent);
+				}
+				_ => {
+					sent.now += rng.below(3) as Micros * MILLI;
+					serve.poll(sent.now, &mut later, &mut sent).unwrap();
+					assert!(serve.wake().is_none_or(|at| at > sent.now), "at once again");
+				}
+			}
+		}
+		// (While what's read is away, turns end and begin as time goes by.)
+		while serve.jobs() > 0 {
+			let wake = serve.wake();
+			if !later.away.is_empty() && (wake.is_none() || rng.one_in(3)) {
+				let at = rng.below(later.away.len());
+				serve.came(later.back(at), sent.now, &mut sent);
+			} else {
+				sent.now = sent.now.max(wake.expect("jobs, and nothing to come"));
+				serve.poll(sent.now, &mut later, &mut sent).unwrap();
+			}
+		}
+		assert_eq!(serve.refused(), 0);
+		for (peer, asks) in asks.iter().enumerate() {
+			let got = of(&sent, peer);
+			for (id, what) in asks {
+				let id = [*id; 16];
+				let mut out = [0; MAX_PACKET_SIZE];
+				let whole: Vec<Vec<u8>> = [0, 1, 3]
+					.map(|seq| {
+						let bytes = bytes_of(what.id[0], len);
+						let len = match what.asked {
+							Asked::Tx => packet::tx_fragment(id, &bytes, seq, &mut out),
+							_ => packet::block_fragment(id, &bytes, seq, &mut out),
+						};
+						out[..len].to_vec()
+					})
+					.into();
+				let of_it = |packet: &&Vec<u8>| packet[2..18] == id;
+				let answer: Vec<Vec<u8>> = got.iter().filter(of_it).cloned().collect();
+				assert!(
+					answer == whole || answer == [packet::no_block(id)],
+					"{what:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn whatever_comes_back_when_all_are_answered() {
+		for seed in 0..200 {
+			round(seed);
+		}
+	}
+
+	#[test]
+	#[ignore = "fuzz: slow, has its own CI job"]
+	#[cfg(not(coverage))]
+	fn fuzz_serving() {
+		crate::test_support::fuzz("serving", round);
+	}
+
+	#[test]
 	fn batches_of_headers_in_parts_of_whole_headers() {
 		let len = 100 * header::BYTES;
 		let what = What {
@@ -1865,8 +2147,21 @@ mod tests {
 		}
 		assert_eq!(counting.0, 3 * 256);
 		allocations += allocations_during(|| serve.disconnect(1));
-		assert_eq!(allocations, 0);
 		assert_eq!(kept.reads, 3);
+		// Nor when what's read comes later.
+		let mut later = Later::new(kept);
+		for (peer, asked) in asks.iter().enumerate().take(2) {
+			let host = host(peer as u8);
+			allocations += allocations_during(|| {
+				(serve.ask((peer, host), [1; 16], asked, 0, &mut later, &mut counting)).unwrap();
+				serve.poll(1 << 40, &mut later, &mut counting).unwrap();
+				while !later.away.is_empty() {
+					serve.came(later.back(0), 1 << 40, &mut counting);
+				}
+			});
+		}
+		assert_eq!(allocations, 0);
+		assert!(later.kept.reads > 3, "one at least isn't held");
 	}
 
 	struct Counting(usize);

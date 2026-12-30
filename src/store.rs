@@ -30,8 +30,8 @@
 //! # What's in memory
 //!
 //! The best chain's last headers, from the horizon to the tip: 1,009 of
-//! them, 238 KB, however long the chain, with their ids and the chain's
-//! work to each. Below, a header is a read of `headers.dat`. The work to
+//! them, 238 KB, however long the chain, with the chain's work to each; and
+//! a copy of them, with their ids, for other threads ([`Reader`]). Below, a header is a read of `headers.dat`. The work to
 //! the horizon is added up from the first header as the store opens: a
 //! read of `headers.dat`, 12.4 MB for a year of the chain.
 
@@ -41,14 +41,19 @@ use crate::domain::Hash;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::header::{self, Header, MEDIAN};
 use crate::headers::{self, Headers};
-use crate::packet;
 use crate::page_file::Disk;
 use crate::past::Past;
 use crate::state::{self, MAX_REORG, State, Verified};
-use crate::state_unit::{self, Tree, Unit, UnitRoom};
+use crate::state_unit::{Tree, Unit};
 use crate::target::{Schedule, Work};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+mod read;
+
+use read::Last;
+pub use read::Reader;
 
 pub const HEADERS_FILE: &str = "headers.dat";
 pub const BLOCKS_FILE: &str = "blocks.dat";
@@ -180,8 +185,8 @@ pub struct Store<D: Disk> {
 	/// The best chain's headers from `reorg` below the tip to the tip, each
 	/// at its height modulo `reorg + 1`.
 	recent: Vec<Header>,
-	/// The id of each of `recent`, at the same place.
-	ids: Vec<Hash>,
+	/// The same, for who reads the chain on other threads.
+	last: Arc<Mutex<Last>>,
 	/// The chain's work to each of `recent`, it in, at the same place.
 	works: Vec<Work>,
 	tip: Header,
@@ -190,9 +195,6 @@ pub struct Store<D: Disk> {
 	schedule: Schedule,
 	/// Where the files are, for errors.
 	dir: PathBuf,
-	/// Room for reading a unit of the state, to serve it.
-	unit_room: UnitRoom,
-	unit: Vec<u8>,
 }
 
 impl<D: Disk> Store<D> {
@@ -212,14 +214,12 @@ impl<D: Disk> Store<D> {
 			state,
 			reorg: reorg as u32,
 			recent: vec![*first; reorg + 1],
-			ids: vec![first.id(); reorg + 1],
+			last: Last::new(reorg as u32, first),
 			works: vec![Work::default(); reorg + 1],
 			tip: *first,
 			began: rules.began,
 			schedule: rules.schedule,
 			dir: dir.into(),
-			unit_room: UnitRoom::new(),
-			unit: state_unit::unit_room(),
 		};
 		if store.state.blocks() == 0 {
 			store.begin(first)?;
@@ -239,6 +239,7 @@ impl<D: Disk> Store<D> {
 			return Err(store.problem(HEADERS_FILE, StoreFileProblem::OtherNetwork));
 		}
 		store.count_work()?;
+		store.tell_all();
 		Ok(store)
 	}
 
@@ -364,7 +365,19 @@ impl<D: Disk> Store<D> {
 	fn set_recent(&mut self, header: Header) {
 		let at = self.place(header.height);
 		self.recent[at] = header;
-		self.ids[at] = header.id();
+	}
+
+	/// Tells who reads the chain on other threads of all of `recent`.
+	fn tell_all(&self) {
+		let mut last = self.last.lock().unwrap();
+		last.all(self.tip.height, &self.recent);
+	}
+
+	/// Tells them of the tip, and of `recent`'s header at `height`, the only one
+	/// that changed.
+	fn tell(&self, height: u32) {
+		let header = &self.recent[self.place(height)];
+		self.last.lock().unwrap().moved(self.tip.height, header);
 	}
 
 	/// What the last block may have left undone: the final header, cut
@@ -405,32 +418,6 @@ impl<D: Disk> Store<D> {
 		// block has the chain's proof to go on from.
 		self.blocks
 			.prune(self.headers.len().saturating_sub(1) as u32)
-	}
-
-	/// Whether the unit `unit` of the state at the sync point whose block's
-	/// id is `point` is served: a past of it is kept, and the unit begins
-	/// below its next position (the rest are empty, and never asked for).
-	pub fn serves_state(&self, point: &Hash, unit: Unit) -> bool {
-		(self.state.pasts()).any(|past| serves(past, point, unit))
-	}
-
-	/// The unit `unit` of the state at the sync point `point`, into the front
-	/// of `buf` (room for a block): how many bytes, or `None` if it isn't
-	/// served ([`Store::serves_state`]). Allocates nothing.
-	pub fn state_unit(
-		&mut self,
-		point: &Hash,
-		unit: Unit,
-		buf: &mut [u8],
-	) -> Result<Option<usize>, Error> {
-		if !self.serves_state(point, unit) {
-			return Ok(None);
-		}
-		self.unit.clear();
-		self.state
-			.unit(point, unit, &mut self.unit_room, &mut self.unit)?;
-		buf[..self.unit.len()].copy_from_slice(&self.unit);
-		Ok(Some(self.unit.len()))
 	}
 
 	/// How deep a reorg can be: `MAX_REORG`, but in tests.
@@ -481,11 +468,13 @@ impl<D: Disk> Store<D> {
 			return Ok(false);
 		}
 		// From here, as after a power cut.
+		self.last.lock().unwrap().swapping();
 		self.make_at_point(along)?;
 		self.find_tip()?;
 		self.walk_back()?;
 		self.put_right()?;
 		self.count_work()?;
+		self.tell_all();
 		Ok(true)
 	}
 
@@ -624,7 +613,7 @@ impl<D: Disk> Store<D> {
 	/// The best chain's headers from the height `first` into `out`, a whole
 	/// number of them, to the tip at most: those below `reorg` under the
 	/// tip in one read.
-	pub fn headers_into(&self, first: u32, out: &mut [u8]) -> Result<(), Error> {
+	fn headers_into(&self, first: u32, out: &mut [u8]) -> Result<(), Error> {
 		let (lines, rest) = out.as_chunks_mut::<{ header::BYTES }>();
 		assert!(rest.is_empty(), "whole headers");
 		let end = u64::from(first) + lines.len() as u64;
@@ -642,61 +631,6 @@ impl<D: Disk> Store<D> {
 			*line = self.recent[self.place(height)].to_bytes();
 		}
 		Ok(())
-	}
-
-	/// The batch from the height `first` of the chain to `tip`
-	/// (`packet::batch_of`), a `GET_HEADERS`', into the front of `out`
-	/// (room for `packet::BATCH` headers): `None` if `tip` isn't one of the
-	/// best chain's last headers, or has no such batch.
-	pub fn batch<'o>(
-		&self,
-		tip: &Hash,
-		first: u32,
-		out: &'o mut [u8],
-	) -> Result<Option<&'o [u8]>, Error> {
-		let Some(height) = self.batch_tip(tip, first) else {
-			return Ok(None);
-		};
-		let n = packet::batch_of(height, first) as usize * header::BYTES;
-		self.headers_into(first, &mut out[..n])?;
-		Ok(Some(&out[..n]))
-	}
-
-	/// Whether there's a batch from `first` of the chain to `tip`
-	/// ([`Store::batch`]), with no read of the disk.
-	pub fn has_batch(&self, tip: &Hash, first: u32) -> bool {
-		self.batch_tip(tip, first).is_some()
-	}
-
-	/// The height of `tip`, if it's one of the best chain's last headers
-	/// and has a batch from `first`.
-	fn batch_tip(&self, tip: &Hash, first: u32) -> Option<u32> {
-		let at = self.ids.iter().position(|id| id == tip)?;
-		let height = self.recent[at].height;
-		// (A place not yet filled, of a chain shorter than `reorg`, holds the
-		// first header, whose id is found where the first header is. One
-		// undone, of such a chain, is still at its place.)
-		let lowest = self.tip.height.saturating_sub(self.reorg);
-		let ours = height >= lowest && height <= self.tip.height;
-		(ours && first.is_multiple_of(packet::BATCH) && first < height).then_some(height)
-	}
-
-	/// Whether the block of the header at `height` whose id is `id` is kept:
-	/// of any branch.
-	pub fn has_block(&mut self, height: u32, id: &Hash) -> Result<bool, Error> {
-		Ok(self.blocks.get(height, id)?.is_some_and(|kept| kept.block))
-	}
-
-	/// The block of the header at `height` whose id is `id`, of any branch,
-	/// read into the front of `buf` (room for `block_bytes::MOST`), if it's
-	/// kept.
-	pub fn block_of<'b>(
-		&mut self,
-		height: u32,
-		id: &Hash,
-		buf: &'b mut [u8],
-	) -> Result<Option<&'b [u8]>, Error> {
-		self.blocks.block(height, id, buf)
 	}
 
 	/// The times of the tip and of up to ten headers before it, the latest
@@ -737,7 +671,10 @@ impl<D: Disk> Store<D> {
 		self.tip = *header;
 		self.set_recent(*header);
 		self.set_work(header.height, work);
-		self.finish()
+		self.finish()?;
+		// (Once the header that's final now is in its file.)
+		self.tell(header.height);
+		Ok(())
 	}
 
 	/// Undoes the tip's block: the one before is the tip. Not below the
@@ -756,6 +693,7 @@ impl<D: Disk> Store<D> {
 			self.set_work(lowest, work);
 		}
 		self.tip = before;
+		self.tell(before.height.saturating_sub(self.reorg));
 		Ok(())
 	}
 
@@ -774,6 +712,7 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::name::Ops;
 	use crate::names::NamesTree;
+	use crate::packet;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
 	use crate::slots::{self, Slot, Slots};
 	use crate::state::StateChange;
@@ -1080,14 +1019,32 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// What another thread would read the chain by, of the disks as they are
+	/// now: so it's to be made again once they change.
+	fn reader(store: &Store<SimDisk>) -> Reader<SimDisk> {
+		store.reader((
+			store.headers.disk().clone(),
+			store.blocks.disk().clone(),
+			store.state.disk().clone(),
+		))
+	}
+
+	/// The batch from `first` of the chain to `tip`, as another thread reads it.
+	fn batch(store: &Store<SimDisk>, tip: &Hash, first: u32) -> Option<Vec<u8>> {
+		let mut out = vec![0; packet::BATCH as usize * header::BYTES];
+		let reader = reader(store);
+		let len = reader.batch(tip, first, &mut out).unwrap();
+		assert_eq!(reader.has_batch(tip, first), len.is_some());
+		len.map(|len| out[..len].to_vec())
+	}
+
 	#[test]
 	fn batches_of_the_chain_to_a_recent_tip() {
 		let mut chain = Chain::new();
 		let mut store = on(fresh()).unwrap();
-		let mut out = vec![0; packet::BATCH as usize * header::BYTES];
 		let ids = |chain: &Chain, h: usize| chain.headers[h].id();
 		// Only the first header: it has no batch.
-		assert_eq!(store.batch(&ids(&chain, 0), 0, &mut out).unwrap(), None);
+		assert_eq!(batch(&store, &ids(&chain, 0), 0), None);
 		// A chain shorter than a reorg, undone: the header undone is still
 		// where it was in memory, but isn't the chain's.
 		chain.extend(&mut store, 0).unwrap();
@@ -1095,7 +1052,7 @@ pub(crate) mod tests {
 		let undone = ids(&chain, 2);
 		store.undo().unwrap();
 		chain.undo();
-		assert_eq!(store.batch(&undone, 0, &mut out).unwrap(), None);
+		assert_eq!(batch(&store, &undone, 0), None);
 		for _ in 0..11 {
 			chain.extend(&mut store, 0).unwrap();
 		}
@@ -1107,23 +1064,21 @@ pub(crate) mod tests {
 		};
 		// From the final headers' file, and from memory, to below the tip.
 		for tip in [12, 11, 9] {
-			let batch = store.batch(&ids(&chain, tip), 0, &mut out).unwrap();
-			assert_eq!(batch, Some(&bytes(&chain, tip)[..]), "{tip}");
+			let batch = batch(&store, &ids(&chain, tip), 0);
+			assert_eq!(batch, Some(bytes(&chain, tip)), "{tip}");
 		}
 		// Not one of the last: a tip so far back isn't served.
-		assert_eq!(store.batch(&ids(&chain, 8), 0, &mut out).unwrap(), None);
-		assert!(store.has_batch(&ids(&chain, 12), 0));
-		assert!(!store.has_batch(&ids(&chain, 8), 0));
+		assert_eq!(batch(&store, &ids(&chain, 8), 0), None);
 		// A tip that isn't ours, and batches that aren't one.
-		assert_eq!(store.batch(&[7; 32], 0, &mut out).unwrap(), None);
-		assert_eq!(store.batch(&ids(&chain, 12), 1, &mut out).unwrap(), None);
+		assert_eq!(batch(&store, &[7; 32], 0), None);
+		assert_eq!(batch(&store, &ids(&chain, 12), 1), None);
 		let next = packet::BATCH;
-		assert_eq!(store.batch(&ids(&chain, 12), next, &mut out).unwrap(), None);
+		assert_eq!(batch(&store, &ids(&chain, 12), next), None);
 		// Undone, the tip above isn't ours.
 		store.undo().unwrap();
-		assert_eq!(store.batch(&ids(&chain, 12), 0, &mut out).unwrap(), None);
-		let batch = store.batch(&ids(&chain, 11), 0, &mut out).unwrap();
-		assert_eq!(batch, Some(&bytes(&chain, 11)[..]));
+		assert_eq!(batch(&store, &ids(&chain, 12), 0), None);
+		let batch = batch(&store, &ids(&chain, 11), 0);
+		assert_eq!(batch, Some(bytes(&chain, 11)));
 	}
 
 	#[test]
@@ -1145,7 +1100,6 @@ pub(crate) mod tests {
 	fn a_batch_above_the_final_headers_is_from_memory() {
 		let mut chain = Chain::new();
 		let mut store = on(fresh()).unwrap();
-		let mut out = vec![0; packet::BATCH as usize * header::BYTES];
 		// The tip a header past a batch: the next batch's headers are all
 		// in memory, above the file's last.
 		for _ in 0..=packet::BATCH {
@@ -1161,11 +1115,9 @@ pub(crate) mod tests {
 		};
 		let to = chain.headers.len() - 1;
 		let next = packet::BATCH as usize;
-		let batch = store.batch(&tip, packet::BATCH, &mut out).unwrap();
-		assert_eq!(batch, Some(&bytes(next, to)[..]));
+		assert_eq!(batch(&store, &tip, packet::BATCH), Some(bytes(next, to)));
 		// And the one below, from the file and from memory.
-		let batch = store.batch(&tip, 0, &mut out).unwrap();
-		assert_eq!(batch, Some(&bytes(0, next)[..]));
+		assert_eq!(batch(&store, &tip, 0), Some(bytes(0, next)));
 	}
 
 	#[test]
@@ -1181,15 +1133,16 @@ pub(crate) mod tests {
 		store.undo().unwrap();
 		other.extend(&mut store, 1).unwrap();
 		let mut buf = vec![0; 100];
+		let mut reader = reader(&store);
 		for (c, height) in [(&chain, 4), (&other, 4), (&chain, 3)] {
 			let id = c.headers[height].id();
-			assert!(store.has_block(height as u32, &id).unwrap());
-			let block = store.block_of(height as u32, &id, &mut buf).unwrap();
-			assert_eq!(block, Some(&c.blocks[height][..]), "{height}");
+			assert!(reader.has_block(height as u32, &id).unwrap());
+			let len = reader.block(height as u32, &id, &mut buf).unwrap().unwrap();
+			assert_eq!(buf[..len], c.blocks[height], "{height}");
 		}
-		assert!(!store.has_block(4, &[9; 32]).unwrap());
-		assert!(!store.has_block(9, &chain.headers[4].id()).unwrap());
-		assert_eq!(store.block_of(4, &[9; 32], &mut buf).unwrap(), None);
+		assert!(!reader.has_block(4, &[9; 32]).unwrap());
+		assert!(!reader.has_block(9, &chain.headers[4].id()).unwrap());
+		assert_eq!(reader.block(4, &[9; 32], &mut buf).unwrap(), None);
 	}
 
 	#[test]
@@ -1475,7 +1428,7 @@ pub(crate) mod tests {
 
 	/// Takes the state of `chain` at `height` (into piece 0, where all of a
 	/// test chain's outputs are), not yet swapped in.
-	fn take(store: &mut Store<SimDisk>, chain: &Chain, height: u32) {
+	fn take<D: Disk>(store: &mut Store<D>, chain: &Chain, height: u32) {
 		let model = &chain.models[height as usize];
 		let point = crate::state::Point {
 			height: u64::from(height),
@@ -1568,6 +1521,139 @@ pub(crate) mod tests {
 		assert_is(&mut store, &chain);
 		chain.extend(&mut store, 0).unwrap();
 		assert_is(&mut on(store.into_disks()).unwrap(), &chain);
+	}
+
+	/// A batch whose headers are read as another chain is put in this one's
+	/// place may be of either: so it isn't there, and nor is it an error if
+	/// they can't be read.
+	#[test]
+	fn a_batch_read_as_the_chain_is_swapped_isn_t_there() {
+		use std::cell::Cell;
+		use std::io;
+		/// A disk that has the chain swapped as it's read, and then may fail.
+		struct Swapping {
+			disk: SimDisk,
+			last: Arc<Mutex<Last>>,
+			swaps: Cell<bool>,
+			fails: Cell<bool>,
+		}
+		impl Disk for Swapping {
+			fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+				if self.swaps.get() {
+					self.last.lock().unwrap().swapping();
+				}
+				match self.fails.get() {
+					true => Err(io::ErrorKind::UnexpectedEof.into()),
+					false => self.disk.read_at(buf, offset),
+				}
+			}
+			fn write_at(&mut self, _: &[u8], _: u64) -> io::Result<()> {
+				unreachable!("only read")
+			}
+			fn sync(&mut self) -> io::Result<()> {
+				unreachable!("only read")
+			}
+			fn size(&self) -> io::Result<u64> {
+				self.disk.size()
+			}
+		}
+		for [swaps, fails] in [[false, false], [true, false], [false, true], [true, true]] {
+			let mut chain = Chain::new();
+			let mut store = on(fresh()).unwrap();
+			for _ in 0..10 {
+				chain.extend(&mut store, 0).unwrap();
+			}
+			let disk = |disk: &SimDisk, headers: bool| Swapping {
+				disk: disk.clone(),
+				last: Arc::clone(&store.last),
+				swaps: Cell::new(headers && swaps),
+				fails: Cell::new(headers && fails),
+			};
+			let reader = store.reader((
+				disk(store.headers.disk(), true),
+				disk(store.blocks.disk(), false),
+				disk(store.state.disk(), false),
+			));
+			let mut out = vec![0; packet::BATCH as usize * header::BYTES];
+			let read = reader.batch(&chain.headers[10].id(), 0, &mut out);
+			match [swaps, fails] {
+				[false, false] => assert_eq!(read.unwrap(), Some(10 * header::BYTES)),
+				[false, true] => assert!(read.is_err()),
+				_ => assert_eq!(read.unwrap(), None),
+			}
+		}
+	}
+
+	/// What another thread reads while a store is made at a point: nothing of
+	/// headers, as they may be of either chain, but no error.
+	#[test]
+	fn no_headers_are_read_as_a_store_is_made_at_a_point() {
+		/// A chain, whose headers are read as it's gone through; and the tips
+		/// asked for.
+		struct Watched<'c> {
+			synced: Synced<'c>,
+			reader: Reader<fs::File>,
+			tips: [Hash; 2],
+			/// The first is before anything changes.
+			looks: std::cell::Cell<usize>,
+		}
+
+		impl Watched<'_> {
+			fn has(&self) -> [bool; 2] {
+				self.tips.map(|tip| {
+					let mut out = vec![0; packet::BATCH as usize * header::BYTES];
+					let read = self.reader.batch(&tip, 0, &mut out).unwrap();
+					assert_eq!(read.is_some(), self.reader.has_batch(&tip, 0));
+					read.is_some()
+				})
+			}
+		}
+
+		impl Along for Watched<'_> {
+			fn lowest(&self) -> u32 {
+				self.synced.lowest()
+			}
+
+			fn along(&self, height: u32) -> Result<Option<Header>, Error> {
+				let expected = [self.looks.get() == 0, false];
+				assert_eq!(self.has(), expected);
+				self.looks.set(self.looks.get() + 1);
+				self.synced.along(height)
+			}
+		}
+
+		let mut chain = Chain::new();
+		let dir = temp_dir("store-swap-read");
+		let mut store = super::open_reorging(&dir, &first(), &rules(), REORG).unwrap();
+		for _ in 0..8 {
+			chain.extend(&mut store, 0).unwrap();
+		}
+		// Another branch, from the fourth on.
+		let mut other = Chain::new();
+		for branch in [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] {
+			other = other.after(branch);
+		}
+		take(&mut store, &other, 16);
+		let along = Watched {
+			synced: Synced {
+				chain: &other,
+				from: 5,
+			},
+			reader: store.file_reader().unwrap(),
+			tips: [8, 16].map(|at| [&chain, &other][at / 16].headers[at].id()),
+			looks: Default::default(),
+		};
+		assert!(store.swap(&along).unwrap());
+		assert!(along.looks.get() > 10);
+		assert_eq!(along.has(), [false, true]);
+		let headers: Vec<u8> = (other.headers[..16].iter())
+			.flat_map(|h| h.to_bytes())
+			.collect();
+		let mut out = vec![0; headers.len()];
+		let read = along.reader.batch(&along.tips[1], 0, &mut out).unwrap();
+		assert_eq!((read, out), (Some(headers.len()), headers));
+		drop((along, store));
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	/// A store behind on the same chain, by less than the horizon: where the

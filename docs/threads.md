@@ -1,8 +1,9 @@
 # Threads, and the node under load: design
 
-Status: **draft for review**, 2026-12-28. None of it is built. **[agreed]** marks
-what has been settled, **[proposed]** what is put forward here and still needs a
-decision. Once agreed, it replaces "Threads" in [the protocol](protocol.md#threads).
+Status, 2026-12-29: being built, in the [order below](#order-of-work); steps 1 to
+3 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
+forward here and still needs a decision, **[built]** what's in the node. Once
+agreed, it replaces "Threads" in [the protocol](protocol.md#threads).
 
 ## The goal
 
@@ -12,11 +13,13 @@ serving blocks, files, leaves and the state, downloading, relaying transactions,
 and answering peers. And that's shown by tests at the size of the real network,
 not taken as given.
 
-## What's wrong today
+## What was wrong
+
+This is as it was on 2026-12-28. (Serving is on threads of its own since.)
 
 One thread, the chain thread, applies blocks and also does nearly all the
-networking. While it does one thing it does nothing else. Only `HELLO`, `PING`
-and the like are answered, by the reader and the timer.
+networking. While it does one thing it does nothing else. Only `HELLO`, `PING` and
+the like are answered, by the reader and the timer.
 
 How long applying a block keeps it, with 100 million outputs in the state
 (CI, Linux x64, 2026-12-27):
@@ -76,8 +79,8 @@ UDP ─► reader ┼─ transactions ───► pool thread
 | Reader | Receives, answers `HELLO` and `PING`, sorts packets into queues. As now | |
 | Timer | Peers: introductions, pings, dialing. As now | |
 | **Network** | Headers, `TIP`s, fetching blocks, state, leaves and files, how fast to ask, passing on new blocks | Applies blocks, syncs files |
-| **Serving** | Sends what peers ask for | Reads the disk itself |
-| **Disk readers** (4) | Read what serving asks for | |
+| **Serving** [built] | Sends what peers ask for | Reads what it sends from the disk |
+| **Disk readers** (4) [built] | Read what serving asks for | |
 | **Pool** | Checks, keeps and relays transactions | |
 | **Chain** | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
 | **Wallet** | Follows blocks, reads the state when restoring, answers the prompt | |
@@ -89,26 +92,46 @@ that none waits for another.
 
 ### How the others read the chain while it's written
 
+**[built]** (`src/views.rs`, `page_file`, `space_map`. The serving thread and the disk
+readers use it.)
+
 A page of `state.dat` or `blocks.dat` is never changed in place: a commit writes
 new pages, and then a root record that says which are current. So whoever has a
 root record can read that whole version, for as long as the pages it names
-aren't used again. The one thing missing is to keep them from being.
+aren't used again. The one thing missing was to keep them from being.
 
 **A view** is a root record a thread holds. LMDB, a widely used database, does the
 same: one writer, any number of readers, and neither waits.
 
 - **After each commit** the chain thread publishes the new root record, under a
   short mutex.
-- **Each reading thread has one place** in a small fixed table, where it notes
+- **Each reading thread has one place** in a small fixed table (16), where it notes
   which commit it's reading.
 - **Space freed by a commit is used again** only once no thread reads a version
-  from before it. In memory that's one more bit for each 512 bytes of the file:
-  about 3.3 MB for 13 GB. Nothing changes on disk. After a crash there are no
+  from before it.
+- **That goes in rounds.** On a busy node there may never be a moment when nobody
+  reads an older version, and waiting for one would let the file grow without end.
+  So what's been freed so far waits only for whoever is reading now. Once they're
+  done it can be used, and the next round begins with what was freed since.
+- **In memory** that's two more bits for each 512 bytes of the file: 6.6 MB more
+  for 13 GB, 13 MB in all. Nothing changes on disk. After a crash there are no
   readers, so the map on disk is right as it is.
 - **A view held for long makes the file grow,** as nothing is freed meanwhile. The
   serving and pool threads take a new one for each piece of work. Only a wallet
   reading the whole state holds one for minutes. **[measure]** how much that
   adds under full blocks.
+
+What it comes to, with 2 million outputs in the state, while full blocks are
+applied one after another (`tests/store_bench.rs`, on a laptop, 2026-12-29):
+
+| | |
+|---|---|
+| A full block, while nobody reads | 1.3 s, as before |
+| A full block, while it's read | 1.3 to 1.7 s |
+| Looking up an output meanwhile, half within | 33 µs |
+| 999 of 1000 within | 0.06 to 0.11 ms |
+| The longest of 200,000 | 4 to 35 ms |
+| How much the file grew | nothing |
 
 ### How the others learn of a block
 
@@ -291,16 +314,22 @@ last), then this, so that it's measured with all of them in.
 
 **[proposed]** Tests first, and the node works after every step.
 
-1. **[Load testing](load-test.md),** first of blocks and transactions, run against
-   today's node. It has to fail: that shows it sees the problem, and gives numbers to
-   compare with. The other drivers follow, one at a time.
-2. **Views** in the page file, with its tests of power cuts, and new ones of
+1. **[built, for these] [Load testing](load-test.md),** first of blocks and
+   transactions, run against today's node. It has to fail: that shows it sees the
+   problem, and gives numbers to compare with. The other drivers follow, one at a time.
+2. **[built] Views** in the page file, with its tests of power cuts, and new ones of
    reading while it's written.
-3. **The serving thread.** (Eight a resource is built already, in the chain thread: it
-   was what kept payments waiting while a block went out.)
+3. **[built] The serving thread** and its disk readers: see
+   [what it does](protocol.md#serving-threads). While full blocks are applied, the
+   longest wait for a payment asked for fell from 2.05 s to 36 to 45 ms. A payment
+   *sent to* the node still waits for the chain thread, up to 2 to 3.5 s, until
+   step 5.
 4. **The network and chain threads parted,** and blocks passed on before they're
    applied.
-5. **The pool thread.**
+5. **The pool thread.** With it, a full pool that makes room without moving all it
+   holds. Today each payment put in a full pool of 128 MiB moves the others up: 24 ms
+   half the time and 61 ms at the most, against 0.03 ms while there's room (a laptop,
+   2026-12-30).
 6. **The wallet and files threads,** and the miner reading its own job.
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**

@@ -29,10 +29,12 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread;
 use std::time::{Duration, Instant};
 use tabminer::page_file::Disk;
 use tabminer::past::PASTS;
-use tabminer::state::{self, MAX_BODY, READERS, State, StateChange, Verified};
+use tabminer::state::{self, MAX_BODY, READERS, Reader, State, StateChange, Verified};
 use tabminer::state_tree::{OUTPUT, Output};
 
 /// What a block has room for besides its proof, in bytes: the most a body
@@ -402,6 +404,25 @@ fn blocks(what: &str, count: usize, mut apply: impl FnMut() -> Duration) {
 	);
 }
 
+/// Looks up outputs of the state at `path`, one after another, until `over`:
+/// each in the state as it is then. Returns how long each took, the shortest
+/// first.
+fn look_up(mut reader: Reader<File>, over: &AtomicBool) -> Vec<Duration> {
+	let mut rng = Rng(3);
+	let mut times = Vec::with_capacity(1 << 24);
+	while !over.load(Relaxed) && times.len() < times.capacity() {
+		let start = Instant::now();
+		let view = reader.view().unwrap();
+		let state = view.reading();
+		let position = rng.below(state.next_position() as usize) as u64;
+		std::hint::black_box(state.get(position).unwrap());
+		drop(view);
+		times.push(start.elapsed());
+	}
+	times.sort_unstable();
+	times
+}
+
 /// A number from the environment.
 fn setting(name: &str, default: usize) -> usize {
 	std::env::var(name).map_or(default, |n| {
@@ -472,6 +493,27 @@ fn store_at_scale() {
 		assert!((state.hash(), state.next_position()) == before);
 		chain.undone(size);
 	}
+	// The same while another thread reads the state. (How long it waits is
+	// what a node's peers would.)
+	let over = AtomicBool::new(false);
+	let before = state.space().1;
+	let times = thread::scope(|scope| {
+		let reader = state.reader(File::open(path).unwrap());
+		let reads = scope.spawn(|| look_up(reader, &over));
+		blocks("full block, payments, while it's read", 5, || {
+			chain.apply(&mut state, payments)
+		});
+		over.store(true, Relaxed);
+		reads.join().unwrap()
+	});
+	let [half, most] = [times.len() / 2, times.len() / 1000 * 999].map(|at| times[at]);
+	let longest = times[times.len() - 1];
+	report(
+		&format!("{} outputs looked up meanwhile", times.len()),
+		format!("median {half:.1?}, 999 of 1000 within {most:.1?}, longest {longest:.1?}"),
+	);
+	let grew = state.space().1.saturating_sub(before);
+	report("the file grew meanwhile by", megabytes(grew));
 	let hash = state.hash();
 	drop(state);
 

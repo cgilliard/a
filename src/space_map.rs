@@ -1,14 +1,33 @@
 //! Which parts of a page file (see `page_file`) are in use, by unit
 //! (`UNIT` bytes).
 //!
-//! Changes come in transactions. There are two bits for each unit in memory:
+//! Changes come in transactions. In memory, two bits for each unit say
 //! whether the state on disk uses it, and whether the state after this
 //! transaction will. Only a unit with neither can be taken, since until the
 //! transaction commits, the state on disk still needs what it has. Committing
 //! copies the second bit over the first, and aborting the first over the
 //! second.
 //!
-//! That's 1/2048 of the file: 6.6 MB for 13 GB. The map is as large as the
+//! # What's still read
+//!
+//! A commit frees pages that others may be reading, of the version before it
+//! (see `views`). Those units are **held**: they can't be taken until nobody
+//! reads a version that has them. A third bit says which can't be taken, for
+//! any of these reasons, so that's the only one looked at to find room.
+//!
+//! If there were always somebody reading a version before the last, as there
+//! may be on a busy node, waiting for a moment when nobody does could take
+//! forever, and the file would grow all that time. So they're let go in
+//! rounds. A fourth bit says which units were held when the round began, and
+//! they wait only for whoever was reading then. Once those are done, they're
+//! free, and the next round begins with what's been held since. So a unit
+//! waits for two rounds at the most, however many read, and however often.
+//!
+//! None of this is on disk, as nobody reads any more when the file is opened.
+//!
+//! # Memory
+//!
+//! That's 1/1024 of the file: 13 MB for 13 GB. The map is as large as the
 //! file is at the start, with room for it to grow by `GROWTH`. Each time the
 //! file has grown that much more, the map gets more memory: once in days, at
 //! the most.
@@ -106,17 +125,37 @@ pub enum Area {
 /// How many areas there are.
 pub const AREAS: usize = 2;
 
+/// Which versions of the file are being read (see `views`), by their commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Views {
+	/// The oldest: the last, if nobody reads one before it.
+	pub oldest: u64,
+	pub last: u64,
+}
+
+/// No words.
+const NONE: (usize, usize) = (usize::MAX, 0);
+
 pub struct SpaceMap {
 	/// In use by the state on disk.
 	on_disk: Vec<u64>,
 	/// In use by the state after this transaction.
 	after: Vec<u64>,
+	/// Can't be taken: in use by either, or held.
+	taken: Vec<u64>,
+	/// Held since before this round.
+	waiting: Vec<u64>,
+	/// The words with units held are in this range.
+	held: (usize, usize),
+	/// The last commit before this round: what's `waiting` was freed by it or
+	/// by one before.
+	round: u64,
 	/// Each region's area; `None` if nothing is in use there.
 	areas: Vec<Option<Area>>,
 	/// The words this transaction changed are in this range.
 	changed: (usize, usize),
-	/// One past the last unit in use, leaving out regions with nothing in
-	/// them after it.
+	/// One past the last unit that can't be taken, leaving out regions with
+	/// none after it.
 	end: u64,
 	/// For each area and length, a unit before which no run that long was free when the
 	/// transaction started. What it takes and frees again itself may be
@@ -134,8 +173,12 @@ impl SpaceMap {
 		let mut map = Self {
 			on_disk: Vec::new(),
 			after: Vec::new(),
+			taken: Vec::new(),
+			waiting: Vec::new(),
+			held: NONE,
+			round: 0,
 			areas: Vec::new(),
-			changed: (usize::MAX, 0),
+			changed: NONE,
 			end: FIRST,
 			searched: [[FIRST; LENGTHS]; AREAS],
 			searched_long: [(LENGTHS as u64, FIRST); AREAS],
@@ -144,20 +187,21 @@ impl SpaceMap {
 		map
 	}
 
-	/// One past the last unit in use.
+	/// One past the last unit in use, or held.
 	pub fn end(&self) -> u64 {
 		self.end
 	}
 
 	/// How many units are in use, by the state on disk or after this
-	/// transaction, and those kept for the root records and the map.
+	/// transaction, and those kept for the root records and the map. (Not
+	/// those that are only held.)
 	pub fn used(&self) -> u64 {
 		let words = self.end.div_ceil(WORD) as usize;
 		let words = self.on_disk[..words].iter().zip(&self.after);
 		words.map(|(a, b)| u64::from((a | b).count_ones())).sum()
 	}
 
-	/// How many regions the units in use are in.
+	/// How many regions the units in use, or held, are in.
 	pub fn regions(&self) -> u64 {
 		self.end.div_ceil(REGION)
 	}
@@ -195,8 +239,8 @@ impl SpaceMap {
 		}
 		let (words, _) = page.as_chunks::<8>();
 		for (i, word) in words_of(region).zip(words) {
-			self.after[i] = u64::from_le_bytes(*word);
-			self.on_disk[i] = self.after[i];
+			let word = u64::from_le_bytes(*word);
+			(self.on_disk[i], self.after[i], self.taken[i]) = (word, word, word);
 		}
 		self.areas[region as usize] = Some(area);
 		self.note_change(region * REGION, REGION);
@@ -207,7 +251,8 @@ impl SpaceMap {
 
 	/// All pages are loaded.
 	pub fn finish_loading(&mut self) {
-		self.finish();
+		let loaded = std::mem::replace(&mut self.changed, NONE);
+		self.finish(loaded);
 	}
 
 	/// Whether all of the `n` units from `start` are in use after this
@@ -216,10 +261,12 @@ impl SpaceMap {
 		self.can_be_taken(start, n) && first(start, start + n, |i| !self.after[i]) == start + n
 	}
 
-	/// Whether the state on disk uses the same units in both maps.
+	/// Whether the state on disk uses the same units in both maps. (One may
+	/// go on after the other, for units that are only held.)
 	pub fn agrees_with(&self, other: &Self) -> bool {
-		let words = self.end.div_ceil(WORD) as usize;
-		self.end == other.end && self.on_disk[..words] == other.on_disk[..words]
+		let words = self.end.max(other.end).div_ceil(WORD) as usize;
+		let [mine, theirs] = [self, other].map(|map| map.on_disk.get(..words));
+		mine.is_some() && mine == theirs
 	}
 
 	/// Marks `n` units from `start` as in use by the state on disk. False if
@@ -228,8 +275,9 @@ impl SpaceMap {
 		if !self.can_be_taken(start, n) || self.next_used(start, start + n) < start + n {
 			return false;
 		}
-		set(&mut self.on_disk, start, n, true);
-		set(&mut self.after, start, n, true);
+		for bits in [&mut self.on_disk, &mut self.after, &mut self.taken] {
+			set(bits, start, n, true);
+		}
 		self.end = self.end.max(start + n);
 		true
 	}
@@ -244,6 +292,7 @@ impl SpaceMap {
 			self.grow(end);
 		}
 		set(&mut self.after, start, n, true);
+		set(&mut self.taken, start, n, true);
 		self.areas[(start / REGION) as usize] = Some(area);
 		self.note_change(start, n);
 		self.end = self.end.max(end);
@@ -262,7 +311,7 @@ impl SpaceMap {
 	}
 
 	/// Frees `n` units from `start`: if the state on disk uses them, once
-	/// this transaction commits. False if they aren't all in use, or some
+	/// this transaction commits and nobody reads them. False if they aren't all in use, or some
 	/// are freed already.
 	pub fn free(&mut self, start: u64, n: u64) -> bool {
 		if !self.is_used(start, n) {
@@ -270,40 +319,80 @@ impl SpaceMap {
 		}
 		set(&mut self.after, start, n, false);
 		self.note_change(start, n);
+		// What this transaction took itself can be taken again now.
+		set(&mut self.taken, start, n, false);
+		for i in (start / WORD) as usize..(start + n).div_ceil(WORD) as usize {
+			self.taken[i] |= self.on_disk[i];
+		}
 		true
 	}
 
-	/// The transaction committed: the state after it is the one on disk.
-	pub fn commit(&mut self) {
+	/// The transaction committed: the state after it is the one on disk. What
+	/// it freed is held, for as long as `views` say.
+	pub fn commit(&mut self, views: Views) {
 		let (from, to) = self.changed;
 		if from < to {
 			self.on_disk[from..to].copy_from_slice(&self.after[from..to]);
+			self.held = (self.held.0.min(from), self.held.1.max(to));
 		}
-		self.finish();
+		self.changed = NONE;
+		if !self.let_go(views) {
+			self.finish((from, to));
+		}
+	}
+
+	/// Lets go of what's held that nobody can be reading any more. Not within
+	/// a transaction.
+	pub fn release(&mut self, views: Views) {
+		assert!(self.changed == NONE, "between transactions");
+		self.let_go(views);
+	}
+
+	/// The same; false if nothing is held, or those of this round are read.
+	fn let_go(&mut self, views: Views) -> bool {
+		let (from, to) = self.held;
+		if from >= to || views.oldest < self.round {
+			return false;
+		}
+		self.round = views.last;
+		if views.oldest == views.last {
+			self.taken[from..to].copy_from_slice(&self.on_disk[from..to]);
+			self.waiting[from..to].fill(0);
+			self.held = NONE;
+		} else {
+			for i in from..to {
+				self.taken[i] &= !self.waiting[i];
+				self.waiting[i] = self.taken[i] & !self.on_disk[i];
+			}
+		}
+		self.finish((from, to));
+		true
 	}
 
 	/// The transaction didn't commit: it's all as it was.
 	pub fn abort(&mut self) {
 		let (from, to) = self.changed;
-		if from < to {
-			self.after[from..to].copy_from_slice(&self.on_disk[from..to]);
+		for i in from..to {
+			// What it took goes back: what's held isn't among it.
+			self.taken[i] &= !(self.after[i] & !self.on_disk[i]);
+			self.after[i] = self.on_disk[i];
 		}
-		self.finish();
+		self.changed = NONE;
+		self.finish((from, to));
 	}
 
-	/// Gets ready for the next transaction. The bits of each unit are the
-	/// same now.
-	fn finish(&mut self) {
-		let (from, to) = self.changed;
+	/// Gets ready for the next transaction, once units in the words `freed`
+	/// can be taken again.
+	fn finish(&mut self, freed: (usize, usize)) {
+		let (from, to) = freed;
 		if from < to {
 			for region in from as u64 * WORD / REGION..(to as u64 * WORD).div_ceil(REGION) {
 				let units = (first_of(region), (region + 1) * REGION);
-				if last(&self.on_disk, units.0, units.1).is_none() {
+				if last(&self.taken, units.0, units.1).is_none() {
 					self.areas[region as usize] = None;
 				}
 			}
 		}
-		self.changed = (usize::MAX, 0);
 		self.searched = [[FIRST; LENGTHS]; AREAS];
 		self.searched_long = [(LENGTHS as u64, FIRST); AREAS];
 		// Free units at the end aren't counted, so the file doesn't grow past
@@ -311,7 +400,7 @@ impl SpaceMap {
 		while self.end > FIRST {
 			let region = (self.end - 1) / REGION;
 			let from = first_of(region);
-			if let Some(last) = last(&self.on_disk, from, self.end) {
+			if let Some(last) = last(&self.taken, from, self.end) {
 				self.end = last + 1;
 				return;
 			}
@@ -360,7 +449,7 @@ impl SpaceMap {
 	fn next_free(&self, area: Area, from: u64) -> u64 {
 		let mut at = from;
 		while at < self.end {
-			at = first(at, self.end, |i| !(self.on_disk[i] | self.after[i]));
+			at = first(at, self.end, |i| !self.taken[i]);
 			let region = at / REGION;
 			if at >= self.end || self.is_for(region, area) {
 				break;
@@ -373,7 +462,7 @@ impl SpaceMap {
 	/// The first unit from `from` that can't be taken, or `to` if none before
 	/// it is.
 	fn next_used(&self, from: u64, to: u64) -> u64 {
-		first(from, to, |i| self.on_disk[i] | self.after[i])
+		first(from, to, |i| self.taken[i])
 	}
 
 	/// How many units the map has room for: whole regions.
@@ -387,14 +476,16 @@ impl SpaceMap {
 		let had = self.room();
 		let regions = (units + GROWTH).div_ceil(REGION);
 		let words = (regions * REGION / WORD) as usize;
-		for bits in [&mut self.on_disk, &mut self.after] {
+		let kept = [&mut self.on_disk, &mut self.after, &mut self.taken];
+		let all = kept.into_iter().map(|bits| (bits, true));
+		for (bits, kept) in all.chain([(&mut self.waiting, false)]) {
 			let mut larger = Vec::with_capacity(words);
 			touch::vec(&mut larger, u64::MAX);
 			larger.extend_from_slice(bits);
 			larger.resize(words, 0);
 			for region in had..regions {
 				let start = region * REGION;
-				set(&mut larger, start, first_of(region) - start, true);
+				set(&mut larger, start, first_of(region) - start, kept);
 			}
 			*bits = larger;
 		}
@@ -474,6 +565,9 @@ mod tests {
 	use super::*;
 	use crate::test_support::{FuzzRng, allocations_during};
 
+	/// Nobody reads.
+	const NOBODY: Views = Views { oldest: 0, last: 0 };
+
 	/// In the tests a region is 128 units, and a page of the map takes one,
 	/// as does a page of the list, in every fourth region: units 20 to 127
 	/// can be given out, then 130 to 255, and so on, and 516 to 639.
@@ -488,7 +582,7 @@ mod tests {
 		// One after another, across words.
 		assert_eq!(map.take(Main, 60), 20);
 		assert_eq!(map.take(Main, 3), 80);
-		map.commit();
+		map.commit(NOBODY);
 		assert_eq!((map.used(), map.end()), (83, 83));
 
 		// Freed units stay in use until the commit. What doesn't fit in a
@@ -496,12 +590,12 @@ mod tests {
 		assert!(map.free(20, 60));
 		assert_eq!(map.take(Main, 60), 130);
 		assert_eq!((map.is_changed(0), map.is_changed(1)), (true, true));
-		map.commit();
+		map.commit(NOBODY);
 		assert_eq!((map.used(), map.end(), map.regions()), (85, 190, 2));
 		assert_eq!((map.is_changed(0), map.is_changed(1)), (false, false));
 		assert_eq!(map.take(Main, 60), 20);
 		assert_eq!((map.is_changed(0), map.is_changed(1)), (true, false));
-		map.commit();
+		map.commit(NOBODY);
 
 		// Not committed: as if nothing had happened.
 		assert!(map.free(80, 3));
@@ -511,13 +605,13 @@ mod tests {
 
 		// Freed at the end: the end moves back, over an empty region too.
 		assert!(map.free(130, 60));
-		map.commit();
+		map.commit(NOBODY);
 		assert_eq!((map.used(), map.end(), map.regions()), (83, 83, 1));
 
 		// Taken and freed in one transaction: never in use.
 		let start = map.take(Main, 5);
 		assert!(map.free(start, 5));
-		map.commit();
+		map.commit(NOBODY);
 		assert_eq!((map.used(), map.end()), (83, 83));
 
 		// A region filled to its last unit.
@@ -564,9 +658,9 @@ mod tests {
 		assert_eq!((map.take(Main, 64), map.take(Main, 1)), (20, 84));
 		assert_eq!((map.take(Main, 43), map.take(Main, 64)), (85, 130));
 		assert_eq!(map.take(Main, 1), 194);
-		map.commit();
+		map.commit(NOBODY);
 		assert!(map.free(20, 64) && map.free(130, 64));
-		map.commit();
+		map.commit(NOBODY);
 		map.searched_long[0] = (65, 300);
 		assert_eq!(map.take(Main, 64), 20);
 		assert_eq!(map.take(Main, 64), 130);
@@ -582,14 +676,14 @@ mod tests {
 		// What doesn't fit goes past the other's.
 		assert_eq!((map.take(Main, 60), map.take(Main, 60)), (30, 258));
 		assert_eq!((map.area(0), map.area(1)), (Main, Index));
-		map.commit();
+		map.commit(NOBODY);
 		// Emptied: the index's until that's committed.
 		assert!(map.free(130, 5) && map.free(135, 5));
 		assert_eq!(map.take(Main, 60), 318);
 		assert_eq!(map.take(Index, 3), 140);
 		map.abort();
 		assert!(map.free(130, 5) && map.free(135, 5));
-		map.commit();
+		map.commit(NOBODY);
 		// Aborted: nobody's again.
 		assert_eq!(map.take(Index, 50), 130);
 		map.abort();
@@ -597,13 +691,70 @@ mod tests {
 		assert_eq!(map.take(Index, 50), 386);
 	}
 
-	/// Two bits a unit, for the file and `GROWTH` more. After that, more
+	/// What a commit frees is held while a version before it is read, and no
+	/// longer.
+	#[test]
+	fn what_is_still_read_is_not_given_out() {
+		let views = |oldest, last| Views { oldest, last };
+		let mut map = SpaceMap::new(0);
+		assert_eq!((map.take(Main, 60), map.take(Main, 3)), (20, 80));
+		map.commit(views(1, 1));
+		// Freed by commit 2, while 1 is read: neither it nor an abort lets go.
+		assert!(map.free(20, 60));
+		map.commit(views(1, 2));
+		assert_eq!(map.take(Main, 60), 130);
+		map.abort();
+		map.release(views(1, 2));
+		assert_eq!(map.take(Main, 60), 130);
+		map.abort();
+		// It isn't in use, and the map on disk doesn't have it.
+		assert_eq!((map.used(), map.end()), (23, 83));
+		assert_eq!(map.page(0)[3..8], [0; 5]);
+		map.release(views(2, 2));
+		assert_eq!(map.take(Main, 60), 20);
+		map.abort();
+
+		// At the end, or a whole region: the end moves back when it's let go,
+		// and only then is the region anyone's.
+		assert_eq!(map.take(Index, 9), 130);
+		map.commit(views(3, 3));
+		assert!(map.free(80, 3) && map.free(130, 9));
+		map.commit(views(3, 4));
+		assert_eq!((map.used(), map.end(), map.regions()), (22, 139, 2));
+		assert_eq!((map.area(1), map.take(Main, 60)), (Index, 20));
+		assert_eq!(map.take(Main, 60), 258);
+		map.abort();
+		map.release(views(4, 4));
+		assert_eq!((map.used(), map.end(), map.regions()), (20, 20, 1));
+	}
+
+	/// Somebody always reads the version before the last. What's freed is given
+	/// out again all the same, two commits later.
+	#[test]
+	fn what_is_freed_is_not_held_for_later_readers() {
+		let views = |oldest, last| Views { oldest, last };
+		let mut map = SpaceMap::new(0);
+		let mut start = map.take(Main, 20);
+		map.commit(views(1, 1));
+		let mut starts = Vec::new();
+		for last in 2..20 {
+			assert!(map.free(start, 20));
+			start = map.take(Main, 20);
+			map.commit(views(last - 1, last));
+			starts.push(start);
+		}
+		assert_eq!(starts[..5], [40, 60, 20, 40, 60]);
+		assert_eq!(starts[15..], starts[..3]);
+	}
+
+	/// Four bits a unit, for the file and `GROWTH` more. After that, more
 	/// memory once for each `GROWTH`.
 	#[test]
 	fn the_map_grows_with_the_file() {
 		let mut map = SpaceMap::new(0);
-		let bytes = |map: &SpaceMap| (map.on_disk.capacity() + map.after.capacity()) * 8;
-		assert_eq!(bytes(&map) as u64, GROWTH / 4);
+		let bitmaps = [&map.on_disk, &map.after, &map.taken, &map.waiting];
+		let bytes = bitmaps.map(|bits| bits.capacity() as u64 * 8);
+		assert_eq!(bytes, [GROWTH / 8; 4]);
 		// Two to a region.
 		let take = |map: &mut SpaceMap, regions: u64| {
 			for _ in 0..regions * 2 {
@@ -613,12 +764,12 @@ mod tests {
 		let regions = GROWTH / REGION;
 		let grew = allocations_during(|| {
 			take(&mut map, regions);
-			map.commit();
+			map.commit(NOBODY);
 		});
 		assert_eq!((grew, map.regions()), (0, regions));
 		// Four times that, one bitmap after the other each time, and the areas.
 		let grew = allocations_during(|| take(&mut map, 4 * regions));
-		assert!((8..=15).contains(&grew), "{grew}");
+		assert!((16..=23).contains(&grew), "{grew}");
 		// Nothing was lost, and an abort still works.
 		// (And the places for pages of the list, in every `LIST_REGIONS`th.)
 		let used = |regions: u64| HEADER + regions * 102 + regions.div_ceil(LIST_REGIONS) * 2;
@@ -650,6 +801,13 @@ mod tests {
 		for seed in 0..seeds {
 			let mut rng = FuzzRng::new(seed);
 			let mut map = SpaceMap::new(0);
+			// The last commit, and those whose versions are read. Then which
+			// commit freed each unit, if one did; and whether it may be held
+			// (or nobody's reading it, but it hasn't been let go of).
+			let mut last = 0;
+			let mut read: Vec<u64> = Vec::new();
+			let mut freed_by = vec![0; 8000];
+			let mut held = vec![false; 8000];
 			let mut units: Vec<Unit> = (0..8000)
 				.map(|i| if kept(i) { USED } else { FREE })
 				.collect();
@@ -678,6 +836,8 @@ mod tests {
 						// made before that.
 						assert!(start <= first.unwrap(), "seed {seed}");
 						assert!(units[start..start + n].iter().all(|u| *u == FREE));
+						let freed = freed_by[start..start + n].iter().max().unwrap();
+						assert!(read.iter().all(|read| read >= freed), "seed {seed}");
 						let of = &mut areas[start / REGION as usize];
 						assert!(of.is_none_or(|of| of == area), "seed {seed}");
 						*of = Some(area);
@@ -699,29 +859,61 @@ mod tests {
 							units.iter_mut().for_each(|u| u.1 = u.0);
 							runs = before.clone();
 						} else {
-							map.commit();
-							units.iter_mut().for_each(|u| u.0 = u.1);
+							last += 1;
+							let oldest = read.iter().copied().min().unwrap_or(last);
+							for (i, unit) in units.iter_mut().enumerate() {
+								if unit.0 && !unit.1 {
+									(freed_by[i], held[i]) = (last, true);
+								}
+								unit.0 = unit.1;
+							}
+							map.commit(Views { oldest, last });
 							before = runs.clone();
 						}
-						open = units.iter().map(|u| *u == FREE).collect();
+						// Some begin to read, and some are done, in some of the
+						// rounds.
+						if seed % 3 > 0 && rng.one_in(3) {
+							read.push(last);
+						}
+						read.retain(|_| !rng.one_in(1 + 2 * (seed as usize % 3)));
+						let oldest = read.iter().copied().min().unwrap_or(last);
+						if rng.one_in(2) {
+							map.release(Views { oldest, last });
+							if oldest == last {
+								held.fill(false);
+							}
+						}
+						if seed.is_multiple_of(3) {
+							held.fill(false);
+						}
+						let units_held = units.iter().zip(&held);
+						let units_open = units_held.map(|(u, held)| *u == FREE && !held);
+						open = units_open.collect();
+						let any_held = held.contains(&true);
 						for (region, of) in areas.iter_mut().enumerate() {
 							let start = region * REGION as usize;
 							let mut its = start..(start + REGION as usize).min(units.len());
 							if its.all(|i| units[i] == FREE || kept(i)) {
-								*of = None;
+								// (One with units held is still its area's.)
+								*of = map.areas[region].filter(|_| any_held);
 							}
 						}
-						let last = (0..units.len()).rfind(|i| units[*i] != FREE && !kept(*i));
-						assert_eq!(map.end(), last.map_or(FIRST, |i| i as u64 + 1));
+						let used = (0..units.len()).rfind(|i| units[*i] != FREE && !kept(*i));
+						let end = used.map_or(FIRST, |i| i as u64 + 1);
+						assert!(map.end() == end || (any_held && map.end() > end));
 
 						let mut loaded = SpaceMap::new(0);
 						for region in 0..map.regions() {
 							assert!(loaded.load(region, &map.page(region), map.area(region)));
 						}
 						loaded.finish_loading();
-						assert!(loaded.agrees_with(&map) && loaded.used() == map.used());
+						assert!(loaded.agrees_with(&map) && map.agrees_with(&loaded));
+						// (Up to the end, places for pages of the map are too.)
+						assert!(loaded.used() == map.used() || any_held);
 						let regions = map.regions() as usize;
-						assert_eq!(loaded.areas[..regions], map.areas[..regions]);
+						if !any_held {
+							assert_eq!(loaded.areas[..regions], map.areas[..regions]);
+						}
 						assert_eq!(map.areas[..regions], areas[..regions]);
 					}
 				}

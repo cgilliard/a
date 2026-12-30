@@ -46,8 +46,8 @@
 //! tree is there until the transaction commits. It allocates nothing.
 
 use crate::domain::{self, Domain, Hash};
-use crate::error::{Code, Error};
-use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction};
+use crate::error::{Code, Error, StoreFileProblem};
+use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction, View};
 use crate::touch;
 use std::array;
 use std::collections::VecDeque;
@@ -364,10 +364,16 @@ fn fit_in_a_leaf<K>(entries: &[Entry<K>], value: usize) -> bool {
 	count.is_some_and(|count| count <= LEAF)
 }
 
-/// Pages can be read from the file, or in a transaction.
-pub(crate) trait Pages {
+/// Pages can be read from the file, in a transaction, or in a view.
+pub trait Pages {
 	fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error>;
-	fn bad_page(&self, page: PageRef) -> Error;
+	/// The error for something wrong with the file.
+	fn problem(&self, found: StoreFileProblem) -> Error;
+
+	/// The error for a page that isn't as it should be.
+	fn bad_page(&self, page: PageRef) -> Error {
+		self.problem(StoreFileProblem::BadPage(page.offset()))
+	}
 }
 
 /// The tree's pages.
@@ -437,8 +443,8 @@ impl<D: Disk> Pages for PageFile<D> {
 		self.read(page, buf)
 	}
 
-	fn bad_page(&self, page: PageRef) -> Error {
-		self.bad_page(page)
+	fn problem(&self, found: StoreFileProblem) -> Error {
+		self.problem(found)
 	}
 }
 
@@ -447,8 +453,18 @@ impl<D: Disk> Pages for Transaction<'_, D> {
 		self.read(page, buf)
 	}
 
-	fn bad_page(&self, page: PageRef) -> Error {
-		self.bad_page(page)
+	fn problem(&self, found: StoreFileProblem) -> Error {
+		self.problem(found)
+	}
+}
+
+impl<D: Disk> Pages for View<'_, D> {
+	fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
+		self.read(page, buf)
+	}
+
+	fn problem(&self, found: StoreFileProblem) -> Error {
+		self.problem(found)
 	}
 }
 
@@ -607,14 +623,14 @@ impl<S: Shape> Default for TreeOf<S> {
 impl StateTree {
 	/// The hashes beside the way up from `position` to the root, the
 	/// lowest first (see `path_into`).
-	pub fn path<D: Disk>(
+	pub fn path(
 		&self,
-		file: &PageFile<D>,
+		pages: &impl Pages,
 		root: &Root,
 		position: u64,
 	) -> Result<[Hash; HEIGHT as usize], Error> {
 		let mut path = [NOTHING; HEIGHT as usize];
-		self.path_into(file, root, position, &mut path)?;
+		self.path_into(pages, root, position, &mut path)?;
 		Ok(path)
 	}
 }
@@ -633,18 +649,7 @@ impl<S: Shape> TreeOf<S> {
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
-	pub fn get<D: Disk>(
-		&self,
-		file: &PageFile<D>,
-		root: &RootOf<S>,
-		position: S::Key,
-	) -> Result<Option<S::Value>, Error> {
-		self.find(file, root, position)
-	}
-
-	/// The same from any pages: those of a transaction, say, which has
-	/// written some of them.
-	pub(crate) fn find(
+	pub fn get(
 		&self,
 		pages: &impl Pages,
 		root: &RootOf<S>,
@@ -854,9 +859,9 @@ impl<S: Shape> TreeOf<S> {
 	/// come to the state's hash; whoever proves a change is given them.
 	/// Reads the pages on the way down, as [`StateTree::get`] does. Into
 	/// `path`, one for each level. Allocates nothing.
-	pub fn path_into<D: Disk>(
+	pub fn path_into(
 		&self,
-		file: &PageFile<D>,
+		pages: &impl Pages,
 		root: &RootOf<S>,
 		position: S::Key,
 		path: &mut [Hash],
@@ -883,7 +888,7 @@ impl<S: Shape> TreeOf<S> {
 				if !entry.is_node {
 					break *entry;
 				}
-				entries = file.node(entry)?;
+				entries = pages.node(entry)?;
 				here = 0..entries.len;
 				continue;
 			}
@@ -908,7 +913,7 @@ impl<S: Shape> TreeOf<S> {
 			here = part;
 		};
 		// And through the leaf's outputs, to the place.
-		let records = file.leaf::<S>(&leaf)?;
+		let records = pages.leaf::<S>(&leaf)?;
 		let mut records = records.as_slice();
 		while height > 0 {
 			height -= 1;

@@ -1,9 +1,10 @@
 //! The chain thread's logic: it keeps the chain ([`Store`]) and what's
 //! synced of a chain of more work ([`SyncFile`]); takes `TIP`s, blocks and
 //! batches of headers from peers, through header sync ([`HeaderSync`]) and
-//! fetching ([`Fetch`]); serves blocks and batches ([`Serve`]); takes the
-//! blocks mined here as any block; and tells peers of its tip. See
-//! `docs/protocol.md`, "Following a chain".
+//! fetching ([`Fetch`]); takes the blocks mined here as any block; and tells
+//! peers of its tip. See `docs/protocol.md`, "Following a chain". What peers
+//! ask for is served on other threads ([`crate::serving`]), which read it by
+//! what [`Keeper::reads`] gives them.
 //!
 //! Only the logic: no sockets, no threads and no clock, as fetching has it.
 //! It's told of peers as they come and go, of what they send, and when;
@@ -45,7 +46,8 @@ use crate::page_file::Disk;
 use crate::peers::Link;
 use crate::pool::{self, AtTip, Pool};
 use crate::relay::{Came, Relay};
-use crate::serve::{self, Host, Serve};
+use crate::serve::{self, Host};
+use crate::serving::Reads;
 use crate::stamp::BRANCH;
 use crate::state::MAX_CHANGES;
 use crate::store::Store;
@@ -54,56 +56,6 @@ use crate::touch;
 use crate::transaction::Transaction;
 use crate::wallet::{Incoming, Kind, Stage, Wallet};
 
-/// What's served: the store's, the pool's transactions, and the aux leaves
-/// and files held.
-struct Served<'a, D: Disk, H> {
-	store: &'a mut Store<D>,
-	pool: &'a Pool<H>,
-	aux: Option<&'a mut Aux>,
-}
-
-impl<D: Disk, H: crate::sphincs::Params<Signature = [u8; crate::sphincs::SIGNATURE_SIZE]>>
-	serve::Source for Served<'_, D, H>
-{
-	fn has(&mut self, what: &serve::What) -> Result<bool, Error> {
-		match what.asked {
-			packet::Asked::Tx => Ok(self.pool.get(&what.id).is_some()),
-			packet::Asked::Leaves(at) => {
-				Ok((self.aux.as_ref()).is_some_and(|aux| aux.kept.serves(&what.id, at)))
-			}
-			packet::Asked::File(part) => {
-				Ok((self.aux.as_ref()).is_some_and(|aux| aux.files.serves(&what.id, part)))
-			}
-			_ => self.store.has(what),
-		}
-	}
-
-	fn read(&mut self, what: &serve::What, buf: &mut [u8]) -> Result<Option<usize>, Error> {
-		match what.asked {
-			packet::Asked::Tx => Ok(self.pool.get(&what.id).map(|tx| {
-				buf[..tx.len()].copy_from_slice(tx);
-				tx.len()
-			})),
-			packet::Asked::Leaves(_) | packet::Asked::File(_) => {
-				let Some(aux) = &mut self.aux else {
-					return Ok(None);
-				};
-				let read = match what.asked {
-					packet::Asked::File(part) => aux.files.answer(&what.id, part, buf),
-					packet::Asked::Leaves(at) => aux.kept.answer_into(&what.id, at, buf),
-					_ => Ok(None),
-				};
-				// They aren't the chain's: the node goes on.
-				Ok(read.unwrap_or_else(|e| {
-					aux.trouble = Some(e);
-					None
-				}))
-			}
-			_ => self.store.read(what, buf),
-		}
-	}
-}
-
 /// What the pool's signatures are checked with, and the wallet's keys made
 /// with: in the unit tests, a quick hash, so a payment is signed at once.
 #[cfg(not(test))]
@@ -111,6 +63,7 @@ pub(crate) type Signing = crate::sphincs::Blake3;
 #[cfg(test)]
 pub(crate) type Signing = crate::sphincs::tests::Quick;
 use std::fmt;
+use std::fs::File;
 use std::net::SocketAddrV4;
 
 mod take;
@@ -152,12 +105,6 @@ pub struct Sizes {
 	pub rooms: usize,
 	/// The most peers a block is asked of at once (`--fetch-peers`).
 	pub crew: usize,
-	/// Hosts sent one block, or one of anything else, at once; and blocks held to
-	/// be sent, each a room of 2 MB (8 in a node).
-	pub serving: usize,
-	/// What's sent in all, in bytes a second (`--serve-rate`), if it's held
-	/// to a rate.
-	pub serve_rate: Option<u64>,
 	/// The pool's room for transactions, in bytes (`--pool-size`), and the
 	/// rules it holds them to.
 	pub pool: usize,
@@ -268,7 +215,6 @@ struct World<D: Disk, P> {
 	store: Store<D>,
 	sync: SyncFile,
 	headers: HeaderSync,
-	serve: Serve,
 	/// Whether a chain's proof is one: of the chain from `begin` to the
 	/// statement given ([`crate::chained::Checking::received`]).
 	proof: P,
@@ -310,6 +256,19 @@ struct World<D: Disk, P> {
 	packet: [u8; MAX_PACKET_SIZE],
 }
 
+impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<File, P> {
+	/// What another thread reads all that's served by. To be given the node's
+	/// aux leaves first ([`Keeper::with_aux`]).
+	pub fn reads(&self) -> Result<Reads<File>, Error> {
+		let aux = self.world.aux.as_ref();
+		Ok(Reads {
+			store: self.world.store.file_reader()?,
+			texts: self.world.pool.texts(),
+			aux: aux.map(|aux| (aux.kept.reader(), aux.files.reader())),
+		})
+	}
+}
+
 /// How often a wallet's file is written when only the block it followed last
 /// has changed, in seconds: so a restart replays at most a few blocks, and a
 /// sync doesn't write it for each.
@@ -339,11 +298,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			},
 			key,
 		);
-		let serving = serve::Sizes {
-			hosts: sizes.peers,
-			jobs_each: serve::JOBS_EACH,
-			at_once: sizes.serving,
-		};
 		let room = || {
 			let mut bytes = Vec::with_capacity(block_bytes::MOST);
 			touch::vec(&mut bytes, 0);
@@ -366,7 +320,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			store,
 			sync,
 			headers: HeaderSync::new(sizes.peers, rules, AHEAD),
-			serve: Serve::new(serving, sizes.serve_rate),
 			proof,
 			peers: vec![Peer::OFF; sizes.peers],
 			held,
@@ -621,7 +574,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		}
 		self.fetch.disconnect(peer);
 		self.world.headers.disconnect(peer);
-		self.world.serve.disconnect(peer);
 		self.world.relay.disconnect(peer);
 		if let Some(aux) = &mut self.world.aux {
 			aux.disconnect(peer);
@@ -653,25 +605,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 					&& let Some(tip) = packet::read_tip(bytes)
 				{
 					world.told(peer, &tip, &mut self.fetch, out);
-				}
-				true
-			}
-			Type::GetBlock
-			| Type::GetHeaders
-			| Type::GetState
-			| Type::GetTx
-			| Type::GetLeaves
-			| Type::GetFile => {
-				if let Some(ask) = packet::read_get_block(bytes)
-					&& ask.challenge == from.ours
-				{
-					let mut source = Served {
-						store: &mut world.store,
-						pool: &world.pool,
-						aux: world.aux.as_mut(),
-					};
-					let served = &mut world.serve;
-					served.ask((peer, from.host), header.id, &ask, now, &mut source, out)?;
 				}
 				true
 			}
@@ -785,12 +718,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			wake = wake.min(now + BUSY);
 		}
 		let world = &mut self.world;
-		let mut source = Served {
-			store: &mut world.store,
-			pool: &world.pool,
-			aux: world.aux.as_mut(),
-		};
-		world.serve.poll(now, &mut source, out)?;
 		wake = wake.min(world.relay.poll(now, &world.pool, out));
 		if world.told_at.is_none_or(|at| now >= at + TIPS_EVERY) {
 			for peer in 0..world.peers.len() {
@@ -800,9 +727,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		}
 		wake = wake.min(world.told_at.map_or(now, |at| at + TIPS_EVERY));
 		if let Some(at) = world.answer_owed(out) {
-			wake = wake.min(at);
-		}
-		if let Some(at) = world.serve.wake() {
 			wake = wake.min(at);
 		}
 		if let Some(at) = aux_wake {
@@ -940,7 +864,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let mut body = OUTPUT;
 		for id in &best {
 			let bytes = self.pool.get(id).expect("an ID of the pool's");
-			let transaction = Transaction::read(bytes).expect("held");
+			let transaction = Transaction::read(&bytes).expect("held");
 			let (spends, outputs) = (transaction.positions().len(), transaction.outputs().len());
 			let more = block_body::body_bytes(&transaction);
 			if body + more > MAX_BODY || !job.has_room(bytes.len(), spends, outputs) {
@@ -951,7 +875,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			let Some((counted, goes)) = room else {
 				continue;
 			};
-			match job.add_in(goes, bytes, self.store.state()) {
+			match job.add_in(goes, &bytes, self.store.state()) {
 				Ok(true) => (leaves, body) = (counted, body + more),
 				Ok(false) => {}
 				Err(e) => {
@@ -1188,9 +1112,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		} = self;
 		let wallet = wallet.as_ref();
 		let aux = aux.as_mut()?;
-		if let Some(e) = aux.trouble.take() {
-			out.log(format_args!("Aux leaves or files, to serve: {e}"));
-		}
 		if aux.stamped != Some(tip_id) {
 			aux.stamped = Some(tip_id);
 			write_stamps(aux, tip, out);
@@ -1597,7 +1518,6 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	fn ban(&mut self, peer: usize, out: &mut impl Out) {
 		out.ban(peer);
 		self.headers.disconnect(peer);
-		self.serve.disconnect(peer);
 		self.peers[peer].banned = true;
 	}
 
@@ -2446,6 +2366,8 @@ mod tests {
 	use crate::policy::{Policy, Way};
 	use crate::pool::Refusal;
 	use crate::rand::Rng;
+	use crate::serving::tests::AtOnce;
+	use crate::serving::{self, Serving};
 	use crate::sphincs::SecretKey;
 	use crate::state_unit::{self, Unit};
 	use crate::store;
@@ -2470,8 +2392,6 @@ mod tests {
 		peers: 4,
 		rooms: 2,
 		crew: 2,
-		serving: 2,
-		serve_rate: None,
 		pool: 1 << 20,
 		relay: pool::Rules::DEFAULT,
 		mine_leaves: 4,
@@ -2543,9 +2463,12 @@ mod tests {
 		}
 	}
 
-	/// A node: its keeper, of a store in `dir`, and what it sent.
+	/// A node: its keeper, of a store in `dir`, and what it sent. What it
+	/// serves is by what its serving thread does, read from the same files.
 	struct Node {
 		keeper: Keeper<File, Proof>,
+		serving: Serving,
+		reads: AtOnce,
 		sent: Sent,
 		dir: PathBuf,
 		wake: Micros,
@@ -2625,13 +2548,57 @@ mod tests {
 			}
 			let sync = sync_file::open(&dir).unwrap();
 			let keeper = Keeper::new((store, sync), (rules, proof), SIZES, [7; 32]).unwrap();
+			Self::with(keeper, dir, rules)
+		}
+
+		fn with(keeper: Keeper<File, Proof>, dir: PathBuf, rules: Rules) -> Self {
+			let sizes = serving::Sizes {
+				at_once: 2,
+				rate: None,
+				disk_readers: 0,
+			};
 			Self {
+				reads: AtOnce::new(keeper.reads().unwrap()),
+				serving: Serving::new(SIZES.peers, &sizes),
 				keeper,
 				sent: Sent::new(),
 				dir,
 				wake: 0,
 				rules,
 			}
+		}
+
+		fn connect(&mut self, peer: usize, link: &Link) {
+			self.serving.connect(peer, link, host(peer));
+			(self.keeper).connect(peer, (link, host(peer)), &mut self.sent);
+		}
+
+		fn disconnect(&mut self, peer: usize) {
+			self.serving.disconnect(peer);
+			self.keeper.disconnect(peer);
+		}
+
+		/// The packet `bytes` from `peer`, given to who it's for: whether to poll
+		/// soon.
+		fn packet(&mut self, peer: usize, bytes: &[u8], at: (Micros, u64)) -> bool {
+			let kind = packet::Header::parse(bytes).map(|header| header.kind);
+			if kind.is_ok_and(serving::Queue::takes) {
+				let (reads, sent) = (&mut self.reads, &mut self.sent);
+				(self.serving.packet(peer, bytes, at.0, reads, sent)).unwrap();
+				return true;
+			}
+			(self.keeper.packet(peer, bytes, at, &mut self.sent)).unwrap()
+		}
+
+		/// What's due: when more is.
+		fn poll(&mut self, at: (Micros, u64)) -> Micros {
+			let wake = self.keeper.poll(at, &mut self.sent).unwrap();
+			let (reads, sent) = (&mut self.reads, &mut self.sent);
+			let serves = self.serving.poll(at.0, reads, sent).unwrap();
+			if let Some(e) = reads.trouble.take() {
+				sent.log(format_args!("{}", serving::Trouble(e)));
+			}
+			wake.min(serves.unwrap_or(Micros::MAX))
 		}
 
 		/// The node of the store in `dir`, reopened as one whose reorgs are at
@@ -2641,13 +2608,7 @@ mod tests {
 			let store = store::open_reorging(&dir, &begins().first(), &rules, reorg).unwrap();
 			let sync = sync_file::open(&dir).unwrap();
 			let keeper = Keeper::new((store, sync), (rules, any()), SIZES, [7; 32]).unwrap();
-			Self {
-				keeper,
-				sent: Sent::new(),
-				dir,
-				wake: 0,
-				rules,
-			}
+			Self::with(keeper, dir, rules)
 		}
 
 		/// Mines `blocks` blocks after its tip, as the miner does, each
@@ -2753,8 +2714,7 @@ mod tests {
 					outbound: of < to,
 					rtt: None,
 				};
-				let node = &mut self.nodes[of];
-				node.keeper.connect(to, (&link, host(to)), &mut node.sent);
+				self.nodes[of].connect(to, &link);
 			}
 		}
 
@@ -2779,10 +2739,7 @@ mod tests {
 					let node = &mut self.nodes[to];
 					let mut soon = false;
 					self.allocations += allocations_during(|| {
-						soon = node
-							.keeper
-							.packet(from, &bytes[..len], at, &mut node.sent)
-							.unwrap();
+						soon = node.packet(from, &bytes[..len], at);
 					});
 					if soon {
 						node.wake = self.now;
@@ -2793,7 +2750,7 @@ mod tests {
 			for node in &mut self.nodes {
 				if self.now >= node.wake {
 					self.allocations += allocations_during(|| {
-						node.wake = node.keeper.poll(at, &mut node.sent).unwrap();
+						node.wake = node.poll(at);
 					});
 				}
 			}
@@ -2940,8 +2897,8 @@ mod tests {
 		net.nodes[1].keeper.offer(&paying, now()).unwrap().unwrap();
 		// Far behind: it has 5, and the chain goes on to 22 without it. A
 		// block it was fetching is let go as it takes the state.
-		net.nodes[0].keeper.disconnect(1);
-		net.nodes[1].keeper.disconnect(0);
+		net.nodes[0].disconnect(1);
+		net.nodes[1].disconnect(0);
 		net.nodes[0].mine(17);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
@@ -3054,8 +3011,8 @@ mod tests {
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
-		net.nodes[0].keeper.disconnect(1);
-		net.nodes[1].keeper.disconnect(0);
+		net.nodes[0].disconnect(1);
+		net.nodes[1].disconnect(0);
 		let ids = net.nodes[0].mine(7);
 		net.connect(0, 1);
 		net.run(|net| !net.nodes[1].keeper.world.asked.is_empty());
@@ -3119,7 +3076,7 @@ mod tests {
 		fs::remove_file(dir.join("sync.dat")).unwrap();
 		let mut b = Node::first_in(dir, MANY, true);
 		let at = (0, now());
-		b.keeper.poll(at, &mut b.sent).unwrap();
+		b.poll(at);
 		assert!(b.logged("Gave up the state at 16"), "{:?}", b.sent.lines);
 		// Freed in batches from the same poll: here, one.
 		assert!(b.keeper.store().state().taking().is_none());
@@ -3127,7 +3084,7 @@ mod tests {
 			if b.keeper.store().state().can_take() {
 				break;
 			}
-			b.keeper.poll(at, &mut b.sent).unwrap();
+			b.poll(at);
 		}
 		assert!(b.keeper.store().state().can_take());
 		assert_eq!(b.keeper.tip().height, 0);
@@ -3760,6 +3717,7 @@ mod tests {
 	fn with_aux(node: &mut Node) {
 		let aux = crate::aux_node::Aux::open(&node.dir, 8, &[]).unwrap();
 		node.keeper.with_aux(aux);
+		node.reads = AtOnce::new(node.keeper.reads().unwrap());
 	}
 
 	#[test]
@@ -3982,7 +3940,7 @@ mod tests {
 		b.sent.packets.clear();
 		let at = (net.now, now());
 		for _ in 0..2 {
-			b.keeper.packet(0, &ask[..len], at, &mut b.sent).unwrap();
+			b.packet(0, &ask[..len], at);
 		}
 		let answers: Vec<_> = (b.sent.packets.iter())
 			.filter(|(to, len, bytes)| {
@@ -4139,7 +4097,7 @@ mod tests {
 		let len = packet::piece_fragment(of, piece, 0, &mut packet);
 		let at = (net.now, now());
 		let node = &mut net.nodes[node];
-		(node.keeper.packet(from, &packet[..len], at, &mut node.sent)).unwrap();
+		node.packet(from, &packet[..len], at);
 	}
 
 	#[test]
@@ -4220,7 +4178,7 @@ mod tests {
 
 	/// `node` polled, as its loop would.
 	fn polled(node: &mut Node) {
-		node.keeper.poll((SECOND, now()), &mut node.sent).unwrap();
+		node.poll((SECOND, now()));
 	}
 
 	#[test]
@@ -4830,10 +4788,12 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		// Its leaves, while the peer keeps none.
 		let aux = net.nodes[0].keeper.world.aux.take();
+		let served = net.nodes[0].reads.reads.aux.take();
 		said_text(&mut net.nodes[1], "aux get 1 4 0");
 		let line = "Gave up fetching the aux leaves of block 1 under (4, 0): no peer has them";
 		net.run(|net| net.nodes[1].logged(line));
 		net.nodes[0].keeper.world.aux = aux;
+		net.nodes[0].reads.reads.aux = served;
 		// A file.
 		said_text(&mut net.nodes[1], &format!("file get {}", names(&none)));
 		let line = format!("Gave up fetching file {}: no peer has it", names(&none));
@@ -4935,10 +4895,10 @@ mod tests {
 			aux.follows_over(1, BRANCH)
 		};
 		net.run(follows);
-		net.nodes[0].keeper.disconnect(1);
+		net.nodes[0].disconnect(1);
 		assert!(!follows(&net));
 		// Gone already: nothing more to do.
-		net.nodes[0].keeper.disconnect(1);
+		net.nodes[0].disconnect(1);
 	}
 
 	/// A rule changed looks at the last few blocks again: at a file too big
@@ -5373,6 +5333,7 @@ mod tests {
 		// b's block has it, but b doesn't serve its leaves: a gives up.
 		net.nodes[1].mine(1);
 		let aux = net.nodes[1].keeper.world.aux.take();
+		let served = net.nodes[1].reads.reads.aux.take();
 		net.run(|net| net.nodes[0].logged("Gave up fetching the aux leaves of block 4"));
 		let waits = format!("{hash} in block 4, waiting for a peer to send");
 		assert!(said_text(&mut net.nodes[0], "stamp").contains(&waits));
@@ -5388,6 +5349,7 @@ mod tests {
 			aux.follow.is_none() && aux.queue.is_empty()
 		});
 		net.nodes[1].keeper.world.aux = aux;
+		net.nodes[1].reads.reads.aux = served;
 		net.nodes[1].mine(1);
 		net.run(|net| net.nodes[0].logged(&format!("Stamped {hash} in block 4")));
 	}
@@ -5767,11 +5729,13 @@ mod tests {
 		// a hasn't them yet: c, having asked its only peer, waits for its next
 		// round.
 		let aux = net.nodes[0].keeper.world.aux.take();
+		let served = net.nodes[0].reads.reads.aux.take();
 		lost_ask(&mut net, 1, 0, Type::GetLeaves);
 		let begun = net.now;
 		net.run(|net| net.now >= begun + aux_get::LATER / 2);
 		let line = "Fetched the aux leaves of block 1 under (4, 15), followed: 1 leaves";
 		net.nodes[0].keeper.world.aux = aux;
+		net.nodes[0].reads.reads.aux = served;
 		let begun = net.now;
 		net.run(|net| net.now >= begun + SECOND);
 		assert!(!net.nodes[1].logged(line));
@@ -5808,7 +5772,7 @@ mod tests {
 		let at = (net.now, now());
 		let a = &mut net.nodes[0];
 		a.sent.packets.clear();
-		(a.keeper.packet(1, &other[..len], at, &mut a.sent)).unwrap();
+		a.packet(1, &other[..len], at);
 		let (to, len, bytes) = a.sent.packets[0];
 		assert_eq!((to, &bytes[..len]), (1, &packet::no_block(id)[..]));
 		a.sent.packets.clear();
@@ -5818,9 +5782,9 @@ mod tests {
 		fs::rename(&held, &away).unwrap();
 		let mut asked = [0; MAX_PACKET_SIZE];
 		let len = packet::get_block(id, &ask, &mut asked);
-		(a.keeper.packet(1, &asked[..len], at, &mut a.sent)).unwrap();
-		a.keeper.poll(at, &mut a.sent).unwrap();
-		a.keeper.poll(at, &mut a.sent).unwrap();
+		a.packet(1, &asked[..len], at);
+		a.poll(at);
+		a.poll(at);
 		assert!(a.logged("Aux leaves or files, to serve: "));
 		let (_, len, bytes) = a.sent.packets[0];
 		assert_eq!(&bytes[..len], &packet::no_block(id)[..]);
@@ -6041,7 +6005,7 @@ mod tests {
 		let at = now();
 		let path = a.dir.join(wallet::FILE);
 		let read = || Wallet::read(&path, &MAIN).unwrap().unwrap();
-		a.keeper.poll((0, at), &mut a.sent).unwrap();
+		a.poll((0, at));
 		let second = a.keeper.tip().id();
 		assert_eq!(read().followed(), Some((2, second)));
 		// A block not of the wallet's: written no sooner than a minute on.
@@ -6058,7 +6022,7 @@ mod tests {
 		// then let go, and dropped.
 		let at = now();
 		let row = pay(&mut a, &keys, &[9; 32], 1_000_000_000);
-		a.keeper.poll((0, at), &mut a.sent).unwrap();
+		a.poll((0, at));
 		assert_eq!(read().row(row).unwrap().stage, Stage::Pending);
 		a.keeper
 			.poll((0, at + pool::EXPIRY - 1), &mut a.sent)
@@ -6082,7 +6046,7 @@ mod tests {
 		a.mine_to(2, ours);
 		// Written as it's polled; then three blocks it isn't, and the node
 		// stops as if the power went.
-		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		a.poll((0, now()));
 		a.mine_to(3, ours);
 		let dir = a.dir.clone();
 		std::mem::forget(a);
@@ -6099,14 +6063,14 @@ mod tests {
 		assert_eq!(wallet.rows().len(), 5);
 		// A payment in the pool as it stopped is in it again.
 		let row = pay(&mut a, &keys, &[9; 32], 1_000_000_000);
-		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		a.poll((0, now()));
 		let dir = a.dir.clone();
 		std::mem::forget(a);
 		let mut a = Node::open(dir);
 		assert!(a.keeper.pool().is_empty());
 		with_wallet(&mut a, 1);
 		assert_eq!(a.keeper.pool().len(), 1);
-		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		a.poll((0, now()));
 		assert_eq!(
 			a.keeper.wallet().unwrap().row(row).unwrap().stage,
 			Stage::Pending
@@ -6117,7 +6081,7 @@ mod tests {
 			Stage::Confirmed(6)
 		);
 		// Written as it's polled, changed: there's nothing to follow again.
-		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		a.poll((0, now()));
 		let dir = a.dir.clone();
 		std::mem::forget(a);
 		let mut a = Node::open(dir);
@@ -6150,8 +6114,8 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		assert_eq!(net.nodes[1].keeper.wallet().unwrap().outputs().len(), 5);
 		// It pays, where no other node hears of it; and falls far behind.
-		net.nodes[0].keeper.disconnect(1);
-		net.nodes[1].keeper.disconnect(0);
+		net.nodes[0].disconnect(1);
+		net.nodes[1].disconnect(0);
 		let row = pay(&mut net.nodes[1], &keys, &[9; 32], 1_000_000_000);
 		net.nodes[0].mine(17);
 		net.connect(0, 1);
@@ -6421,7 +6385,7 @@ mod tests {
 		let b = &net.nodes[1];
 		assert!(b.logged("Undid 1 blocks, to 2"), "{:?}", b.sent.lines);
 		assert_eq!(b.keeper.pool().len(), 1);
-		assert_eq!(b.keeper.pool().get(&id), Some(&paying[..]));
+		assert_eq!(b.keeper.pool().get(&id).as_deref(), Some(&paying[..]));
 		net.nodes[1].mine(1);
 		assert!(net.nodes[1].keeper.pool().is_empty());
 		net.run(|net| net.synced(0, 1));
@@ -6446,7 +6410,10 @@ mod tests {
 		let id = net.nodes[0].keeper.offer(&paying, now()).unwrap().unwrap();
 		let took = net.run(|net| net.nodes[1].keeper.pool().len() == 1);
 		assert!(took < SECOND, "{took}");
-		assert_eq!(net.nodes[1].keeper.pool().get(&id), Some(&paying[..]));
+		assert_eq!(
+			net.nodes[1].keeper.pool().get(&id).as_deref(),
+			Some(&paying[..])
+		);
 		// One that connects later is told of the pool, and passes it on.
 		net.connect(1, 2);
 		net.run(|net| net.synced(2, 1) && net.nodes[2].keeper.pool().len() == 1);
@@ -6482,7 +6449,10 @@ mod tests {
 		let bytes = draft.as_bytes().to_vec();
 		let id = net.nodes[0].keeper.offer(&bytes, now()).unwrap().unwrap();
 		net.run(|net| net.nodes[1].keeper.pool().len() == 1);
-		assert_eq!(net.nodes[1].keeper.pool().get(&id), Some(&bytes[..]));
+		assert_eq!(
+			net.nodes[1].keeper.pool().get(&id).as_deref(),
+			Some(&bytes[..])
+		);
 		let b = &mut net.nodes[1];
 		b.mine(1);
 		let tip = *b.keeper.tip();
@@ -6528,7 +6498,7 @@ mod tests {
 		for (peer, copy) in [(1, &longer), (2, &paying)] {
 			assert!(a.keeper.pool().is_empty());
 			a.sent.packets.clear();
-			a.keeper.poll(at, &mut a.sent).unwrap();
+			a.poll(at);
 			let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
 				let get = packet::read_get_block(&bytes[..*len])?;
 				(*to == peer && get.asked == packet::Asked::Tx)
@@ -6543,7 +6513,7 @@ mod tests {
 					.unwrap();
 			}
 		}
-		assert_eq!(a.keeper.pool().get(&id), Some(&paying[..]));
+		assert_eq!(a.keeper.pool().get(&id).as_deref(), Some(&paying[..]));
 		assert!(a.sent.bans.is_empty());
 	}
 
@@ -6565,8 +6535,8 @@ mod tests {
 		let mut have = [0; MAX_PACKET_SIZE];
 		let len = packet::have(challenge(0, 1), &[(id, said.len() as u32)], &mut have);
 		let at = (net.now, now());
-		a.keeper.packet(1, &have[..len], at, &mut a.sent).unwrap();
-		a.keeper.poll(at, &mut a.sent).unwrap();
+		a.packet(1, &have[..len], at);
+		a.poll(at);
 		let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
 			let get = packet::read_get_block(&bytes[..*len])?;
 			(*to == 1 && get.asked == packet::Asked::Tx && get.block == id)
@@ -6576,7 +6546,7 @@ mod tests {
 		for seq in 0..packet::parts_of(sent.len()) {
 			let mut part = [0; MAX_PACKET_SIZE];
 			let len = packet::tx_fragment(asked, &sent, seq, &mut part);
-			a.keeper.packet(1, &part[..len], at, &mut a.sent).unwrap();
+			a.packet(1, &part[..len], at);
 		}
 		assert_eq!(a.sent.bans, [1]);
 		assert!(a.keeper.pool().is_empty());
@@ -6584,8 +6554,8 @@ mod tests {
 		net.connect(0, 1);
 		let a = &mut net.nodes[0];
 		a.sent.packets.clear();
-		a.keeper.packet(1, &have[..len], at, &mut a.sent).unwrap();
-		a.keeper.poll(at, &mut a.sent).unwrap();
+		a.packet(1, &have[..len], at);
+		a.poll(at);
 		let asked = a.sent.packets.iter().find_map(|(to, len, bytes)| {
 			let get = packet::read_get_block(&bytes[..*len])?;
 			(*to == 1 && get.asked == packet::Asked::Tx)
@@ -6927,7 +6897,7 @@ mod tests {
 		a.keeper.world.headers.refuse(&tip);
 		a.keeper.world.headers.refuse(&tip);
 		for at in [0, SECOND] {
-			a.keeper.poll((at, now()), &mut a.sent).unwrap();
+			a.poll((at, now()));
 		}
 		let line = format!(
 			"Refused the chain to 2000 {}: it parts from ours more than 1008",
@@ -6962,10 +6932,10 @@ mod tests {
 		net.nodes[0].sent.packets.clear();
 		// Polled: none more till 30 seconds on, though polled often.
 		let node = &mut net.nodes[0];
-		node.keeper.poll((0, now()), &mut node.sent).unwrap();
+		node.poll((0, now()));
 		let told = tips(&node.sent);
 		node.sent.packets.clear();
-		let wake = node.keeper.poll((SECOND, now()), &mut node.sent).unwrap();
+		let wake = node.poll((SECOND, now()));
 		assert_eq!(tips(&node.sent), 0);
 		assert!(wake <= TIPS_EVERY, "{wake}");
 		node.keeper
@@ -6990,7 +6960,7 @@ mod tests {
 		// The block's TIP, told as a polls, is lost.
 		net.nodes[0].mine(1);
 		let node = &mut net.nodes[0];
-		node.keeper.poll((net.now, now()), &mut node.sent).unwrap();
+		node.poll((net.now, now()));
 		let lost = node.sent.packets.len();
 		node.sent
 			.packets
@@ -7057,11 +7027,11 @@ mod tests {
 		let owed = (at + 2 * fetch::MILLI, now());
 		let mut wake = 0;
 		for packet in [&behind, &behind] {
-			node.keeper.packet(1, packet, owed, &mut node.sent).unwrap();
-			wake = node.keeper.poll(owed, &mut node.sent).unwrap();
+			node.packet(1, packet, owed);
+			wake = node.poll(owed);
 		}
 		assert!(wake <= at + ANSWER_EVERY, "{wake}");
-		node.keeper.packet(1, &level, owed, &mut node.sent).unwrap();
+		node.packet(1, &level, owed);
 		assert_eq!(answered(&node.sent), 1);
 		node.sent.packets.clear();
 		node.keeper
@@ -7089,24 +7059,24 @@ mod tests {
 			outbound: false,
 			rtt: None,
 		};
-		b.keeper.connect(0, (&link, host(0)), &mut b.sent);
+		b.connect(0, &link);
 		let at = (0, now());
 		// Of another's challenge, it's let go.
 		let mut forged = packet.clone();
 		forged[2..18].copy_from_slice(&[9; 16]);
 		assert!(packet::Header::parse(&forged).is_ok());
-		b.keeper.packet(0, &forged, at, &mut b.sent).unwrap();
-		b.keeper.poll(at, &mut b.sent).unwrap();
+		b.packet(0, &forged, at);
+		b.poll(at);
 		assert!(b.sent.bans.is_empty() && !b.keeper.syncing());
 		// The header's nonce changed: its work isn't done.
 		let nonce = packet::HEADER_SIZE + crate::header::BYTES - 1;
 		packet[nonce] ^= 1;
-		b.keeper.packet(0, &packet, at, &mut b.sent).unwrap();
+		b.packet(0, &packet, at);
 		assert_eq!(b.sent.bans, [0]);
 		// And after, nothing it sends is taken.
 		packet[nonce] ^= 1;
-		b.keeper.packet(0, &packet, at, &mut b.sent).unwrap();
-		b.keeper.poll(at, &mut b.sent).unwrap();
+		b.packet(0, &packet, at);
+		b.poll(at);
 		assert!(!b.keeper.syncing());
 		assert_eq!(b.sent.bans, [0]);
 		// Fetching has let it go too.
@@ -7120,7 +7090,7 @@ mod tests {
 		let id = [5; 32];
 		assert!(a.keeper.fetch.want(&id, 3));
 		a.keeper.world.asking(id, 3);
-		a.keeper.poll((0, now()), &mut a.sent).unwrap();
+		a.poll((0, now()));
 		assert!(!a.keeper.fetch.wanted(&id));
 		assert!(a.keeper.world.asked.is_empty());
 	}
@@ -7151,7 +7121,7 @@ mod tests {
 			b.dir.join("sync.dat").exists() && b.keeper.tip().height == 0
 		});
 		let b = &mut net.nodes[1];
-		b.keeper.poll((net.now, now()), &mut b.sent).unwrap();
+		b.poll((net.now, now()));
 		assert!(
 			b.keeper.world.asked.len() >= 2,
 			"{}",
@@ -7274,7 +7244,7 @@ mod tests {
 			outbound: true,
 			rtt: None,
 		};
-		a.keeper.connect(1, (&link, host(1)), &mut a.sent);
+		a.connect(1, &link);
 		let mut ask = packet::GetBlock {
 			asked: packet::Asked::Block,
 			challenge: [9; 16],
@@ -7289,9 +7259,7 @@ mod tests {
 		let mut out = [0; MAX_PACKET_SIZE];
 		let answers = |a: &mut Node, ask: &packet::GetBlock, out: &mut [u8; MAX_PACKET_SIZE]| {
 			let len = packet::get_block([3; 16], ask, out);
-			a.keeper
-				.packet(1, &out[..len], (0, now()), &mut a.sent)
-				.unwrap();
+			a.packet(1, &out[..len], (0, now()));
 			let no = packet::no_block([3; 16]);
 			a.sent.to(1).filter(|packet| *packet == no).count()
 		};
@@ -7302,10 +7270,10 @@ mod tests {
 		let at = (0, now());
 		let ping = packet::ping(challenge(0, 1), [1; 8]);
 		for packet in [&packet::no_block([4; 16])[..], &ping, &[1, 2, 3]] {
-			assert!(!a.keeper.packet(1, packet, at, &mut a.sent).unwrap());
+			assert!(!a.packet(1, packet, at));
 		}
 		// Nor of a peer gone.
-		a.keeper.disconnect(1);
+		a.disconnect(1);
 		a.sent.packets.clear();
 		assert_eq!(answers(&mut a, &ask, &mut out), 0);
 	}

@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The directory's name, in the data dir.
 pub const DIR: &str = "leaves";
@@ -145,11 +146,99 @@ impl Held {
 	}
 }
 
-/// The answers held. Allocates as answers are put, read and let go of; to
-/// serve one, only its file's name.
+/// What's held of each block, by its id, for who serves it.
+#[derive(Default)]
+struct Served {
+	blocks: Mutex<BTreeMap<Hash, Arc<Block>>>,
+	/// Held as a block's file is put in the place of the one before, until
+	/// `blocks` says so too.
+	renaming: Mutex<()>,
+}
+
+impl Served {
+	fn get(&self, id: &Hash) -> Option<Arc<Block>> {
+		self.blocks.lock().unwrap().get(id).cloned()
+	}
+
+	fn remove(&self, id: &Hash) {
+		self.blocks.lock().unwrap().remove(id);
+	}
+}
+
+/// What any thread reads the answers held by, to serve them, while they come
+/// and go. Allocates to open a block's file (its path), and to make an answer
+/// of a list held above it.
+#[derive(Clone)]
+pub struct Reader {
+	dir: PathBuf,
+	served: Arc<Served>,
+}
+
+impl Reader {
+	/// Whether there's an answer for `at` of the block `id`.
+	pub fn serves(&self, id: &Hash, at: Position) -> bool {
+		(self.served.get(id)).is_some_and(|block| block.over(at).is_some())
+	}
+
+	/// The bytes of the answer for `at` of the block `id`, into `out` (room
+	/// for a piece): how many. Those held as they are go straight there.
+	pub fn answer(&self, id: &Hash, at: Position, out: &mut [u8]) -> Result<Option<usize>, Error> {
+		let path = path(&self.dir, id);
+		let mut block = self.served.get(id);
+		loop {
+			let Some(held) = block else {
+				return Ok(None);
+			};
+			let read = match held.find(at) {
+				Some(entry) => read_bytes(&path, entry, out).map_err(|e| io_error(&e)),
+				None => answer(&path, &held, at).map(|made| made.map(|made| made.write(out))),
+			};
+			if let Ok(Some(_)) = read {
+				return read;
+			}
+			// Its file may have been written again meanwhile, or let go of. If so,
+			// it's as it is now.
+			drop(self.served.renaming.lock().unwrap());
+			let now = self.served.get(id);
+			if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &held)) {
+				return read;
+			}
+			block = now;
+		}
+	}
+}
+
+/// Where the block `id`'s file is in `dir`.
+fn path(dir: &Path, id: &Hash) -> PathBuf {
+	dir.join(format!("{}{END}", Hex(id)))
+}
+
+/// The answer `entry` is of the file at `path`, read.
+fn read_answer(path: &Path, entry: &Entry) -> Result<Option<Answer>, Error> {
+	let mut bytes = vec![0; entry.len as usize];
+	let read = read_bytes(path, entry, &mut bytes).map_err(|e| io_error(&e))?;
+	Ok(read.and_then(|_| Answer::read(&bytes)))
+}
+
+/// The answer for `at` of `block`, whose file is at `path`: held as it is, or
+/// made of a list held above it.
+fn answer(path: &Path, block: &Block, at: Position) -> Result<Option<Answer>, Error> {
+	let Some(entry) = block.over(at) else {
+		return Ok(None);
+	};
+	let answer = read_answer(path, entry)?;
+	Ok(answer.map(|answer| match entry.at == at {
+		true => answer,
+		false => Answer::of(answer.leaves(), at),
+	}))
+}
+
+/// The answers held. Allocates as answers are put, read and let go of.
 pub struct Kept {
 	dir: PathBuf,
-	blocks: BTreeMap<Hash, Block>,
+	blocks: BTreeMap<Hash, Arc<Block>>,
+	/// The same, as others serve it: each block's as its file is.
+	served: Arc<Served>,
 	/// Each answer's position, hash and block.
 	like: BTreeSet<(Position, Hash, Hash)>,
 }
@@ -235,6 +324,7 @@ impl Kept {
 		let mut kept = Self {
 			dir,
 			blocks: BTreeMap::new(),
+			served: Arc::default(),
 			like: BTreeSet::new(),
 		};
 		for entry in fs::read_dir(&kept.dir).map_err(io)? {
@@ -249,62 +339,40 @@ impl Kept {
 				continue;
 			};
 			match read_block(&entry.path()).map_err(io)? {
-				Some(block) => {
-					let like = block.entries.iter().map(|entry| (entry.at, entry.hash, id));
-					kept.like.extend(like);
-					kept.blocks.insert(id, block);
-				}
+				Some(block) => kept.remember(&id, block),
 				None => platform::remove_file(&entry.path()).map_err(io)?,
 			}
 		}
 		Ok(kept)
 	}
 
+	/// What any thread serves the answers by.
+	pub fn reader(&self) -> Reader {
+		Reader {
+			dir: self.dir.clone(),
+			served: Arc::clone(&self.served),
+		}
+	}
+
 	fn path(&self, id: &Hash) -> PathBuf {
-		self.dir.join(format!("{}{END}", Hex(id)))
+		path(&self.dir, id)
 	}
 
 	/// The answer for `at` of the block `id` held as it is, read.
 	fn read(&self, id: &Hash, at: Position) -> Result<Option<Answer>, Error> {
-		let Some(entry) = self.blocks.get(id).and_then(|block| block.find(at)) else {
-			return Ok(None);
-		};
-		let mut bytes = vec![0; entry.len as usize];
-		let read = read_bytes(&self.path(id), entry, &mut bytes).map_err(|e| io_error(&e))?;
-		Ok(read.and_then(|_| Answer::read(&bytes)))
-	}
-
-	/// Whether there's an answer for `at` of the block `id`.
-	pub fn serves(&self, id: &Hash, at: Position) -> bool {
-		let block = self.blocks.get(id);
-		block.is_some_and(|block| block.over(at).is_some())
+		match self.blocks.get(id).and_then(|block| block.find(at)) {
+			Some(entry) => read_answer(&self.path(id), entry),
+			None => Ok(None),
+		}
 	}
 
 	/// The answer for `at` of the block `id`: held as it is, or made of a
 	/// list held above it.
 	pub fn answer(&self, id: &Hash, at: Position) -> Result<Option<Answer>, Error> {
-		let Some(entry) = self.blocks.get(id).and_then(|block| block.over(at)) else {
-			return Ok(None);
-		};
-		let answer = self.read(id, entry.at)?;
-		Ok(answer.map(|answer| match entry.at == at {
-			true => answer,
-			false => Answer::of(answer.leaves(), at),
-		}))
-	}
-
-	/// The bytes of [`Kept::answer`]'s, into `out` (room for a piece): how
-	/// many. Those held as they are go straight there.
-	pub fn answer_into(
-		&self,
-		id: &Hash,
-		at: Position,
-		out: &mut [u8],
-	) -> Result<Option<usize>, Error> {
-		if let Some(entry) = self.blocks.get(id).and_then(|block| block.find(at)) {
-			return read_bytes(&self.path(id), entry, out).map_err(|e| io_error(&e));
+		match self.blocks.get(id) {
+			Some(block) => answer(&self.path(id), block, at),
+			None => Ok(None),
 		}
-		Ok(self.answer(id, at)?.map(|answer| answer.write(out)))
 	}
 
 	/// The answer for `at` whose hash is `hash`, of any block it's held of:
@@ -339,7 +407,8 @@ impl Kept {
 			Why::Followed => until,
 			_ => 0,
 		};
-		let mut block = self.blocks.get(id).cloned().unwrap_or_default();
+		let block = self.blocks.get(id);
+		let mut block = block.map_or_else(Block::default, |block| Block::clone(block));
 		let before = (block.stamps, block.entries.len());
 		block.height = height;
 		if stamps {
@@ -431,6 +500,7 @@ impl Kept {
 		}
 		self.forget(id);
 		if kept.is_empty() {
+			self.served.remove(id);
 			return match platform::remove_file(&path) {
 				Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(&e)),
 				_ => Ok(()),
@@ -457,13 +527,16 @@ impl Kept {
 		head.extend(check);
 		let tmp = path.with_extension("leaves.tmp");
 		let written = platform::create(&tmp)
-			.and_then(|mut file| file.write_all(&head).and_then(|()| file.write_all(&bodies)))
-			.and_then(|()| platform::rename(&tmp, &path));
+			.and_then(|mut file| file.write_all(&head).and_then(|()| file.write_all(&bodies)));
+		let served = Arc::clone(&self.served);
+		let _renaming = served.renaming.lock().unwrap();
+		let written = written.and_then(|()| platform::rename(&tmp, &path));
 		if let Err(e) = written {
 			let _ = platform::remove_file(&tmp);
 			// (What the file held before is there still.)
-			if let Ok(Some(block)) = read_block(&path) {
-				self.remember(id, block);
+			match read_block(&path) {
+				Ok(Some(block)) => self.remember(id, block),
+				_ => self.served.remove(id),
 			}
 			return Err(io_error(&e));
 		}
@@ -478,9 +551,12 @@ impl Kept {
 			.iter()
 			.map(|entry| (entry.at, entry.hash, *id));
 		self.like.extend(like);
-		self.blocks.insert(*id, block);
+		let block = Arc::new(block);
+		self.blocks.insert(*id, Arc::clone(&block));
+		self.served.blocks.lock().unwrap().insert(*id, block);
 	}
 
+	/// (It's served as it was until its file is written again, or gone.)
 	fn forget(&mut self, id: &Hash) {
 		for entry in self
 			.blocks
@@ -533,7 +609,7 @@ impl Kept {
 	/// The answers of the block `id` are held no longer for those reasons of
 	/// theirs `gone` says: how many were for any.
 	fn clear(&mut self, id: &Hash, gone: impl Fn(&Entry) -> u8) -> Result<usize, Error> {
-		let mut block = self.blocks[id].clone();
+		let mut block = Block::clone(&self.blocks[id]);
 		let mut cleared = 0;
 		for entry in &mut block.entries {
 			let whys = gone(entry);
@@ -563,7 +639,7 @@ impl Kept {
 	/// What's held, block by block, the lowest first: for `aux list`.
 	/// Allocates.
 	pub fn held(&self) -> Vec<Held> {
-		let of = |(id, block): (&Hash, &Block)| Held {
+		let of = |(id, block): (&Hash, &Arc<Block>)| Held {
 			id: *id,
 			height: block.height,
 			whys: block
@@ -717,11 +793,11 @@ mod tests {
 			let mut next = vec![(Position::ROOT, top)];
 			let (mut lists, mut answers) = (0, 0);
 			while let Some((at, hash)) = next.pop() {
-				assert!(kept.serves(&id, at));
+				assert!(kept.reader().serves(&id, at));
 				let answer = kept.answer(&id, at).unwrap().unwrap();
 				assert!(answer.check(at, &hash));
 				let mut bytes = vec![0; ANSWER_BYTES];
-				let len = kept.answer_into(&id, at, &mut bytes).unwrap().unwrap();
+				let len = kept.reader().answer(&id, at, &mut bytes).unwrap().unwrap();
 				assert_eq!(Answer::read(&bytes[..len]).as_ref(), Some(&answer));
 				assert_eq!(kept.answer_like(at, &hash).unwrap().as_ref(), Some(&answer));
 				lists += usize::from(answer.hashes.is_none());
@@ -731,16 +807,23 @@ mod tests {
 			assert!(lists >= 3 && answers < 20, "{answers}");
 			// Under a list: made of it. Beside what's there: nothing.
 			let deep = leaves[3000].at.above(16);
-			assert!(kept.read(&id, deep).unwrap().is_none() && kept.serves(&id, deep));
+			assert!(kept.read(&id, deep).unwrap().is_none() && kept.reader().serves(&id, deep));
 			let expected = Answer::of(&leaves, deep);
 			assert_eq!(kept.answer(&id, deep).unwrap(), Some(expected.clone()));
 			let mut bytes = vec![0; ANSWER_BYTES];
-			let len = kept.answer_into(&id, deep, &mut bytes).unwrap().unwrap();
+			let len = kept
+				.reader()
+				.answer(&id, deep, &mut bytes)
+				.unwrap()
+				.unwrap();
 			assert_eq!(Answer::read(&bytes[..len]), Some(expected));
 			let empty = Position::new(4, 9).unwrap();
-			assert!(!kept.serves(&id, empty) && !kept.serves(&[6; 32], Position::ROOT));
+			assert!(
+				!kept.reader().serves(&id, empty)
+					&& !kept.reader().serves(&[6; 32], Position::ROOT)
+			);
 			assert_eq!(kept.answer(&id, empty).unwrap(), None);
-			assert_eq!(kept.answer_into(&id, empty, &mut bytes).unwrap(), None);
+			assert_eq!(kept.reader().answer(&id, empty, &mut bytes).unwrap(), None);
 			// Its leaves, and each one's proof.
 			assert_eq!(kept.leaves(&id).unwrap(), leaves);
 			for leaf in [leaves[0], leaves[1], leaves[2], leaves[4000]] {
@@ -908,14 +991,15 @@ mod tests {
 		assert!(kept.answer(&[2; 32], last).unwrap().is_none());
 		let mut out = vec![0; ANSWER_BYTES];
 		assert!(
-			kept.answer_into(&[2; 32], last, &mut out)
+			kept.reader()
+				.answer(&[2; 32], last, &mut out)
 				.unwrap()
 				.is_none()
 		);
 		let mine = [(Position::ROOT, all[0].1, all[0].2.clone())];
 		kept.put((&[2; 32], 1), (Why::Mined, 0), &mine, false)
 			.unwrap();
-		assert!(!kept.serves(&[2; 32], last) && !kept.has_stamps(&[2; 32], 1));
+		assert!(!kept.reader().serves(&[2; 32], last) && !kept.has_stamps(&[2; 32], 1));
 		assert!(kept.has_stamps(&[1; 32], 9));
 		// Fetched again, it's whole.
 		kept.put((&[2; 32], 1), (Why::Followed, 9), &all, true)
@@ -927,6 +1011,75 @@ mod tests {
 		let refused = kept.put((&[2; 32], 1), (Why::Followed, 10), &all, true);
 		assert!(refused.is_err());
 		assert_eq!(kept.leaves(&[2; 32]).unwrap(), leaves);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn another_thread_reads_answers_as_their_files_are_written_again() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		const BLOCKS: usize = 12;
+		let dir = temp_dir("aux-kept-read");
+		// All the answers of a tree.
+		let leaves = stamps(3000, &[]);
+		let mut whole = Kept::open(&dir.join("whole")).unwrap();
+		whole.put_tree((&[0; 32], 5), &leaves).unwrap();
+		let mut taken = Vec::new();
+		let mut next = vec![(Position::ROOT, root(&leaves))];
+		while let Some((at, hash)) = next.pop() {
+			let answer = whole.answer(&[0; 32], at).unwrap().unwrap();
+			next.extend(answer.below(at));
+			taken.push((at, hash, answer));
+		}
+		assert!(taken.len() > 5);
+		// Each block's file is written once more for each, and then goes: and
+		// from its first on, the root is there to be read, until it goes.
+		let mut kept = Kept::open(&dir.join("read")).unwrap();
+		let reader = kept.reader();
+		let [going, gone, reads] = [(); 3].map(|()| AtomicUsize::new(0));
+		std::thread::scope(|scope| {
+			let reading = scope.spawn(|| {
+				let mut out = vec![0; ANSWER_BYTES];
+				let (at, hash, answer) = &taken[0];
+				for block in 0..BLOCKS {
+					let id = [block as u8 + 1; 32];
+					let mut had = false;
+					loop {
+						// (Known before it's read: what's there then is there.)
+						let gone = gone.load(Ordering::Acquire) > block;
+						match reader.answer(&id, *at, &mut out).unwrap() {
+							Some(len) => {
+								had = true;
+								let read = Answer::read(&out[..len]).expect("whole");
+								assert!(read == *answer && read.check(*at, hash));
+								reads.fetch_add(1, Ordering::Relaxed);
+							}
+							None if gone => break,
+							None => {
+								let going = going.load(Ordering::Acquire) > block;
+								assert!(!had || going, "it's there");
+							}
+						}
+					}
+				}
+			});
+			for block in 0..BLOCKS {
+				let id = [block as u8 + 1; 32];
+				for n in 1..=taken.len() {
+					kept.put((&id, 1), (Why::Followed, 9), &taken[..n], false)
+						.unwrap();
+				}
+				// Read as it is, before it goes.
+				let before = reads.load(Ordering::Relaxed);
+				crate::test_support::wait_until("the root to be read", || {
+					reads.load(Ordering::Relaxed) > before || reading.is_finished()
+				});
+				going.store(block + 1, Ordering::Release);
+				assert_eq!(kept.expire(10, 10).unwrap(), taken.len());
+				gone.store(block + 1, Ordering::Release);
+			}
+			reading.join().unwrap();
+		});
+		drop((kept, whole));
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -1028,7 +1181,11 @@ mod tests {
 		let mut out = vec![0; ANSWER_BYTES];
 		let took = std::time::Instant::now();
 		for k in 0..1008 {
-			let len = kept.answer_into(&of(k), list, &mut out).unwrap().unwrap();
+			let len = kept
+				.reader()
+				.answer(&of(k), list, &mut out)
+				.unwrap()
+				.unwrap();
 			assert!(len > LIST / 2 * aux_tree::LEAF_BYTES);
 		}
 		eprintln!("{:?} an answer", took.elapsed() / 1008);

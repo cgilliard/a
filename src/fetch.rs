@@ -54,7 +54,6 @@ use crate::packet::{
 	self, Asked, GetBlock, HEADERS_A_PART, Header, MAX_ASKED, MAX_BLOCK_FRAGMENTS, MAX_PACKET_SIZE,
 	MAX_RUNS, MAX_SECTIONS, PART_SIZE, Run, SECTION_PARTS, SECTION_SIZE, SectionHash, Tip,
 };
-use crate::serve;
 use crate::state_unit::{self, Unit};
 use crate::touch;
 use std::ops::Range;
@@ -1764,15 +1763,14 @@ impl Fetch {
 			return false;
 		}
 		let held = match asked {
-			Asked::State(_) => {
-				let what = serve::What { asked, id, height };
+			Asked::State(unit) => {
 				let first = room.from[0];
 				let parts = 0..usize::from(room.count);
 				let one = parts.into_iter().all(|part| room.from[part] == first);
 				let from = one.then_some(first);
 				let len = room.len;
 				self.put_together(r, len);
-				match net.unit(&id, serve::unit_of(&what), &self.whole[..len], from) {
+				match net.unit(&id, unit, &self.whole[..len], from) {
 					Batch::Held => true,
 					Batch::Wait => return false,
 					Batch::False(_) => false,
@@ -2428,8 +2426,8 @@ mod tests {
 				packet::Asked::Headers => (self.batches.iter())
 					.find(|(tip, first, _)| *tip == what.id && *first == what.height)
 					.map(|(_, _, headers)| headers.as_slice()),
-				packet::Asked::State(_) => (self.units.iter())
-					.find(|(point, unit, _)| *point == what.id && *unit == serve::unit_of(what))
+				packet::Asked::State(of) => (self.units.iter())
+					.find(|(point, unit, _)| *point == what.id && *unit == of)
 					.map(|(_, _, bytes)| bytes.as_slice()),
 				packet::Asked::Tx => None,
 				packet::Asked::Leaves(_) | packet::Asked::File(_) => (self.pieces.iter())
@@ -2446,13 +2444,13 @@ mod tests {
 
 		fn read(
 			&mut self,
-			what: &serve::What,
-			buf: &mut [u8],
-		) -> Result<Option<usize>, crate::error::Error> {
-			Ok(self.find(what).map(|bytes| {
-				buf[..bytes.len()].copy_from_slice(bytes);
+			mut read: serve::Read,
+		) -> Result<Option<serve::Read>, crate::error::Error> {
+			read.len = self.find(&read.what).map(|bytes| {
+				read.bytes[..bytes.len()].copy_from_slice(bytes);
 				bytes.len()
-			}))
+			});
+			Ok(Some(read))
 		}
 	}
 
@@ -3375,7 +3373,11 @@ mod tests {
 		let mut next = vec![Part::ROOT];
 		while let Some(part) = next.pop() {
 			let mut bytes = vec![0; crate::state_unit::MOST];
-			let size = files.answer(&hash, part, &mut bytes).unwrap().unwrap();
+			let size = files
+				.reader()
+				.answer(&hash, part, &mut bytes)
+				.unwrap()
+				.unwrap();
 			bytes.truncate(size);
 			pieces.push((hash, Asked::File(part), bytes));
 			let whole = match part == Part::ROOT {

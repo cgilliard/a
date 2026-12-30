@@ -145,6 +145,9 @@ const _: () = assert!(STATE_PARTS <= MAX_ASKED);
 const GET_STATE_HEAD: usize = GET_BLOCK_HEAD - 4 + UNIT;
 /// A unit as a `GET_STATE` names it.
 const UNIT: usize = 1 + 1 + 16;
+/// The most any of the asks laid out as a `GET_BLOCK` is: a `GET_STATE` with
+/// `MAX_RUNS` runs. (A `GET_FILE` names its part in 16 bytes.)
+pub const GET_MOST: usize = GET_STATE_HEAD + MAX_RUNS * RUN_SIZE;
 const _: () = assert!(NO_BLOCK_SIZE < GET_BLOCK_HEAD + RUN_SIZE);
 
 /// The most parts a transaction is in, as `GET_TX` asks for it and

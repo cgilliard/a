@@ -45,6 +45,7 @@ use crate::platform;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The directory of held files, in the data dir.
 pub const DIR: &str = "files";
@@ -411,17 +412,63 @@ impl Held {
 	}
 }
 
-/// Files kept open to serve, at most.
-const OPEN: usize = 8;
-
-/// The files held. Allocates as files come and go, and as one not open
-/// is served (its path): up to [`OPEN`] are kept open.
+/// The files held. Allocates as files come and go.
 pub struct Files {
 	dir: PathBuf,
 	index: PathBuf,
 	tmp: PathBuf,
 	held: Vec<Held>,
-	open: Vec<(Hash, File, File)>,
+	/// Those there are to serve.
+	served: Served,
+}
+
+/// Each file held, in order, and how long it is: for who serves them.
+type Served = Arc<Mutex<Vec<(Hash, u64)>>>;
+
+/// What any thread reads the files held by, to serve them, while they come and
+/// go. Allocates to open one (its path).
+#[derive(Clone)]
+pub struct Reader {
+	dir: PathBuf,
+	served: Served,
+}
+
+impl Reader {
+	/// How long the file `hash` is, if it's held.
+	fn len_of(&self, hash: &Hash) -> Option<u64> {
+		let served = self.served.lock().unwrap();
+		let k = served.binary_search_by(|(held, _)| held.cmp(hash));
+		Some(served[k.ok()?].1)
+	}
+
+	/// Whether there's an answer for `part` of the file `hash`.
+	pub fn serves(&self, hash: &Hash, part: Part) -> bool {
+		self.len_of(hash).is_some_and(|len| part.is_of(len))
+	}
+
+	/// The answer for `part` of the file `hash`, into `out` (room for a
+	/// piece): how many bytes; `None` if it isn't held, or `part` isn't one
+	/// of its.
+	pub fn answer(&self, hash: &Hash, part: Part, out: &mut [u8]) -> Result<Option<usize>, Error> {
+		let Some(len) = self.len_of(hash).filter(|len| part.is_of(*len)) else {
+			return Ok(None);
+		};
+		let (data, tree) = paths(&self.dir, hash);
+		let made = File::open(&data)
+			.and_then(|data| Ok((data, File::open(&tree)?)))
+			.and_then(|(data, tree)| write_answer((&data, &tree, len), part, out));
+		match made {
+			// It was let go of meanwhile.
+			Err(_) if self.len_of(hash).is_none() => Ok(None),
+			made => made.map(Some).map_err(|e| io_error(&e)),
+		}
+	}
+}
+
+/// Where the file `hash` is in `dir`, and its tree.
+fn paths(dir: &Path, hash: &Hash) -> (PathBuf, PathBuf) {
+	let named = name(hash);
+	(dir.join(&named), dir.join(format!("{named}.tree")))
 }
 
 impl Files {
@@ -436,7 +483,7 @@ impl Files {
 			tmp: data_dir.join(format!("{INDEX}.tmp")),
 			dir,
 			held: Vec::new(),
-			open: Vec::with_capacity(OPEN),
+			served: Arc::default(),
 		};
 		if platform::exists(&files.index) {
 			let bytes = fs::read(&files.index).map_err(|e| io_error(&e))?;
@@ -468,7 +515,23 @@ impl Files {
 		if files.held.len() != before {
 			files.save()?;
 		}
+		files.tell();
 		Ok(files)
+	}
+
+	/// What any thread serves the files by.
+	pub fn reader(&self) -> Reader {
+		Reader {
+			dir: self.dir.clone(),
+			served: Arc::clone(&self.served),
+		}
+	}
+
+	/// Tells who serves the files of those held now.
+	fn tell(&self) {
+		let mut served = self.served.lock().unwrap();
+		served.clear();
+		served.extend(self.held.iter().map(|held| (held.hash, held.len)));
 	}
 
 	pub fn dir(&self) -> &Path {
@@ -476,11 +539,7 @@ impl Files {
 	}
 
 	fn paths(&self, hash: &Hash) -> (PathBuf, PathBuf) {
-		let named = name(hash);
-		(
-			self.dir.join(&named),
-			self.dir.join(format!("{named}.tree")),
-		)
+		paths(&self.dir, hash)
 	}
 
 	fn find(&self, hash: &Hash) -> Result<usize, usize> {
@@ -542,7 +601,9 @@ impl Files {
 		);
 		self.save().inspect_err(|_| {
 			self.held.remove(k);
-		})
+		})?;
+		self.tell();
+		Ok(())
 	}
 
 	/// Holds the file `hash` no longer for `why`: whether it was. If
@@ -607,55 +668,17 @@ impl Files {
 			self.held = before;
 			return Err(e);
 		}
-		// (Those a crash leaves here go as they're opened again.)
+		self.tell();
+		// (Those a crash leaves here go as they're opened again. So do any
+		// that couldn't be removed as they were being read.)
 		for held in before {
 			if self.find(&held.hash).is_err() {
-				// Closed first: some systems won't remove an open file.
-				self.open.retain(|(hash, ..)| *hash != held.hash);
 				let (data, tree) = self.paths(&held.hash);
 				let _ = fs::remove_file(data);
 				let _ = fs::remove_file(tree);
 			}
 		}
 		Ok(cleared)
-	}
-
-	/// Whether there's an answer for `part` of the file `hash`.
-	pub fn serves(&self, hash: &Hash, part: Part) -> bool {
-		self.get(hash).is_some_and(|held| part.is_of(held.len))
-	}
-
-	/// The answer for `part` of the file `hash`, into `out` (room for a
-	/// piece): how many bytes; `None` if it isn't held, or `part` isn't one
-	/// of its.
-	pub fn answer(
-		&mut self,
-		hash: &Hash,
-		part: Part,
-		out: &mut [u8],
-	) -> Result<Option<usize>, Error> {
-		let Some(&Held { len, .. }) = self.get(hash) else {
-			return Ok(None);
-		};
-		if !part.is_of(len) {
-			return Ok(None);
-		}
-		let k = match self.open.iter().position(|(open, ..)| open == hash) {
-			Some(k) => k,
-			None => {
-				let (data, tree) = self.paths(hash);
-				let data = File::open(&data).map_err(|e| io_error(&e))?;
-				let tree = File::open(&tree).map_err(|e| io_error(&e))?;
-				if self.open.len() == OPEN {
-					self.open.remove(0);
-				}
-				self.open.push((*hash, data, tree));
-				self.open.len() - 1
-			}
-		};
-		let (_, data, tree) = &self.open[k];
-		let made = write_answer((data, tree, len), part, out);
-		made.map(Some).map_err(|e| io_error(&e))
 	}
 
 	fn save(&self) -> Result<(), Error> {
@@ -1000,10 +1023,73 @@ mod tests {
 	/// What a node that holds the file `hash` answers for `part`.
 	fn answer(files: &mut Files, hash: &Hash, part: Part) -> Vec<u8> {
 		let mut out = vec![0; crate::state_unit::MOST];
-		assert!(files.serves(hash, part));
-		let len = files.answer(hash, part, &mut out).unwrap().unwrap();
+		assert!(files.reader().serves(hash, part));
+		let len = files
+			.reader()
+			.answer(hash, part, &mut out)
+			.unwrap()
+			.unwrap();
 		out.truncate(len);
 		out
+	}
+
+	#[test]
+	fn another_thread_reads_a_file_until_it_s_let_go_of() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		// (It goes just as it's opened in some of them.)
+		const ROUNDS: usize = 200;
+		let dir = dir("aux-file-read");
+		let bytes = bytes(3_000);
+		let (mut files, hash) = holding(&dir, &bytes);
+		let whole = Part::root(bytes.len() as u64);
+		let expected = answer(&mut files, &hash, whole);
+		let reader = files.reader();
+		// Goes as it's read, and is there again.
+		let [going, gone, seen, back, reads] = [(); 5].map(|()| AtomicUsize::new(0));
+		std::thread::scope(|scope| {
+			let reading = scope.spawn(|| {
+				let mut out = vec![0; crate::state_unit::MOST];
+				for round in 1..=ROUNDS {
+					while back.load(Ordering::Acquire) + 1 < round {
+						std::thread::yield_now();
+					}
+					loop {
+						// (Known before it's read.)
+						let gone = gone.load(Ordering::Acquire) >= round;
+						match reader.answer(&hash, whole, &mut out).unwrap() {
+							Some(len) => {
+								assert!(!gone && out[..len] == expected[..]);
+								reads.fetch_add(1, Ordering::Relaxed);
+							}
+							None if gone => break,
+							None => assert!(going.load(Ordering::Acquire) >= round, "it's there"),
+						}
+					}
+					seen.store(round, Ordering::Relaxed);
+				}
+			});
+			for round in 1..=ROUNDS {
+				let before = reads.load(Ordering::Relaxed);
+				crate::test_support::wait_until("the file to be read", || {
+					reads.load(Ordering::Relaxed) > before || reading.is_finished()
+				});
+				going.store(round, Ordering::Release);
+				assert!(files.release(&hash, Why::Added).unwrap());
+				gone.store(round, Ordering::Release);
+				crate::test_support::wait_until("it to be seen gone", || {
+					seen.load(Ordering::Relaxed) == round || reading.is_finished()
+				});
+				if round < ROUNDS {
+					let source = dir.join("source");
+					import(files.dir(), &source).unwrap();
+					files.adopt(&hash, Why::Added, 0).unwrap();
+					back.store(round, Ordering::Release);
+				}
+			}
+			reading.join().unwrap();
+		});
+		drop((files, reader));
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	/// A node's files at `dir`, holding one of `bytes`: and its hash.
@@ -1134,11 +1220,11 @@ mod tests {
 			);
 			let ours = answer(&mut files, &hash, Part::ROOT);
 			assert_eq!(answer(&mut theirs, &hash, Part::ROOT), ours);
-			assert!(!files.serves(&[9; 32], Part::ROOT));
+			assert!(!files.reader().serves(&[9; 32], Part::ROOT));
 			let none = Part { start: 1, count: 2 };
-			assert!(!files.serves(&hash, none));
+			assert!(!files.reader().serves(&hash, none));
 			let mut out = vec![0; crate::state_unit::MOST];
-			assert_eq!(files.answer(&hash, none, &mut out).unwrap(), None);
+			assert_eq!(files.reader().answer(&hash, none, &mut out).unwrap(), None);
 			drop((files, theirs));
 			fs::remove_dir_all(dir.join(format!("ours-{len}"))).unwrap();
 			fs::remove_dir_all(dir.join(format!("theirs-{len}"))).unwrap();

@@ -55,7 +55,17 @@
 //! The record is the commit. Until it's whole on disk, the other one still
 //! stands, and everything it reaches is untouched, its version of the map
 //! included. Only then can the space of the pages replaced be used, by the
-//! next transaction.
+//! next transaction: or by a later one, if it's being read.
+//!
+//! # Reading while it's written
+//!
+//! Other threads can read the file meanwhile, each by a `Reader` of its own
+//! (`PageFile::reader`). It takes a `View`: the last commit's root record, and
+//! all that's reached from it, just as they were, whatever is committed after.
+//! Nothing is copied. A view only keeps the space of the pages it can reach
+//! from being used again until it's dropped (see `views` and `space_map`), so
+//! the file grows by as much as is written meanwhile. Neither the one that
+//! writes nor those that read wait for each other.
 //!
 //! After a sync fails, the OS may have dropped what it couldn't write and
 //! report success the next time, so nothing more is written: every
@@ -77,23 +87,26 @@
 //!
 //! # Memory
 //!
-//! It's taken and used once at opening (see `touch`): four write buffers, two
+//! It's taken and used once at opening (see `touch`): four write buffers, four
 //! bits for each unit of the file and of 1 GiB more, and the list of the map's
-//! pages (8 bytes for each 16 MiB, with its top). A transaction allocates only when the file has grown past that, for
-//! the next GiB. Errors allocate too.
+//! pages (8 bytes for each 16 MiB, with its top). A transaction allocates only
+//! when the file has grown past that, for the next GiB. Errors allocate too.
+//! A view takes none.
 
 use crate::blake3;
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::platform::{self, FILE_BLOCK};
 use crate::read_ahead::ReadAhead;
 use crate::space_map::{
-	self, AREAS, Area, LIST_PAGE, LIST_REGIONS, MAP_ENTRY, MAP_PAGE, REGION, SpaceMap,
+	self, AREAS, Area, LIST_PAGE, LIST_REGIONS, MAP_ENTRY, MAP_PAGE, REGION, SpaceMap, Views,
 };
 use crate::touch;
+use crate::views::{Seat, Versions};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use crate::space_map::UNIT;
 /// How much of the file is kept for the two root records.
@@ -391,12 +404,43 @@ pub(crate) fn io_error(path: &Path, e: &io::Error) -> Error {
 	problem(path, found)
 }
 
+/// The error for a page of the file at `path` that isn't as it should be.
+fn bad_page(path: &Path, page: PageRef) -> Error {
+	problem(path, StoreFileProblem::BadPage(page.offset()))
+}
+
+/// `contents`, if they're what `page` says.
+fn verified<'b>(path: &Path, page: PageRef, contents: &'b [u8]) -> Result<&'b [u8], Error> {
+	if contents.is_empty() || page_checksum(contents) != page.checksum {
+		return Err(bad_page(path, page));
+	}
+	Ok(contents)
+}
+
+/// See `PageFile::read`.
+fn read_page<'b>(
+	disk: &impl Disk,
+	path: &Path,
+	page: PageRef,
+	buf: &'b mut [u8],
+) -> Result<&'b [u8], Error> {
+	let buf = &mut buf[..page.len()];
+	match disk.read_at(buf, page.offset()) {
+		Ok(()) => {}
+		Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(bad_page(path, page)),
+		Err(e) => return Err(io_error(path, &e)),
+	}
+	verified(path, page, buf)
+}
+
 pub struct PageFile<D> {
 	disk: D,
 	path: Box<Path>,
 	magic: [u8; 8],
 	/// The last commit's.
 	root: Root,
+	/// The same, for those that read the file meanwhile, and which each reads.
+	versions: Arc<Versions<Root>>,
 	space: SpaceMap,
 	/// The list of the map's pages, as on disk: 8 bytes for each region, the
 	/// page's checksum with the lowest bit replaced by which of the region's
@@ -559,6 +603,7 @@ impl<D: Disk> PageFile<D> {
 			path: path.into(),
 			magic: *magic,
 			root,
+			versions: Versions::new(root, root.sequence),
 			space,
 			map_list,
 			lists: refs(),
@@ -682,13 +727,17 @@ impl<D: Disk> PageFile<D> {
 	/// (`PageRef::len`), and returns it. Fails if it isn't the page that was
 	/// written.
 	pub fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
-		let buf = &mut buf[..page.len()];
-		match self.disk.read_at(buf, page.offset()) {
-			Ok(()) => {}
-			Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err(self.bad_page(page)),
-			Err(e) => return Err(io_error(&self.path, &e)),
+		read_page(&self.disk, &self.path, page, buf)
+	}
+
+	/// What another thread reads this file by, while it's written here. `disk`
+	/// is the same file, opened once more. There can be `views::READERS`.
+	pub fn reader<R: Disk>(&self, disk: R) -> Reader<R> {
+		Reader {
+			disk,
+			path: self.path.clone(),
+			seat: self.versions.join(),
 		}
-		self.verified(page, buf)
 	}
 
 	/// Starts a transaction.
@@ -696,17 +745,20 @@ impl<D: Disk> PageFile<D> {
 		if self.failed {
 			return Err(problem(&self.path, StoreFileProblem::EarlierFailure));
 		}
+		let oldest = self.versions.oldest();
+		self.space.release(self.views(oldest));
 		Ok(Transaction {
 			file: self,
 			failed: false,
 		})
 	}
 
-	fn verified<'b>(&self, page: PageRef, contents: &'b [u8]) -> Result<&'b [u8], Error> {
-		if contents.is_empty() || page_checksum(contents) != page.checksum {
-			return Err(self.bad_page(page));
+	/// The versions being read, of which the commit `oldest`'s is the oldest.
+	fn views(&self, oldest: u64) -> Views {
+		Views {
+			oldest,
+			last: self.root.sequence,
 		}
-		Ok(contents)
 	}
 
 	/// The error for something wrong with the file.
@@ -726,7 +778,7 @@ impl<D: Disk> PageFile<D> {
 
 	/// The error for a page that isn't as it should be.
 	pub(crate) fn bad_page(&self, page: PageRef) -> Error {
-		problem(&self.path, StoreFileProblem::BadPage(page.offset()))
+		bad_page(&self.path, page)
 	}
 
 	/// Syncs, after which `failed` says whether the file can still be used.
@@ -925,6 +977,10 @@ impl<D: Disk> Transaction<'_, D> {
 		self.file.bad_page(page)
 	}
 
+	pub(crate) fn problem(&self, found: StoreFileProblem) -> Error {
+		self.file.problem(found)
+	}
+
 	/// See `PageFile::read`. Pages this transaction wrote can be read too.
 	pub fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
 		let file = &*self.file;
@@ -937,7 +993,7 @@ impl<D: Disk> Transaction<'_, D> {
 		match waiting {
 			Some(contents) => {
 				buf[..page.len()].copy_from_slice(contents);
-				file.verified(page, &buf[..page.len()])
+				verified(&file.path, page, &buf[..page.len()])
 			}
 			None => file.read(page, buf),
 		}
@@ -1036,8 +1092,70 @@ impl<D: Disk> Transaction<'_, D> {
 		file.root = root;
 		std::mem::swap(&mut file.map_list, &mut file.new_map_list);
 		std::mem::swap(&mut file.lists, &mut file.new_lists);
-		file.space.commit();
+		// From here on, whoever begins to read reads this.
+		let oldest = file.versions.publish(root, root.sequence);
+		file.space.commit(file.views(oldest));
 		Ok(())
+	}
+}
+
+/// Reads a page file that another thread writes: see `PageFile::reader`.
+pub struct Reader<D> {
+	disk: D,
+	path: Box<Path>,
+	seat: Seat<Root>,
+}
+
+impl<D: Disk> Reader<D> {
+	/// The file as the last commit left it, until the view is dropped. For as
+	/// long as that takes, the file grows by all that's written: so a view is
+	/// for one piece of work, and the next takes another.
+	pub fn view(&mut self) -> View<'_, D> {
+		let (root, _) = self.seat.enter();
+		View { reader: self, root }
+	}
+}
+
+/// A page file as one commit left it, whatever is written since.
+pub struct View<'a, D: Disk> {
+	reader: &'a Reader<D>,
+	root: Root,
+}
+
+impl<D: Disk> View<'_, D> {
+	/// See `PageFile::root`.
+	pub fn root(&self) -> &[u8] {
+		self.root.payload()
+	}
+
+	/// See `PageFile::sequence`.
+	pub fn sequence(&self) -> u64 {
+		self.root.sequence
+	}
+
+	/// See `PageFile::read`: a page its root record reaches.
+	pub fn read<'b>(&self, page: PageRef, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
+		read_page(&self.reader.disk, &self.reader.path, page, buf)
+	}
+
+	/// The error for something wrong with the file.
+	pub(crate) fn problem(&self, found: StoreFileProblem) -> Error {
+		problem(&self.reader.path, found)
+	}
+}
+
+impl<D: Disk> Drop for View<'_, D> {
+	fn drop(&mut self) {
+		self.reader.seat.leave();
+	}
+}
+
+impl PageFile<File> {
+	/// The same, of a file: opened once more, as Windows does the reads of one
+	/// open file one at a time.
+	pub fn file_reader(&self) -> Result<Reader<File>, Error> {
+		let file = File::open(&self.path).map_err(|e| io_error(&self.path, &e))?;
+		Ok(self.reader(file))
 	}
 }
 
@@ -1055,9 +1173,13 @@ impl<D: Disk> Drop for Transaction<'_, D> {
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
-	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
+	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir, wait_until};
 	use std::collections::{BTreeMap, HashSet};
 	use std::ops::Range;
+	use std::sync::Mutex;
+	use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+	use std::sync::mpsc::{Receiver, Sender, channel};
+	use std::thread;
 
 	const MAGIC: &[u8; 8] = b"TABTESTS";
 
@@ -1318,6 +1440,252 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// All that `view` reaches, and the pages it's in.
+	fn seen(view: &View<'_, impl Disk>) -> (Model, Vec<PageRef>) {
+		let (mut model, mut pages) = (Model::new(), Vec::new());
+		if view.root().is_empty() {
+			return (model, pages);
+		}
+		let read = |page: PageRef| {
+			let mut buf = vec![0; page.len()];
+			view.read(page, &mut buf).unwrap().to_vec()
+		};
+		let list = PageRef::from_bytes(view.root().try_into().unwrap());
+		pages.push(list);
+		for entry in read(list).chunks(4 + PageRef::SIZE) {
+			let number = u32::from_le_bytes(entry[..4].try_into().unwrap());
+			let page = PageRef::from_bytes(entry[4..].try_into().unwrap());
+			model.insert(number, read(page));
+			pages.push(page);
+		}
+		(model, pages)
+	}
+
+	/// A simulated disk that several have open, and that's never to be written
+	/// where one of them reads.
+	#[derive(Clone)]
+	struct Watched {
+		disk: Arc<Mutex<SimDisk>>,
+		/// The units each reads.
+		read: Arc<Mutex<Vec<Vec<Range<u64>>>>>,
+	}
+
+	impl Disk for Watched {
+		fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+			self.disk.lock().unwrap().read_at(buf, offset)
+		}
+
+		fn write_at(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+			let start = offset / UNIT as u64;
+			let end = start + units(data.len());
+			for read in self.read.lock().unwrap().iter().flatten() {
+				assert!(read.end <= start || end <= read.start, "{read:?} is read");
+			}
+			self.disk.lock().unwrap().write_at(data, offset)
+		}
+
+		fn sync(&mut self) -> io::Result<()> {
+			self.disk.lock().unwrap().sync()
+		}
+
+		fn size(&self) -> io::Result<u64> {
+			self.disk.lock().unwrap().size()
+		}
+	}
+
+	/// A thread that reads the `n`th's: each time it's told, it lets go of its
+	/// view, if it has one, or takes one; and all it sees goes to `sees`.
+	/// Meanwhile it's always what it was.
+	fn reads(
+		mut reader: Reader<Watched>,
+		n: usize,
+		told: &Receiver<()>,
+		sees: &Sender<Option<(u64, Model)>>,
+	) {
+		let watched = reader.disk.clone();
+		while told.recv().is_ok() {
+			let view = reader.view();
+			let (model, pages) = seen(&view);
+			let its = pages
+				.iter()
+				.map(|page| page.start..page.start + page.units());
+			watched.read.lock().unwrap()[n] = its.collect();
+			sees.send(Some((view.sequence(), model.clone()))).unwrap();
+			if told.recv().is_err() {
+				return;
+			}
+			assert!(seen(&view).0 == model);
+			watched.read.lock().unwrap()[n].clear();
+			drop(view);
+			sees.send(None).unwrap();
+		}
+	}
+
+	#[test]
+	fn a_view_stays_as_it_was() {
+		read_while_its_written(0..4, 60);
+	}
+
+	#[test]
+	#[ignore = "slow: has its own CI job"]
+	#[cfg(not(coverage))]
+	fn slow_store_views_stay_as_they_were() {
+		read_while_its_written(0..60, 300);
+	}
+
+	/// For each of `seeds`, `steps` of these: a transaction, or one of three
+	/// threads takes a view or lets go of it.
+	fn read_while_its_written(seeds: Range<u64>, steps: usize) {
+		for seed in seeds {
+			let mut rng = FuzzRng::new(seed);
+			let disk = Watched {
+				disk: Arc::new(Mutex::new(SimDisk::new())),
+				read: Arc::new(Mutex::new(vec![Vec::new(); 3])),
+			};
+			let (mut store, mut model) = Store::open(disk.clone()).unwrap();
+			thread::scope(|scope| {
+				let readers: Vec<_> = (0..3)
+					.map(|n| {
+						let ((tell, told), (sees, seen)) = (channel(), channel());
+						let reader = store.file.reader(disk.clone());
+						scope.spawn(move || reads(reader, n, &told, &sees));
+						(tell, seen)
+					})
+					.collect();
+				for _ in 0..steps {
+					if rng.one_in(2) {
+						let (tell, seen) = &readers[rng.below(3)];
+						tell.send(()).unwrap();
+						if let Some((sequence, seen)) = seen.recv().unwrap() {
+							assert_eq!(sequence, store.file.sequence());
+							assert!(seen == model, "seed {seed}");
+						}
+						continue;
+					}
+					let (changes, commit) = (some_changes(&mut rng), !rng.one_in(5));
+					store.change(&changes, commit).unwrap();
+					if commit {
+						apply(&mut model, &changes);
+					}
+				}
+			});
+			// The map on disk is right as it is.
+			let (store, found) = Store::open(disk.clone()).unwrap();
+			assert!(found == model && store.contents() == model);
+		}
+	}
+
+	/// Tells others that it's over once it's dropped: also if a test fails.
+	struct Over<'a>(&'a AtomicBool);
+
+	impl Drop for Over<'_> {
+		fn drop(&mut self) {
+			self.0.store(true, SeqCst);
+		}
+	}
+
+	/// What was held is there for the next transaction as soon as it's let go
+	/// of, not for the one after.
+	#[test]
+	fn space_let_go_of_is_used_by_the_next_transaction() {
+		let (mut store, _) = Store::open(SimDisk::new()).unwrap();
+		let mut reader = store.file.reader(SimDisk::new());
+		let all: Changes = (0..10).map(|i| (i, Some(vec![1; 900]))).collect();
+		store.change(&all, true).unwrap();
+		let view = reader.view();
+		store.change(&all, true).unwrap();
+		drop(view);
+		let (_, length) = store.file.space();
+		store.change(&all, true).unwrap();
+		assert!(store.file.space().1 < length);
+	}
+
+	/// Each of these threads reads the file over and over, one of them for as
+	/// long as three commits take, while another writes it: a file, and as fast
+	/// as they can.
+	#[test]
+	fn others_read_a_file_while_it_s_written() {
+		let dir = temp_dir("page_file_views");
+		let path = dir.join("test.dat");
+		create(&path, MAGIC).unwrap();
+		let file = platform::open_read_write(&path).unwrap();
+		let (mut store, _) = Store::open(file).unwrap();
+		let commits = AtomicU64::new(0);
+		let read = [const { AtomicUsize::new(0) }; 3];
+		let over = AtomicBool::new(false);
+		thread::scope(|scope| {
+			let _over = Over(&over);
+			let mut threads = Vec::new();
+			for (longest, read) in [0, 1, 3].into_iter().zip(&read) {
+				let mut reader = store.file.reader(File::open(&path).unwrap());
+				let (commits, over) = (&commits, &over);
+				threads.push(scope.spawn(move || {
+					while !over.load(SeqCst) {
+						let view = reader.view();
+						let (model, _) = seen(&view);
+						// (Each version says in all its pages which it is.)
+						let own = view.sequence().to_le_bytes();
+						assert!(model.values().all(|page| page.starts_with(&own)));
+						wait_until("commits", || {
+							let done = commits.load(SeqCst);
+							done >= view.sequence() + longest || over.load(SeqCst)
+						});
+						assert!(seen(&view).0 == model);
+						read.fetch_add(1, SeqCst);
+					}
+				}));
+			}
+			let mut rng = FuzzRng::new(1);
+			wait_until("all to have read", || {
+				let sequence = commits.load(SeqCst) + 1;
+				let page = |number: u32| {
+					let mut page = sequence.to_le_bytes().to_vec();
+					page.resize(8 + rng.below(3000), number as u8);
+					(number, Some(page))
+				};
+				let changes: Changes = (0..12).map(page).collect();
+				store.change(&changes, true).unwrap();
+				commits.store(sequence, SeqCst);
+				let failed = threads.iter().any(|thread| thread.is_finished());
+				failed || read.iter().all(|read| read.load(SeqCst) >= 10)
+			});
+		});
+		drop(store);
+		let (_, found) = Store::open(platform::open_read_write(&path).unwrap()).unwrap();
+		assert_eq!(found.len(), 12);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Somebody always reads a version before the last. The file takes no more
+	/// room than for a few of them all the same.
+	#[test]
+	fn a_file_that_s_always_read_doesn_t_grow() {
+		/// Commits `left` times, each while the version before is read, by one
+		/// who began before the one of the version before that was done.
+		/// Returns how long the file was, at the most.
+		fn go_on(
+			store: &mut Store<SimDisk>,
+			before: Option<View<'_, SimDisk>>,
+			left: usize,
+		) -> u64 {
+			let mut reader = store.file.reader(SimDisk::new());
+			let view = reader.view();
+			let all: Changes = (0..10).map(|i| (i, Some(vec![left as u8; 900]))).collect();
+			store.change(&all, true).unwrap();
+			drop(before);
+			let length = store.file.space().1;
+			match left {
+				1 => length,
+				_ => length.max(go_on(store, Some(view), left - 1)),
+			}
+		}
+		let (mut store, _) = Store::open(SimDisk::new()).unwrap();
+		go_on(&mut store, None, 1);
+		let used = store.file.space().0;
+		let longest = go_on(&mut store, None, crate::views::READERS);
+		assert!(longest <= 5 * used, "{longest} for {used}");
+	}
+
 	/// A few changes, mostly of small pages.
 	fn some_changes(rng: &mut FuzzRng) -> Changes {
 		(0..1 + rng.below(6))
@@ -1365,17 +1733,28 @@ pub(crate) mod tests {
 		let (mut store, mut model) = Store::open(disk).unwrap();
 		let mut next = model.clone();
 		let mut cut = false;
-		for (changes, commit) in script {
-			next = model.clone();
-			if *commit {
-				apply(&mut next, changes);
-			}
-			match store.change(changes, *commit) {
-				Ok(()) => model = next.clone(),
-				Err(_) => {
-					cut = true;
-					break;
+		// Some of them while versions before are read, which changes where the
+		// pages go.
+		let mut readers = [(); 2].map(|_| store.file.reader(SimDisk::new()));
+		let [one, other] = &mut readers;
+		let _always = at.is_multiple_of(3).then(|| one.view());
+		for few in script.chunks(2) {
+			let _view = (!at.is_multiple_of(2)).then(|| other.view());
+			for (changes, commit) in few {
+				next = model.clone();
+				if *commit {
+					apply(&mut next, changes);
 				}
+				match store.change(changes, *commit) {
+					Ok(()) => model = next.clone(),
+					Err(_) => {
+						cut = true;
+						break;
+					}
+				}
+			}
+			if cut {
+				break;
 			}
 		}
 		let disk = &store.file.disk;
@@ -1510,9 +1889,14 @@ pub(crate) mod tests {
 			let mut disk = SimDisk::new();
 			disk.fault = Some(Fault::Fails(at));
 			let (mut store, _) = Store::open(disk).unwrap();
+			let mut reader = store.file.reader(SimDisk::new());
 			let mut txn = store.file.begin().unwrap();
 			txn.write(b"page").unwrap();
 			assert!(txn.commit(b"root").is_err());
+			// Nor is it read by others.
+			let view = reader.view();
+			assert_eq!((view.root(), view.sequence()), (&[][..], 0));
+			drop(view);
 			assert_eq!(store.file.begin().is_ok(), usable, "failure at {at}");
 		}
 	}
@@ -2234,11 +2618,13 @@ pub(crate) mod tests {
 		let path = dir.join("test.dat");
 		create(&path, MAGIC).unwrap();
 		let mut file = open(&path, MAGIC).unwrap();
+		let mut reader = file.file_reader().unwrap();
 		let contents = vec![3; 5000];
 		let mut buf = vec![0; 5000];
 		let mut old: Option<PageRef> = None;
 		for _ in 0..3 {
 			let allocations = allocations_during(|| {
+				let view = reader.view();
 				let mut txn = file.begin().unwrap();
 				if let Some(old) = old {
 					txn.free(old).unwrap();
@@ -2247,11 +2633,15 @@ pub(crate) mod tests {
 				txn.read(page, &mut buf).unwrap();
 				txn.commit(&page.to_bytes()).unwrap();
 				file.read(page, &mut buf).unwrap();
+				assert_eq!(view.root().is_empty(), old.is_none());
+				if let Some(old) = old {
+					view.read(old, &mut buf).unwrap();
+				}
 				old = Some(page);
 			});
 			assert_eq!(allocations, 0);
 		}
-		drop(file);
+		drop((file, reader));
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

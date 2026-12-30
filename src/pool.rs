@@ -66,6 +66,8 @@ use crate::table::Table;
 use crate::transaction::{self, Address, COUNTS, INPUT, POLICY, SIGNER, Transaction};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::ops::Deref;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// What a node relays and keeps: none of it a rule of blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,13 +460,14 @@ impl Early {
 pub struct Pool<H = sphincs::Blake3> {
 	rules: Rules,
 	network: Network,
-	bytes: Vec<u8>,
-	/// Where the next is put, and how many bytes are held.
+	texts: Texts,
+	/// How many bytes there's room for, where the next is put, and how many
+	/// are held.
+	size: usize,
 	end: usize,
 	held: usize,
 	entries: Vec<Entry>,
 	free: Vec<u32>,
-	ids: Table<Hash, u32>,
 	spent: Table<u64, u32>,
 	/// How many inputs the held spend, and the most they may.
 	inputs: usize,
@@ -488,6 +491,92 @@ pub struct Pool<H = sphincs::Blake3> {
 	signatures: PhantomData<H>,
 }
 
+/// The bytes of the transactions held, and where each is: all that other
+/// threads read of the pool.
+struct Room {
+	bytes: Vec<u8>,
+	places: Table<Hash, Place>,
+}
+
+/// Where a transaction's bytes are, and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+	at: usize,
+	len: usize,
+}
+
+/// The transactions a pool holds, for any thread to read: as they're served to
+/// peers while the pool's own thread is at work.
+///
+/// Only the pool changes them, a transaction at a time, so nobody waits longer
+/// than one takes to copy. It may read them for as long as it likes, as others
+/// can meanwhile.
+#[derive(Clone)]
+pub struct Texts(Arc<RwLock<Room>>);
+
+impl Texts {
+	fn new(size: usize, most: usize) -> Self {
+		let room = RwLock::new(Room {
+			bytes: vec![0; size],
+			places: Table::new(most),
+		});
+		// Some systems allocate a lock when it's first used: that's now.
+		drop(room.write());
+		Self(Arc::new(room))
+	}
+
+	/// Of the one transaction `bytes`, whose id is `id`.
+	#[cfg(test)]
+	pub(crate) fn of(id: Hash, bytes: &[u8]) -> Self {
+		let texts = Self::new(bytes.len(), 1);
+		let place = Place {
+			at: 0,
+			len: bytes.len(),
+		};
+		texts.change().bytes.copy_from_slice(bytes);
+		texts.change().places.insert(id, place);
+		texts
+	}
+
+	fn room(&self) -> RwLockReadGuard<'_, Room> {
+		self.0.read().unwrap()
+	}
+
+	fn change(&self) -> RwLockWriteGuard<'_, Room> {
+		self.0.write().unwrap()
+	}
+
+	/// Whether the transaction `id` is held.
+	pub fn has(&self, id: &Hash) -> bool {
+		self.room().places.contains(id)
+	}
+
+	/// The bytes of the transaction `id`, into the front of `out` (room for
+	/// `packet::TX_MOST`): how many, if it's held.
+	pub fn read(&self, id: &Hash, out: &mut [u8]) -> Option<usize> {
+		let room = self.room();
+		let Place { at, len } = room.places.get(id)?;
+		out[..len].copy_from_slice(&room.bytes[at..at + len]);
+		Some(len)
+	}
+}
+
+/// The bytes of a transaction held. They stay where they are until this is
+/// dropped, so the pool can't change meanwhile.
+pub struct Text<'a> {
+	room: RwLockReadGuard<'a, Room>,
+	at: usize,
+	len: usize,
+}
+
+impl Deref for Text<'_> {
+	type Target = [u8];
+
+	fn deref(&self) -> &[u8] {
+		&self.room.bytes[self.at..self.at + self.len]
+	}
+}
+
 /// What's told of to peers: what's held, in the heap's order.
 impl<H> crate::relay::Held for Pool<H> {
 	fn count(&self) -> usize {
@@ -500,7 +589,7 @@ impl<H> crate::relay::Held for Pool<H> {
 	}
 
 	fn holds(&self, id: &Hash) -> bool {
-		self.ids.contains(id)
+		self.texts.has(id)
 	}
 }
 
@@ -566,12 +655,12 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		Self {
 			rules,
 			network,
-			bytes: vec![0; size],
+			texts: Texts::new(size, most),
+			size,
 			end: 0,
 			held: 0,
 			entries: vec![Entry::FREE; most],
 			free: (0..most as u32).rev().collect(),
-			ids: Table::new(most),
 			spent: Table::new(inputs_most),
 			inputs: 0,
 			inputs_most,
@@ -617,7 +706,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	/// Whether it's held, or was seen lately, or waits for a block: not to be
 	/// fetched.
 	pub fn knows(&self, id: &Hash) -> bool {
-		self.ids.contains(id) || self.seen.has(id) || self.early.has(id)
+		self.texts.has(id) || self.seen.has(id) || self.early.has(id)
 	}
 
 	/// Whose share of the room for what came early the transaction `id` is in.
@@ -627,17 +716,26 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		kept.map(|kept| kept.from)
 	}
 
+	/// What other threads read the transactions held by.
+	pub fn texts(&self) -> Texts {
+		self.texts.clone()
+	}
+
 	/// The bytes of a transaction held.
-	pub fn get(&self, id: &Hash) -> Option<&[u8]> {
-		let entry = &self.entries[self.ids.get(id)? as usize];
-		Some(&self.bytes[entry.at..entry.at + entry.len])
+	pub fn get(&self, id: &Hash) -> Option<Text<'_>> {
+		let room = self.texts.room();
+		let Place { at, len } = room.places.get(id)?;
+		Some(Text { room, at, len })
 	}
 
 	/// The bytes of each transaction held, in no order.
-	pub fn each(&self) -> impl Iterator<Item = &[u8]> {
-		(self.entries.iter())
-			.filter(|entry| entry.len > 0)
-			.map(|entry| &self.bytes[entry.at..entry.at + entry.len])
+	pub fn each(&self) -> impl Iterator<Item = Text<'_>> {
+		let held = self.entries.iter().filter(|entry| entry.len > 0);
+		held.map(|entry| Text {
+			room: self.texts.room(),
+			at: entry.at,
+			len: entry.len,
+		})
 	}
 
 	/// Takes the transaction `bytes` are, if it's the one `asked` for, and of
@@ -677,7 +775,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		if asked.is_some_and(|(asked, _)| *asked != id) {
 			return Ok(Err(Refusal::NotAsked));
 		}
-		if self.ids.contains(&id) || (!again && self.seen.has(&id)) {
+		if self.texts.has(&id) || (!again && self.seen.has(&id)) {
 			return Ok(Err(Refusal::Known));
 		}
 		let refused = match self.check(&transaction, bytes.len(), &mut *unspent)? {
@@ -784,7 +882,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		}
 		self.evicted.clear();
 		while self.heap.len() == self.entries.len()
-			|| bytes + len > self.bytes.len()
+			|| bytes + len > self.size
 			|| spends + inputs > self.inputs_most
 			|| named + names > self.names_most
 		{
@@ -874,12 +972,19 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		}
 		self.replaced.clear();
 		self.evicted.clear();
-		if self.end + bytes.len() > self.bytes.len() {
+		if self.end + bytes.len() > self.size {
 			self.move_up();
 		}
 		let at = self.free.pop().expect("room was made");
 		let start = self.end;
-		self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+		let mut room = self.texts.change();
+		room.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+		let place = Place {
+			at: start,
+			len: bytes.len(),
+		};
+		assert!(room.places.insert(id, place), "room was made");
+		drop(room);
 		self.end += bytes.len();
 		self.held += bytes.len();
 		let mut inputs = 0;
@@ -904,7 +1009,6 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			arrived: now,
 			heap: NOWHERE,
 		};
-		self.ids.insert(id, at);
 		self.enheap(at);
 	}
 
@@ -913,7 +1017,8 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	fn drop_entry(&mut self, at: u32) {
 		let entry = self.entries[at as usize];
 		debug_assert!(entry.len > 0 && entry.heap == NOWHERE);
-		let bytes = &self.bytes[entry.at..entry.at + entry.len];
+		let room = self.texts.room();
+		let bytes = &room.bytes[entry.at..entry.at + entry.len];
 		let transaction = Transaction::read(bytes).expect("read when taken");
 		for position in transaction.positions() {
 			self.spent.remove(&position);
@@ -921,7 +1026,8 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		for place in transaction.ops().iter().filter_map(|op| changes(&op)) {
 			self.named.remove(&place);
 		}
-		self.ids.remove(&entry.id);
+		drop(room);
+		self.texts.change().places.remove(&entry.id);
 		self.held -= entry.len;
 		self.inputs -= entry.inputs;
 		self.names -= entry.names;
@@ -936,13 +1042,15 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		self.unheap(at);
 		self.seen.add(entry.id);
 		if shelve {
-			self.shelf
-				.put(entry.id, &self.bytes[entry.at..entry.at + entry.len]);
+			let room = self.texts.room();
+			let bytes = &room.bytes[entry.at..entry.at + entry.len];
+			self.shelf.put(entry.id, bytes);
 		}
 		self.drop_entry(at);
 	}
 
-	/// Moves the bytes held up to the start, in their order.
+	/// Moves the bytes held up to the start, in their order: one transaction
+	/// at a time, so whoever reads meanwhile finds each where it's said to be.
 	fn move_up(&mut self) {
 		self.order.clear();
 		self.order.extend_from_slice(&self.heap);
@@ -951,8 +1059,16 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		let mut end = 0;
 		for &at in &self.order {
 			let entry = &mut self.entries[at as usize];
-			self.bytes.copy_within(entry.at..entry.at + entry.len, end);
-			entry.at = end;
+			if entry.at != end {
+				let mut room = self.texts.change();
+				(room.bytes).copy_within(entry.at..entry.at + entry.len, end);
+				let place = Place {
+					at: end,
+					len: entry.len,
+				};
+				room.places.insert(entry.id, place);
+				entry.at = end;
+			}
 			end += entry.len;
 		}
 		self.end = end;
@@ -987,9 +1103,12 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			if entry.len == 0 {
 				continue;
 			}
-			let bytes = &self.bytes[entry.at..entry.at + entry.len];
+			let room = self.texts.room();
+			let bytes = &room.bytes[entry.at..entry.at + entry.len];
 			let transaction = Transaction::read(bytes).expect("read when taken");
-			if transaction.positions().any(|position| position >= next) {
+			let gone = transaction.positions().any(|position| position >= next);
+			drop(room);
+			if gone {
 				self.remove(at, false);
 			}
 		}
@@ -1054,7 +1173,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	/// place of the one they were held to. What came early may be for that one,
 	/// and stays.
 	pub fn clear(&mut self) {
-		self.ids.clear();
+		self.texts.change().places.clear();
 		self.spent.clear();
 		self.named.clear();
 		self.heap.clear();
@@ -1384,13 +1503,15 @@ mod tests {
 			let pool = &self.pool;
 			let (mut held, mut inputs, mut n, mut names) = (0, 0, 0, 0);
 			for entry in pool.entries.iter().filter(|entry| entry.len > 0) {
-				let bytes = &pool.bytes[entry.at..entry.at + entry.len];
+				let place = pool.texts.room().places.get(&entry.id).unwrap();
+				let (at, len) = (entry.at, entry.len);
+				assert_eq!(place, Place { at, len });
+				let bytes = pool.get(&entry.id).unwrap();
 				assert!(entry.at + entry.len <= pool.end);
-				let transaction = Transaction::read(bytes).unwrap();
+				let transaction = Transaction::read(&bytes).unwrap();
 				assert_eq!(transaction.commitment(&DEV), entry.id);
-				let at = pool.ids.get(&entry.id).unwrap();
+				let at = pool.heap[entry.heap as usize];
 				assert_eq!(pool.entries[at as usize].id, entry.id);
-				assert_eq!(pool.heap[entry.heap as usize], at);
 				for position in transaction.positions() {
 					assert_eq!(pool.spent.get(&position), Some(at));
 				}
@@ -1405,9 +1526,10 @@ mod tests {
 			assert_eq!((names, pool.named.len()), (pool.names, pool.names));
 			assert!(names <= pool.names_most);
 			assert_eq!((held, inputs, n), (pool.held, pool.inputs, pool.len()));
-			assert_eq!((pool.ids.len(), pool.spent.len()), (n, inputs));
+			let places = pool.texts.room().places.len();
+			assert_eq!((places, pool.spent.len()), (n, inputs));
 			assert_eq!(pool.free.len() + n, pool.entries.len());
-			assert!(held <= pool.bytes.len() && inputs <= pool.inputs_most);
+			assert!(held <= pool.size && inputs <= pool.inputs_most);
 			for place in 1..pool.heap.len() {
 				assert!(!pool.less(place, (place - 1) / 2), "a heap");
 			}
@@ -1624,7 +1746,7 @@ mod tests {
 			offered.push(world.offer(&bytes).unwrap());
 		}
 		// The last has no output: it's the smallest there is.
-		let smallest = world.pool.get(&offered[2]).unwrap();
+		let smallest = world.pool.get(&offered[2]).unwrap().to_vec();
 		assert_eq!(smallest.len(), SMALLEST);
 		// Few bytes are held, and yet it's full: of three.
 		assert!(world.pool.held() < 1_000);
@@ -1683,7 +1805,7 @@ mod tests {
 		assert_eq!(world.ready(), [(made, 6_320)]);
 		world.height = 20;
 		assert_eq!(world.ready(), [(id, locked.len() as u32)]);
-		assert_eq!(world.pool.get(&id), Some(&locked[..]));
+		assert_eq!(world.pool.get(&id).as_deref(), Some(&locked[..]));
 		assert_eq!(world.ready(), []);
 		assert_eq!(world.pool.len(), 2);
 		// One that's refused then for what it is goes: here, as another that
@@ -1939,7 +2061,7 @@ mod tests {
 		assert_eq!(world.pool.len(), 5);
 		world.check();
 		// What a block took lets the name go.
-		let spent: Vec<_> = Transaction::read(world.pool.get(&second).unwrap())
+		let spent: Vec<_> = Transaction::read(&world.pool.get(&second).unwrap())
 			.unwrap()
 			.positions()
 			.collect();
@@ -2003,7 +2125,7 @@ mod tests {
 		let bytes = world.paying(COIN / 10);
 		assert_eq!(bytes.len(), 6_320);
 		let id = world.offer(&bytes).unwrap();
-		assert_eq!(world.pool.get(&id), Some(&bytes[..]));
+		assert_eq!(world.pool.get(&id).as_deref(), Some(&bytes[..]));
 		assert_eq!((world.pool.len(), world.pool.held()), (1, 6_320));
 		assert!(world.pool.knows(&id));
 		assert_eq!(world.offer(&bytes), Err(Refusal::Known));
@@ -2153,16 +2275,16 @@ mod tests {
 		};
 		let bytes = stamped(&mut world, floor);
 		let id = world.offer(&bytes).unwrap();
-		assert_eq!(world.pool.get(&id), Some(&bytes[..]));
+		assert_eq!(world.pool.get(&id).as_deref(), Some(&bytes[..]));
 		let low = stamped(&mut world, floor - 1);
 		assert_eq!(world.offer(&low), Err(Refusal::FeeTooLow));
 		// Undone with its block, it's back with its stamp.
 		let spent: Vec<u64> = Transaction::read(&bytes).unwrap().positions().collect();
 		world.pool.taken(spent);
-		assert_eq!(world.pool.get(&id), None);
+		assert_eq!(world.pool.get(&id).as_deref(), None);
 		let next = world.next;
 		world.undone(next);
-		assert_eq!(world.pool.get(&id), Some(&bytes[..]));
+		assert_eq!(world.pool.get(&id).as_deref(), Some(&bytes[..]));
 		// Another's put in its place: the sender's to be banned.
 		let mut other = stamped(&mut world, floor);
 		let end = other.len();
@@ -2299,7 +2421,7 @@ mod tests {
 			}
 			world.check();
 			for (id, bytes) in &held {
-				assert!(world.pool.get(id).is_none_or(|there| there == &bytes[..]));
+				assert!(world.pool.get(id).is_none_or(|there| *there == bytes[..]));
 			}
 		}
 		assert_eq!(world.pool.len(), 8);
@@ -2461,6 +2583,53 @@ mod tests {
 			pool.expire(EXPIRY);
 		});
 		assert_eq!(allocated, 0);
+	}
+
+	/// A thread that reads transactions as they come, make room for others, are
+	/// moved up and go: each is whole or not there.
+	#[test]
+	fn another_thread_reads_it_as_it_changes() {
+		use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+		// Room for a few, so the bytes are often moved up.
+		let mut world = World::new(Rules::DEFAULT, 8 * 6_320);
+		let texts = world.pool.texts();
+		let (send, ids) = std::sync::mpsc::channel::<Hash>();
+		let (over, found) = (AtomicBool::new(false), AtomicUsize::new(0));
+		std::thread::scope(|scope| {
+			let (over, found) = (&over, &found);
+			let reader = scope.spawn(move || {
+				let mut known = Vec::new();
+				let mut out = vec![0; crate::packet::TX_MOST];
+				while !over.load(Ordering::Relaxed) {
+					known.extend(ids.try_iter());
+					for id in known.iter().rev().take(8) {
+						if let Some(len) = texts.read(id, &mut out) {
+							let read = Transaction::read(&out[..len]).expect("whole");
+							assert_eq!(read.commitment(&DEV), *id);
+							found.fetch_add(1, Ordering::Relaxed);
+						}
+					}
+				}
+			});
+			let mut n = 0;
+			crate::test_support::wait_until("transactions to be read", || {
+				// Of one input or three, so what's moved up may lie over where
+				// it was.
+				for inputs in [1, 3, 1, 1, 3] {
+					n += 1;
+					let spends: Vec<_> = (0..inputs).map(|_| (0, world.coin(0, COIN))).collect();
+					let fee = COIN / 10 + n * COIN / 1000;
+					let bytes = world.pay(&spends, &[(1, inputs * COIN - fee * inputs)]);
+					if let Ok(id) = world.offer(&bytes) {
+						send.send(id).unwrap();
+					}
+				}
+				world.check();
+				(n > 300 && found.load(Ordering::Relaxed) > 1000) || reader.is_finished()
+			});
+			over.store(true, Ordering::Relaxed);
+			reader.join().unwrap();
+		});
 	}
 
 	/// Random payments, replacements, blocks taken and undone, and

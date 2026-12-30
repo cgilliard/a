@@ -19,6 +19,7 @@ use crate::rand::Rng;
 use crate::request::Request;
 use crate::request_log::{Fate, PacketLog, RequestLog};
 use crate::seeds::{self, LookupProblem, MAX_PEER_ADDRESSES, MAX_SEED_ADDRESSES};
+use crate::serving::{self, DISK_READERS};
 use crate::stats::{Counters, StatLog};
 use crate::store;
 use crate::sync_file;
@@ -329,16 +330,14 @@ impl Server {
 		let exchange = mine_to.map(|_| Arc::new(Exchange::new()));
 		// Unit tests start many servers: each with as little room as there
 		// can be.
-		let (rooms, serving, pool) = match cfg!(test) {
-			true => (1, 1, 1 << 20),
-			false => (config.fetch_rooms, 8, config.pool_size),
+		let (rooms, pool, at_once, disk_readers) = match cfg!(test) {
+			true => (1, 1 << 20, 1, 1),
+			false => (config.fetch_rooms, config.pool_size, 8, DISK_READERS),
 		};
 		let sizes = Sizes {
 			peers: config.max_peers + peer_addrs.len(),
 			rooms,
 			crew: config.fetch_peers(),
-			serving,
-			serve_rate: config.serve_rate,
 			pool,
 			relay: config.relay,
 			mine_leaves: config.mine_leaves,
@@ -348,6 +347,11 @@ impl Server {
 			sync,
 			rules,
 			sizes,
+			serving: serving::Sizes {
+				at_once,
+				rate: config.serve_rate,
+				disk_readers,
+			},
 			key: fetch_key,
 			socket: socket.try_clone().map_err(|e| unknown_io_error(&e))?,
 			peers: Arc::downgrade(&peers),

@@ -481,6 +481,12 @@ struct Desk {
 }
 
 impl Exchange {
+	/// Holds up whoever posts a job or takes a block, until it's dropped.
+	#[cfg(test)]
+	pub(crate) fn hold(&self) -> impl Sized + '_ {
+		self.desk.lock().unwrap()
+	}
+
 	/// Room for a job and a block. Allocates: made once.
 	pub fn new() -> Self {
 		let mut block = Vec::with_capacity(block_bytes::MOST);

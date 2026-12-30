@@ -1348,13 +1348,14 @@ multiply it.
 
 ### Serving
 
-**Decided, implemented** (`src/serve.rs`, in the chain thread; as the
-reference's `serve.rs`, but with the pace the asker sets, and jobs that are
-only what was asked). What's served is a **resource**: a block, a transaction,
-a batch of headers, a unit of the state, a whole file, or a block's leaves
-under one position. Each ask is a job, which waits in a line of its host (an
-address; on the machine itself, the address and port, as every node there is
-at one address). What isn't there is answered `NO_BLOCK` at once.
+**Decided, implemented** (`src/serve.rs`, on threads of their own: see
+[Serving threads](#serving-threads); as the reference's `serve.rs`, but with
+the pace the asker sets, and jobs that are only what was asked). What's served
+is a **resource**: a block, a transaction, a batch of headers, a unit of the
+state, a whole file, or a block's leaves under one position. Each ask is a
+job, which waits in a line of its host (an address; on the machine itself, the
+address and port, as every node there is at one address). What isn't there is
+answered `NO_BLOCK` at once.
 
 - **A few hosts at once for each resource** (8), in the order they came to it.
   So where many ask for the same new block, a few have it soon and can send it
@@ -1395,8 +1396,11 @@ at one address). What isn't there is answered `NO_BLOCK` at once.
   everyone asks for the same block, so it's read once. With all of a kind in
   use, the next waits for one. A transaction is in memory already.
 - **From the store:** blocks of any branch it keeps; batches of the chain
-  to one of its last 1,009 headers (`Store::batch`). A tip it's moved on
+  to one of its last 1,009 headers (`store::Reader`). A tip it's moved on
   from, or a block it doesn't have, is `NO_BLOCK`.
+- **Read later:** what has to come from the disk is read by another thread, and
+  sent once it's come. Others are served meanwhile. If it went before it was
+  read, the answer is `NO_BLOCK` then.
 
 Tested on its own (the pace, the turns, the shares, full lines, the rate
 in all, catching up, a peer gone, nothing allocated), and as every peer of
@@ -1634,11 +1638,12 @@ new to it. **Proposed:**
   96 parts, 4.2 MB in all. At most 4,096 ids wait to be asked for, 64
   first told of by any one peer. Of a length below the smallest
   transaction (178 bytes), or above `--max-tx`, an id isn't asked for.
-- **The chain thread's queue:** transactions' messages (`HAVE`, `GET_TX`,
+- **The chain thread's queue:** transactions' messages (`HAVE`,
   `TX_FRAGMENT`) come by a queue of their own (1,024 packets), so they
   never crowd out blocks': the chain thread is woken for them once until
   it looks, and takes 64 at a time after the blocks' queue. `GET_TX` is
-  served as `GET_BLOCK` is, at the asker's pace, from the pool.
+  answered by the [serving thread](#serving-threads), as `GET_BLOCK` is, at the
+  asker's pace, from the pool.
 
 ### Penalties
 
@@ -2041,7 +2046,8 @@ socket      │   HELLO, PING, PONG: handled here              │◄──►�
 
 Today, beside the reader, the timer, the stat and the request-log
 threads: a **chain thread**, which owns the chain ([Chain
-thread](#chain-thread)); and unless `--no-mine`, a **miner thread**, and the
+thread](#chain-thread)); a **serving thread** and its four **disk readers**
+([Serving threads](#serving-threads)); and unless `--no-mine`, a **miner thread**, and the
 prover's threads it works on (see [Mining, for trying the node
 out](#mining-for-trying-the-node-out)). The workers and the state thread
 drawn above are the plan; the chain thread is the state thread's first
@@ -2294,7 +2300,7 @@ block id, the unit's tree, height and index, and runs of parts, as
 `GET_BLOCK` asks), and answered in parts of 1,378 bytes, `STATE`.
 
 **`GET_STATE` (15)** (**Implemented**: `src/packet.rs`; served by
-`src/serve.rs` from `Store::state_unit`, at the pace asked, as blocks are):
+`src/serve.rs` from `store::Reader::unit`, at the pace asked, as blocks are):
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -2530,19 +2536,17 @@ About 16 minutes from one server at the reference's pace, less from more.
 
 ### Chain thread
 
-**Decided, implemented** (`src/chain.rs`, with the logic in
-`src/keeper.rs`). One thread owns the chain: the store, `sync.dat`, header
-sync, fetching and serving. The reader hands it the six messages of blocks
-and headers (`TIP`, `GET_BLOCK`, `GET_HEADERS`, `BLOCK_FRAGMENT`, `HEADERS`,
-`NO_BLOCK`) from connected peers, by a queue of 2,048 packets (about 3 MB,
-made once; what doesn't fit is dropped, and asked for again). It sends
-through its own copy of the socket.
+**Decided, implemented** (`src/chain.rs`, with the logic in `src/keeper.rs`).
+One thread owns the chain: the store, `sync.dat`, header sync and fetching.
+The reader hands it the messages of these (`TIP`, `BLOCK_FRAGMENT`, `HEADERS`,
+`NO_BLOCK` and the like) from connected peers, by a queue of 2,048 packets
+(about 3 MB, made once; what doesn't fit is dropped, and asked for again). It
+sends through its own copy of the socket.
 
 - **Peers:** the peer table's connected ones, copied under its lock every
   250 ms, and when a packet comes from an address it has no slot for (no
   more often than every 50 ms). A peer whose challenges changed (it
-  restarted) is a new one. A `TIP` must carry our challenge to the sender,
-  and a `GET_BLOCK` or `GET_HEADERS` ours as the responder's.
+  restarted) is a new one. A `TIP` must carry our challenge to the sender.
 - **The chain it goes by** is the store's, and above where `sync.dat`
   begins, `sync.dat`'s: header sync keeps there a chain of more work, or
   the headers after the store's tip, told of in `TIP`s.
@@ -2566,11 +2570,50 @@ through its own copy of the socket.
   on: it's logged, and the node goes on without a chain.
 
 Its memory, made at startup: the rooms and the blocks held, 4 MB a room
-(16 MB by default); serving, 23 MB; and a block's room besides. Following a
+(16 MB by default); and a block's room besides. Following a
 chain allocates nothing, from the headers synced to the blocks taken
 (tested). Logged to the main log: each block taken, each mined, blocks
 undone. With `--debug`, the parts of blocks and of batches aren't logged as
 they come, as other packets are: a block is up to 1,463 of them.
+
+### Serving threads
+
+**Decided, implemented** (`src/serving.rs`, by the rules of
+[Serving](#serving)). Peers are answered whatever the chain thread is doing: a
+full block takes it over a second to apply, and undoing many for a reorg takes
+minutes. So what peers ask for doesn't go by it.
+
+- **The serving thread** gets the six messages that ask for something
+  (`GET_BLOCK`, `GET_HEADERS`, `GET_STATE`, `GET_TX`, `GET_LEAVES`, `GET_FILE`)
+  from the reader, by a queue of its own of 2,048. Each is 159 bytes at the most, so
+  that's under 400 KB. It has its own copies of the socket and of who's connected,
+  so it waits for no other thread. Each ask must carry our challenge to its sender.
+- **Transactions are in memory,** in the pool's room, and it reads them there. The
+  lock on that is held by the pool only while one transaction is put in, moved or
+  taken out.
+- **The rest is on the disk,** and is read by four **disk readers**, each a
+  block or a piece at a time. The serving thread hands them what to read and
+  where to, goes on with others, and sends what they bring. To say at once that a
+  block isn't there, it reads the few small pages that say which are.
+- **Each has its own way to the chain's files,** a view of them as they were after
+  some block, whatever is being written (see
+  [threads](threads.md#how-the-others-read-the-chain-while-its-written)). The last
+  1,009 headers, which a reorg changes, are kept in memory for them.
+- **An error** reading the chain's files stops the chain thread as one of its own
+  does, and serving with it. If a leaf or a file can't be read, it's logged and
+  answered `NO_BLOCK`.
+
+Measured (a laptop, 2026-12-29): 30 payments a second from 241 peers, with a full
+block four times a minute, 2 million outputs in the state. Before, each `GET_TX` that
+came as a block was applied waited for that.
+
+| `GET_TX` answered | On the chain thread | On the serving thread |
+|---|---|---|
+| Half within | 0.15 ms | 0.11 ms |
+| 99 of 100 within | 17 ms | 10 ms |
+| All within | 2.05 s | 36 to 45 ms |
+
+Its memory: 23 MB for what's read, as before, and about 6 MB more in all.
 
 ### Reader
 
@@ -2935,13 +2978,14 @@ files in `<data dir>/state/`, and a fourth while syncing:
   proof that a miner goes on from. A block is at most about 2 MB, its proof
   (about 419 KB, at most 440,746 bytes) included.
 - **In memory:** the best chain's headers from the horizon to the tip, 1,009
-  of them (238 KB, fixed), with their ids and the chain's work to each, so
+  of them (238 KB, fixed), with the chain's work to each, so
   a reorg is worked out without reading the disk; the work to the horizon
   is added up from `headers.dat` as the store opens (a read of the file,
   12.4 MB for a year of the chain), and below it a header's work is added
   up again when it's asked for, which only the end of a header sync does; rebuilt from `blocks.dat` at startup, walking back from the tip,
   whose id is in `state.dat`'s root record, with the tip before each block
-  in its undo record. Nothing in memory grows with the chain's age.
+  in its undo record. The threads that serve peers have a copy, with their
+  ids. Nothing in memory grows with the chain's age.
 - **`state.dat`**: the unspent outputs, 44 bytes each (address 32,
   value 8, memo 4; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
@@ -3007,8 +3051,12 @@ not at all, whenever the power goes.
   own. There are few of them, and a block needs many, so scattered over the
   file they'd cost a hard disk another pass over all of it. A region is of the
   area that first uses it, until it's empty again.
-- **Memory**: four write buffers of 1 MiB, two for each area, and two bits for
-  each 512 bytes of the file (6.6 MB for 13 GB), taken and used once at opening, with room for the
+- **Reading while it's written**: another thread can hold the last commit's root
+  record and read all that it reaches, whatever is committed after (a view, see
+  [threads](threads.md)). What a commit frees isn't used again while someone
+  reads a version from before it.
+- **Memory**: four write buffers of 1 MiB, two for each area, and four bits for
+  each 512 bytes of the file (13 MB for 13 GB), taken and used once at opening, with room for the
   file to grow by 1 GiB. A transaction allocates only when the file grows
   past that, once for each GiB.
 - **The list of the map's pages** is in pages of its own, each for 512
@@ -3313,6 +3361,7 @@ and correctness comes from always being able to recover from that.
 | `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; keyed hashes of any length gathered as BLAKE3 does them, a compression a block or parent; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the chain thread (`chain`, `keeper`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
+| Serving on threads of its own, whatever the chain thread does: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the chain thread; state download next |
 | Workers, routing | later |
 | Bans: temporary, escalating, of an IP, in the peer table; see [Bans](#bans) | done (`bans`, `peers`) |

@@ -87,6 +87,7 @@ use crate::transaction::{
 };
 use std::fs;
 use std::io::{self, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 /// The wallet's file, in the data directory.
@@ -671,13 +672,16 @@ impl Wallet {
 
 	/// What `transactions` (the pool's) pay to the wallet: coming, in no
 	/// block yet, from others and its own change alike.
-	pub fn unconfirmed<'a>(&self, transactions: impl Iterator<Item = &'a [u8]>) -> Vec<Incoming> {
+	pub fn unconfirmed(
+		&self,
+		transactions: impl Iterator<Item = impl Deref<Target = [u8]>>,
+	) -> Vec<Incoming> {
 		let mut coming = Vec::new();
 		for bytes in transactions {
-			let Ok(transaction) = Transaction::read(bytes) else {
+			let Ok(transaction) = Transaction::read(&bytes) else {
 				continue;
 			};
-			let own = (self.pending()).any(|sending| sending.bytes == bytes);
+			let own = (self.pending()).any(|sending| sending.bytes == *bytes);
 			for output in transaction.outputs() {
 				if let Some(number) = self.number(transaction::address(output)) {
 					coming.push(Incoming {
@@ -1961,7 +1965,7 @@ mod tests {
 			let (mut spent, mut outputs) = (Vec::new(), Vec::new());
 			for id in &best {
 				let bytes = self.pool.get(id).unwrap();
-				let transaction = Transaction::read(bytes).unwrap();
+				let transaction = Transaction::read(&bytes).unwrap();
 				spent.extend(transaction.positions());
 				outputs.extend_from_slice(transaction.outputs());
 			}
@@ -3052,7 +3056,12 @@ mod tests {
 			.map(|c| (c.number, c.value(), c.own))
 			.collect();
 		assert_eq!(seen, [(0, 2 * COIN, false), (1, 3 * COIN, false)]);
-		assert!(world.wallet.unconfirmed(std::iter::empty()).is_empty());
+		assert!(
+			world
+				.wallet
+				.unconfirmed(std::iter::empty::<&[u8]>())
+				.is_empty()
+		);
 	}
 
 	#[test]

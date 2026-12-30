@@ -79,19 +79,19 @@ use crate::past::{
 use crate::read_ahead::ReadAhead;
 use crate::slots::{self, Kept, SLOT, SLOTS_HEIGHT, Slot, Slots, SlotsRoot, SlotsTree};
 use crate::state_tree::{
-	Ahead, BesideOf, Change, Edit, EditOf, HEIGHT, OUTPUT, Output, Outputs, Pages, Record,
-	RecordOf, RemovedOf, Root, RootOf, Shape, StateTree, TreeOf,
+	Ahead, BesideOf, Change, Edit, EditOf, HEIGHT, OUTPUT, Output, Pages, Record, RecordOf,
+	RemovedOf, Root, RootOf, Shape, StateTree, TreeOf,
 };
-use crate::state_unit::{
-	self, LIST, PIECE_NAMES, PIECE_OUTPUTS, PIECE_SLOTS, TopHead, Tree, Unit, UnitRoom,
-};
+use crate::state_unit::{self, LIST, PIECE_SLOTS, Tree, Unit, UnitRoom};
 use crate::touch;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
+mod read;
 mod take;
 
+pub use read::{Reader, Reading, StateView};
 pub use take::Point;
 
 const MAGIC: &[u8; 8] = b"TABSTATE";
@@ -261,6 +261,35 @@ impl Now {
 		bytes
 	}
 
+	/// The one that the root record's payload `root` has, and the pages it
+	/// needs of `pages`.
+	fn read(pages: &impl Pages, root: &[u8]) -> Result<Self, Error> {
+		if root.is_empty() {
+			// Just created.
+			return Ok(Self::default());
+		}
+		let now = Self::from_bytes(root);
+		let mut now = now.ok_or_else(|| pages.problem(StoreFileProblem::WrongKind))?;
+		let Some(page) = now.named else {
+			return Ok(now);
+		};
+		if page.len() != Self::NAMES_PAGE {
+			return Err(pages.bad_page(page));
+		}
+		let mut bytes = [0; Self::NAMES_PAGE];
+		let (roots, pasts) = pages.read(page, &mut bytes)?.split_at(2 * Root::SIZE);
+		let (names, slots) = roots.split_at(Root::SIZE);
+		now.names = NamesRoot::from_bytes(names.try_into().unwrap());
+		now.slots = SlotsRoot::from_bytes(slots.try_into().unwrap());
+		let (pasts, _) = pasts.as_chunks::<{ Named::SIZE }>();
+		for (past, bytes) in now.pasts.iter_mut().zip(pasts) {
+			if let Some(past) = past {
+				past.named = Named::from_bytes(bytes);
+			}
+		}
+		Ok(now)
+	}
+
 	/// `None` if it can't be one.
 	fn from_bytes(bytes: &[u8]) -> Option<Self> {
 		let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
@@ -426,13 +455,7 @@ fn room<T: Clone>(len: usize, filler: T) -> Vec<T> {
 impl<D: Disk> State<D> {
 	pub(crate) fn load(file: PageFile<D>, window: usize) -> Result<Self, Error> {
 		assert!(window > 0);
-		let now = match file.root() {
-			// Just created.
-			[] => Now::default(),
-			root => {
-				Now::from_bytes(root).ok_or_else(|| file.problem(StoreFileProblem::WrongKind))?
-			}
-		};
+		let now = Now::read(&file, file.root())?;
 		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
 		let edit = Edit {
 			position: 0,
@@ -496,23 +519,6 @@ impl<D: Disk> State<D> {
 		if let Some(page) = now.aside {
 			state.aside = take::Aside::read(&state.file, page, &mut state.page)?;
 		}
-		if let Some(page) = now.named {
-			if page.len() != Now::NAMES_PAGE {
-				return Err(state.file.bad_page(page));
-			}
-			let mut bytes = [0; Now::NAMES_PAGE];
-			let named = state.file.read(page, &mut bytes)?;
-			let (roots, pasts) = named.split_at(2 * Root::SIZE);
-			let (names, slots) = roots.split_at(Root::SIZE);
-			state.now.names = NamesRoot::from_bytes(names.try_into().unwrap());
-			state.now.slots = SlotsRoot::from_bytes(slots.try_into().unwrap());
-			let (pasts, _) = pasts.as_chunks::<{ Named::SIZE }>();
-			for (past, bytes) in state.now.pasts.iter_mut().zip(pasts) {
-				if let Some(past) = past {
-					past.named = Named::from_bytes(bytes);
-				}
-			}
-		}
 		Ok(state)
 	}
 
@@ -568,64 +574,59 @@ impl<D: Disk> State<D> {
 		self.file.space()
 	}
 
+	/// What can be read of it.
+	fn reading(&self) -> Reading<'_, PageFile<D>> {
+		Reading {
+			pages: &self.file,
+			now: &self.now,
+			outputs: &self.tree,
+			names: &self.naming.names_tree,
+			slots: &self.naming.slots_tree,
+			hashes: &self.naming.hashes_tree,
+		}
+	}
+
 	/// The hash of the state: of its trees' roots ([`crate::reach::state_of`]),
 	/// as a header names it.
 	pub fn hash(&self) -> Hash {
-		let [outputs, names, slots] = self.roots();
-		crate::reach::state_of(&outputs, &names, &slots)
+		self.reading().hash()
 	}
 
 	/// The roots of its trees: of the outputs, the names and the slots.
 	pub fn roots(&self) -> [Hash; 3] {
-		let naming = &self.naming;
-		[
-			self.tree.hash(&self.now.tree),
-			naming.names_tree.hash(&self.now.names),
-			naming.slots_tree.hash(&self.now.slots),
-		]
+		self.reading().roots()
 	}
 
 	/// The hashes beside the way up from the name at `place`. Allocates
 	/// nothing.
 	pub fn name_path(&self, place: u128) -> Result<[Hash; name::HEIGHT as usize], Error> {
-		let mut path = [[0; 32]; name::HEIGHT as usize];
-		let names = &self.naming.names_tree;
-		names.path_into(&self.file, &self.now.names, place, &mut path)?;
-		Ok(path)
+		self.reading().name_path(place)
 	}
 
 	/// Those from slot `slot`. Allocates nothing.
 	pub fn slot_path(&self, slot: u32) -> Result<[Hash; SLOTS_HEIGHT as usize], Error> {
-		let mut path = [[0; 32]; SLOTS_HEIGHT as usize];
-		let slots = &self.naming.slots_tree;
-		slots.path_into(&self.file, &self.now.slots, u64::from(slot), &mut path)?;
-		Ok(path)
+		self.reading().slot_path(slot)
 	}
 
 	/// The names' part of the state: of the roots of the names and of the
 	/// blocks' slots ([`names::digest`]).
 	pub fn names_digest(&self) -> Hash {
-		let naming = &self.naming;
-		let names = naming.names_tree.hash(&self.now.names);
-		names::digest(&names, &naming.slots_tree.hash(&self.now.slots))
+		self.reading().names_digest()
 	}
 
 	/// The record of the name at `place`, if one is registered there.
 	pub fn name(&self, place: u128) -> Result<Option<Held>, Error> {
-		(self.naming.names_tree).get(&self.file, &self.now.names, place)
+		self.reading().name(place)
 	}
 
 	/// What the slot `slot` keeps, if a block has written it.
 	pub fn slot(&self, slot: u32) -> Result<Option<Slot>, Error> {
-		let slots = &self.naming.slots_tree;
-		let kept = slots.get(&self.file, &self.now.slots, u64::from(slot))?;
-		Ok(kept.map(|kept| Slot::from_bytes(&kept)))
+		self.reading().slot(slot)
 	}
 
 	/// The slot of the block at `height`, if it's kept still.
 	pub fn slot_of(&self, height: u32) -> Result<Option<Slot>, Error> {
-		let kept = self.slot(slots::of(height))?;
-		Ok(kept.filter(|slot| slot.height == height))
+		self.reading().slot_of(height)
 	}
 
 	/// The position the next new output takes: how many there have ever been.
@@ -637,6 +638,11 @@ impl<D: Disk> State<D> {
 	/// the first.
 	pub fn tip(&self) -> Hash {
 		self.now.tip
+	}
+
+	#[cfg(test)]
+	pub(crate) fn disk(&self) -> &D {
+		self.file.disk()
 	}
 
 	#[cfg(test)]
@@ -708,228 +714,30 @@ impl<D: Disk> State<D> {
 		room: &mut UnitRoom,
 		out: &mut Vec<u8>,
 	) -> Result<bool, Error> {
-		let Some(past) = self.pasts().find(|past| past.tip == *tip) else {
-			return Ok(false);
-		};
-		match unit.tree() {
-			Tree::Outputs => self.outputs_unit(past, unit, room, out)?,
-			Tree::Names => self.names_unit(past, unit, room, out)?,
-			Tree::Slots => self.slots_unit(past, unit, room, out)?,
-		}
-		Ok(true)
-	}
-
-	/// `unit`, of the slots, at `past`'s point: as it was kept, or a piece
-	/// that hasn't changed since.
-	fn slots_unit(
-		&self,
-		past: &Past,
-		unit: Unit,
-		room: &mut UnitRoom,
-		out: &mut Vec<u8>,
-	) -> Result<(), Error> {
-		let kept = match unit.is_top() {
-			true => past.named.slots,
-			false => past.named.slot_pieces[unit.index() as usize],
-		};
-		if kept.is_some() {
-			return kept.read(&self.file, out);
-		}
-		let (tree, slots) = (&self.naming.slots_tree, &mut room.slots);
-		slots.clear();
-		tree.range(&self.file, &self.now.slots, unit.span_of::<Slots>(), slots)?;
-		state_unit::put_piece::<Slots>(unit, slots, out);
-		Ok(())
-	}
-
-	/// `unit`, of the outputs, at `past`'s point.
-	fn outputs_unit(
-		&self,
-		past: &Past,
-		unit: Unit,
-		room: &mut UnitRoom,
-		out: &mut Vec<u8>,
-	) -> Result<(), Error> {
-		let (file, tree) = (&self.file, &self.tree);
-		let UnitRoom {
-			bases,
-			hashes,
-			records,
-			..
-		} = room;
-		records.clear();
-		let head = TopHead {
-			next: past.next,
-			names: past.named.names_at,
-			slots: past.named.slots_at,
-		};
-		// The outputs there at the point: those there now, and those spent
-		// since. One more than a piece has, at most: then it's a list.
-		let span = unit.span_of::<Outputs>();
-		let there = span.start..past.next.clamp(span.start, span.end);
-		let later = self.pasts().filter(|later| later.height >= past.height);
-		for root in std::iter::once(&self.now.tree).chain(later.map(|later| &later.spent)) {
-			if records.len() > PIECE_OUTPUTS {
-				break;
-			}
-			tree.range_with(file, root, there.clone(), &mut |record| {
-				records.push(*record);
-				records.len() <= PIECE_OUTPUTS
-			})?;
-		}
-		let below = match unit.below() {
-			Some(below) if records.len() > PIECE_OUTPUTS => below,
-			_ => {
-				assert!(records.len() <= PIECE_OUTPUTS, "a part with no more places");
-				records.sort_unstable_by_key(|record| record.0);
-				match unit == Unit::TOP {
-					true => state_unit::put_top_piece(head, records, out),
-					false => state_unit::put_piece::<Outputs>(unit, records, out),
-				}
-				return Ok(());
-			}
-		};
-		records.clear();
-		// The parts' hashes now, but for those it has, which have changed.
-		let parts = unit.parts(past.next);
-		let parts = parts.start as u64..parts.end as u64;
-		bases.clear();
-		bases.extend(parts.clone().map(|index| index << below));
-		hashes.clear();
-		tree.part_hashes(file, &self.now.tree, below, bases, hashes)?;
-		let level = LEVELS.iter().position(|height| *height == below).unwrap();
-		let first = past::key(level, parts.start);
-		let kept = first..first + (parts.end - parts.start);
-		tree.range(file, &past.hashes, kept, records)?;
-		for (key, output) in records.iter() {
-			hashes[(key - first) as usize] = past::kept_hash(output);
-		}
-		match unit == Unit::TOP {
-			true => state_unit::put_top_list(head, hashes, out),
-			false => state_unit::put_list(hashes, out),
-		}
-		Ok(())
-	}
-
-	/// `unit`, of the names, at `past`'s point.
-	fn names_unit(
-		&self,
-		past: &Past,
-		unit: Unit,
-		room: &mut UnitRoom,
-		out: &mut Vec<u8>,
-	) -> Result<(), Error> {
-		let (file, tree) = (&self.file, &self.naming.names_tree);
-		let UnitRoom {
-			name_bases: bases,
-			hashes,
-			names: records,
-			name_hashes: kept_hashes,
-			..
-		} = room;
-		// The pasts from its on, by height: the record of a name at the point
-		// is the first's that has it.
-		let mut later: [Option<&Past>; PASTS] = [None; PASTS];
-		for (slot, kept) in later.iter_mut().zip(self.pasts()) {
-			*slot = (kept.height >= past.height).then_some(kept);
-		}
-		later.sort_unstable_by_key(|kept| kept.map_or(u64::MAX, |kept| kept.height));
-		let was = |place: u128| -> Result<Option<Held>, Error> {
-			for kept in later.iter().flatten() {
-				if let Some(had) = tree.get(file, &kept.named.names, place)? {
-					return Ok(Some(had));
-				}
-			}
-			Ok(None)
-		};
-		// The names there at the point: those there now but those revealed
-		// since, as they were. One more than a piece has, at most: then it's
-		// a list.
-		records.clear();
-		let span = unit.span_of::<Names>();
-		let mut from = span.start;
-		loop {
-			let start = records.len();
-			let mut full = false;
-			tree.range_with(file, &self.now.names, from..span.end, &mut |record| {
-				records.push(*record);
-				full = records.len() > PIECE_NAMES;
-				!full
-			})?;
-			let last = records.last().map(|record| record.0);
-			let mut kept = start;
-			for at in start..records.len() {
-				let (place, now) = records[at];
-				let record = match was(place)? {
-					Some(NO_RECORD) => continue,
-					Some(had) => had,
-					None => now,
-				};
-				records[kept] = (place, record);
-				kept += 1;
-			}
-			records.truncate(kept);
-			match (full, last) {
-				(true, Some(last)) if records.len() <= PIECE_NAMES => from = last + 1,
-				_ => break,
-			}
-		}
-		let below = match unit.below() {
-			Some(below) if records.len() > PIECE_NAMES => below,
-			_ => {
-				assert!(records.len() <= PIECE_NAMES, "a part with no more places");
-				state_unit::put_piece::<Names>(unit, records, out);
-				return Ok(());
-			}
-		};
-		// The parts' hashes now, but for those it has, which have changed.
-		let parts = unit.parts(0);
-		bases.clear();
-		bases.extend(parts.clone().map(|index| index << below));
-		hashes.clear();
-		tree.part_hashes(file, &self.now.names, below, bases, hashes)?;
-		let level = NAME_LEVELS
-			.iter()
-			.position(|height| *height == below)
-			.unwrap();
-		let first = past::name_key(level, parts.start);
-		let kept = first..first + (parts.end - parts.start);
-		kept_hashes.clear();
-		let pasts_hashes = &self.naming.hashes_tree;
-		pasts_hashes.range(file, &past.named.hashes, kept, kept_hashes)?;
-		for (key, hash) in kept_hashes.iter() {
-			hashes[(key - first) as usize] = *hash;
-		}
-		state_unit::put_list(hashes, out);
-		Ok(())
+		self.reading().unit(tip, unit, room, out)
 	}
 
 	/// Each output that isn't spent, with its position, in order, until
 	/// `each` says to stop: as a wallet reads what it holds.
 	pub fn each(&self, each: &mut impl FnMut(&Record) -> bool) -> Result<(), Error> {
-		let all = 0..self.next_position();
-		self.tree.range_with(&self.file, &self.now.tree, all, each)
+		self.reading().each(each)
 	}
 
 	/// Each registered name's record, in order of place, until `each` says to
 	/// stop: as a wallet reads which are its.
 	pub fn each_name(&self, each: &mut impl FnMut(&name::Record) -> bool) -> Result<(), Error> {
-		let all = 0..1 << name::HEIGHT;
-		let names = &self.naming.names_tree;
-		names.range_with(&self.file, &self.now.names, all, &mut |(_, held)| {
-			name::Record::from_bytes(held).is_none_or(|record| each(&record))
-		})
+		self.reading().each_name(each)
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
 	pub fn get(&self, position: u64) -> Result<Option<Output>, Error> {
-		self.tree.get(&self.file, &self.now.tree, position)
+		self.reading().get(position)
 	}
 
 	/// The hashes beside the way up from `position` to the state's hash
 	/// ([`StateTree::path`]). Allocates nothing.
 	pub fn path(&self, position: u64) -> Result<[Hash; HEIGHT as usize], Error> {
-		self.tree.path(&self.file, &self.now.tree, position)
+		self.reading().path(position)
 	}
 
 	/// Applies a block. If that fails, the state is as it was (but see
@@ -1305,7 +1113,7 @@ impl Naming {
 		};
 		let slots = (&self.slots_tree, &before.slots);
 		let slot_of =
-			|txn: &Transaction<'_, D>, slot: u32| slots.0.find(txn, slots.1, u64::from(slot));
+			|txn: &Transaction<'_, D>, slot: u32| slots.0.get(txn, slots.1, u64::from(slot));
 		// The block's own slot: what was there is of a block long before.
 		let own = slots::of(height);
 		let change = match slot_of(txn, own)? {
@@ -1843,9 +1651,11 @@ pub(crate) mod tests {
 	use crate::domain::Domain;
 	use crate::page_file::tests::{Fault, SimDisk, open_disk};
 	use crate::slots::SLOTS;
+	use crate::state_tree::Outputs;
 	use crate::state_tree::tests::{
 		Model, empty_hashes, hash_of, output, records, simple_hash, state_after, state_of,
 	};
+	use crate::state_unit::PIECE_OUTPUTS;
 	use crate::state_unit::{Form, Sent};
 	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
 	use std::cell::RefCell;
@@ -2623,7 +2433,7 @@ pub(crate) mod tests {
 	/// Each past's point is served as it was, in units: taken from the top
 	/// down, each checked against the hash in the one above it, they come to
 	/// the outputs at the point. Nothing else is served.
-	fn assert_units(state: &State<SimDisk>, history: &[Expected]) {
+	fn assert_units(state: &Reading<'_, impl Pages>, history: &[Expected]) {
 		let tree = StateTree::new();
 		let mut room = UnitRoom::new();
 		let mut out = state_unit::unit_room();
@@ -2740,8 +2550,59 @@ pub(crate) mod tests {
 			let blocks = history.len() as u64 - 1;
 			assert_is(&mut state, history.last().unwrap(), blocks);
 			assert_pasts(&state, &history, &heights);
-			assert_units(&state, &history);
+			assert_units(&state.reading(), &history);
 		}
+	}
+
+	/// What another thread sees is as it was when it began to look, whatever
+	/// blocks are applied and undone meanwhile.
+	#[test]
+	fn a_view_of_a_state_stays_as_it_was() {
+		let dir = temp_dir("state_views");
+		let path = dir.join("state.dat");
+		create(&path).unwrap();
+		let mut state = open_with(&path, 6).unwrap().with_sync_points(EVERY);
+		let mut reader = state.file_reader().unwrap();
+		let mut rng = FuzzRng::new(5);
+		let mut history = vec![Expected::default()];
+		for _ in 0..12 {
+			// (None are done now and then: then it's the same version again.)
+			let view = reader.view().unwrap();
+			let then = history.clone();
+			let at = then.last().unwrap();
+			let some: Vec<u64> = at.model.keys().take(5).copied().collect();
+			let look = || {
+				let now = view.reading();
+				let mut all = Model::new();
+				now.each(&mut |(position, output)| {
+					all.insert(*position, *output);
+					true
+				})
+				.unwrap();
+				assert!(all == at.model);
+				let paths = some.iter().map(|position| now.path(*position).unwrap());
+				let outputs = some.iter().map(|position| now.get(*position).unwrap());
+				let blocks = (now.blocks(), now.next_position(), now.hash());
+				assert_eq!(blocks, (then.len() as u64 - 1, at.next, at.hash()));
+				assert!(outputs.eq(some.iter().map(|position| at.model.get(position).copied())));
+				assert_units(&now, &then);
+				paths.collect::<Vec<_>>()
+			};
+			let paths = look();
+			for _ in 0..rng.below(5) {
+				if state.undoable() > 0 && rng.one_in(3) {
+					state.undo().unwrap();
+					history.pop();
+				} else {
+					let (block, after) = history.last().unwrap().block(&mut rng);
+					state.apply(block.verified()).unwrap();
+					history.push(after);
+				}
+			}
+			assert_eq!(look(), paths);
+		}
+		drop((state, reader));
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -3242,13 +3103,13 @@ pub(crate) mod tests {
 			};
 			state.apply(block.verified()).unwrap();
 			history.push(after);
-			assert_units(&state, &history);
+			assert_units(&state.reading(), &history);
 		}
 		state.undo().unwrap();
 		history.pop();
-		assert_units(&state, &history);
+		assert_units(&state.reading(), &history);
 		let state = load(state.file.into_disk(), 8);
-		assert_units(&state, &history);
+		assert_units(&state.reading(), &history);
 
 		// The longest units, and an empty piece below the next position.
 		let past = *state.pasts().max_by_key(|past| past.height).unwrap();
@@ -3321,7 +3182,7 @@ pub(crate) mod tests {
 		history.push(after);
 		state.begin_past().unwrap();
 		assert_pasts(&state, &history, &[4, 5]);
-		assert_units(&state, &history);
+		assert_units(&state.reading(), &history);
 		state.check(true).unwrap();
 		let state = load(state.file.into_disk(), 4);
 		assert_pasts(&state, &history, &[4, 5]);
