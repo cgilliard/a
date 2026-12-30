@@ -921,6 +921,12 @@ mod tests {
 		kept.put((&[2; 32], 1), (Why::Followed, 9), &all, true)
 			.unwrap();
 		assert_eq!(kept.leaves(&[2; 32]).unwrap(), leaves);
+		// If its file can't be written, what it held is held still.
+		let tmp = kept.path(&[2; 32]).with_extension("leaves.tmp");
+		fs::create_dir(&tmp).unwrap();
+		let refused = kept.put((&[2; 32], 1), (Why::Followed, 10), &all, true);
+		assert!(refused.is_err());
+		assert_eq!(kept.leaves(&[2; 32]).unwrap(), leaves);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

@@ -302,6 +302,18 @@ mod tests {
 		assert_eq!(damaged("leaf 5 31", "leaf 5 32"), Err(Unread::Damaged));
 		assert_eq!(damaged("leaf 5 31", "leaf 4 15"), Err(Unread::Damaged));
 		assert_eq!(damaged("leaf 5 31\n", ""), Err(Unread::Damaged));
+		for (from, to) in [
+			("hash ", "hash x"),
+			("block 77", "block x"),
+			("block 77 ", "block 77"),
+			("block 77 0", "block 77 x"),
+			("leaf 5 31", "leaf 5"),
+			("leaf 5 31", "leaf x 31"),
+			("leaf 5 31", "leaf 5 x"),
+			("beside ", "beside x"),
+		] {
+			assert_eq!(damaged(from, to), Err(Unread::Damaged), "{to}");
+		}
 		let more = format!("beside {}\n---End", Hex(&[0; 32]));
 		assert_eq!(damaged("---End", &more), Err(Unread::Damaged));
 		assert_eq!(damaged("---End", "more\n---End"), Err(Unread::Damaged));

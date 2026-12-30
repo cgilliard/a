@@ -139,24 +139,22 @@ pub struct Server {
 
 /// The node's wallet, as `config` says: none with `--no-wallet`; else the one
 /// in the data directory, made again from its words with `--restore`, or made
-/// anew. Its password is the first line of `--password-file`, or typed at the
-/// terminal; where there's neither, a new wallet has none. A new wallet's
+/// anew. Its password is the first line of `--password-file`, or typed at
+/// `terminal`; where there's neither, a new wallet has none. A new wallet's
 /// words are to be shown at the terminal once the node is ready, where they
 /// aren't kept: never in a log, nor where stdout isn't a terminal.
 fn open_wallet(
 	config: &NodeConfig,
 	paths: &Paths,
+	mut terminal: Option<&mut dyn Terminal>,
 ) -> Result<(Option<Wallet>, Option<String>), Error> {
 	if config.no_wallet {
 		return Ok((None, None));
 	}
 	let rng = &mut Rng::new()?;
 	let path = paths.data_dir.join(wallet::FILE);
-	// (Never in unit tests: their stdin may be a terminal.)
-	let at_terminal = !cfg!(test) && platform::typed();
-	let mut terminal = console::Stdio::new();
 	let no_terminal = || Error::new(Code::WalletNoTerminal);
-	let mut password = |ask: Ask| -> Result<String, Error> {
+	let password = |ask: Ask, terminal: &mut Option<&mut dyn Terminal>| {
 		if let Some(file) = &config.password_file {
 			let text = std::fs::read_to_string(file).map_err(|e| match e.kind() {
 				io::ErrorKind::NotFound => Error::new(Code::PasswordFileNotFound),
@@ -164,28 +162,29 @@ fn open_wallet(
 			})?;
 			return Ok(text.lines().next().unwrap_or("").to_string());
 		}
-		match (ask, at_terminal) {
-			(Ask::Unlock, true) => terminal
+		match (ask, terminal) {
+			(Ask::Unlock, Some(terminal)) => terminal
 				.secret("The wallet's password: ")
 				.ok_or_else(no_terminal),
-			(Ask::New, true) => console::new_password(&mut terminal).ok_or_else(no_terminal),
-			(Ask::New, false) => Ok(String::new()),
-			(Ask::Unlock, false) => Err(no_terminal()),
+			(Ask::New, Some(terminal)) => console::new_password(*terminal).ok_or_else(no_terminal),
+			(Ask::New, None) => Ok(String::new()),
+			(Ask::Unlock, None) => Err(no_terminal()),
 		}
 	};
 	let count = config.max_addresses;
 	if config.restore {
-		if !at_terminal {
+		let Some(at) = &mut terminal else {
 			return Err(no_terminal());
-		}
+		};
 		if platform::exists(&path) {
 			return Err(Error::new(Code::WalletExists));
 		}
-		let entropy = console::ask_phrase(&mut console::Stdio::new()).ok_or_else(no_terminal)?;
-		let given = password(Ask::New)?;
+		let entropy = console::ask_phrase(*at).ok_or_else(no_terminal)?;
+		let given = password(Ask::New, &mut terminal)?;
 		let wallet = wallet::restore::<Signing>(&path, &MAIN, count, &entropy, &given, rng)?;
 		return Ok((Some(wallet), None));
 	}
+	let mut password = |ask| password(ask, &mut terminal);
 	let (wallet, phrase) = wallet::open::<Signing>(&path, &MAIN, count, &mut password, rng)?;
 	// Shown only where it isn't kept: never in a file stdout is sent to.
 	use std::io::IsTerminal;
@@ -317,7 +316,11 @@ impl Server {
 		#[cfg(any(test, feature = "dev"))]
 		let chain_store = config.dev.ready(chain_store, &mut logger)?;
 		let sync = sync_file::open(&paths.state_dir)?;
-		let (wallet, phrase) = open_wallet(config, &paths)?;
+		// (Never in unit tests: their stdin may be a terminal.)
+		let mut stdio = console::Stdio::new();
+		let typed = !cfg!(test) && platform::typed();
+		let terminal = typed.then_some(&mut stdio as &mut dyn Terminal);
+		let (wallet, phrase) = open_wallet(config, &paths, terminal)?;
 		// What's mined pays the wallet's first address (`--no-wallet` needs
 		// `--no-mine`).
 		let mine_to = (wallet.as_ref())
@@ -1222,6 +1225,57 @@ mod tests {
 
 	fn bind(dir: &Path, debug: bool) -> Server {
 		Server::bind(&test_config(dir, debug)).unwrap()
+	}
+
+	#[test]
+	fn a_wallet_is_made_again_from_its_words_and_unlocked_at_the_terminal() {
+		use crate::console::tests::Script;
+		let dir = temp_dir("server-restore");
+		let config = |restore, max_addresses| NodeConfig {
+			no_wallet: false,
+			max_addresses,
+			restore,
+			..test_config(&dir, false)
+		};
+		let paths = config(false, 2).paths(None).unwrap();
+		let open = |restore, addresses, typed: &[&'static str]| {
+			let mut script = Script::new(typed);
+			let config = config(restore, addresses);
+			let opened = open_wallet(&config, &paths, Some(&mut script));
+			let opened = opened.map(|(wallet, _)| wallet.unwrap().addresses().to_vec());
+			assert!(script.typed.is_empty(), "{:?}", script.typed);
+			(opened.map_err(|e| e.code().clone()), script.said)
+		};
+		// A new wallet, its password typed twice; then its words.
+		let (made, _) = open(false, 2, &["pass", "pass"]);
+		let made = made.unwrap();
+		let path = dir.join(wallet::FILE);
+		let record = Wallet::read(&path, &MAIN).unwrap().unwrap();
+		let words = crate::phrase::phrase(&wallet::unseal(record.record(), "pass").unwrap());
+		let words: &'static str = Box::leak(words.into_boxed_str());
+		// For more addresses than it has, it's unlocked.
+		assert_eq!(open(false, 2, &[]).0, Ok(made.clone()));
+		assert_eq!(open(false, 3, &["wrong"]).0, Err(Code::WalletPassword));
+		assert_eq!(open(false, 3, &[]).0, Err(Code::WalletNoTerminal));
+		let more = open(false, 3, &["pass"]).0.unwrap();
+		assert_eq!((more.len(), &more[..2]), (3, &made[..]));
+		// Not over one that's there; and nothing's made at the end of what's
+		// typed.
+		assert_eq!(open(true, 2, &[]).0, Err(Code::WalletExists));
+		fs::remove_file(&path).unwrap();
+		assert_eq!(open(true, 2, &[]).0, Err(Code::WalletNoTerminal));
+		assert_eq!(open(true, 2, &[words]).0, Err(Code::WalletNoTerminal));
+		assert!(!path.exists());
+		// Its words, typed wrong and then right, with another password.
+		let (again, said) = open(true, 2, &["one two", words, "new", "new"]);
+		assert_eq!(again, Ok(made));
+		assert_eq!(said, ["a phrase is 12 words, not 2: type them again."]);
+		let record = Wallet::read(&path, &MAIN).unwrap().unwrap();
+		assert!(wallet::unseal(record.record(), "new").is_ok());
+		// With none to type at, one that's locked can't be.
+		let opened = open_wallet(&config(false, 3), &paths, None);
+		assert_eq!(*opened.err().unwrap().code(), Code::WalletNoTerminal);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

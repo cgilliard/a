@@ -226,6 +226,24 @@ impl Rules {
 		follows
 	}
 
+	/// The rules changed by `f`, and kept; or as they were, if it refuses or
+	/// they can't be.
+	fn change(
+		&mut self,
+		f: impl FnOnce(&mut Self) -> Result<(), Refusal>,
+	) -> Result<Result<(), Refusal>, Error> {
+		let before = (self.set.clone(), self.given.clone(), self.stamps);
+		let done = f(self);
+		let kept = match done {
+			Ok(()) if (&self.set, self.stamps) != (&before.0, before.2) => self.save(),
+			_ => Ok(()),
+		};
+		if done.is_err() || kept.is_err() {
+			(self.set, self.given, self.stamps) = before;
+		}
+		kept.map(|()| done)
+	}
+
 	/// Follows `rule`, kept: in place of one at its position. Allocates.
 	pub fn follow(&mut self, rule: Rule) -> Result<Result<(), Refusal>, Error> {
 		if let Some(other) = self
@@ -234,36 +252,36 @@ impl Rules {
 		{
 			return Ok(Err(Refusal::Overlaps(other.at)));
 		}
-		self.given.retain(|other| other.at != rule.at);
-		let others = (self.all().map(|other| other.at))
-			.filter(|at| ![rule.at, STAMPS.at].contains(at))
-			.count();
-		let full = rule.at != STAMPS.at && others == RULES;
-		match self.set.iter_mut().find(|other| other.at == rule.at) {
-			Some(other) => *other = rule,
-			None if full => return Ok(Err(Refusal::Full)),
-			None => self.set.push(rule),
-		}
-		// (Followed again as every node does, once this rule goes.)
-		self.stamps |= rule.at == STAMPS.at;
-		self.save()?;
-		Ok(Ok(()))
+		self.change(|rules| {
+			rules.given.retain(|other| other.at != rule.at);
+			let others = (rules.all().map(|other| other.at))
+				.filter(|at| ![rule.at, STAMPS.at].contains(at))
+				.count();
+			let full = rule.at != STAMPS.at && others == RULES;
+			match rules.set.iter_mut().find(|other| other.at == rule.at) {
+				Some(other) => *other = rule,
+				None if full => return Err(Refusal::Full),
+				None => rules.set.push(rule),
+			}
+			// (Followed again as every node does, once this rule goes.)
+			rules.stamps |= rule.at == STAMPS.at;
+			Ok(())
+		})
 	}
 
 	/// Follows the subtree at `at` no more: kept, or for the run if it was
 	/// given at startup.
 	pub fn unfollow(&mut self, at: Position) -> Result<Result<(), Refusal>, Error> {
-		let (set, given) = (self.set.len(), self.given.len());
-		self.set.retain(|rule| rule.at != at);
-		self.given.retain(|rule| rule.at != at);
-		let stamps = at == STAMPS.at && std::mem::take(&mut self.stamps);
-		if (set, given) == (self.set.len(), self.given.len()) && !stamps {
-			return Ok(Err(Refusal::Unknown));
-		}
-		if set != self.set.len() || stamps {
-			self.save()?;
-		}
-		Ok(Ok(()))
+		self.change(|rules| {
+			let before = rules.set.len() + rules.given.len();
+			rules.set.retain(|rule| rule.at != at);
+			rules.given.retain(|rule| rule.at != at);
+			let stamps = at == STAMPS.at && std::mem::take(&mut rules.stamps);
+			match before == rules.set.len() + rules.given.len() && !stamps {
+				true => Err(Refusal::Unknown),
+				false => Ok(()),
+			}
+		})
 	}
 
 	fn save(&self) -> Result<(), Error> {
@@ -528,6 +546,33 @@ mod tests {
 		let mut rules = Rules::open(&dir, &[]).unwrap();
 		rules.unfollow(STAMPS.at).unwrap().unwrap();
 		assert_eq!(Rules::open(&dir, &[]).unwrap().all().count(), 0);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// A file that isn't our rules, or can't be read, stops the node: it
+	/// would go on without them.
+	#[test]
+	fn a_file_that_isnt_our_rules_is_refused() {
+		let rules = ["4 0 files keep=3", "8 32"].map(|text| rule(text).unwrap());
+		let good = encode(&rules, false);
+		assert_eq!(decode(&good), Some((rules.to_vec(), false)));
+		for len in 0..good.len() {
+			assert!(decode(&good[..len]).is_none(), "{len}");
+		}
+		// The version, whether stamps are followed, the count; and of the
+		// first rule, its depth, whether files, and the least max there is.
+		for (at, byte) in [(0, 9), (1, 2), (2, 1), (3, 33), (3, 0), (8, 2), (11, 0)] {
+			let mut bad = good.clone();
+			bad[at] = byte;
+			assert!(decode(&bad).is_none(), "{at}");
+		}
+		let dir = dir("aux-follow-damaged");
+		let code = || Rules::open(&dir, &[]).err().unwrap().code().clone();
+		fs::write(dir.join(FILE), &good[1..]).unwrap();
+		assert_eq!(code(), Code::FollowRulesCorrupt);
+		fs::remove_file(dir.join(FILE)).unwrap();
+		fs::create_dir(dir.join(FILE)).unwrap();
+		assert!(matches!(code(), Code::UnknownIOError { .. }));
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

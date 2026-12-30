@@ -245,5 +245,9 @@ mod tests {
 		);
 		let unknown = Unphrased::Unknown(String::from("x")).to_string();
 		assert_eq!(unknown, "'x' is no word of the list");
+		assert_eq!(
+			Unphrased::Check.to_string(),
+			"the words are not a phrase: one of them is wrong"
+		);
 	}
 }

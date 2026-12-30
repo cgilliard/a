@@ -501,18 +501,23 @@ impl serve::Out for Wire {
 	}
 }
 
+/// How long a ban is, as it's told.
+fn length(ban: Duration) -> (u64, &'static str) {
+	let (hours, minutes) = (ban.as_secs() / 3600, ban.as_secs() / 60);
+	match hours {
+		0 => (minutes, "minutes"),
+		1 => (1, "hour"),
+		_ => (hours, "hours"),
+	}
+}
+
 impl keeper::Out for Wire {
 	fn ban(&mut self, peer: usize) {
 		let (Some(addr), Some(peers)) = (self.addrs[peer], self.peers.upgrade()) else {
 			return;
 		};
 		let lasts = peers.lock().unwrap().ban(addr, Instant::now());
-		let (hours, minutes) = (lasts.as_secs() / 3600, lasts.as_secs() / 60);
-		let (n, unit) = match hours {
-			0 => (minutes, "minutes"),
-			1 => (1, "hour"),
-			_ => (hours, "hours"),
-		};
+		let (n, unit) = length(lasts);
 		(self.logger).log(format_args!(
 			"Banned {addr} for {n} {unit}: it sent what isn't"
 		));
@@ -577,6 +582,37 @@ mod tests {
 			outbound: true,
 			rtt: None,
 		}
+	}
+
+	#[test]
+	fn a_queue_that_is_full_or_whose_chain_has_stopped_says_so() {
+		let (queue, blocks, txs) = queues();
+		let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+		let packet = |kind: Type| crate::packet::Header::single(kind, [1; 16]).to_bytes();
+		for _ in 0..QUEUE {
+			queue.packet(&packet(Type::Tip), from).unwrap();
+		}
+		let full = Err("the chain's queue is full");
+		assert_eq!(queue.packet(&packet(Type::Tip), from), full);
+		// A transaction's has its own; and what's mined is seen anyway.
+		queue.packet(&packet(Type::Have), from).unwrap();
+		queue.mined();
+		assert_eq!(blocks.try_iter().count(), QUEUE);
+		drop((blocks, txs));
+		let stopped = Err("the chain has stopped");
+		assert_eq!(queue.packet(&packet(Type::Tip), from), stopped);
+		assert_eq!(queue.packet(&packet(Type::Have), from), stopped);
+		let line = console::Request::Line("status".into());
+		assert!(queue.ask(line).is_none());
+	}
+
+	#[test]
+	fn a_bans_length_is_told_in_minutes_and_then_hours() {
+		let told = |minutes: u64| length(Duration::from_secs(60 * minutes));
+		assert_eq!(
+			[10, 60, 240].map(told),
+			[(10, "minutes"), (1, "hour"), (4, "hours")]
+		);
 	}
 
 	#[test]
@@ -824,6 +860,19 @@ mod tests {
 		keeper::Out::ban(&mut wire, 1);
 		keeper::Out::ban(&mut wire, 1);
 		keeper::Out::ban(&mut wire, 0);
+		// What a peer says to dial is known of then; what nobody does isn't.
+		let told = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+		keeper::Out::dial(&mut wire, 1, told(997));
+		keeper::Out::dial(&mut wire, 0, told(998));
+		let knows = |port| {
+			table
+				.lock()
+				.unwrap()
+				.address_book()
+				.get(&told(port))
+				.is_some()
+		};
+		assert!(knows(997) && !knows(998));
 		assert!(table.lock().unwrap().is_banned(&peer.addr, Instant::now()));
 		// With a verbose request log, what it sends is there; but nothing to
 		// who isn't a peer.

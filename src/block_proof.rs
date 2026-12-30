@@ -1699,12 +1699,12 @@ impl Proving {
 
 	/// How many outputs the leaf changes so far; and whether the one numbered `at`
 	/// is changed at the node it was climbed to: for tests.
-	#[cfg(test)]
+	#[cfg(all(test, not(coverage)))]
 	pub(crate) fn changed(&self) -> usize {
 		self.changes.len()
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, not(coverage)))]
 	pub(crate) fn is_climbed(&self, at: usize) -> bool {
 		self.changes.is_climbed(at)
 	}

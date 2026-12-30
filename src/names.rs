@@ -99,7 +99,8 @@ mod tests {
 
 	#[test]
 	fn names_are_registered_and_updated_in_their_tree() {
-		let path = temp_dir("names-tree").join("state.dat");
+		let dir = temp_dir("names-tree");
+		let path = dir.join("state.dat");
 		page_file::create(&path, b"TABSTATE").unwrap();
 		let mut file: PageFile<File> = page_file::open(&path, b"TABSTATE").unwrap();
 		let tree = NamesTree::new();
@@ -188,5 +189,7 @@ mod tests {
 		let mut check = file.check().unwrap();
 		assert_eq!(tree.check(&file, &root, &mut check, true).unwrap(), 3000);
 		check.finish().unwrap();
+		drop(file);
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

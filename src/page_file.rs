@@ -2251,6 +2251,8 @@ pub(crate) mod tests {
 			});
 			assert_eq!(allocations, 0);
 		}
+		drop(file);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -2302,6 +2304,8 @@ pub(crate) mod tests {
 			problem_of(open(&path, MAGIC)),
 			StoreFileProblem::UnsupportedVersion(2)
 		);
+		drop(file);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	/// Random histories with power cuts one after another, and damage: what's

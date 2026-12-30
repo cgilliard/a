@@ -163,6 +163,9 @@ mod tests {
 				("v6only:3737", LookupProblem::NoIpv4)
 			]
 		));
+		let said = [&problems[0].1, &problems[1].1].map(ToString::to_string);
+		assert!(said[0].starts_with("lookup failed: "));
+		assert_eq!(said[1], "it has no IPv4 address");
 	}
 
 	#[test]

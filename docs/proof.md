@@ -523,6 +523,10 @@ worked out from **[measure]**.
 | Up to 15: one part | 17 to 18 s | the same |
 | 16 to 79 | 33 s for 31, to 81 s | 62 to 66 s |
 
+A block with an operation on a name, or a policy, is proven as one of 16 to 79 payments
+is, however few it has: the first part has room for neither, and for no more tables. More
+of them in the same transaction part cost nothing more.
+
 (One part held 8 until 2026-12-28. The shared ways up made room for 15, for 0.3 s more.)
 
 Measured 2026-12-29, 40 payments, with step 4 built: 18 s for the first part and what takes

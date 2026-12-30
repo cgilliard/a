@@ -777,6 +777,7 @@ pub(crate) mod tests {
 	}
 
 	/// The table of a leaf of `circuit`.
+	#[cfg(not(coverage))]
 	fn table_of<'a>(circuit: &'a Circuit, (words, public): &'a (Vec<u32>, Vec<u32>)) -> Table<'a> {
 		Table {
 			circuit,
@@ -1661,6 +1662,7 @@ pub(crate) mod tests {
 
 	/// The tests' chain of one kind of leaf, whose set's names are its own but
 	/// for `wrong`: its first leaf, its second, and a join.
+	#[cfg(not(coverage))]
 	fn misnamed(wrong: usize) {
 		let circuit = circuit();
 		let chain = Chain::new(Nodes::new(small(), 18, 12, SET), vec![shape(&circuit, 2)]);

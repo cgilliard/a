@@ -1061,7 +1061,8 @@ pub(crate) fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>) -> Reply {
 			address::encode(&plan.to)
 		),
 	};
-	if plan.memo != [0; 4] {
+	// (The row of what's done to a name keeps what that is there.)
+	if plan.naming.is_none() && plan.memo != [0; 4] {
 		let _ = write!(ask, ", memo {}", memo_text(&plan.memo));
 	}
 	let _ = write!(ask, ", fee: {}?", coins(plan.fee));
@@ -1415,7 +1416,7 @@ pub fn shown_phrase(words: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 
 	#[test]
@@ -1488,6 +1489,7 @@ mod tests {
 				shown(1, peers::Kind::Fixed, State::Connected, true, 0),
 				shown(2, peers::Kind::Inbound, State::Connected, false, 0),
 				shown(3, peers::Kind::Seed, State::Introducing, false, 3),
+				shown(5, peers::Kind::Dialed, State::Introducing, false, 0),
 			],
 			known: vec![peers::Known {
 				addr: addr(4, 3737),
@@ -1503,11 +1505,12 @@ mod tests {
 			],
 		};
 		let lines = [
-			"2 connected (1 outbound, 1 inbound), 1 inactive; 9 addresses known (4 tried); 2 banned",
+			"2 connected (1 outbound, 1 inbound), 2 inactive; 9 addresses known (4 tried); 2 banned",
 			"address                kind     state         for    heard  ping",
 			"10.0.0.1:3737          fixed    active     2m 05s       2s  0.41 ms (least 0.38 ms)",
 			"10.0.0.2:3737          inbound  answered   2m 05s       2s  -",
 			"10.0.0.3:3737          seed     inactive   2m 05s        -  - (3 tries)",
+			"10.0.0.5:3737          dialed   inactive   2m 05s        -  -",
 			"banned 198.51.100.7 (all its ports) for 9m 00s more",
 			"banned 127.0.0.1:62003 for 30s more",
 		];
@@ -1544,14 +1547,14 @@ mod tests {
 
 	/// A terminal that types what it's given, in turn, and keeps what's said
 	/// and asked.
-	struct Script {
-		typed: VecDeque<&'static str>,
-		said: Vec<String>,
+	pub(crate) struct Script {
+		pub(crate) typed: VecDeque<&'static str>,
+		pub(crate) said: Vec<String>,
 		asked: Vec<(bool, String)>,
 	}
 
 	impl Script {
-		fn new(typed: &[&'static str]) -> Self {
+		pub(crate) fn new(typed: &[&'static str]) -> Self {
 			Self {
 				typed: typed.iter().copied().collect(),
 				said: Vec::new(),
@@ -1579,9 +1582,16 @@ mod tests {
 	/// A chain thread of a wallet whose password is `password`, holding one
 	/// output: what it was given signed, and its secret as set.
 	struct Chain {
+		dir: std::path::PathBuf,
 		wallet: Wallet,
 		signed: Vec<Vec<u8>>,
 		records: Vec<Vec<u8>>,
+	}
+
+	impl Drop for Chain {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.dir);
+		}
 	}
 
 	impl Chain {
@@ -1593,7 +1603,9 @@ mod tests {
 			let mut wallet = Wallet::new(&dir.join(wallet::FILE), &DEV, record, addresses);
 			let paid = transaction::output(&wallet.addresses()[1], 5 * COIN, &[0; 4]);
 			wallet.taken((1, &[1; 32]), &[], (0, &[paid]), 5, 0);
+			std::fs::write(dir.join("a file"), b"held").unwrap();
 			Self {
+				dir,
 				wallet,
 				signed: Vec::new(),
 				records: Vec::new(),
@@ -1736,6 +1748,77 @@ mod tests {
 		// Not, at the end of what's typed.
 		run(&mut chain, &["password", "pass", "new"]);
 		assert!(chain.records.is_empty());
+	}
+
+	#[test]
+	fn a_row_says_what_it_was_and_how_it_is() {
+		let mut chain = Chain::new("console-rows", "");
+		let wallet = &mut chain.wallet;
+		let plan = wallet.plan_stamp(&[7; 32], 25, &Rules::DEFAULT).unwrap();
+		let keys = Keys::<Quick>::new(&[4; 16], &DEV, 2);
+		let row = wallet.sent(&plan, keys.sign(&plan, &DEV), 0);
+		let fee = coins(plan.fee);
+		let says = |wallet: &Wallet, stage: &str| {
+			let whole = format!("Row {row}: stamp {}, fee {fee}, {stage}", Hex(&[7; 32]));
+			let told = rows(wallet, &[], Some(&row.to_string()));
+			assert_eq!(told.lines().next(), Some(&whole[..]));
+			let all = rows(wallet, &[], Some("all"));
+			let words: Vec<&str> = all.lines().last().unwrap().split_whitespace().collect();
+			let number = row.to_string();
+			assert_eq!(words, [&number, "stamp", "070707070707..", &fee, stage]);
+		};
+		says(wallet, "pending");
+		// The pool holds it no more.
+		wallet.dropped(|_| false);
+		says(wallet, "dropped");
+		assert_eq!(rows(wallet, &[], Some("pending")), "There are no rows");
+	}
+
+	/// A chain thread that stops as it's asked, after it answered: nothing
+	/// more is asked of it.
+	#[test]
+	fn the_prompt_ends_when_the_chain_thread_does() {
+		let mut chain = Chain::new("console-stops", "");
+		for typed in [
+			&["send", "y", "status"][..],
+			&["password", "", "status"],
+			&["held", "status"],
+			&["verify", "status"],
+		] {
+			let mut script = Script::new(typed);
+			let mut asked = 0;
+			let went = prompt::<Quick>(&mut script, &DEV, &mut |request| {
+				asked += 1;
+				match request {
+					_ if asked > 1 => None,
+					Request::Line(line) if line == "verify" => Some(Reply::Verify {
+						path: "0".repeat(64),
+						to: None,
+					}),
+					Request::Line(line) if line == "held" => Some(Reply::Import {
+						dir: chain.dir.clone(),
+						path: chain.dir.join("a file").display().to_string(),
+						then: String::from("file added"),
+					}),
+					request => chain.answer(request),
+				}
+			});
+			assert!(!went && asked == 2, "{typed:?}: {asked}");
+			assert_eq!((script.said.len(), script.typed.len()), (0, 1));
+		}
+	}
+
+	#[test]
+	fn a_secret_that_isnt_one_is_told() {
+		let mut script = Script::new(&["seed"]);
+		prompt::<Quick>(&mut script, &DEV, &mut |_| {
+			Some(Reply::Secret {
+				record: vec![9; 3],
+				set: false,
+			})
+		});
+		assert_eq!(script.said.len(), 1);
+		assert!(script.said[0].starts_with("The wallet's secret couldn't be opened: "));
 	}
 
 	#[test]

@@ -117,10 +117,6 @@ impl Part {
 		}
 	}
 
-	pub fn is_chunk(self) -> bool {
-		self.count == 1
-	}
-
 	/// Its children: none for a chunk.
 	pub fn children(self) -> Option<(Part, Part)> {
 		if self.count < 2 {
@@ -506,16 +502,16 @@ impl Files {
 		let Ok(k) = self.find(hash) else {
 			return Ok(false);
 		};
-		let held = &mut self.held[k];
-		let until = if why == Why::Followed {
-			held.until.max(until)
-		} else {
-			held.until
+		let was = self.held[k];
+		let until = match why {
+			Why::Followed => was.until.max(until),
+			_ => was.until,
 		};
-		let whys = held.whys | why as u8;
-		if (whys, until) != (held.whys, held.until) {
-			(held.whys, held.until) = (whys, until);
-			self.save()?;
+		let whys = was.whys | why as u8;
+		let held = Held { whys, until, ..was };
+		if held != was {
+			self.held[k] = held;
+			self.save().inspect_err(|_| self.held[k] = was)?;
 		}
 		Ok(true)
 	}
@@ -544,7 +540,9 @@ impl Files {
 				ours_until: 0,
 			},
 		);
-		self.save()
+		self.save().inspect_err(|_| {
+			self.held.remove(k);
+		})
 	}
 
 	/// Holds the file `hash` no longer for `why`: whether it was. If
@@ -589,36 +587,35 @@ impl Files {
 	}
 
 	fn clear_where(&mut self, why: Why, gone: impl Fn(&Held) -> bool) -> Result<usize, Error> {
-		let bit = why as u8;
-		let mut cleared = 0;
-		let mut k = 0;
-		while k < self.held.len() {
-			let held = self.held[k];
-			if held.whys & bit == 0 || !gone(&held) {
-				k += 1;
-				continue;
-			}
-			cleared += 1;
-			self.held[k].whys &= !bit;
-			if why == Why::Followed {
-				self.held[k].until = 0;
-			}
-			if why == Why::Ours {
-				self.held[k].ours_until = 0;
-			}
-			if self.held[k].whys != 0 {
-				k += 1;
-				continue;
-			}
-			self.held.remove(k);
-			// Closed first: some systems won't remove an open file.
-			self.open.retain(|(hash, ..)| *hash != held.hash);
-			let (data, tree) = self.paths(&held.hash);
-			let _ = fs::remove_file(data);
-			let _ = fs::remove_file(tree);
+		let is = |held: &Held| held.is(why) && gone(held);
+		if !self.held.iter().any(is) {
+			return Ok(0);
 		}
-		if cleared > 0 {
-			self.save()?;
+		let before = self.held.clone();
+		let mut cleared = 0;
+		for held in self.held.iter_mut().filter(|held| is(held)) {
+			cleared += 1;
+			held.whys &= !(why as u8);
+			match why {
+				Why::Followed => held.until = 0,
+				Why::Ours => held.ours_until = 0,
+				Why::Added | Why::Fetched => {}
+			}
+		}
+		self.held.retain(|held| held.whys != 0);
+		if let Err(e) = self.save() {
+			self.held = before;
+			return Err(e);
+		}
+		// (Those a crash leaves here go as they're opened again.)
+		for held in before {
+			if self.find(&held.hash).is_err() {
+				// Closed first: some systems won't remove an open file.
+				self.open.retain(|(hash, ..)| *hash != held.hash);
+				let (data, tree) = self.paths(&held.hash);
+				let _ = fs::remove_file(data);
+				let _ = fs::remove_file(tree);
+			}
 		}
 		Ok(cleared)
 	}
@@ -1340,9 +1337,25 @@ mod tests {
 			..one
 		};
 		assert_eq!(decode(&encode(&[ours])), Some(vec![ours]));
-		// A damaged index is said to be.
+		// A damaged index is said to be: another version, or cut short; or an
+		// entry held for nothing, or for what there isn't, or twice.
+		let bad = |whys| encode(&[Held { whys, ..one }]);
+		let good = bad(1);
+		let mut other = good.clone();
+		other[0] = 9;
+		assert!(decode(&good).is_some());
+		for bad in [other, bad(0), bad(16), encode(&[one, one])] {
+			assert_eq!(decode(&bad), None);
+		}
+		for len in 0..good.len() {
+			assert_eq!(decode(&good[..len]), None, "{len}");
+		}
+		let code = || Files::open(&dir).err().unwrap().code().clone();
 		fs::write(dir.join(INDEX), [VERSION, 1, 0, 0, 0, 1]).unwrap();
-		assert!(Files::open(&dir).is_err());
+		assert_eq!(code(), Code::FilesIndexCorrupt);
+		fs::remove_file(dir.join(INDEX)).unwrap();
+		fs::create_dir(dir.join(INDEX)).unwrap();
+		assert!(matches!(code(), Code::UnknownIOError { .. }));
 		fs::remove_dir_all(&dir).unwrap();
 	}
 }

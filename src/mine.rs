@@ -1312,6 +1312,7 @@ mod tests {
 		assert_eq!(none, before);
 	}
 
+	#[cfg(not(coverage))]
 	mod slow {
 		use super::*;
 		use crate::ahead::Ahead;
@@ -1506,7 +1507,6 @@ mod tests {
 
 		#[test]
 		#[ignore = "slow: has its own CI job"]
-		#[cfg(not(coverage))]
 		fn slow_blocks_mined_and_taken() {
 			// From where a chain begins: a block of the reward alone, and then
 			// one of a signed payment of it, each made, proven, its work done
@@ -1584,7 +1584,6 @@ mod tests {
 
 		#[test]
 		#[ignore = "slow: has its own CI job"]
-		#[cfg(not(coverage))]
 		fn slow_a_pool_from_start_to_finish() {
 			// Four payments are proven as they reach a pool, which knows of no block
 			// they'll be in: each in a leaf of its own, that climbs the lowest level

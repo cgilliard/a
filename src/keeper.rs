@@ -472,6 +472,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		let aux = self.world.aux.as_mut()?;
 		let r = f(&mut aux.rules);
 		(aux.tell, aux.followed) = (true, None);
+		// (What's held isn't fetched again, and a rule may want more now.)
+		aux.queued.clear();
 		aux.finding = aux_node::Finding::new();
 		Some(r)
 	}
@@ -505,7 +507,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 		let Some(header) = world.store.header(height)? else {
 			return Ok(Fetching::NoBlock);
 		};
-		if header.aux == [0; 32] {
+		// (The first block's is a message.)
+		if header.aux == [0; 32] || height == 0 {
 			return Ok(Fetching::NoLeaves);
 		}
 		let of = (header.id(), height);
@@ -4080,13 +4083,6 @@ mod tests {
 		let then = net.now + SECOND;
 		net.run(|net| net.now >= then);
 		let list = said_text(&mut net.nodes[1], "file");
-		eprintln!(
-			"DEBUG tip {} {:?} queue {:?} fq {:?}",
-			net.nodes[1].keeper.tip().height,
-			net.nodes[1].sent.lines,
-			net.nodes[1].keeper.aux().unwrap().queue,
-			net.nodes[1].keeper.aux().unwrap().file_queue
-		);
 		assert!(list.contains("followed to 5"), "{list}");
 		// Not let go of and fetched again on the way.
 		let named = "Fetched file ";
@@ -4326,6 +4322,674 @@ mod tests {
 		assert!(publish(&mut a, "4 3").contains("This node doesn't mine"));
 	}
 
+	/// What `node`'s prompt answers each line: what it should, or begins with
+	/// it if that ends in `..`.
+	fn answers(node: &mut Node, lines: &[(&str, &str)]) {
+		for (line, says) in lines {
+			let said = said_text(node, line);
+			match says.strip_suffix("..") {
+				Some(says) => assert!(said.starts_with(says), "{line}: {said}"),
+				None => assert_eq!(said, *says, "{line}"),
+			}
+		}
+	}
+
+	#[test]
+	fn a_node_without_a_wallet_or_aux_leaves_says_so() {
+		use crate::console::{Reply, Request, answer};
+		let mut a = Node::new("keeper-bare");
+		let no_wallet = "There's no wallet: the node was started with --no-wallet.";
+		let no_aux = "This node keeps no aux leaves";
+		answers(
+			&mut a,
+			&[
+				("balance", no_wallet),
+				("SEND 1 x", no_wallet),
+				("password", no_wallet),
+				("aux", no_aux),
+				("aux get 1", no_aux),
+				("publish", no_aux),
+				("stamp x", no_aux),
+				("file", "This node keeps no aux leaves, nor files"),
+				("peers", "There's no peer table."),
+				("peers x", "peers [all]"),
+				("", ""),
+				(
+					"nonsense",
+					"There's no command 'nonsense': 'help' says what there are",
+				),
+			],
+		);
+		// Nor is what another's wallet signed sent, or a password kept.
+		let mut b = Node::new("keeper-bare-b");
+		let keys = with_wallet(&mut b, 1);
+		b.mine_to(1, keys.addresses()[0]);
+		let to = crate::address::encode(&[9; 32]);
+		let Reply::Sign { plan, .. } = said(&mut b, &format!("send 1 {to}")) else {
+			panic!("not a plan");
+		};
+		let bytes = keys.sign(&plan, &MAIN);
+		for request in [Request::Signed(plan, bytes), Request::Record(vec![1])] {
+			match answer(&mut a.keeper, request, now(), 3, None) {
+				Reply::Text(said) => assert_eq!(said, no_wallet),
+				_ => panic!("not text"),
+			}
+		}
+		assert!(a.keeper.pool().is_empty());
+		// With a peer table, what's in it.
+		let table = std::sync::Mutex::new(crate::peers::Peers::new(
+			crate::config::NodeConfig::default().peer_limits(),
+			[].into_iter(),
+			std::time::Instant::now(),
+			&std::sync::Arc::default(),
+		));
+		let request = Request::Line("peers".into());
+		match answer(&mut a.keeper, request, now(), 3, Some(&table)) {
+			Reply::Text(said) => assert!(said.starts_with("0 connected"), "{said}"),
+			_ => panic!("not text"),
+		}
+	}
+
+	#[test]
+	fn what_is_typed_wrong_of_names_and_payments_is_told() {
+		let mut a = Node::new("keeper-names-wrong");
+		let keys = with_wallet(&mut a, 1);
+		answers(&mut a, &[("outputs", "The wallet has no outputs")]);
+		let ours = keys.addresses();
+		let ours = [0, 1].map(|n| crate::address::encode(&ours[n]));
+		a.mine_to(3, keys.addresses()[0]);
+		let [to, other] = [&ours[0], &ours[1]];
+		let not_a_fee = "'x' isn't a fee: a number of units a byte";
+		let lines = [
+			("name".into(), "name NAME"),
+			("commit".into(), "commit NAME [ADDRESS] [FEE]"),
+			("reveal".into(), "reveal NAME [ADDRESS] [FEE]"),
+			("update alice".into(), "update NAME ADDRESS [FEE]"),
+			("give".into(), "give NAME ADDRESS [FEE]"),
+			("commit Al".into(), "'Al' isn't a name.."),
+			("commit alice x".into(), "'x' isn't an address"),
+			("update alice x".into(), "'x' isn't an address"),
+			("commit alice @bob".into(), "bob isn't registered"),
+			(format!("commit alice {to} x"), not_a_fee),
+			(format!("give alice {to} x"), not_a_fee),
+			(format!("update alice {to}"), "alice isn't registered"),
+			(
+				format!("send 0.00000001 {to}"),
+				"That's less than the least an output can be worth",
+			),
+		];
+		let lines = lines.each_ref().map(|(line, says)| (line.as_str(), *says));
+		answers(&mut a, &lines);
+		// What a row did to a name is told, and when more's paid for it.
+		let row = |a: &Node| a.keeper.wallet().unwrap().rows().last().unwrap().number;
+		let told = |a: &mut Node, line: &str, did: &str, ask: &str| {
+			said_signed(a, &keys, line);
+			let n = row(a);
+			let said = said_text(a, &format!("txs {n}"));
+			assert!(said.starts_with(&format!("Row {n}: {did}, fee ")), "{said}");
+			let said = said_signed(a, &keys, &format!("bump {n}"));
+			assert!(
+				said.starts_with(&format!("Replace row {n}: {ask}, fee: ")),
+				"{said}"
+			);
+			a.mine(1);
+		};
+		let stands = format!("alice, to stand for {to}");
+		told(
+			&mut a,
+			"commit alice",
+			"commit alice",
+			&format!("Commit to registering {stands}"),
+		);
+		a.mine(5);
+		told(
+			&mut a,
+			"reveal alice",
+			"reveal alice",
+			&format!("Register {stands}"),
+		);
+		answers(
+			&mut a,
+			&[
+				("reveal alice", "alice is registered already"),
+				(&format!("update alice {to}"), "alice is that already"),
+			],
+		);
+		told(
+			&mut a,
+			&format!("update alice {other}"),
+			"update alice",
+			&format!("Make alice stand for {other}"),
+		);
+		let rows = said_text(&mut a, "txs all");
+		for what in ["commit    alice", "reveal    alice", "update    alice"] {
+			assert!(rows.contains(what), "{rows}");
+		}
+		assert_eq!(
+			said_text(&mut a, "names"),
+			format!("alice  stands for {other}, owned by address 0")
+		);
+	}
+
+	/// A wallet's names are of a key made from its seed: one from before it
+	/// had it says so.
+	#[test]
+	fn a_wallet_with_no_names_key_commits_to_none() {
+		let mut a = Node::new("keeper-no-names-key");
+		let keys = Keys::<Signing>::new(&[1; 16], &MAIN, 3);
+		let record = wallet::seal(&[1; 16], "", &mut Rng::new().unwrap());
+		let path = a.dir.join(wallet::FILE);
+		let wallet = Wallet::new(&path, &MAIN, record, keys.addresses());
+		(a.keeper.with_wallet(wallet, now(), &mut a.sent)).unwrap();
+		a.mine_to(1, keys.addresses()[0]);
+		let says = "The wallet has no names key: it's made as the wallet is opened";
+		answers(&mut a, &[("commit alice", says), ("reveal alice", says)]);
+	}
+
+	#[test]
+	fn what_is_typed_wrong_of_leaves_files_and_stamps_is_told() {
+		let mut a = Node::new("keeper-aux-wrong");
+		with_aux(&mut a);
+		let [one, two] = [1, 2].map(|byte| Hex(&[byte; 32]).to_string());
+		let not_hex = "'x' isn't 64 hex digits";
+		// With nothing held, nor any block.
+		answers(
+			&mut a,
+			&[
+				("aux list", "No blocks' leaves are held"),
+				("file", "No files are held"),
+				("aux 0", "Block 0 has no aux leaves"),
+				("aux get 0", "Block 0 has no aux leaves"),
+				("file at 0 4 0", "Block 0 has no aux leaves"),
+				("aux 7", "There's no block 7"),
+				("aux get 7", "There's no block 7"),
+				("aux get x", "'x' isn't a block's height"),
+				("aux get 0 4 99", "(4, 99) isn't a position.."),
+				("aux get 0 4 0 files 5", "'5' isn't max=SIZE.."),
+				("aux what", crate::aux_console::USAGE),
+				("aux keep 4 0 x", not_hex),
+				("aux keep 4 99 x", "(4, 99) isn't a position.."),
+				("aux once x under 4 0", not_hex),
+				("aux once x 4 0", not_hex),
+				("aux off x", not_hex),
+				("aux off 4 0", "There's no such leaf of ours"),
+				("aux remove 4 0", "There's no such leaf of ours"),
+				("aux follow", "That isn't a rule: a position is.."),
+				("aux unfollow 9 9", "No rule follows (9, 9)"),
+				("aux proof x 4 0", "'x' isn't a block's height"),
+				("aux drop x", "'x' isn't a block's height"),
+				("file what", crate::aux_console::FILE_USAGE),
+				("file get x", not_hex),
+				("file added x", not_hex),
+				("publish 4", "publish DEPTH INDEX PATH"),
+				("published 4 0 x", "not a hash"),
+				("unpublish 4", "unpublish DEPTH INDEX"),
+				("unfollow 4", "unfollow DEPTH INDEX"),
+				("show 4", "show DEPTH INDEX"),
+				(
+					"follow 4 x",
+					"follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]: ..",
+				),
+				(
+					"follow 4 15 max=x",
+					"follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]: ..",
+				),
+				("stamp", "Nothing's being stamped: stamp FILE\n.."),
+				("stamp \"a\" b", "stamp FILE|HASH [pay] [FEE]"),
+				("stamped", "There's no command 'stamped' like that"),
+				("stamped x y", "not a hash"),
+				("stamp-paid - x y", "not a hash"),
+				("stamp-of x y", "not a hash"),
+				("verify", "verify FILE|HASH [> PROOF]"),
+				("verify > x", "verify FILE|HASH [> PROOF]"),
+				("verify-proof", "verify-proof PROOF [FILE|HASH]"),
+			],
+		);
+		// Our leaves: one on another's path, or that's ours, or that there's
+		// no room for.
+		let keep = format!("aux keep 4 0 {one}");
+		let deep = |value: &str| format!("aux once {value} under 32 5");
+		answers(
+			&mut a,
+			&[
+				(&keep, "Our blocks have the leaf .."),
+				(&keep, "That leaf is ours already"),
+				(
+					&format!("aux once {two} 5 1"),
+					"That's on the path of our leaf at (4, 0), or it's on its",
+				),
+				(&deep(&two), "That's on the path of our leaf at (4, 0).."),
+				("aux remove 4 0", "Our blocks commit to no leaves.."),
+				(&deep(&one), "Our blocks have the leaf .."),
+				(&deep(&two), "There's no room for another under (32, 5)"),
+				// By its value too.
+				(
+					&format!("aux off {one}"),
+					"Our blocks commit to no leaves from the next one made",
+				),
+				(&format!("aux on {one}"), "Our blocks commit to the root .."),
+			],
+		);
+		assert!(said_text(&mut a, "aux").contains("\nonce      waiting"));
+		said_text(&mut a, &format!("aux off {one}"));
+		assert!(said_text(&mut a, "aux").contains("\nonce      off"));
+		let none = format!("{two} waiting");
+		assert!(!said_text(&mut a, "stamp").contains(&none));
+		said_text(&mut a, &format!("aux remove {one}"));
+		// A block of ours: held, and nothing else is of it.
+		said_text(&mut a, &format!("aux keep 4 0 {one}"));
+		said_text(&mut a, &format!("aux once {two} 4 1"));
+		assert!(said_text(&mut a, "stamp").contains(&format!("{two} waiting for a block")));
+		a.mine(1);
+		assert!(said_text(&mut a, "stamp").contains(&format!("{two} in block 1")));
+		answers(
+			&mut a,
+			&[
+				(
+					"aux proof 1 4 3",
+					"No leaf at (4, 3) of block 1 is held here",
+				),
+				("aux drop 1", "No fetched leaves of block 1 are held"),
+			],
+		);
+		assert!(said_text(&mut a, "aux list").contains("\n1        mined here"));
+		// Where each file is, of leaves that name none here.
+		let said = said_text(&mut a, "file at 1 0 0");
+		assert!(said.ends_with("\n'file get HASH' fetches one"), "{said}");
+		// As many rules as there may be, and stamps' besides.
+		for index in 0..crate::aux_follow::RULES {
+			let said = said_text(&mut a, &format!("aux follow 4 {index}"));
+			assert!(said.starts_with("Following (4, "), "{said}");
+		}
+		answers(
+			&mut a,
+			&[
+				("aux follow 4 9", "There are 4 rules already, the most"),
+				("follow 4 9", "There are 4 rules already, the most"),
+				(
+					"aux follow 5 0",
+					"That overlaps the rule following (4, 0): unfollow it first",
+				),
+			],
+		);
+		// One fetch at a time.
+		answers(
+			&mut a,
+			&[
+				("aux get 1", "Fetching block 1's aux leaves.."),
+				(
+					"aux get 1",
+					"Block 1's aux leaves are being fetched: one at a time",
+				),
+				(&format!("file get {one}"), "Fetching file .."),
+				(
+					&format!("file get {two}"),
+					&format!("File {one} is being fetched: one at a time"),
+				),
+			],
+		);
+	}
+
+	#[test]
+	fn a_file_held_for_a_rule_or_for_a_while_is_told_as_it_is() {
+		let mut a = Node::new("keeper-files-whys");
+		with_aux(&mut a);
+		let path = a.dir.join("the file");
+		fs::write(&path, b"held").unwrap();
+		let hash = file_add(&mut a, &path);
+		let hex = Hex(&hash).to_string();
+		prompted(&mut a, format!("publish 4 0 {}", path.display()));
+		let hold = |a: &mut Node, until| {
+			let files = &mut a.keeper.aux_mut().unwrap().files;
+			let held = files.hold(&hash, aux_file::Why::Followed, until);
+			assert!(held.unwrap());
+		};
+		hold(&mut a, 9);
+		let whys = |a: &mut Node| {
+			let said = said_text(a, "file");
+			let line = said.lines().nth(1).unwrap().to_string();
+			assert!(
+				said.ends_with("\n1 files, 4 bytes with their trees"),
+				"{said}"
+			);
+			line.strip_prefix(&format!("{hex} 4            "))
+				.unwrap()
+				.to_string()
+		};
+		assert_eq!(whys(&mut a), "added, ours, followed to 9");
+		hold(&mut a, crate::aux_kept::FOREVER);
+		// No longer published: ours for a while yet.
+		said_text(&mut a, "unpublish 4 0");
+		polled(&mut a);
+		let mut net = Net::new(vec![a]);
+		net.nodes[0].mine(1);
+		net.run(|net| net.now >= SECOND);
+		let a = &mut net.nodes[0];
+		assert_eq!(whys(a), format!("added, ours to {}, followed", 1 + 1008));
+		// It's a rule's still, once it's let go of.
+		let remove = format!("file remove {hex}");
+		answers(
+			a,
+			&[(
+				&remove,
+				&format!("File {hex} is held still, as a rule follows it"),
+			)],
+		);
+		assert_eq!(whys(a), "followed");
+	}
+
+	/// A file that can't be written: a directory is where it's written first.
+	fn unwritable(node: &Node, file: &str) -> PathBuf {
+		let path = node.dir.join(format!("{file}.tmp"));
+		fs::create_dir(&path).unwrap();
+		path
+	}
+
+	#[test]
+	fn what_cant_be_written_is_told_and_the_node_goes_on() {
+		use crate::{aux_file, aux_follow, aux_own};
+		let mut a = Node::new("keeper-unwritable");
+		let keys = with_wallet(&mut a, 1);
+		with_aux(&mut a);
+		let path = a.dir.join("the file");
+		fs::write(&path, b"held").unwrap();
+		let held = Hex(&file_add(&mut a, &path)).to_string();
+		let [one, two] = [1, 2].map(|byte| Hex(&[byte; 32]).to_string());
+		said_text(&mut a, &format!("aux keep 5 0 {one}"));
+		said_text(&mut a, &format!("aux once {two} 5 1"));
+		said_text(&mut a, "aux follow 5 0");
+		let kept = [
+			aux_own::FILE,
+			aux_follow::FILE,
+			aux_file::INDEX,
+			wallet::FILE,
+		];
+		let bytes = kept.map(|file| fs::read(a.dir.join(file)).unwrap());
+		let made = kept.map(|file| unwritable(&a, file));
+		let leaves = "The file of our leaves couldn't be written: ..";
+		let rules = "The file of our rules couldn't be written: ..";
+		let index = "The index of held files couldn't be written: ..";
+		let publish = format!("publish 4 1 {}", path.display());
+		answers(
+			&mut a,
+			&[
+				(&format!("aux keep 5 2 {one}"), leaves),
+				("aux off 5 0", leaves),
+				(&format!("stamp {one}"), leaves),
+				("aux follow 5 2", rules),
+				("aux unfollow 5 0", rules),
+				(&format!("file get {held}"), index),
+				(&format!("file remove {held}"), index),
+			],
+		);
+		// The file's here, and the index can't say so; then its leaf can't be.
+		let other = a.dir.join("another");
+		fs::write(&other, b"other").unwrap();
+		let add = format!("file add {}", other.display());
+		for line in [add, publish.replace("the file", "another")] {
+			let said = prompted(&mut a, line).remove(0);
+			assert!(said.starts_with("The file couldn't be held: "), "{said}");
+		}
+		// Blocks are mined all the same: the log says what wasn't kept.
+		a.mine_to(3, keys.addresses()[0]);
+		polled(&mut a);
+		assert!(a.logged("The wallet's file couldn't be written: "));
+		assert!(a.logged("Aux leaves: "), "{:?}", a.sent.lines);
+		let to = crate::address::encode(&[9; 32]);
+		let said = said_signed(&mut a, &keys, &format!("send 1 {to}"));
+		assert!(
+			said.contains("\nSent, as row ")
+				&& said.contains(" (The wallet's file couldn't be written: "),
+			"{said}"
+		);
+		let record = wallet::seal(&[1; 16], "new", &mut Rng::new().unwrap());
+		let request = crate::console::Request::Record(record);
+		match crate::console::answer(&mut a.keeper, request, now(), 3, None) {
+			crate::console::Reply::Text(said) => {
+				assert!(said.starts_with("The wallet's file couldn't be written: "));
+			}
+			_ => panic!("not text"),
+		}
+		// What was there before is whole, and what it was told not to be had
+		// isn't.
+		let said = said_text(&mut a, "aux");
+		assert_eq!(said.matches("\nstanding").count(), 1, "{said}");
+		assert!(said.contains("(5, 0)") && !said.contains("off"), "{said}");
+		assert!(!said.contains("(5, 2)"), "{said}");
+		let files = said_text(&mut a, "file");
+		assert!(files.contains(&format!("{held} 4            added\n")));
+		assert_eq!(files.lines().count(), 3, "{files}");
+		for (file, bytes) in kept.iter().zip(bytes) {
+			assert_eq!(fs::read(a.dir.join(file)).unwrap(), bytes, "{file}");
+		}
+		for path in made {
+			fs::remove_dir(path).unwrap();
+		}
+		assert!(said_text(&mut a, "aux on 5 0").starts_with("Our blocks commit to"));
+		let said = prompted(&mut a, publish).remove(0);
+		assert!(said.starts_with("Publishing "), "{said}");
+		let unpublish = unwritable(&a, aux_own::FILE);
+		answers(&mut a, &[("unpublish 4 1", leaves)]);
+		fs::remove_dir(unpublish).unwrap();
+	}
+
+	#[test]
+	fn leaves_that_cant_be_read_are_told_and_the_node_goes_on() {
+		let mut a = Node::new("keeper-unreadable");
+		with_aux(&mut a);
+		let path = a.dir.join("the file");
+		fs::write(&path, b"held").unwrap();
+		prompted(&mut a, format!("publish 4 0 {}", path.display()));
+		a.mine(1);
+		polled(&mut a);
+		let id = Hex(&a.keeper.tip().id()).to_string();
+		let leaves = a.dir.join("leaves").join(format!("{id}.leaves"));
+		assert!(leaves.exists());
+		// In its place, one that can't be read as a file.
+		fs::remove_file(&leaves).unwrap();
+		fs::create_dir(&leaves).unwrap();
+		answers(
+			&mut a,
+			&[
+				("aux 1", "Its leaves couldn't be read: .."),
+				("aux proof 1 4 0", "Its leaves couldn't be read: .."),
+				("file at 1 4 0", "The held leaves couldn't be read: .."),
+				("show 4 0", "The held leaves couldn't be read: .."),
+				("publish", "The held leaves couldn't be read: .."),
+				("aux get 1 4 0 files", "Fetching block 1's aux leaves.."),
+			],
+		);
+		// Followed: fetched again, and the log says why.
+		said_text(&mut a, "follow 4 0");
+		polled(&mut a);
+		assert!(a.logged("Aux leaves: "), "{:?}", a.sent.lines);
+		a.mine(1);
+		assert_eq!(a.keeper.tip().height, 2);
+	}
+
+	/// An operator's fetches are given up when no peer has what they're for,
+	/// and it's told; one a rule began isn't begun twice.
+	#[test]
+	fn fetches_of_what_nobody_has_are_given_up_and_told() {
+		let mut a = Node::new("keeper-given-up-a");
+		with_aux(&mut a);
+		let [none, held] = [vec![7; 3000], vec![8; 9000]];
+		let names = |bytes: &[u8]| Hex(&crate::blake3::hash(bytes)).to_string();
+		said_text(&mut a, &format!("aux keep 4 0 {}", names(&held)));
+		said_text(&mut a, &format!("aux keep 4 1 {}", names(&none)));
+		let path = a.dir.join("the file");
+		fs::write(&path, &held).unwrap();
+		file_add(&mut a, &path);
+		a.mine(1);
+		let mut b = Node::new("keeper-given-up-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		// Its leaves, while the peer keeps none.
+		let aux = net.nodes[0].keeper.world.aux.take();
+		said_text(&mut net.nodes[1], "aux get 1 4 0");
+		let line = "Gave up fetching the aux leaves of block 1 under (4, 0): no peer has them";
+		net.run(|net| net.nodes[1].logged(line));
+		net.nodes[0].keeper.world.aux = aux;
+		// A file.
+		said_text(&mut net.nodes[1], &format!("file get {}", names(&none)));
+		let line = format!("Gave up fetching file {}: no peer has it", names(&none));
+		net.run(|net| net.nodes[1].logged(&line));
+		assert!(net.nodes[1].keeper.aux().unwrap().file_get.is_none());
+		// One asked for while another is: told to be asked for after.
+		said_text(&mut net.nodes[1], &format!("file get {}", names(&none)));
+		said_text(&mut net.nodes[1], "aux get 1 4 0 files");
+		let line = "Block 1's leaf under (4, 0) names file ";
+		net.run(|net| net.nodes[1].logged(line));
+		let said = net.nodes[1].sent.lines.iter().find(|l| l.starts_with(line));
+		assert!(
+			said.unwrap()
+				.ends_with(": a file's being fetched, so 'file get' it after"),
+			"{said:?}"
+		);
+		let given_up = |net: &Net| net.nodes[1].keeper.aux().unwrap().file_get.is_none();
+		net.run(given_up);
+		// A rule's: too big for what it may fetch a block, it's skipped.
+		said_text(&mut net.nodes[1], "follow 4 0 max=4K");
+		let line = format!(
+			"Skipped file {}, named in block 1's aux leaves: 9000 bytes, more than the rule's ",
+			names(&held)
+		);
+		net.run(|net| net.nodes[1].logged(&line));
+		// Given up on quietly where nobody has it.
+		said_text(&mut net.nodes[1], "follow 4 1");
+		let wanted = crate::blake3::hash(&none);
+		let fetching = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			(aux.file_follow.as_ref()).is_some_and(|(get, _)| get.hash == wanted)
+		};
+		net.run(fetching);
+		let get = format!("file get {}", names(&none));
+		answers(
+			&mut net.nodes[1],
+			&[(
+				&get,
+				&format!("File {} is being fetched: one at a time", names(&none)),
+			)],
+		);
+		net.run(|net| !fetching(net));
+		// The operator's fetching what a rule names: held for both, once.
+		let b = &mut net.nodes[1];
+		answers(
+			b,
+			&[(&format!("file get {}", names(&held)), "Fetching file ..")],
+		);
+		said_text(b, "follow 4 0 max=1M");
+		let line = format!("Fetched file {}: 9000 bytes", names(&held));
+		net.run(|net| net.nodes[1].logged(&line));
+		let held = crate::blake3::hash(&held);
+		net.run(|net| {
+			let files = &net.nodes[1].keeper.aux().unwrap().files;
+			files.get(&held).unwrap().until == 101
+		});
+		let list = said_text(&mut net.nodes[1], "file");
+		assert!(list.contains("fetched, followed to 101"), "{list}");
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+	}
+
+	#[test]
+	fn a_rules_fetch_stops_at_its_max_and_whats_come_is_kept() {
+		// More leaves than come in one answer, and than a rule of 4K may
+		// fetch.
+		const MANY: usize = crate::aux_tree::LIST + 1;
+		let mut a = Node::new("keeper-rules-max-a");
+		let leaf = |index| {
+			let at = Position::new(16, index as u32).unwrap();
+			crate::aux_own::Own::standing(at, [3; 32])
+		};
+		let leaves: Vec<_> = (0..MANY).map(leaf).collect();
+		crate::aux_own::keep(&a.dir, &leaves);
+		with_aux(&mut a);
+		a.mine(1);
+		let mut b = Node::new("keeper-rules-max-b");
+		with_aux(&mut b);
+		said_text(&mut b, "aux follow 4 0 max=4K");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		let line = "Stopped fetching the aux leaves of block 1 under (4, 0) at the rule's max: ";
+		net.run(|net| net.nodes[1].logged(line));
+		let b = &mut net.nodes[1];
+		let id = b.keeper.tip().id();
+		let held = b.keeper.aux_mut().unwrap().kept.leaves(&id).unwrap().len();
+		assert!((1..MANY).contains(&held), "{held}");
+	}
+
+	#[test]
+	fn a_peer_gone_follows_nothing_here() {
+		let mut a = Node::new("keeper-gone-a");
+		with_aux(&mut a);
+		let mut b = Node::new("keeper-gone-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		let follows = |net: &Net| {
+			let aux = net.nodes[0].keeper.aux().unwrap();
+			aux.follows_over(1, BRANCH)
+		};
+		net.run(follows);
+		net.nodes[0].keeper.disconnect(1);
+		assert!(!follows(&net));
+		// Gone already: nothing more to do.
+		net.nodes[0].keeper.disconnect(1);
+	}
+
+	/// A rule changed looks at the last few blocks again: at a file too big
+	/// for what it was.
+	#[test]
+	fn a_rule_given_a_larger_max_fetches_what_was_too_big_for_it() {
+		let mut a = Node::new("keeper-larger-max-a");
+		with_aux(&mut a);
+		let path = a.dir.join("the file");
+		fs::write(&path, [7; 9000]).unwrap();
+		prompted(&mut a, format!("publish 4 0 {}", path.display()));
+		a.mine(1);
+		let mut b = Node::new("keeper-larger-max-b");
+		with_aux(&mut b);
+		said_text(&mut b, "follow 4 0 max=4K");
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].logged("Skipped file "));
+		said_text(&mut net.nodes[1], "follow 4 0 max=1M");
+		net.run(|net| net.nodes[1].logged("Fetched file "));
+	}
+
+	/// The leaves of a block of ours aren't known if they've changed twice
+	/// since it was begun: the block's taken all the same.
+	#[test]
+	fn a_block_of_leaves_since_changed_is_taken_without_them() {
+		let mut a = Node::new("keeper-changed-leaves");
+		with_aux(&mut a);
+		let one = Hex(&[1; 32]).to_string();
+		said_text(&mut a, &format!("aux keep 4 0 {one}"));
+		let mut b = Node::new("keeper-changed-leaves-b");
+		with_aux(&mut b);
+		said_text(&mut b, &format!("aux keep 4 3 {one}"));
+		b.mine(1);
+		let header = *b.keeper.tip();
+		a.keeper.world.mined_aux(&header, &mut a.sent);
+		assert!(a.logged("The aux leaves of block 1 aren't known here: "));
+		assert!(a.keeper.aux().unwrap().kept.held().is_empty());
+	}
+
+	#[test]
+	fn status_says_what_its_syncing_to() {
+		let mut a = Node::new("keeper-status-a");
+		a.mine(3);
+		let mut net = Net::new(vec![a, Node::new("keeper-status-b")]);
+		net.connect(0, 1);
+		net.run(|net| net.nodes[1].keeper.syncing_to().is_some());
+		let said = said_text(&mut net.nodes[1], "status");
+		assert!(said.contains(", syncing to 3\n"), "{said}");
+		net.run(|net| net.synced(1, 0));
+		assert!(!said_text(&mut net.nodes[1], "status").contains("syncing"));
+	}
+
 	#[test]
 	fn a_document_stamped_is_proven_by_its_stamp_and_stays_private() {
 		let mut a = Node::new("keeper-stamp-a");
@@ -4427,6 +5091,18 @@ mod tests {
 		false_one.block.0 = [1; 32];
 		lie(&false_one);
 		assert!(prove(b).contains("isn't in our chain"));
+		// Nor one that isn't there, whatever's asked of it.
+		lie(&stamp);
+		let missing = path.with_extension("gone").display().to_string();
+		for line in [
+			format!("verify-proof \"{proof_name}\" \"{missing}\""),
+			format!("verify {missing}"),
+			format!("stamp {missing}"),
+		] {
+			let told = say(b, line);
+			let begins = format!("'{missing}' couldn't be read: ");
+			assert!(told.starts_with(&begins), "{told}");
+		}
 		fs::write(&proof_path, &stamp.text()[..200]).unwrap();
 		assert!(prove(b).contains("is damaged, or not all there"));
 		fs::write(&proof_path, b"else").unwrap();

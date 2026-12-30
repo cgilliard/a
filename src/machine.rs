@@ -931,7 +931,6 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(not(coverage))]
 	fn proven() {
 		// The machine's rows, and the table that sends it what it reads,
 		// proven together.

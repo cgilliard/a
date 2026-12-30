@@ -85,7 +85,7 @@ pub struct Own {
 }
 
 impl Own {
-	fn standing(at: Position, value: Hash) -> Self {
+	pub(crate) fn standing(at: Position, value: Hash) -> Self {
 		Self {
 			value,
 			place: Place::At(at),
@@ -262,8 +262,7 @@ impl Mine {
 		if let Err(refusal) = self.fits(&own) {
 			return Ok(Err(refusal));
 		}
-		self.leaves.push(own);
-		self.changed()?;
+		self.change(|leaves| leaves.push(own))?;
 		Ok(Ok(()))
 	}
 
@@ -312,9 +311,10 @@ impl Mine {
 		let Some(k) = self.standing(at) else {
 			return Ok(self.add(Own::standing(at, value))?.map(|()| None));
 		};
-		let was = std::mem::replace(&mut self.leaves[k].value, value);
-		self.leaves[k].on = true;
-		self.changed()?;
+		let was = self.change(|leaves| {
+			leaves[k].on = true;
+			std::mem::replace(&mut leaves[k].value, value)
+		})?;
 		Ok(Ok(Some(was)))
 	}
 
@@ -351,8 +351,7 @@ impl Mine {
 		let Some(k) = self.find(which) else {
 			return Ok(Err(Refusal::Unknown));
 		};
-		self.leaves[k].on = on;
-		self.changed()?;
+		self.change(|leaves| leaves[k].on = on)?;
 		Ok(Ok(()))
 	}
 
@@ -361,9 +360,7 @@ impl Mine {
 		let Some(k) = self.find(which) else {
 			return Ok(Err(Refusal::Unknown));
 		};
-		let own = self.leaves.remove(k);
-		self.changed()?;
-		Ok(Ok(own))
+		Ok(Ok(self.change(|leaves| leaves.remove(k))?))
 	}
 
 	/// The block `id` at `height`, ours, committing to `aux`, is the
@@ -429,6 +426,19 @@ impl Mine {
 			self.changed()?;
 		}
 		Ok(())
+	}
+
+	/// Our leaves changed by `f`, as we're asked to, and kept; or as they
+	/// were, if they can't be.
+	fn change<R>(&mut self, f: impl FnOnce(&mut Vec<Own>) -> R) -> Result<R, Error> {
+		let before = self.leaves.clone();
+		let done = f(&mut self.leaves);
+		if let Err(e) = self.changed() {
+			self.leaves = before;
+			self.lay_out();
+			return Err(e);
+		}
+		Ok(done)
 	}
 
 	fn changed(&mut self) -> Result<(), Error> {
@@ -500,6 +510,13 @@ impl Mine {
 			io_error(&e)
 		})
 	}
+}
+
+/// Has `dir` keep `leaves` as ours, for tests of many: added one by one, each
+/// would be written.
+#[cfg(test)]
+pub(crate) fn keep(dir: &Path, leaves: &[Own]) {
+	fs::write(dir.join(FILE), encode(leaves)).unwrap();
 }
 
 fn encode(leaves: &[Own]) -> Vec<u8> {
@@ -802,6 +819,45 @@ mod tests {
 		assert_eq!(mine.publish(at(5, 1), [5; 32]).unwrap(), Err(over));
 		assert_eq!(mine.may_publish(at(4, 0)), Ok(()));
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// A file that isn't our leaves, or can't be read, stops the node: it
+	/// would go on without them.
+	#[test]
+	fn a_file_that_isnt_our_leaves_is_refused() {
+		let mut leaf = own(1, Place::Under(at(4, 15)), Kind::Once);
+		leaf.went = Some(Went {
+			height: 7,
+			id: [9; 32],
+			at: at(5, 30),
+		});
+		let good = encode(&[own(2, Place::At(at(4, 0)), Kind::Standing), leaf]);
+		assert_eq!(decode(&good).unwrap().len(), 2);
+		for len in 0..good.len() {
+			assert!(decode(&good[..len]).is_none(), "{len}");
+		}
+		// The version, the count, and of the first leaf, where: under or at,
+		// and its depth; its kind; and the depth it went in at.
+		for (at, byte) in [
+			(0, 9),
+			(1, 3),
+			(5 + 32, 2),
+			(5 + 33, 33),
+			(5 + 38, 2),
+			(5 + 77, 33),
+		] {
+			let mut bad = good.clone();
+			bad[at] = byte;
+			assert!(decode(&bad).is_none(), "{at}");
+		}
+		let dir = dir("aux-own-damaged");
+		let code = || Mine::open(&dir).err().unwrap().code().clone();
+		fs::write(dir.join(FILE), &good[1..]).unwrap();
+		assert_eq!(code(), Code::OwnLeavesCorrupt);
+		fs::remove_file(dir.join(FILE)).unwrap();
+		fs::create_dir(dir.join(FILE)).unwrap();
+		assert!(matches!(code(), Code::UnknownIOError { .. }));
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

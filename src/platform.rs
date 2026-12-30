@@ -818,6 +818,8 @@ mod tests {
 			assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "at {offset}");
 		}
 		sync_dir(&dir).unwrap();
+		drop(file);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]

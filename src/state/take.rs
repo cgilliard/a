@@ -1843,6 +1843,36 @@ mod tests {
 		state.take(point_of(&ours[0].1, 1)).unwrap();
 	}
 
+	/// What's taken, which begins as what's live, is emptied, and nothing of
+	/// the live one.
+	#[test]
+	fn what_is_taken_of_the_slots_is_emptied_beside_the_live_ones() {
+		let mut rng = FuzzRng::new(13);
+		let mut state = load(SimDisk::new(), 4);
+		let ours = chain(&Expected::default(), 3, &mut rng);
+		for (block, _) in &ours {
+			state.apply(block.verified()).unwrap();
+		}
+		let hash = state.hash();
+		state.take(point_of(&ours[1].1, 2)).unwrap();
+		let all = Unit::top(Tree::Slots);
+		let slots = |state: &State<SimDisk>| {
+			let taken = state.aside.taking.unwrap();
+			state.naming.slots_tree.hash(&taken.slots)
+		};
+		let root_of = crate::slots::tests::root_of;
+		assert_eq!(slots(&state), root_of(&ours[2].1.firsts));
+		assert!(state.clear(all).unwrap());
+		assert_eq!(slots(&state), empty_of(all));
+		assert_eq!(state.hash(), hash);
+		// Nothing there: nothing to commit.
+		assert!(state.clear(all).unwrap());
+		take_slots(&mut state, &ours[1].1, &mut |_| {}, &mut 0);
+		assert_eq!(slots(&state), root_of(&ours[1].1.firsts));
+		assert_eq!(state.hash(), hash);
+		state.check(true).unwrap();
+	}
+
 	/// A state given up with nothing in it leaves nothing to free: another
 	/// can be taken at once.
 	#[test]

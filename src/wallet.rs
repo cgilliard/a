@@ -1889,6 +1889,7 @@ mod tests {
 	/// A wallet and its keys, a pool, and a state that is a map of the
 	/// unspent outputs, blocks made of what's given.
 	struct World {
+		dir: PathBuf,
 		wallet: Wallet,
 		keys: Keys<Quick>,
 		pool: Pool<Quick>,
@@ -1897,6 +1898,12 @@ mod tests {
 		height: u64,
 		/// Each block's spent outputs, and the next position before it.
 		blocks: Vec<(Vec<(u64, Output)>, u64)>,
+	}
+
+	impl Drop for World {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.dir);
+		}
 	}
 
 	impl World {
@@ -1911,6 +1918,7 @@ mod tests {
 				keys.addresses(),
 			);
 			Self {
+				dir,
 				wallet,
 				keys,
 				pool: Pool::new(DEV, RULES, 1 << 20),
@@ -2287,6 +2295,18 @@ mod tests {
 		let mut foreign = Wallet::read(&path, &DEV).unwrap().unwrap();
 		foreign.sending[0].bytes = draft.as_bytes().to_vec();
 		assert_eq!(refused(&foreign), Code::WalletCorrupt);
+		// Nor more coins than there are; nor names out of order.
+		let mut rich = Wallet::read(&path, &DEV).unwrap().unwrap();
+		let all = transaction::output(&rich.addresses[0], coins::ALL, &[0; 4]);
+		rich.outputs.push(Owned {
+			position: rich.outputs.last().unwrap().position + 1,
+			height: 1,
+			output: all,
+		});
+		assert_eq!(refused(&rich), Code::WalletCorrupt);
+		let mut named = Wallet::read(&path, &DEV).unwrap().unwrap();
+		named.names = ["bob", "alice"].map(|name| Name::new(name).unwrap()).into();
+		assert_eq!(refused(&named), Code::WalletCorrupt);
 		fs::write(tmp(&path), b"half").unwrap();
 		assert!(Wallet::read(&path, &DEV).unwrap().is_some());
 		assert!(!tmp(&path).exists());
@@ -2603,6 +2623,27 @@ mod tests {
 				height: 7
 			}]
 		);
+		// Paying more, it does the same still; so does a change, below.
+		let does_as_before = |world: &mut World, plan: &Plan, naming: Naming| {
+			let (bytes, row) = kept(world, plan);
+			let before = Transaction::read(&bytes).unwrap();
+			let bumped = world.wallet.bump(row, 60, &RULES).unwrap();
+			assert_eq!((bumped.naming, bumped.replaces), (Some(naming), Some(row)));
+			assert_eq!(bumped.fee, 2 * plan.fee);
+			assert_eq!(bumped.signers, plan.signers);
+			let after = Transaction::read(bumped.draft.as_bytes()).unwrap();
+			let ops = |of: &Transaction| of.named().iter().collect::<Vec<_>>();
+			assert_eq!(ops(&after), ops(&before));
+			let updates = |of: &Transaction| of.updates().collect::<Vec<_>>();
+			assert_eq!(updates(&after), updates(&before));
+			let (_, again) = kept(world, &bumped);
+			let shown = |row| {
+				let row = world.wallet.row(row).unwrap();
+				(row.kind, row.to, row.memo)
+			};
+			assert_eq!(shown(again), shown(row));
+		};
+		does_as_before(&mut world, &plan, reveal);
 		// Changed by its owner, address 3, which has nothing to spend: it signs
 		// besides the one that pays the fee.
 		let owned = name::Record {
@@ -2623,6 +2664,7 @@ mod tests {
 		let transaction = Transaction::read(plan.draft.as_bytes()).unwrap();
 		let updates: Vec<_> = transaction.updates().collect();
 		assert_eq!(updates, [(world.address(3), Op::Update { record: given })]);
+		does_as_before(&mut world, &plan, update);
 		let (_, row) = kept(&mut world, &plan);
 		assert_eq!(world.wallet.row(row).unwrap().memo[0], GIVE);
 		let own = name::Record { value: TO, ..owned };

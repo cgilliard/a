@@ -580,12 +580,14 @@ fn fetch<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-/// The block at `height` of our chain: its id and `aux`.
+/// The block at `height` of our chain: its id and `aux`. (The first's is a
+/// message: it has no leaves.)
 pub(crate) fn block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<D, P>,
 	height: u32,
 ) -> Result<(Hash, Hash), String> {
 	match keeper.store().header(height) {
+		Ok(Some(header)) if height == 0 => Ok((header.id(), [0; 32])),
 		Ok(Some(header)) => Ok((header.id(), header.aux)),
 		Ok(None) => Err(format!("There's no block {height}")),
 		Err(e) => Err(format!("Block {height} couldn't be read: {e}")),
