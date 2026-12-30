@@ -1358,7 +1358,9 @@ is answered `NO_BLOCK` at once.
 - **A few hosts at once** (8), in the order they began to ask; each until
   it has had a share (a block's parts, 1,463) or two seconds (`TURN`)
   while others wait, and then it goes to the back; or until it has nothing
-  more, and a second after, as it may ask for what follows. (With only the
+  more, and a second after, as it may ask for what follows. (But not after
+  a transaction, if others wait: with a turn kept for each, a node with 240
+  peers sent payments to 8 of them a second.) (With only the
   share, a few hosts asking a part a second, as slow as a node asks, held
   every turn for 24 minutes each.) So where many ask for the same new block, a
   few have it soon and can send it on, where all would else have it late
@@ -1611,6 +1613,11 @@ new to it. **Proposed:**
   pool for each peer). For each peer, the last 4,096 ids it was told of or
   told us of are kept, as 8 bytes of a keyed hash, with an index, so
   nothing is told twice (about 12 MB for 256 peers).
+- **Asks' IDs** are the ask's room (1 byte) and 15 bytes of a keyed hash of how many
+  asks there were, under a key only the node knows, as for blocks. A false answer bans
+  the peer it's from, so nobody else is to be able to make one. (If they were a count,
+  anyone could learn it by telling a node of an id and reading the ask that comes, and
+  then have it ban another of its peers with one forged packet.)
 - **Asking:** an id told of is asked of the first peer that told it (eight
   are kept), all its parts at once, at 1 MiB/s; if that peer sends nothing
   for 2 s, or answers `NO_BLOCK`, or goes, it's asked of the next, and

@@ -1,0 +1,364 @@
+//! What came of it, beside what the log says of the node that wrote it.
+
+use crate::measure::{Kind, Measured, Times};
+use crate::play::Played;
+use crate::traffic::Traffic;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::time::Duration;
+
+/// What a run may not go over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+	/// How long until the first part of any answer.
+	pub longest_wait: Option<Duration>,
+	/// How long until a block is told of.
+	pub block_told: Option<Duration>,
+	/// How long until a transaction is.
+	pub transaction_told: Option<Duration>,
+	/// How many transactions the node may not pass on that the log's did. (With
+	/// one host telling of it, a transaction is lost if a packet of it is.)
+	pub lost: usize,
+	pub unanswered: Option<usize>,
+	pub ended: Option<usize>,
+}
+
+impl Limits {
+	/// These, but as slow as it likes.
+	pub fn untimed(&self) -> Self {
+		Self {
+			longest_wait: None,
+			block_told: None,
+			transaction_told: None,
+			..*self
+		}
+	}
+}
+
+/// A time as it's said: `4.21 ms`, `1.30 s`, or `-` for none.
+pub fn said(time: Option<Duration>) -> String {
+	match time.map(|time| time.as_secs_f64()) {
+		None => "-".to_string(),
+		Some(time) if time < 1.0 => format!("{:.2} ms", time * 1000.0),
+		Some(time) => format!("{time:.2} s"),
+	}
+}
+
+/// How many of each kind: `3 GET_TX, 1 GET_BLOCK`, or `none`.
+fn counts(kinds: &BTreeMap<String, usize>) -> String {
+	let kinds: Vec<_> = kinds
+		.iter()
+		.map(|(kind, n)| format!("{n} {kind}"))
+		.collect();
+	match kinds.is_empty() {
+		true => "none".to_string(),
+		false => kinds.join(", "),
+	}
+}
+
+/// The longest of the waits for a first part, and what for.
+fn longest_wait<'a>(
+	kinds: impl IntoIterator<Item = (&'a String, &'a Kind)>,
+) -> Option<(Duration, &'a str)> {
+	let waits = kinds.into_iter();
+	waits
+		.filter_map(|(kind, how)| Some((how.first.longest()?, kind.as_str())))
+		.max()
+}
+
+/// What's printed of `played`, that was `traffic`.
+pub fn report(traffic: &Traffic, played: &Played) -> String {
+	let mut out = String::new();
+	let mut line = |text: String| {
+		let _ = writeln!(out, "{}", text.trim_end());
+	};
+	let (now, logged) = (played.measured.by_kind(), traffic.measured.by_kind());
+	line(format!(
+		"{} hosts, {} connections, {:.1} s; in the log, {:.1} s.",
+		traffic.hosts,
+		played.connected,
+		played.took.as_secs_f64(),
+		traffic.length.as_secs_f64(),
+	));
+	line(String::new());
+	line(format!(
+		"{:<23}{:>8}{:>9}{:>12}{:>8} |{:>36} |{:>36}",
+		"Asked of the node",
+		"asked",
+		"refused",
+		"unanswered",
+		"partly",
+		"until the first part",
+		"until the last"
+	));
+	let times = |times: &Times| {
+		let [half, most] = [(1, 2), (99, 100)].map(|(part, of)| said(times.within(part, of)));
+		format!("{half:>12}{most:>12}{:>12}", said(times.longest()))
+	};
+	let row = |what: &str, how: &Kind| {
+		format!(
+			"{what:<23}{:>8}{:>9}{:>12}{:>8} |{} |{}",
+			how.asked,
+			how.refused,
+			how.unanswered,
+			how.partly,
+			times(&how.first),
+			times(&how.last)
+		)
+	};
+	line(format!(
+		"{:<60} |{:>12}{:>12}{:>12} |{:>12}{:>12}{:>12}",
+		"", "half", "99 of 100", "longest", "half", "99 of 100", "longest"
+	));
+	let none = Kind::default();
+	let mut kinds: Vec<_> = now.keys().chain(logged.keys()).collect();
+	kinds.sort_unstable();
+	kinds.dedup();
+	for kind in kinds {
+		line(row(kind, now.get(kind).unwrap_or(&none)));
+		// (A made log has no answers.)
+		let logged = logged.get(kind).unwrap_or(&none);
+		if !logged.first.0.is_empty() || logged.asked == 0 {
+			line(row("  in the log", logged));
+		}
+	}
+	line(String::new());
+	let wait = |wait: Option<(Duration, &str)>| match wait {
+		Some((time, kind)) => format!("{}, for a {kind}", said(Some(time))),
+		None => "none".to_string(),
+	};
+	line(format!(
+		"The longest wait of all: {}; in the log, {}.",
+		wait(longest_wait(&now)),
+		wait(longest_wait(&logged))
+	));
+	let (mine, theirs) = (played.measured.blocks(), traffic.measured.blocks());
+	let blocks = |(told, out): &(Times, Times)| {
+		format!(
+			"{} told of, half of them within {} and all within {}; \
+			 the first hosts to ask had one within {}, half of the time, and always within {}",
+			told.0.len(),
+			said(told.within(1, 2)),
+			said(told.longest()),
+			said(out.within(1, 2)),
+			said(out.longest())
+		)
+	};
+	line(format!("Blocks given to the node: {}.", blocks(&mine)));
+	line(format!("  in the log: {}.", blocks(&theirs)));
+	let transactions = |measured: &Measured| {
+		let (offered, told) = measured.transactions();
+		format!(
+			"{offered} told of; the node passed on {}, half of them within {}, \
+			 99 of 100 within {} and all within {}",
+			told.0.len(),
+			said(told.within(1, 2)),
+			said(told.within(99, 100)),
+			said(told.longest())
+		)
+	};
+	let logged = &traffic.measured;
+	line(format!("Transactions: {}.", transactions(&played.measured)));
+	line(format!("  in the log: {}.", transactions(logged)));
+	if let Some((missing, extra)) = pool(traffic, played) {
+		line(format!(
+			"What the node had at the end, by what it told the last to connect: {} \
+			 transactions. Of the log's {}, {missing} missing; and {extra} others.",
+			played.pool.len(),
+			traffic.pool.as_ref().map_or(0, |pool| pool.ids.len()),
+		));
+	}
+	line(format!(
+		"The node ended {} connections; in the log, {}.",
+		played.ended, traffic.ended
+	));
+	line(format!(
+		"Of the parts it sent, {} could be compared with the log's. Wrong: {}.",
+		played.compared,
+		counts(&played.wrong)
+	));
+	line(format!(
+		"It asked for what isn't in the log: {}.",
+		counts(&played.lacking)
+	));
+	line(format!(
+		"{} asks waited for it to tell of what they were for, {} at the most; \
+		 {} waited in vain.",
+		played.held,
+		said(Some(played.longest_held)),
+		played.never
+	));
+	line(format!(
+		"{} tips weren't told of, as their blocks aren't in the log, and {} packets \
+		 weren't sent, as their connection had ended. The rest were no more than {} late.",
+		traffic.left_out,
+		played.unsent,
+		said(Some(played.late))
+	));
+	if let Some((node, hosts)) = played.lost {
+		line(format!(
+			"Packets that came faster than they were taken in, and were lost: \
+			 {node} of the node's, {hosts} of the hosts'."
+		));
+	}
+	let tip = |tip: Option<crate::traffic::Tip>| match tip {
+		Some(tip) => {
+			let id: String = tip.id.iter().map(|byte| format!("{byte:02x}")).collect();
+			format!("block {} ({id})", tip.height)
+		}
+		None => "none".to_string(),
+	};
+	line(format!("The node's tip: {}.", tip(played.tip)));
+	line(format!("  in the log: {}.", tip(traffic.tip)));
+	out
+}
+
+/// How many transactions the node hadn't at the end that the log's had, and how
+/// many it had that the log's hadn't: if the log has a host that shows it.
+fn pool(traffic: &Traffic, played: &Played) -> Option<(usize, usize)> {
+	let ids = &traffic.pool.as_ref()?.ids;
+	let missing = ids.difference(&played.pool).count();
+	Some((missing, played.pool.difference(ids).count()))
+}
+
+/// What's wrong with how it went: what's never right, and what's over
+/// `limits`.
+pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String> {
+	let mut faults = Vec::new();
+	let kinds = played.measured.by_kind();
+	if !played.wrong.is_empty() {
+		faults.push(format!("parts were wrong: {}", counts(&played.wrong)));
+	}
+	if traffic.tip.is_some() && played.tip.map(|tip| tip.id) != traffic.tip.map(|tip| tip.id) {
+		faults.push("the node didn't come to the tip the log ends with".to_string());
+	}
+	let lost = traffic.measured.lost(&played.measured);
+	if lost > limits.lost {
+		faults.push(format!(
+			"{lost} transactions weren't passed on, over {}",
+			limits.lost
+		));
+	}
+	if let Some((missing, extra)) = pool(traffic, played).filter(|differs| *differs != (0, 0)) {
+		faults.push(format!(
+			"the node's transactions at the end weren't the log's: {missing} missing, {extra} others"
+		));
+	}
+	let mut over = |what: &str, value: Option<Duration>, limit: Option<Duration>| {
+		if let (Some(value), Some(limit)) = (value, limit)
+			&& value > limit
+		{
+			let (value, limit) = (said(Some(value)), said(Some(limit)));
+			faults.push(format!("{what} took {value}, over {limit}"));
+		}
+	};
+	let longest = longest_wait(&kinds).map(|(time, _)| time);
+	over("an answer", longest, limits.longest_wait);
+	let told = played.measured.blocks().0.longest();
+	over("telling of a block", told, limits.block_told);
+	let told = played.measured.transactions().1.longest();
+	over("telling of a transaction", told, limits.transaction_told);
+	let unanswered = kinds
+		.values()
+		.map(|kind| kind.unanswered + kind.partly)
+		.sum();
+	for (what, value, limit) in [
+		("asks weren't answered whole", unanswered, limits.unanswered),
+		("connections were ended", played.ended, limits.ended),
+	] {
+		if let Some(limit) = limit.filter(|limit| value > *limit) {
+			faults.push(format!("{value} {what}, over {limit}"));
+		}
+	}
+	faults
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::made::{Block, Made};
+	use crate::traffic::Pool;
+	use tabminer::packet::{Header, Type};
+
+	#[test]
+	fn whats_wrong_or_over_a_limit_is_a_fault() {
+		let block = Block::after(None, 1);
+		let mut log = Made::default();
+		log.shakes(0, 1, 5, 200);
+		log.sent(9, 1, &block.tip([5; 16]));
+		let mut traffic = Traffic::default();
+		traffic.add(&log.0);
+		let mut played = Played {
+			tip: traffic.tip,
+			ended: 2,
+			..Played::default()
+		};
+		let (ping, ms) = (Header::single(Type::Ping, [1; 16]), Duration::from_millis);
+		played.measured.asked(0, ms(10), (&ping, &[]));
+		let pong = Header::single(Type::Pong, [1; 16]);
+		played.measured.answered(0, ms(40), &pong);
+		played.measured.asked(0, ms(50), (&ping, &[]));
+		played.measured.gave(block.id(), ms(50), (0, 1));
+		played.measured.told(block.id(), ms(1550));
+		played.measured.offered([1; 32], ms(50));
+		played.measured.passed_on([1; 32], ms(300));
+		let mut limits = Limits::default();
+		assert_eq!(faults(&traffic, &played, &limits), [""; 0]);
+		limits = Limits {
+			longest_wait: Some(ms(30)),
+			block_told: Some(ms(1500)),
+			transaction_told: Some(ms(250)),
+			lost: 0,
+			unanswered: Some(1),
+			ended: Some(2),
+		};
+		assert_eq!(faults(&traffic, &played, &limits), [""; 0]);
+		limits = Limits {
+			longest_wait: Some(ms(29)),
+			block_told: Some(ms(1499)),
+			transaction_told: Some(ms(249)),
+			lost: 0,
+			unanswered: Some(0),
+			ended: Some(1),
+		};
+		limits.unanswered = Some(1);
+		limits.ended = Some(2);
+		assert_eq!(faults(&traffic, &played, &limits).len(), 3);
+		assert_eq!(faults(&traffic, &played, &limits.untimed()), [""; 0]);
+		limits.unanswered = Some(0);
+		limits.ended = Some(1);
+		assert_eq!(faults(&traffic, &played, &limits.untimed()).len(), 2);
+		played.tip = None;
+		traffic.measured.offered([2; 32], ms(0));
+		traffic.measured.passed_on([2; 32], ms(9));
+		traffic.pool = Some(Pool {
+			host: 0,
+			ids: [[1; 32], [2; 32]].into(),
+		});
+		played.pool = [[1; 32], [3; 32], [4; 32]].into();
+		played.wrong.insert("HEADERS".to_string(), 3);
+		assert_eq!(
+			faults(&traffic, &played, &limits),
+			[
+				"parts were wrong: 3 HEADERS",
+				"the node didn't come to the tip the log ends with",
+				"1 transactions weren't passed on, over 0",
+				"the node's transactions at the end weren't the log's: 1 missing, 2 others",
+				"an answer took 30.00 ms, over 29.00 ms",
+				"telling of a block took 1.50 s, over 1.50 s",
+				"telling of a transaction took 250.00 ms, over 249.00 ms",
+				"1 asks weren't answered whole, over 0",
+				"2 connections were ended, over 1",
+			]
+		);
+		limits.lost = 1;
+		let few = faults(&traffic, &played, &limits);
+		assert!(!few.iter().any(|fault| fault.contains("passed on")));
+		let said = report(&traffic, &played);
+		assert!(
+			said.contains("The longest wait of all: 30.00 ms, for a PING;"),
+			"{said}"
+		);
+		assert!(said.contains("Wrong: 3 HEADERS."), "{said}");
+	}
+}

@@ -4,7 +4,7 @@ Draft, for review. How the node is tested as a server under load: real traffic, 
 log, is sent to a real node. What the node is to stand up to is in
 [threads](threads.md#showing-that-it-works-at-scale).
 
-- **[done]**: in the node.
+- **[done]**: in the node, or in the tool.
 - **[agreed]**: decided with the project's owner.
 - **[proposed]**: not yet.
 
@@ -113,10 +113,13 @@ option.
 
 ## The replay tool
 
-**[agreed]** A program apart from the node, that sends a log's traffic to it.
+**[done]** A program apart from the node, that sends a log's traffic to it. It's a
+project of its own, in `etc/loadtest`, so nothing of it is in the node:
 
 ```
-replay 127.0.0.1:62095 blocks.log transactions.log files.log
+cd etc/loadtest
+cargo build --release
+target/release/replay 127.0.0.1:62095 mempool.log
 ```
 
 - **Each address in a log is a host,** with a UDP socket of its own, up to the 256 a node
@@ -127,33 +130,42 @@ replay 127.0.0.1:62095 blocks.log transactions.log files.log
 - **A log is text.** `grep` takes out one host or one kind of packet, and `cat` and `sort`
   join logs.
 
-**[proposed]** It's in this repository, built only with the `dev` feature, and uses the
-node's own code for reading and writing packets. A mistake in that code wouldn't show
-here. The packet tests are for that.
+It uses the node's own code for reading and writing packets. A mistake in that code
+wouldn't show here. The packet tests are for that.
+
+It sends only to a node that's on this machine or a private network, as a log is a flood
+to anyone else.
 
 ### What it changes
 
-**[agreed]** A few things can't be sent as they were logged, so the tool has hooks for
+**[done]** A few things can't be sent as they were logged, so the tool has hooks for
 them, and no more than these:
 
-**[proposed]**
-
-1. **Connecting.** Each side makes a random number for each connection, which later
-   packets carry. The tool shakes hands itself, and puts the node's new number in place
-   of the logged one.
+1. **Connecting, and staying connected.** Each side makes a random number for each
+   connection, which later packets carry. The tool shakes hands itself, and puts the
+   node's new number in place of the logged one. It also answers the node's `PING`s, and
+   sends those that are its to send: which side does depends on the numbers.
 2. **Answering the node.** It asks for blocks, transactions, leaves and files in its own
    order, with new request numbers. The tool puts together what the log's hosts sent, and
-   answers from that. Those packets aren't sent at their logged times.
-3. **Not asking too soon.** A host asks for a block after the node tells of it. If the
-   node is slower than the one that was logged, the request waits until it has told of
-   it, and the wait is reported.
+   answers from that, whichever host it came from. Those packets aren't sent at their
+   logged times, but at the rate the node asks for. Headers from before the log began are
+   in no log: the tool asks the node itself for them.
+3. **Not asking too soon.** A host asks for a block after the node tells of it. So the
+   request is sent as long after the telling as it was in the log, even if the node is
+   slower than the one that was logged. How many waited, and the longest, is reported.
+   (Sent at once instead, all that waited for a block would come together, and make the
+   node look slow.)
+4. **Rates.** With `--speed 4`, what a host asks for is asked for at 4 times the rate.
+5. **Tips it can't back.** A tip whose block the log doesn't have isn't told of, such as
+   one of a branch that lost before the logged node fetched it. The node would wait a
+   minute for that block, with nobody to give it. How many is reported.
 
 A dropped or false packet is sent as it was logged: it's part of the test.
 
 ### Where the node begins
 
-A log only makes sense to a node that has the chain it began with. So a log says in its
-first line what the node is started with, such as:
+A log only makes sense to a node that has the chain it began with. So a log can say in
+its first line what the node is started with, and the tool prints it:
 
 ```
 # tabminer --network dev --no-proofs --debug-fill-outputs 2000000
@@ -162,57 +174,183 @@ first line what the node is started with, such as:
 Or, for one recorded on a running node, a copy of the data directory is made before
 recording. The tool doesn't start the node: a script does, also for CI.
 
+The node under test is started with `--no-mine --no-wallet --seed none
+--max-outbound-peers 0`. A log has the addresses of real nodes in it, as peers tell of
+them. Without the last option the node would connect to them, and send them traffic.
+
 ### What it reports
 
-For each kind of request, and beside it the same from the log itself, where it was
-recorded:
+**[done]** For each kind of request, and below it the same from the log itself, if that has
+answers (a made one doesn't):
 
 - how many, and how long until the first part and until the last: half of them, 99 of
   100, and the longest;
 - **the longest wait of all**, which is how long the node was busy with something else;
-- requests never answered, and answers that weren't right;
+- how long from a transaction first being told of to the node passing it on, and how many
+  it didn't pass on;
+- if the log ends with a host that connects after the last transaction, what the node then
+  had, by what it told that host, and what it was to have;
+- requests never answered, those answered only in part, and answers that weren't right;
 - how long from a block's last part arriving to the node telling of it, and until the
   first eight hosts have it;
-- connections the node ended.
+- connections the node ended;
+- packets the system dropped, as the node or the tool didn't take them in fast enough
+  (Linux says how many);
+- how late the tool itself was in sending, at the most. The two share a machine, so a
+  slow tool isn't to be taken for a slow node.
 
-A limit can be given for any of them (`--longest-wait 50ms`). Over it, the tool fails,
-so CI can run it.
+The tool fails, so CI can run it, if an answer wasn't the log's, or the node doesn't come
+to the log's last tip, or what it had at the end wasn't what it was to have. And over any
+limit that's given:
+
+| Option | Fails if |
+|---|---|
+| `--longest-wait 50ms` | an answer took longer to begin |
+| `--block-told 2s` | a block took longer to be passed on |
+| `--tx-told 1s` | a transaction did |
+| `--lost 0` | more transactions than this weren't passed on (0 if not given) |
+| `--unanswered 0` | more requests than this weren't answered whole |
+| `--ended 0` | the node ended more connections |
+
+In a recorded log one host alone may tell of a payment. If a packet of it is lost, so is
+the payment, as nobody else is asked. That's what `--lost` is for. In a made log three
+tell.
+
+With `--save numbers`, how long things took is also written to a file, for `compare`: if
+nothing was wrong, but that it may have been slow.
+
+It's over when the node has the last tip and all is answered and passed on, or when
+nothing new has come for 10 s.
 
 ## Where logs come from
 
 **Recorded.** Any node with the option. A few nodes of ours on the dev network, with
 `--no-proofs`, mine and pay each other quickly, and that's a first log.
 
-**Made.** No network of ours has full blocks, 256 peers or 30 transactions a second. So
-the tool also writes logs, in the same format, each for one thing:
+The node that records does neither: it only passes on what the others make. Of what a
+node serves, its log has the headers alone, so a block or a payment of its own would be
+missing, and the node under test could take no block after it.
 
-| Log | Has |
+**Made.** No network of ours has 256 peers or 30 transactions a second. So `make`, beside
+`replay` in `etc/loadtest`, writes logs in the same format. Each scenario is a function
+of its own, with options, in `src/scenario.rs`. The same options and seed make the same
+log, so logs aren't kept in the repository: they're made when needed.
+
+### A full pool, while blocks come
+
+**[done]** `make mempool` is a steady load of payments, with blocks that take a few of
+them:
+
+```
+target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.log
+```
+
+1. **Coins.** The first two blocks come before the load. The second splits the first's
+   reward into a coin for each payment.
+2. **Payments** come at an even rate, 30 a second if not told otherwise. Each is told of
+   by 3 hosts and asked for by 15 others, once the node has told them of it. (A node
+   dials 16 of 240, so about as many ask a well-connected one.)
+3. **Blocks** come every 15 s, each with its reward and 8 of the payments that have
+   waited longest. 24 hosts ask for each. Payments come far faster than blocks can take
+   them, so the pool only grows, as it's to do under this load.
+4. **At the end one more host connects.** The node tells it of every transaction it has.
+   That has to be all the payments but the mined ones: none lost, and none kept that a
+   block has.
+
+| Option | |
 |---|---|
-| `blocks.log` | A full block each minute, told of by 3 hosts and asked for by 24 |
-| `reorg.log` | The same, with a reorg of 3, 10 or 100 blocks |
-| `transactions.log` | 30 a second told of, each asked for by 15 hosts |
-| `files.log` | 1 MiB of stamps a block, and files of 1 to 20 MB |
-| `peers.log` | Hosts coming, going, and vanishing |
-| `sync.log` | Two new nodes taking the headers and the state |
-| `abuse.log` | Floods, garbage, false blocks and transactions |
-| `steady.log` | Three hosts that each ask for one small part, 50 times a second: their longest wait is anyone's |
+| `--rate 30` | payments a second |
+| `--for 3m` | how long they come for |
+| `--blocks-every 15s` | how often a block comes |
+| `--mined 8` | payments in each block; 0 is a reward alone |
+| `--hosts 240` | how many are connected |
+| `--seed 1` | another one makes another log |
+| `--signatures kept.sigs` | signatures are kept in this file, and used again |
+
+- **Signing is most of the work:** 250 ms a payment. Three minutes at 30 a second is
+  5,400 payments, or 22 minutes of one processor. With `--signatures` that's once.
+- **Blocks need no proof or signatures.** They have only what they spend and make, and the
+  node runs with `--no-proofs`.
+- **Size:** a minute at 30 a second is 39 MB of log.
+- **What it doesn't show** is how long the node stops for a full block, as these blocks
+  are nearly empty. That takes a scenario of its own.
+
+### Others
+
+**[proposed]** Each is for one thing:
+
+| Scenario | Has |
+|---|---|
+| Blocks | A full block each minute, told of by 3 hosts and asked for by 24 |
+| Reorgs | The same, with a reorg of 3, 10 or 100 blocks |
+| Files | 1 MiB of stamps a block, and files of 1 to 20 MB |
+| Peers | Hosts coming, going, and vanishing |
+| Sync | Two new nodes taking the headers and the state |
+| Abuse | Floods, garbage, false blocks and transactions |
+| Steady | Three hosts that each ask for one small part, 50 times a second: their longest wait is anyone's |
 
 At capacity is all of them at once. To find what's to blame, one is left out.
 
-- **Full blocks need no signatures:** a block has only what it spends and makes, and the
-  proof stands for the rest.
-- **Transactions do,** as the pool checks them. Signing takes 250 ms each: five minutes at
-  30 a second is 9,000, or 37 minutes of one processor. They're kept, and used again.
-- **Size:** a full block is 4 MB of log, and five minutes of everything about 150 MB. They
-  aren't put in the repository, but made when needed.
+## In CI
+
+**[done]** `etc/loadtest/run.sh` does all of it: builds the node and the tools, makes the
+log, starts a node, sends it the log and says how it went. CI runs the same script, so
+what fails there can be run here.
+
+| When | What | Fails if |
+|---|---|---|
+| Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
+| Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower |
+
+- **The limits** are in `run.sh`, above what's measured now: 10 s for the longest wait,
+  which is 5.4 to 6.1 s. They're to be tightened as the node gets better. They only catch
+  what's very wrong, as runners differ too much for more.
+- **Clearly slower** is half as long again, and a tenth of a second longer. Both nodes run
+  on the same machine, and of each one's two runs the better counts. `replay --save` keeps
+  the numbers and `compare` compares them.
+- **An older node may not do all it's asked,** if the rules or the packets have changed
+  since, or it has faults that are now mended. Then the run says so, and nothing is
+  compared: a node that does less may well be quicker. `--against <commit>` compares with
+  another, here or by running the workflow by hand.
+- **Signatures are kept** from run to run, in GitHub's cache. Both jobs use the same ones,
+  as a longer log begins with the payments of a shorter one. Without them, signing takes
+  about 15 minutes of one processor for a push, and 38 for a night.
+- **What was measured** is in each run's summary, and kept with it.
+
+## What it found
+
+**A node with 240 peers couldn't pass payments on.** It serves 8 hosts at a time. A host
+that had been sent all it asked for kept its turn a second more, in case it asked for what
+follows. That's right for blocks. For payments, which take a millisecond to send, it meant
+about 8 hosts a second. Now a turn isn't kept after a transaction while others wait. One
+minute at 30 a second, 240 hosts:
+
+| Asks for payments (`GET_TX`) | Before | After |
+|---|---|---|
+| Half began to be answered within | 31.5 s | 0.17 ms |
+| 99 of 100 within | 56.9 s | 1.14 s |
+| The longest | 59.5 s | 1.53 s |
+| Not answered, of 27,000 | 4,426 | 0 |
+
+A node gives up on an ask after 2 s, and asks another. At 50 a second for 40 s it's much
+the same: all 30,000 asks answered, the longest in 1.79 s. In both, every payment was
+passed on, and what the node had at the end was what it was to have.
+
+**[proposed]** What's left of the wait is blocks: the 24 hosts that ask for a new one do
+keep their turns a second, so the last of them have it after 5 s, and a payment asked for
+meanwhile waits for a turn. That's to be looked at with the [threads](threads.md).
 
 ## Order of work
 
 1. **[done]** `--verbose-request-log`, with the measurements that it costs nothing when
    off.
 2. **[done]** `--no-proofs`, on the dev network.
-3. **[proposed]** `replay`, tried with a log recorded from a few nodes of ours.
-4. **[proposed]** Made logs: blocks, transactions, steady. Run against today's node,
-   they should show it stopping for each block. That's the target for
-   [threads](threads.md).
-5. **[proposed]** The other logs, one at a time.
+3. **[done]** `replay`, tried with a log recorded from a few nodes of ours: two that
+   mine and pay each other, and one between them that records. A test does all of it in
+   CI (`etc/loadtest/tests/replay.rs`): it records, replays to a new node, and that node
+   has to come to the same tip.
+4. **[done]** `make mempool`, and what `replay` says of transactions. A test makes a small
+   one and sends it to a new node, in CI.
+5. **[done]** The scenario [in CI](#in-ci).
+6. **[proposed]** The others, one at a time, full blocks first. They should show the node
+   stopping for each block. That's the target for [threads](threads.md).

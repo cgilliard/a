@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# The load test as CI runs it (docs/load-test.md): 240 hosts give a node a steady
+# 30 payments a second and take them from it, while blocks come. It fails if a
+# payment is lost, an answer is wrong, a connection is ended or anything takes
+# longer than the limits below.
+#
+# Usage:
+#   etc/loadtest/run.sh                     two minutes of it
+#   etc/loadtest/run.sh --against <commit>  five minutes of it, twice each at the
+#     node as it is here and at that commit's, in turn; also fails if today's is
+#     clearly slower. If that one didn't do all it was asked, as the rules have
+#     changed since or it has faults of its own, it says so and doesn't compare.
+#   --for <time>                            so long instead, such as 30s
+#
+# What it made and measured is in etc/loadtest/target/run/, and what there is to
+# read in summary.txt there. The payments' signatures are kept in
+# target/signatures: they take most of the time, but only once. The nodes listen
+# on 127.0.0.1, port TABMINER_LOAD_PORT or 62075.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+# The longest wait today is 5.4 to 6.1 s, of a host that asks for a new block. To
+# be tightened as the node gets better. (A few asks are lost on the way, when the
+# system's buffers are full: the tool doesn't ask again, as a node would.)
+limits=(--longest-wait 10s --block-told 2s --tx-told 5s --lost 0 --ended 0 --unanswered 50)
+
+against="" length=""
+while [ $# -gt 0 ]; do
+	case "$1 ${2:-}" in
+		"--against "?*) against=$2 ;;
+		"--for "?*) length=$2 ;;
+		*)
+			echo "usage: run.sh [--against <commit>] [--for <time>]" >&2
+			exit 1
+			;;
+	esac
+	shift 2
+done
+if [ -z "$length" ]; then
+	length=2m
+	[ -z "$against" ] || length=5m
+fi
+
+port=${TABMINER_LOAD_PORT:-62075}
+out=target/run
+rm -rf "$out"
+mkdir -p "$out"
+node=""
+trap '[ -z "$node" ] || kill "$node" 2> /dev/null || true' EXIT
+
+say() {
+	printf '%s\n' "$*" | tee -a "$out/summary.txt"
+}
+
+# build <source directory> <target directory>: the node there, with the dev network.
+build() {
+	cargo build --release --locked --features dev --bin tabminer \
+		--manifest-path "$1/Cargo.toml" --target-dir "$2"
+}
+
+# play <program> <name>: sends the log to a new node of that program. Its report,
+# numbers and the node's log are named so. Fails if replay does.
+play() {
+	local dir=$out/$2.node result=0
+	mkdir -p "$dir"
+	"$1" "${options[@]}" --listener "127.0.0.1:$port" --data-dir "$dir" \
+		< /dev/null > "$out/$2.out" 2>&1 &
+	node=$!
+	until grep -qs "ready!" "$dir/main.log"; do
+		if ! kill -0 "$node" 2> /dev/null; then
+			node=""
+			say "$2: the node didn't start: $(tail -n 3 "$out/$2.out")"
+			return 1
+		fi
+		sleep 0.1
+	done
+	target/release/replay "${limits[@]}" --save "$out/$2.numbers" \
+		"127.0.0.1:$port" "$log" > "$out/$2.txt" || result=$?
+	if ! kill -0 "$node" 2> /dev/null; then
+		echo "FAILED: the node stopped by itself." >> "$out/$2.txt"
+		result=1
+	fi
+	kill "$node" 2> /dev/null || true
+	wait "$node" || true
+	node=""
+	mv "$dir/main.log" "$out/$2.main.log"
+	rm -rf "$dir"
+	say "== $2"
+	say "$(cat "$out/$2.txt")"
+	say ""
+	return "$result"
+}
+
+cargo build --release --locked
+build ../.. target/node
+today=target/node/release/tabminer
+
+log=$out/mempool.log
+target/release/make mempool --for "$length" --signatures target/signatures "$log"
+# What the node is started with is the log's first line: "# tabminer --network ..."
+read -r _ _ first < "$log"
+read -ra options <<< "$first"
+
+failed=0
+if [ -z "$against" ]; then
+	play "$today" today || failed=1
+	exit "$failed"
+fi
+
+# The older node, from its sources alone. (Their times are now, not the commit's:
+# or cargo would take what it built of another commit for this one's.)
+commit=$(git rev-parse --verify "$against^{commit}")
+say "Against $(git log -1 --format='%h, of %cs: %s' "$commit")"
+rm -rf target/older
+mkdir -p target/older
+git -C ../.. archive "$commit" | tar -x -m -C target/older
+older=target/older-node/release/tabminer
+# In turn, so what else the machine does is as likely to slow either. (How slow
+# the older one is doesn't matter here. If anything else was wrong with it, it has
+# no numbers.)
+if grep -qs -- '"--no-proofs"' target/older/src/config.rs; then
+	build target/older target/older-node
+	play "$older" older-1 || true
+else
+	say "It's from before --no-proofs."
+fi
+play "$today" today-1 || failed=1
+if [ -s "$out/older-1.numbers" ]; then
+	play "$older" older-2 || true
+	play "$today" today-2 || failed=1
+	target/release/compare "$out"/older-*.numbers -- "$out"/today-*.numbers \
+		> "$out/compared.txt" || failed=1
+	say "$(cat "$out/compared.txt")"
+else
+	warning="The older node didn't do all it was asked: nothing was compared."
+	say "WARNING: $warning"
+	[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::$warning"
+fi
+exit "$failed"

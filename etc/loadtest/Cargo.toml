@@ -1,0 +1,33 @@
+[package]
+name = "loadtest"
+version = "0.1.0"
+edition = "2024"
+description = "Sends the traffic of request logs to a node: see docs/load-test.md"
+
+# A project of its own, so nothing of it is in the node. It has the node's
+# crate to read and write packets, and to make blocks and transactions, of the
+# dev network.
+[workspace]
+# (run.sh builds an older node there.)
+exclude = ["target"]
+
+[[bin]]
+name = "replay"
+path = "src/main.rs"
+
+[[bin]]
+name = "make"
+path = "src/make.rs"
+
+[[bin]]
+name = "compare"
+path = "src/compare.rs"
+
+[dependencies]
+tabminer = { path = "../..", features = ["dev"] }
+
+[profile.test]
+opt-level = 1
+
+[lints.rust]
+unsafe_code = "forbid"

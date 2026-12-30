@@ -25,6 +25,7 @@
 //!   was refused for what's wrong with that copy alone: then it's asked of
 //!   the next that told of it.
 
+use crate::blake3;
 use crate::domain::Hash;
 use crate::fetch::{MILLI, Micros, SECOND};
 use crate::packet::{
@@ -179,8 +180,10 @@ pub struct Relay {
 	queue: VecDeque<u16>,
 	rooms: Vec<Option<Room>>,
 	bytes: Vec<u8>,
-	/// Asks sent: so each has its own id.
+	/// Asks sent: so each has its own id. And what the ids are made with:
+	/// nobody who can't see an ask can say what answers it.
 	asks: u64,
+	key: [u8; 32],
 	fresh: VecDeque<(Hash, u32)>,
 	/// When what's new is next told.
 	have_at: Micros,
@@ -189,8 +192,9 @@ pub struct Relay {
 }
 
 impl Relay {
-	/// Room for `peers` peer slots. Allocates: made once.
-	pub fn new(peers: usize) -> Self {
+	/// Room for `peers` peer slots, and asks' ids made with the secret `key`.
+	/// Allocates: made once.
+	pub fn new(peers: usize, key: &[u8; 32]) -> Self {
 		let mut known = Vec::with_capacity(peers * KNOWN);
 		touch::vec(&mut known, 0);
 		known.resize(peers * KNOWN, 0);
@@ -212,6 +216,8 @@ impl Relay {
 			rooms: vec![None; ROOMS],
 			bytes,
 			asks: 0,
+			// (Not the one others make their ids with, if they have it too.)
+			key: blake3::derive_key("tabminer 2026-12-29 ids of asks for transactions", key),
 			fresh: VecDeque::with_capacity(FRESH),
 			have_at: 0,
 			entries: Vec::with_capacity(HAVE_MOST),
@@ -450,9 +456,7 @@ impl Relay {
 		out: &mut impl serve::Out,
 	) {
 		self.asks += 1;
-		let mut ask = [0; 16];
-		ask[..8].copy_from_slice(&self.asks.to_le_bytes());
-		ask[8] = room as u8;
+		let ask = self.id_of(room);
 		let peer = &mut self.peers[usize::from(from.peer)];
 		peer.fetching += 1;
 		let mut runs = [Run::default(); MAX_RUNS];
@@ -485,10 +489,21 @@ impl Relay {
 		});
 	}
 
+	/// The id of the last ask, which `room` is for: which room, then what only
+	/// the key makes. An answer to an ask can ban who sent it, so nobody else
+	/// is to be able to make one up.
+	fn id_of(&self, room: usize) -> [u8; 16] {
+		let made = blake3::keyed_hash(&self.key, &self.asks.to_le_bytes());
+		let mut id = [0; 16];
+		id[0] = room as u8;
+		id[1..].copy_from_slice(&made[..15]);
+		id
+	}
+
 	/// The room of the ask `id` to `peer`, if there's one.
 	fn room_of(&self, peer: usize, id: &[u8; 16]) -> Option<usize> {
 		let epoch = self.peers[peer].epoch;
-		let room = usize::from(id[8]);
+		let room = usize::from(id[0]);
 		let r = self.rooms.get(room)?.as_ref()?;
 		let of = r.ask == *id
 			&& r.from
@@ -723,7 +738,7 @@ mod tests {
 	const NOTHING: Pool = Pool(Vec::new());
 
 	fn relay(peers: usize) -> Relay {
-		let mut relay = Relay::new(peers);
+		let mut relay = Relay::new(peers, &[1; 32]);
 		for peer in 0..peers {
 			relay.connect(peer, challenge(peer));
 		}
@@ -791,6 +806,51 @@ mod tests {
 		assert_eq!(relay.waiting(), 0);
 		relay.poll(2, &NOTHING, &mut sent);
 		assert!(sent.asks().is_empty());
+	}
+
+	/// A false answer bans the peer it's from, and anyone can send one in a
+	/// peer's name: so an ask's id can't be known from how many there were,
+	/// nor from another's.
+	#[test]
+	fn what_answers_an_ask_cant_be_guessed() {
+		let ids = |key: u8| {
+			let mut relay = relay(1);
+			relay.key = Relay::new(1, &[key; 32]).key;
+			let mut sent = Sent::default();
+			told(&mut relay, 0, &[id(1), id(2), id(3)]);
+			relay.poll(0, &NOTHING, &mut sent);
+			let asks: Vec<_> = sent.asks().into_iter().map(|(_, _, ask)| ask).collect();
+			assert_eq!(asks.len(), 3);
+			(relay, asks)
+		};
+		let ((mut relay, asks), (_, others)) = (ids(1), ids(2));
+		for (n, ask) in asks.iter().enumerate() {
+			// But for which room it is, nothing's as another's is.
+			let same = |other: &[u8; 16]| {
+				ask[1..]
+					.iter()
+					.zip(&other[1..])
+					.filter(|(a, b)| a == b)
+					.count()
+			};
+			let rest = asks.iter().enumerate().filter(|(other, _)| *other != n);
+			for other in rest.map(|(_, ask)| ask).chain(&others).chain(&[[0; 16]]) {
+				assert!(same(other) < 5, "{ask:?} {other:?}");
+			}
+			let mut guess = *ask;
+			guess[15] ^= 1;
+			// Of a length no part has: it would ban, if it were an answer.
+			let forged = Header {
+				count: 2,
+				..Header::single(Type::TxFragment, guess)
+			};
+			assert_eq!(
+				relay.fragment(0, &forged, &forged.to_bytes(), 1),
+				Came::Nothing
+			);
+			let real = Header { id: *ask, ..forged };
+			assert_eq!(relay.fragment(0, &real, &real.to_bytes(), 1), Came::Ban);
+		}
 	}
 
 	#[test]

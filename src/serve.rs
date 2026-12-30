@@ -8,8 +8,9 @@
 //! until it has had a share ([`SHARE`], a block's parts) or a turn's time
 //! ([`TURN`]) while others wait, and then it goes to the back; or until it
 //! has nothing more, and a moment after ([`HOLD`]), as it may ask for what
-//! follows. (So a host that asks to be sent slowly holds a turn for no
-//! longer than one that asks quickly.) So where many
+//! follows: but not after a transaction, as those are small and many, and
+//! nothing follows one. (So a host that asks to be sent slowly holds a turn
+//! for no longer than one that asks quickly.) So where many
 //! ask for the same block at once, a few have it soon and can send it on,
 //! where all would else have it late and together. A host served sends
 //! its first job's parts at the job's pace: its rate, a burst at a time.
@@ -118,6 +119,13 @@ impl What {
 	fn is_piece(&self) -> bool {
 		matches!(self.asked, Asked::Leaves(_) | Asked::File(_))
 	}
+
+	/// Whether a host that was sent this keeps its turn a moment ([`HOLD`]).
+	/// It may ask for what follows a block, a batch or a unit. With a turn
+	/// kept for each transaction, only [`AT_ONCE`] hosts a second had one.
+	fn holds(&self) -> bool {
+		!self.is_piece() && self.asked != Asked::Tx
+	}
 }
 
 /// The store serves the blocks it keeps, of any branch, batches of the
@@ -191,10 +199,10 @@ struct Line {
 	/// Parts sent in its turn, and when it began.
 	sent: u32,
 	began: Micros,
-	/// Since when it has had nothing to send, in its turn; and whether the
-	/// last it was sent was of leaves or a file.
+	/// Since when it has had nothing to send, in its turn; and whether it
+	/// keeps its turn then, though others wait ([`What::holds`]).
 	idle_since: Option<Micros>,
-	was_piece: bool,
+	holds: bool,
 	/// When its next burst is due.
 	next_at: Micros,
 	/// The block or batch its first job's parts are cut from.
@@ -255,7 +263,7 @@ impl Serve {
 					sent: 0,
 					began: 0,
 					idle_since: None,
-					was_piece: false,
+					holds: true,
 					next_at: 0,
 					slot: None,
 				}
@@ -429,7 +437,7 @@ impl Serve {
 			}
 			if line.jobs.is_empty() {
 				let since = *line.idle_since.get_or_insert(now);
-				if now >= since + HOLD || (waits && line.was_piece) {
+				if now >= since + HOLD || (waits && !line.holds) {
 					line.serving = false;
 					line.host = None;
 					self.release(l);
@@ -507,7 +515,7 @@ impl Serve {
 		let due = self.lines.iter().filter(|line| line.serving);
 		let due = due.map(|line| match line.jobs.is_empty() {
 			// (The time it was idle from is set as it's seen to be.)
-			true if waits && line.was_piece => 0,
+			true if waits && !line.holds => 0,
 			true => line.idle_since.map_or(0, |since| since + HOLD),
 			false => {
 				let next = match self.cap {
@@ -622,7 +630,7 @@ impl Serve {
 		line.next_at = line.next_at.max(now.saturating_sub(CATCH_UP))
 			+ bytes_sent * SECOND / u64::from(job.rate);
 		line.jobs[0] = job;
-		line.was_piece = job.what.is_piece();
+		line.holds = job.what.holds();
 		if finished {
 			self.drop_job(l, 0);
 		}
@@ -877,6 +885,54 @@ mod tests {
 		}
 		// The block was read once.
 		assert_eq!(kept.reads, 1);
+	}
+
+	#[test]
+	fn a_turn_isn_t_kept_after_a_transaction() {
+		let tx = What {
+			asked: Asked::Tx,
+			id: [9; 32],
+			height: 0,
+		};
+		let mut kept = kept(1, 20 * packet::PART_SIZE);
+		kept.items.push((tx, bytes_of(9, 5 * packet::PART_SIZE)));
+		let sizes = Sizes { hosts: 60, ..SIZES };
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		let rate = 10_000_000;
+		let give = |serve: &mut Serve,
+		            kept: &mut Kept,
+		            sent: &mut Sent,
+		            peer: usize,
+		            what: &What,
+		            parts| {
+			let ask = ask(what, &[(0, parts)], rate, 5);
+			let asker = (peer, host(peer as u8));
+			serve
+				.ask(asker, [peer as u8; 16], &ask, sent.now, kept, sent)
+				.unwrap();
+		};
+		// Fifty hosts ask for it at once, and then one for a block, and one
+		// more for the transaction.
+		for peer in 0..50 {
+			give(&mut serve, &mut kept, &mut sent, peer, &tx, 5);
+		}
+		give(&mut serve, &mut kept, &mut sent, 50, &block(1), 20);
+		give(&mut serve, &mut kept, &mut sent, 51, &tx, 5);
+		run(&mut serve, &mut kept, &mut sent, HOLD / 10);
+		// The last two still have their turns, as nobody waits. One who comes
+		// now has that of the one with a transaction, at once.
+		sent.now = HOLD / 10;
+		give(&mut serve, &mut kept, &mut sent, 52, &tx, 5);
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		let last = |peer: usize| sent.packets.iter().rfind(|(_, p, _)| *p == peer).unwrap().0;
+		assert_eq!(last(52), HOLD / 10);
+		for peer in 0..53 {
+			let parts = if peer == 50 { 20 } else { 5 };
+			assert_eq!(of(&sent, peer).len(), parts, "{peer}");
+			// None waits for another's turn to run out.
+			assert!(last(peer) <= HOLD / 10, "{peer}: {}", last(peer));
+		}
 	}
 
 	#[test]

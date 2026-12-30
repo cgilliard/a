@@ -389,7 +389,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<D, P> {
 			pool: Pool::new(crate::network::MAIN, sizes.relay, sizes.pool),
 			best: Vec::new(),
 			mine_leaves: sizes.mine_leaves,
-			relay: Relay::new(sizes.peers),
+			relay: Relay::new(sizes.peers, &key),
 			wallet: None,
 			wallet_saved: 0,
 			aux: None,

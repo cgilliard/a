@@ -1,0 +1,183 @@
+//! `replay`: sends the traffic of one or more request logs to a node.
+
+use loadtest::log::Log;
+use loadtest::numbers::Numbers;
+use loadtest::options::time;
+use loadtest::play::play;
+use loadtest::report::{Limits, faults, report};
+use loadtest::traffic::Traffic;
+use std::net::SocketAddrV4;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Sends the traffic of request logs to a node, as the hosts that sent it, and says
+how the node did. The logs are those of a node given --verbose-request-log.
+
+Usage: replay [options] <node's address:port> <log>...
+
+The node is to begin with the chain that the logs' node began with, and to connect
+to nobody: --no-mine --no-wallet --seed none --max-outbound-peers 0
+
+      --speed <n>            send it <n> times as fast as it was logged (default 1)
+      --save <file>          write how long things took there, for compare: if
+                             nothing was wrong, but that it may have been slow
+  It fails if the node answers wrongly, or doesn't come to the logs' last tip, or:
+      --longest-wait <time>  an answer took longer than this to begin, e.g. 50ms
+      --block-told <time>    a block took longer than this to be passed on
+      --tx-told <time>       a transaction did
+      --lost <n>             more transactions than this weren't passed on that
+                             were in the log (0 if not given)
+      --unanswered <n>       more asks than this weren't answered whole
+      --ended <n>            the node ended more connections than this
+";
+
+struct Options {
+	node: SocketAddrV4,
+	logs: Vec<String>,
+	speed: f64,
+	save: Option<String>,
+	limits: Limits,
+}
+
+fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+	let mut args = args.into_iter();
+	let (mut speed, mut limits, mut rest) = (1.0, Limits::default(), Vec::new());
+	let mut save = None;
+	while let Some(arg) = args.next() {
+		if !arg.starts_with("--") {
+			rest.push(arg);
+			continue;
+		}
+		let value = args.next().unwrap_or_default();
+		let wrong = || format!("{arg} {value}: not one of its values");
+		let count = || value.parse::<usize>().map_err(|_| wrong());
+		match arg.as_str() {
+			"--speed" => {
+				let given = value.parse().ok();
+				let given = given.filter(|n: &f64| (0.001..=1000.0).contains(n));
+				speed = given.ok_or_else(wrong)?;
+			}
+			"--save" if !value.is_empty() => save = Some(value),
+			"--longest-wait" => limits.longest_wait = Some(time(&value).ok_or_else(wrong)?),
+			"--block-told" => limits.block_told = Some(time(&value).ok_or_else(wrong)?),
+			"--tx-told" => {
+				limits.transaction_told = Some(time(&value).ok_or_else(wrong)?);
+			}
+			"--lost" => limits.lost = count()?,
+			"--unanswered" => limits.unanswered = Some(count()?),
+			"--ended" => limits.ended = Some(count()?),
+			_ => return Err(format!("{arg}: no such option")),
+		}
+	}
+	let mut rest = rest.into_iter();
+	let node = rest.next().ok_or("which node?")?;
+	let node = node
+		.parse()
+		.map_err(|_| format!("{node}: not an address:port"))?;
+	let logs: Vec<String> = rest.collect();
+	if logs.is_empty() {
+		return Err("which log?".to_string());
+	}
+	Ok(Options {
+		node,
+		logs,
+		speed,
+		save,
+		limits,
+	})
+}
+
+/// Whether it went as it should.
+fn run(options: &Options) -> Result<bool, String> {
+	let mut traffic = Traffic::default();
+	for name in &options.logs {
+		let of = |error: String| format!("{name}: {error}");
+		let text = std::fs::read_to_string(name).map_err(|error| of(error.to_string()))?;
+		let log = Log::read(&text).map_err(of)?;
+		if log.lines.is_empty() {
+			return Err(of("no packets".to_string()));
+		}
+		if let Some(node) = &log.node {
+			println!("{name}: for {node}");
+		}
+		if log.missing > 0 {
+			println!("{name}: {} packets are missing from it", log.missing);
+		}
+		traffic.add(&log);
+	}
+	let played = play(&traffic, options.node, options.speed)?;
+	print!("{}", report(&traffic, &played));
+	let wrong = faults(&traffic, &played, &options.limits.untimed());
+	if let Some(path) = options.save.as_ref().filter(|_| wrong.is_empty()) {
+		let written = std::fs::write(path, Numbers::of(&played).write());
+		written.map_err(|error| format!("{path}: {error}"))?;
+	}
+	let faults = faults(&traffic, &played, &options.limits);
+	for fault in &faults {
+		println!("FAILED: {fault}.");
+	}
+	Ok(faults.is_empty())
+}
+
+fn main() -> ExitCode {
+	let args: Vec<String> = std::env::args().skip(1).collect();
+	if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+		print!("{USAGE}");
+		return ExitCode::SUCCESS;
+	}
+	match options(args).and_then(|options| run(&options)) {
+		Ok(true) => ExitCode::SUCCESS,
+		Ok(false) => ExitCode::from(2),
+		Err(error) => {
+			eprintln!("error: {error}\nTry 'replay --help'.");
+			ExitCode::FAILURE
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+
+	fn read(line: &str) -> Result<Options, String> {
+		options(line.split_whitespace().map(String::from))
+	}
+
+	#[test]
+	fn options_are_read() {
+		let line = "--speed 2.5 --save c 127.0.0.1:5 a.log --longest-wait 50ms --block-told 1.5s --tx-told 1m \
+		            b.log --lost 2 --unanswered 0 --ended 3";
+		let options = read(line).unwrap();
+		assert_eq!(options.node.port(), 5);
+		assert_eq!(options.logs, ["a.log", "b.log"]);
+		assert_eq!(options.speed, 2.5);
+		assert_eq!(options.save.as_deref(), Some("c"));
+		let limits = Limits {
+			longest_wait: Some(Duration::from_millis(50)),
+			block_told: Some(Duration::from_millis(1500)),
+			transaction_told: Some(Duration::from_secs(60)),
+			lost: 2,
+			unanswered: Some(0),
+			ended: Some(3),
+		};
+		assert_eq!(options.limits, limits);
+	}
+
+	#[test]
+	fn wrong_options_are_said() {
+		for (line, why) in [
+			("", "which node"),
+			("127.0.0.1:5", "which log"),
+			("localhost a.log", "address:port"),
+			("--fast 127.0.0.1:5 a.log", "no such option"),
+			("--speed 0 127.0.0.1:5 a.log", "--speed 0"),
+			("--longest-wait 50 127.0.0.1:5 a.log", "--longest-wait 50"),
+			("--longest-wait -1s 127.0.0.1:5 a.log", "--longest-wait -1s"),
+			("127.0.0.1:5 a.log --ended", "--ended"),
+		] {
+			let said = read(line).err().unwrap();
+			assert!(said.contains(why), "{line}: {said}");
+		}
+	}
+}
