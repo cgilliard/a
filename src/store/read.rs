@@ -10,6 +10,9 @@
 //! What a reader finds may be a block behind, or be gone by the time it reads
 //! it. So it finds nothing then, which is what it would have found a moment
 //! later.
+//!
+//! A block that's yet to be applied may be there too, after the tip ([`Ahead`]):
+//! it's read from memory, and the chain to it is the tip's with it.
 
 use super::{Store, serves};
 use crate::blocks;
@@ -36,6 +39,20 @@ pub(super) struct Last {
 	/// Each at its height modulo `reorg + 1`, and its id.
 	headers: Vec<Header>,
 	ids: Vec<Hash>,
+	/// The blocks after the tip that are yet to be applied, each after the one
+	/// before it: at most [`AHEAD`].
+	pub(super) ahead: Vec<Coming>,
+}
+
+/// The most blocks after the tip that are read before they're applied. (More come
+/// at once only as a node catches up, when nobody waits for them.)
+pub const AHEAD: usize = 4;
+
+/// A block yet to be applied.
+pub(super) struct Coming {
+	header: Header,
+	id: Hash,
+	block: Arc<Vec<u8>>,
 }
 
 impl Last {
@@ -46,6 +63,7 @@ impl Last {
 			swaps: 0,
 			headers: vec![*first; reorg as usize + 1],
 			ids: vec![first.id(); reorg as usize + 1],
+			ahead: Vec::with_capacity(AHEAD),
 		});
 		// Some systems (macOS) allocate a lock when it's first used: that's now.
 		drop(last.lock());
@@ -57,6 +75,7 @@ impl Last {
 	pub(super) fn swapping(&mut self) {
 		self.tip = None;
 		self.swaps += 1;
+		self.ahead.clear();
 	}
 
 	/// The tip is at `height`, and these are all of them.
@@ -73,25 +92,98 @@ impl Last {
 		let at = self.place(header.height);
 		(self.headers[at], self.ids[at]) = (*header, header.id());
 		self.tip = Some(height);
+		// Of those ahead, the first may be the tip now; and if they don't go on
+		// from it, they're of no chain there is.
+		let tip = self.ids[self.place(height)];
+		if self.ahead.first().is_some_and(|coming| coming.id == tip) {
+			self.ahead.remove(0);
+		}
+		if (self.ahead.first()).is_some_and(|coming| coming.header.before != tip) {
+			self.ahead.clear();
+		}
 	}
 
 	fn place(&self, height: u32) -> usize {
 		height as usize % self.headers.len()
 	}
 
-	/// The height of the header whose id is `tip`, if it's one of these; and the
-	/// lowest there is here. A batch from `first` of the chain to it has to be
-	/// one there is.
+	/// The block whose header's id is `id`, of those yet to be applied.
+	fn coming(&self, id: &Hash) -> Option<&Coming> {
+		self.ahead.iter().find(|coming| coming.id == *id)
+	}
+
+	/// The header at `height`, from the lowest there is here to the last ahead.
+	fn header(&self, height: u32) -> &Header {
+		let ours = self.tip.unwrap_or(height);
+		match height.checked_sub(ours + 1) {
+			Some(above) => &self.ahead[above as usize].header,
+			None => &self.headers[self.place(height)],
+		}
+	}
+
+	/// The height of the header whose id is `tip`, if it's one of these, or one
+	/// ahead; and the lowest there is here. A batch from `first` of the chain to
+	/// it has to be one there is.
 	fn batch_to(&self, tip: &Hash, first: u32) -> Option<(u32, u32)> {
 		let ours = self.tip?;
-		let at = self.ids.iter().position(|id| id == tip)?;
-		let height = self.headers[at].height;
 		// (A place not yet filled, of a chain shorter than `reorg`, holds the
 		// first header, whose id is found where the first header is. One
 		// undone, of such a chain, is still at its place.)
 		let lowest = ours.saturating_sub(self.reorg);
-		let there = (lowest..=ours).contains(&height);
-		(there && first.is_multiple_of(packet::BATCH) && first < height).then_some((height, lowest))
+		let height = match self.ids.iter().position(|id| id == tip) {
+			Some(at) => Some(self.headers[at].height).filter(|at| (lowest..=ours).contains(at)),
+			None => self.coming(tip).map(|coming| coming.header.height),
+		}?;
+		(first.is_multiple_of(packet::BATCH) && first < height).then_some((height, lowest))
+	}
+}
+
+/// Where a block is shown to who reads the chain, before it's applied: by the
+/// thread that has checked all else of it.
+pub struct Ahead(Arc<Mutex<Last>>);
+
+impl Ahead {
+	/// `block`, whose header is `header`, can be read from now on: until it no
+	/// longer goes on from the tip, or is the tip, and read as any is. False if it
+	/// isn't after the tip, nor after the last there is here; or if there's no
+	/// room.
+	pub fn push(&self, header: &Header, block: &Arc<Vec<u8>>) -> bool {
+		let id = header.id();
+		let mut last = self.0.lock().unwrap();
+		let Some(height) = last.tip else {
+			return false;
+		};
+		let tip = last.ids[last.place(height)];
+		if id == tip || last.coming(&id).is_some() {
+			return true;
+		}
+		let (height, before) = match last.ahead.last() {
+			Some(coming) => (coming.header.height, coming.id),
+			None => (height, tip),
+		};
+		let after = header.before == before && header.height == height + 1;
+		if !after || last.ahead.len() == AHEAD {
+			return false;
+		}
+		last.ahead.push(Coming {
+			header: *header,
+			id,
+			block: Arc::clone(block),
+		});
+		true
+	}
+
+	/// The block `id` can't be read any more, nor those after it.
+	pub fn forget(&self, id: &Hash) {
+		let mut last = self.0.lock().unwrap();
+		if let Some(at) = last.ahead.iter().position(|coming| coming.id == *id) {
+			last.ahead.truncate(at);
+		}
+	}
+
+	/// None can be read any more.
+	pub fn clear(&self) {
+		self.0.lock().unwrap().ahead.clear();
 	}
 }
 
@@ -117,6 +209,11 @@ impl<D: Disk> Store<D> {
 			self.blocks.reader(blocks),
 			self.state.reader(state),
 		)
+	}
+
+	/// Where this chain's readers are shown a block before it's applied.
+	pub fn ahead(&self) -> Ahead {
+		Ahead(Arc::clone(&self.last))
 	}
 }
 
@@ -155,22 +252,36 @@ impl<D: Disk> Reader<D> {
 		}
 	}
 
-	/// Whether the block of the header at `height` whose id is `id` is kept:
-	/// of any branch. It reads only the pages that say which are.
+	/// The block `id`, if it's one that's yet to be applied. (Looked for before
+	/// those kept: by the time it isn't here it's there.)
+	fn coming(&self, id: &Hash) -> Option<Arc<Vec<u8>>> {
+		let last = self.last.lock().unwrap();
+		last.coming(id).map(|coming| Arc::clone(&coming.block))
+	}
+
+	/// Whether the block of the header at `height` whose id is `id` is kept, of any
+	/// branch, or yet to be applied. It reads only the pages that say which are.
 	pub fn has_block(&mut self, height: u32, id: &Hash) -> Result<bool, Error> {
+		if self.coming(id).is_some() {
+			return Ok(true);
+		}
 		let kept = self.blocks.view()?.get(height, id)?;
 		Ok(kept.is_some_and(|kept| kept.block))
 	}
 
-	/// The block of the header at `height` whose id is `id`, of any branch,
-	/// read into the front of `buf` (room for `block_bytes::MOST`): how many
-	/// bytes, if it's kept.
+	/// The block of the header at `height` whose id is `id`, of any branch, or yet
+	/// to be applied, read into the front of `buf` (room for `block_bytes::MOST`):
+	/// how many bytes, if there's one.
 	pub fn block(
 		&mut self,
 		height: u32,
 		id: &Hash,
 		buf: &mut [u8],
 	) -> Result<Option<usize>, Error> {
+		if let Some(block) = self.coming(id) {
+			buf[..block.len()].copy_from_slice(&block);
+			return Ok(Some(block.len()));
+		}
 		let mut view = self.blocks.view()?;
 		Ok(view.block(height, id, buf)?.map(|block| block.len()))
 	}
@@ -184,7 +295,8 @@ impl<D: Disk> Reader<D> {
 	/// The batch from the height `first` of the chain to `tip`
 	/// (`packet::batch_of`), a `GET_HEADERS`', into the front of `out` (room
 	/// for `packet::BATCH` headers): how many bytes, or `None` if `tip` isn't
-	/// one of the best chain's last headers, or has no such batch.
+	/// one of the best chain's last headers, nor one after it that's yet to be
+	/// applied, or has no such batch.
 	pub fn batch(&self, tip: &Hash, first: u32, out: &mut [u8]) -> Result<Option<usize>, Error> {
 		let last = self.last.lock().unwrap();
 		let Some((height, lowest)) = last.batch_to(tip, first) else {
@@ -196,7 +308,7 @@ impl<D: Disk> Reader<D> {
 		let in_file = (lowest.saturating_sub(first) as usize).min(count);
 		let (finals, rest) = lines[..count].split_at_mut(in_file);
 		for (line, height) in rest.iter_mut().zip(first + in_file as u32..) {
-			*line = last.headers[last.place(height)].to_bytes();
+			*line = last.header(height).to_bytes();
 		}
 		let swaps = last.swaps;
 		drop(last);

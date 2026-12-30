@@ -1,6 +1,6 @@
 //! The node's prompt: what's typed at its terminal, and what's said back.
 //!
-//! A line typed goes to the chain thread, which holds the chain, the pool
+//! A line typed goes to the network thread, which holds the chain, the pool
 //! and the wallet, and answers it ([`answer`]): with text, or with what's to
 //! be done here first. Signing is done here, on the prompt's own thread,
 //! as it takes about a quarter of a second a key; and so is anything that
@@ -24,7 +24,6 @@ use crate::keeper::{Keeper, Out};
 use crate::mining::Hex;
 use crate::name::{self, Name, Record};
 use crate::network::Network;
-use crate::page_file::Disk;
 use crate::peers::{self, Peers, Report, Shown, State};
 use crate::platform;
 use crate::rand::Rng;
@@ -38,7 +37,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// What the prompt asks of the chain thread.
+/// What the prompt asks of the network thread.
 pub enum Request {
 	/// A line typed.
 	Line(String),
@@ -51,7 +50,7 @@ pub enum Request {
 	Proof(crate::stamp::Stamp, Option<String>),
 }
 
-/// What the chain thread answers.
+/// What the network thread answers.
 pub enum Reply {
 	Text(String),
 	/// A plan to be signed, once `ask` is said yes to; and the wallet's
@@ -184,11 +183,11 @@ fn memo_text(memo: &Memo) -> u32 {
 	u32::from_le_bytes(*memo)
 }
 
-/// The chain thread's answer to `request`, with `keeper`'s chain, pool and
+/// The network thread's answer to `request`, with `keeper`'s chain, pool and
 /// wallet, at `secs`, and the peer table `peers` if there's one; addresses
 /// given out are those below `give_out`. A payment goes to the mempool by `out`.
-pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	(keeper, out): (&mut Keeper<D, P>, &mut impl Out),
+pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	(keeper, out): (&mut Keeper<P>, &mut impl Out),
 	request: Request,
 	secs: u64,
 	give_out: u32,
@@ -357,8 +356,8 @@ fn peers_text(report: &Report, all: bool) -> String {
 	said
 }
 
-fn line_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	(keeper, out): (&mut Keeper<D, P>, &mut impl Out),
+fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	(keeper, out): (&mut Keeper<P>, &mut impl Out),
 	line: &str,
 	give_out: u32,
 ) -> Reply {
@@ -566,8 +565,8 @@ fn name_of(text: &str) -> Result<Name, String> {
 }
 
 /// The record of `name` in the state, if it's registered.
-fn record_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn record_of<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	name: &Name,
 ) -> Result<(Name, Option<Record>), String> {
 	match keeper.store().state().name(name.place()) {
@@ -578,8 +577,8 @@ fn record_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The height of the block of the commitment `commitment`, if its slot keeps
 /// it: of the blocks whose commitments may still be revealed.
-fn committed_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn committed_at<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	commitment: &Hash,
 ) -> Result<Option<u32>, String> {
 	let state = keeper.store().state();
@@ -597,8 +596,8 @@ fn committed_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The address `text` says: an address, or `@NAME`, the one the name stands
 /// for.
-fn address_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn address_of<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	text: &str,
 ) -> Result<transaction::Address, String> {
 	let Some(name) = text.strip_prefix('@') else {
@@ -634,8 +633,8 @@ fn new_record(wallet: &Wallet, name: Name, value: Option<transaction::Address>) 
 
 /// A commitment to `name`, to stand for `value`: if it isn't registered, nor
 /// committed to by the wallet still.
-fn to_commit<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn to_commit<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	wallet: &Wallet,
 	name: &str,
 	value: Option<transaction::Address>,
@@ -660,8 +659,8 @@ fn to_commit<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 /// The reveal of the wallet's commitment to `name`: the record it committed
 /// to, or one standing for `value` if that's given; found in the state's
 /// slots, and in time.
-fn to_reveal<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn to_reveal<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	wallet: &Wallet,
 	name: &str,
 	value: Option<transaction::Address>,
@@ -699,8 +698,8 @@ fn to_reveal<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// A new record of the wallet's name `name`, standing for `to`; and, if
 /// `give`, owned by it.
-fn to_update<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn to_update<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	wallet: &Wallet,
 	name: &str,
 	to: transaction::Address,
@@ -728,10 +727,7 @@ fn to_update<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// The wallet's names, and what it's committed to.
-fn names<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
-	wallet: &Wallet,
-) -> String {
+fn names<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>, wallet: &Wallet) -> String {
 	let mut said = String::new();
 	for name in wallet.names() {
 		let record = match record_of(keeper, name) {
@@ -792,7 +788,7 @@ fn named_text(row: &wallet::Row) -> (&'static str, String) {
 	(what, name)
 }
 
-fn status<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn status<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let tip = keeper.tip();
 	let mut said = format!("Block {} {}", tip.height, Hex(&tip.id()));
 	if let Some(to) = keeper.syncing_to() {
@@ -1095,8 +1091,8 @@ fn unpaid_text(unpaid: Unpaid) -> String {
 }
 
 /// `plan`, signed as `bytes`, given to the pool.
-fn signed<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	(keeper, out): (&mut Keeper<D, P>, &mut impl Out),
+fn signed<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	(keeper, out): (&mut Keeper<P>, &mut impl Out),
 	plan: &Plan,
 	bytes: Vec<u8>,
 	secs: u64,
@@ -1184,7 +1180,7 @@ impl Terminal for Stdio {
 	}
 }
 
-/// The prompt: each line typed at `terminal` is asked of the chain thread
+/// The prompt: each line typed at `terminal` is asked of the network thread
 /// by `chain`, and its answer said, until there's no more typed or no chain
 /// thread to answer, or `quit` or `exit` is typed: whether it was. Signs
 /// with keys of `H` on `network`.
@@ -1204,7 +1200,7 @@ pub fn prompt<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	false
 }
 
-/// Asks the chain thread `request`, whose answer is text, and says it:
+/// Asks the network thread `request`, whose answer is text, and says it:
 /// whether it's still there.
 fn asked(
 	terminal: &mut dyn Terminal,
@@ -1219,7 +1215,7 @@ fn asked(
 	true
 }
 
-/// The proof `told` of (`PROOF [FILE]`), read, to ask the chain thread of;
+/// The proof `told` of (`PROOF [FILE]`), read, to ask the network thread of;
 /// or what to say.
 fn to_prove(told: &str) -> Result<Request, String> {
 	use crate::stamp::{self, Unread};
@@ -1255,7 +1251,7 @@ fn to_prove(told: &str) -> Result<Request, String> {
 	Ok(Request::Proof(stamp, document))
 }
 
-/// `line`, typed: whether the chain thread is still there.
+/// `line`, typed: whether the network thread is still there.
 fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	terminal: &mut dyn Terminal,
 	network: &Network,
@@ -1579,7 +1575,7 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// A chain thread of a wallet whose password is `password`, holding one
+	/// A network thread of a wallet whose password is `password`, holding one
 	/// output: what it was given signed, and its secret as set.
 	struct Chain {
 		dir: std::path::PathBuf,
@@ -1664,7 +1660,7 @@ pub(crate) mod tests {
 				.iter()
 				.all(|(hidden, prompt)| !hidden && prompt == "> ")
 		);
-		// Until there's no chain thread to answer.
+		// Until there's no network thread to answer.
 		let script = run(&mut chain, &["gone", "status"]);
 		assert!(script.said.is_empty());
 		assert_eq!(script.typed, ["status"]);
@@ -1774,7 +1770,7 @@ pub(crate) mod tests {
 		assert_eq!(rows(wallet, &[], Some("pending")), "There are no rows");
 	}
 
-	/// A chain thread that stops as it's asked, after it answered: nothing
+	/// A network thread that stops as it's asked, after it answered: nothing
 	/// more is asked of it.
 	#[test]
 	fn the_prompt_ends_when_the_chain_thread_does() {

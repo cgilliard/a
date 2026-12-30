@@ -1,7 +1,6 @@
 use crate::address;
 use crate::address_book::{self, BookFile};
 use crate::aux_node::Aux;
-use crate::chain::{ChainThread, Parts, Queue};
 use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::console::{self, Terminal};
 use crate::cookie::Cookies;
@@ -10,6 +9,7 @@ use crate::keeper::{Signing, Sizes};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
 use crate::mining::{Exchange, Mining};
 use crate::network::MAIN;
+use crate::networking::{NetworkThread, Parts, Queue};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
 #[cfg(not(test))]
 use crate::panic_log;
@@ -109,14 +109,14 @@ pub struct Server {
 	/// When the node mines: everything the miner's thread needs, until `run`
 	/// starts it.
 	mining: Option<Mining>,
-	/// Everything the chain thread needs, until `run` starts it.
-	chain_thread: Option<ChainThread>,
-	/// The prompt's way to the chain thread, until `run` starts the prompt:
+	/// Everything the network thread needs, until `run` starts it.
+	network_thread: Option<NetworkThread>,
+	/// The prompt's way to the network thread, until `run` starts the prompt:
 	/// none in unit tests, whose stdin may be a terminal.
 	prompt: Option<Queue>,
 	/// A new wallet's 12 words, shown on the terminal once it's ready.
 	phrase: Option<String>,
-	/// The queue to the chain thread: the packets of blocks and headers go
+	/// The queue to the network thread: the packets of blocks and headers go
 	/// there.
 	chain: Queue,
 	/// The queue to the request-log thread, which `bind` starts.
@@ -342,7 +342,7 @@ impl Server {
 			relay: config.relay,
 			mine_leaves: config.mine_leaves,
 		};
-		let (chain_thread, chain) = ChainThread::new(Parts {
+		let (network_thread, chain) = NetworkThread::new(Parts {
 			store: chain_store,
 			sync,
 			rules,
@@ -390,7 +390,7 @@ impl Server {
 			stats,
 			stat_log: Some(stat_log),
 			mining,
-			chain_thread: Some(chain_thread),
+			network_thread: Some(network_thread),
 			prompt: (!cfg!(test)).then(|| chain.clone()),
 			phrase,
 			chain,
@@ -574,7 +574,7 @@ impl Server {
 		if let Some(stat_log) = self.stat_log.take() {
 			stat_log.spawn();
 		}
-		if let Some(chain) = self.chain_thread.take() {
+		if let Some(chain) = self.network_thread.take() {
 			chain.spawn();
 		}
 		if let Some(mining) = self.mining.take() {
@@ -923,7 +923,7 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
-	/// Of blocks and headers, from a connected peer: to the chain thread.
+	/// Of blocks and headers, from a connected peer: to the network thread.
 	///
 	/// A `TIP` from an address we have no entry for (we restarted, say) is
 	/// answered as a stranger's `PING` is: with a header-only `RESET`
@@ -1027,7 +1027,7 @@ enum Handled {
 	/// introduction). Anyone can forge those, so they stay out of the
 	/// request log.
 	Unlogged,
-	/// Handed to the chain thread, which acts on it: not in the request log
+	/// Handed to the network thread, which acts on it: not in the request log
 	/// either, unless it's verbose.
 	Queued,
 }
@@ -1500,7 +1500,7 @@ mod tests {
 	#[test]
 	fn blocks_and_headers_are_asked_of_the_chain_thread() {
 		// A connected peer's ask for a block the node hasn't is answered
-		// NO_BLOCK, by the chain thread, through its own copy of the
+		// NO_BLOCK, by the network thread, through its own copy of the
 		// socket; a stranger's isn't answered. So is an ask for the state at
 		// a point it doesn't serve (NO_STATE).
 		let dir = temp_dir("chain-thread");
@@ -2306,7 +2306,7 @@ mod tests {
 					&packet(Type::BlockFragment, [4; 16]),
 					peer_addr,
 					Instant::now(),
-				); // to the chain thread, which there isn't
+				); // to the network thread, which there isn't
 				server.on_packet(&packet(Type::Reset, [7; 16]), peer_addr, Instant::now()); // not its challenge
 				server.on_packet(&packet(Type::Goodbye, [7; 16]), peer_addr, Instant::now()); // not our challenge
 				server.on_packet(
@@ -2494,7 +2494,7 @@ mod tests {
 
 	/// A TIP from a fixed peer we're introducing ourselves to isn't answered
 	/// with a RESET: our introduction will reconnect us. From an address with
-	/// no entry, it is; and from a connected peer, it's the chain thread's.
+	/// no entry, it is; and from a connected peer, it's the network thread's.
 	#[test]
 	fn a_tip_gets_a_reset_only_from_an_address_with_no_entry() {
 		let dir = temp_dir("tip_reset");
@@ -2797,7 +2797,7 @@ mod tests {
 		// A packet that is one, but false.
 		let false_hello = packet::hello([5; 16], [6; 16]);
 		client.send_to(&false_hello, addr).unwrap();
-		// What the chain thread answers.
+		// What the network thread answers.
 		let mut runs = [packet::Run::default(); packet::MAX_RUNS];
 		runs[0] = packet::Run { first: 0, count: 1 };
 		let ask = packet::GetBlock {

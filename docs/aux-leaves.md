@@ -291,7 +291,7 @@ As built:
   in place (`HASH.part`), with the values it gave and made into the tree, so a
   file fetched whole needs no second pass. It's renamed when whole.
 - **`file add PATH`** copies the file into `files/`, hashing it and making its
-  tree as it goes, on the prompt's thread, so the chain thread never waits on
+  tree as it goes, on the prompt's thread, so the network thread never waits on
   it. `file get HASH [max=SIZE]` fetches one by its hash, at most 1 GiB unless
   it says. `file remove HASH` lets go of one held by either; `file` lists
   them.

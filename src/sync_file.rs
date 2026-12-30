@@ -25,6 +25,11 @@
 //! So is a sync cut short: `sync.new` and `sync.tmp` go when it's opened.
 //! The headers are cheap to sync again.
 //!
+//! A chain that goes on from the store's tip begins in memory: up to [`FEW`]
+//! headers of it. For a node that has caught up that's all there ever is, so it
+//! waits for no disk as each block is told of; and if it stops before it has a
+//! block, it isn't left with a header whose block may be nowhere.
+//!
 //! [`Ours`] is the chain header sync goes by: the store's, and above
 //! `from`, this file's.
 //!
@@ -37,8 +42,9 @@ use crate::header::{self, Header};
 use crate::header_sync::Chain;
 use crate::page_file::{Disk, io_error};
 use crate::platform;
-use crate::store::Store;
+use crate::store::Known;
 use crate::target::Work;
+use crate::touch;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,9 +62,13 @@ const BYTES: u64 = header::BYTES as u64;
 /// How many headers are moved at once, on the stack.
 const RUN: usize = 64;
 
-/// `sync.dat`, as its head says.
+/// The most headers of a chain that are kept in memory, before they go to
+/// `sync.dat`.
+pub const FEW: usize = 16;
+
+/// The chain: in `sync.dat`, as its head says, or in memory ([`SyncFile::few`]).
 struct Synced {
-	file: File,
+	file: Option<File>,
 	from: u32,
 	tip: u32,
 	work: Work,
@@ -78,6 +88,8 @@ pub struct SyncFile {
 	/// `sync.dat`, `sync.new`, `sync.tmp`, and the directory they're in.
 	paths: [PathBuf; 4],
 	chain: Option<Synced>,
+	/// The chain's headers, if they aren't in the file: the lowest first.
+	few: Vec<Header>,
 	keeping: Option<Keeping>,
 	/// A write failed: nothing more is written until it's opened again, as
 	/// for `headers.dat`.
@@ -107,9 +119,12 @@ pub fn open(dir: &Path) -> Result<SyncFile, Error> {
 			synced
 		}
 	};
+	let mut few = Vec::with_capacity(FEW);
+	touch::vec(&mut few, Header::default());
 	Ok(SyncFile {
 		paths: [dat, new, tmp, dir.into()],
 		chain,
+		few,
 		keeping: None,
 		failed: false,
 	})
@@ -154,7 +169,7 @@ fn read_head(file: File, path: &Path) -> Result<Option<Synced>, Error> {
 		&& from <= tip
 		&& size >= HEAD as u64 + (u64::from(tip - from) + 1) * BYTES;
 	Ok(whole.then_some(Synced {
-		file,
+		file: Some(file),
 		from,
 		tip,
 		work,
@@ -204,9 +219,12 @@ impl SyncFile {
 		if height < c.from || height > c.tip {
 			return Ok(None);
 		}
+		let Some(file) = &c.file else {
+			return Ok(Some(self.few[(height - c.from) as usize]));
+		};
 		let mut bytes = [0; header::BYTES];
 		let at = offset(c.from, height);
-		(c.file.read_at(&mut bytes, at)).map_err(|e| io_error(&self.paths[0], &e))?;
+		(file.read_at(&mut bytes, at)).map_err(|e| io_error(&self.paths[0], &e))?;
 		let header = Header::from_bytes(&bytes);
 		if header.height != height {
 			return Err(problem(&self.paths[0], StoreFileProblem::BadPage(at)));
@@ -231,17 +249,32 @@ impl SyncFile {
 	}
 
 	/// `header`, after the tip, and the chain's work with it, `work`. With
-	/// no chain, `header` is after the store's tip: a chain of it alone.
-	/// There for good when this returns.
+	/// no chain, `header` is after the store's tip: a chain of it alone, in
+	/// memory. What's in the file is there for good when this returns.
 	pub fn extend(&mut self, header: &Header, work: Work) -> Result<(), Error> {
 		self.writable()?;
 		let Some(c) = &mut self.chain else {
-			return self.replace(header, header.height, work, false);
+			self.few.clear();
+			self.few.push(*header);
+			self.chain = Some(Synced {
+				file: None,
+				from: header.height,
+				tip: header.height,
+				work,
+			});
+			return Ok(());
 		};
 		assert_eq!(header.height, c.tip + 1, "the header after the tip");
+		let Some(file) = &mut c.file else {
+			if self.few.len() == FEW {
+				return self.replace(header, header.height, work, false);
+			}
+			self.few.push(*header);
+			(c.tip, c.work) = (header.height, work);
+			return Ok(());
+		};
 		let at = offset(c.from, header.height);
 		let head = head_of(c.from, header.height, &work);
-		let file = &mut c.file;
 		let result = (file.write_at(&header.to_bytes(), at))
 			.and_then(|()| file.sync())
 			.and_then(|()| file.write_at(&head, 0))
@@ -250,6 +283,21 @@ impl SyncFile {
 		let c = self.chain.as_mut().expect("a chain");
 		(c.tip, c.work) = (header.height, work);
 		Ok(())
+	}
+
+	/// The chain is in the file, if there's one: for before a state is swapped in
+	/// along it, which this file finishes if the power goes.
+	pub fn write(&mut self) -> Result<(), Error> {
+		match &self.chain {
+			Some(Synced {
+				file: None, work, ..
+			}) => {
+				let (last, work) = (*self.few.last().expect("a chain"), *work);
+				self.writable()?;
+				self.replace(&last, last.height, work, false)
+			}
+			_ => Ok(()),
+		}
 	}
 
 	/// Headers of the chain to `tip` that link down to it: `headers`, from
@@ -340,7 +388,16 @@ impl SyncFile {
 				while at < from {
 					let n = ((from - at) as usize).min(RUN);
 					let run = &mut buf[..n * header::BYTES];
-					c.file.read_at(run, offset(c.from, at))?;
+					match &c.file {
+						Some(file) => file.read_at(run, offset(c.from, at))?,
+						None => {
+							let few = &self.few[(at - c.from) as usize..];
+							let lines = run.as_chunks_mut::<{ header::BYTES }>().0;
+							for (line, header) in lines.iter_mut().zip(few) {
+								*line = header.to_bytes();
+							}
+						}
+					}
 					tmp.write_at(run, offset(low, at))?;
 					at += n as u32;
 				}
@@ -372,7 +429,7 @@ impl SyncFile {
 			.and_then(|()| platform::open_read_write(dat));
 		let file = self.written(0, renamed)?;
 		self.chain = Some(Synced {
-			file,
+			file: Some(file),
 			from: low,
 			tip: tip.height,
 			work,
@@ -385,15 +442,15 @@ impl SyncFile {
 
 	/// The chain synced goes, if there's one: it's refused.
 	pub fn forget(&mut self) -> Result<(), Error> {
-		if self.chain.take().is_some() {
-			remove(&self.paths[0])?;
+		match self.chain.take() {
+			Some(Synced { file: Some(_), .. }) => remove(&self.paths[0]),
+			_ => Ok(()),
 		}
-		Ok(())
 	}
 
-	/// Lets the chain go if `store`'s has caught up with it, or doesn't go
+	/// Lets the chain go if the store's has caught up with it, or doesn't go
 	/// on to it: for after the store's tip moves, and as it's opened.
-	pub fn check<D: Disk>(&mut self, store: &Store<D>) -> Result<(), Error> {
+	pub fn check<D: Disk>(&mut self, store: &Known<D>) -> Result<(), Error> {
 		let Some(c) = &self.chain else {
 			return Ok(());
 		};
@@ -408,29 +465,28 @@ impl SyncFile {
 			}
 			_ => false,
 		};
-		if !goes_on {
-			self.chain = None;
-			remove(&self.paths[0])?;
+		match goes_on {
+			true => Ok(()),
+			false => self.forget(),
 		}
-		Ok(())
 	}
 }
 
-/// The chain header sync goes by: `store`'s, and above `sync`'s `from`,
+/// The chain header sync goes by: the store's, and above `sync`'s `from`,
 /// `sync`'s. `proof` checks a chain's proof, for
 /// [`Chain::proof`]. A read or write that fails is kept, and seen by
 /// [`Ours::failed`]: the store's files can't be gone on with then.
 pub struct Ours<'a, D: Disk, P> {
-	pub store: &'a Store<D>,
+	pub known: &'a Known<D>,
 	pub sync: &'a mut SyncFile,
 	pub proof: P,
 	failed: Option<Error>,
 }
 
 impl<'a, D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Ours<'a, D, P> {
-	pub fn new(store: &'a Store<D>, sync: &'a mut SyncFile, proof: P) -> Self {
+	pub fn new(known: &'a Known<D>, sync: &'a mut SyncFile, proof: P) -> Self {
 		Self {
-			store,
+			known,
 			sync,
 			proof,
 			failed: None,
@@ -440,6 +496,14 @@ impl<'a, D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Ours<'a, D, P> {
 	/// The first read or write that failed, if one did.
 	pub fn failed(self) -> Option<Error> {
 		self.failed
+	}
+
+	/// `header`, of a block made here after the store's tip, and checked: it's the
+	/// chain, as there's none.
+	pub fn after_tip(&mut self, header: &Header) {
+		let (tip, work) = (self.known.tip(), self.known.work());
+		let work = work.with(&self.known.adds(tip));
+		self.extend(header, work);
 	}
 
 	fn kept<T>(&mut self, result: Result<T, Error>, or: T) -> T {
@@ -456,20 +520,20 @@ impl<'a, D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Ours<'a, D, P> {
 
 impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 	fn height(&mut self) -> u32 {
-		self.sync.tip().unwrap_or(self.store.tip().height)
+		self.sync.tip().unwrap_or(self.known.tip().height)
 	}
 
 	fn ours(&mut self, height: u32) -> Option<Header> {
 		let header = match self.above(height) {
 			true => self.sync.header(height),
-			false => self.store.header(height),
+			false => self.known.header(height),
 		};
 		self.kept(header, None)
 	}
 
 	fn work_to(&mut self, height: u32) -> Work {
 		if !self.above(height) {
-			let work = self.store.work_to(height).map(Option::unwrap_or_default);
+			let work = self.known.work_to(height).map(Option::unwrap_or_default);
 			return self.kept(work, Work::default());
 		}
 		// Down from the tip, each header's work taken off.
@@ -480,7 +544,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 			let Some(before) = self.ours(above - 1) else {
 				return Work::default();
 			};
-			work = work.without(&self.store.adds(&before));
+			work = work.without(&self.known.adds(&before));
 		}
 		work
 	}
@@ -510,7 +574,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 	}
 
 	fn horizon(&mut self) -> u32 {
-		self.store.horizon()
+		self.known.horizon()
 	}
 }
 
@@ -524,7 +588,7 @@ mod tests {
 	};
 	use crate::header_sync::{HeaderSync, Told};
 	use crate::packet::BATCH;
-	use crate::store::{self, tests as stored};
+	use crate::store::{self, Store, tests as stored};
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
 
@@ -553,7 +617,8 @@ mod tests {
 		let mut fetch = Fetch::new(SIZES, [1; 32]);
 		let top = theirs.len() as u32 - 1;
 		let tip = theirs[top as usize];
-		let mut ours = Ours::new(store, file, proof_of(tip.statement));
+		let known = store.known().unwrap();
+		let mut ours = Ours::new(&known, file, proof_of(tip.statement));
 		let told = tip_of(theirs, top, work_of(theirs, top, &rules));
 		assert_eq!(sync.tip(1, &told, NOW, &mut ours), Told::Synced);
 		sync.poll(NOW, &mut fetch, &mut ours);
@@ -587,6 +652,12 @@ mod tests {
 		allocations
 	}
 
+	impl SyncFile {
+		fn is_written(&self) -> bool {
+			self.chain.as_ref().is_some_and(|c| c.file.is_some())
+		}
+	}
+
 	/// `file` has `theirs` from `from` up, to its tip.
 	fn assert_has(file: &SyncFile, theirs: &[Header], from: u32, rules: &Rules) {
 		let top = theirs.len() as u32 - 1;
@@ -614,7 +685,7 @@ mod tests {
 		// chain of more work below does.)
 		drop(file);
 		let mut file = open(&dir).unwrap();
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_has(&file, &theirs, 1, &rules);
 		// A chain of more work parting from it at 4,000: ours to there is
 		// kept below it.
@@ -626,7 +697,8 @@ mod tests {
 		grow(&mut more, 1, 2, &rules);
 		let top = more.len() as u32 - 1;
 		let told = tip_of(&more, top, work_of(&more, top, &rules));
-		let mut ours = Ours::new(&store, &mut file, proof_of([0; 32]));
+		let known = store.known().unwrap();
+		let mut ours = Ours::new(&known, &mut file, proof_of([0; 32]));
 		let mut sync = HeaderSync::new(SIZES.peers, rules, 4);
 		assert_eq!(sync.tip(2, &told, NOW, &mut ours), Told::Extended);
 		assert!(ours.failed().is_none());
@@ -645,12 +717,64 @@ mod tests {
 		let (dir, store, mut file) = fresh("sync-one");
 		let theirs = chain_of(1, 1, &rules);
 		let told = tip_of(&theirs, 1, work_of(&theirs, 1, &rules));
-		let mut ours = Ours::new(&store, &mut file, proof_of([0; 32]));
+		let known = store.known().unwrap();
+		let mut ours = Ours::new(&known, &mut file, proof_of([0; 32]));
 		let mut sync = HeaderSync::new(SIZES.peers, rules, 4);
 		assert_eq!(sync.tip(1, &told, NOW, &mut ours), Told::Extended);
 		assert!(ours.failed().is_none());
 		assert_has(&file, &theirs, 1, &rules);
-		assert_has(&open(&dir).unwrap(), &theirs, 1, &rules);
+		// In memory: it isn't there when it's opened again.
+		assert_eq!(open(&dir).unwrap().tip(), None);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_few_headers_after_the_store_s_tip_are_in_memory_and_more_in_the_file() {
+		let rules = easy();
+		let (dir, store, mut file) = fresh("sync-few");
+		let few = FEW as u32;
+		let theirs = chain_of(few + 3, 1, &rules);
+		let written = |file: &SyncFile| {
+			assert_eq!(platform::exists(&dir.join(SYNC_FILE)), file.is_written());
+			file.is_written()
+		};
+		let extend = |file: &mut SyncFile, height: u32| {
+			let work = work_of(&theirs, height, &rules);
+			let header = &theirs[height as usize];
+			assert_eq!(allocations_during(|| file.extend(header, work).unwrap()), 0);
+			assert_has(file, &theirs[..=height as usize], 1, &rules);
+		};
+		for height in 1..=few {
+			extend(&mut file, height);
+			assert!(!written(&file));
+		}
+		// The next takes them all there, and those after it are added.
+		extend(&mut file, few + 1);
+		assert!(written(&file));
+		assert_has(&open(&dir).unwrap(), &theirs[..=FEW + 1], 1, &rules);
+		extend(&mut file, few + 2);
+		assert_has(&open(&dir).unwrap(), &theirs[..=FEW + 2], 1, &rules);
+		file.write().unwrap();
+		assert_has(&file, &theirs[..=FEW + 2], 1, &rules);
+		// Let go, it begins in memory again: where it goes as it is, if it's to.
+		file.forget().unwrap();
+		assert!(!written(&file));
+		file.write().unwrap();
+		assert_eq!(file.tip(), None);
+		(1..=3).for_each(|height| extend(&mut file, height));
+		assert!(!written(&file));
+		file.write().unwrap();
+		assert!(written(&file));
+		assert_has(&file, &theirs[..=3], 1, &rules);
+		assert_has(&open(&dir).unwrap(), &theirs[..=3], 1, &rules);
+		// A chain synced that parts above where the one in memory begins has that
+		// one's headers below it.
+		file.forget().unwrap();
+		(1..=3).for_each(|height| extend(&mut file, height));
+		let mut more = theirs[..=2].to_vec();
+		grow(&mut more, 100, 2, &rules);
+		sync_to(&store, &mut file, &more);
+		assert_has(&file, &more, 1, &rules);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -664,7 +788,8 @@ mod tests {
 		let mut less = theirs[..=100].to_vec();
 		grow(&mut less, 2_000, 3, &rules);
 		let top = less.len() as u32 - 1;
-		let mut ours = Ours::new(&store, &mut file, proof_of(less[top as usize].statement));
+		let known = store.known().unwrap();
+		let mut ours = Ours::new(&known, &mut file, proof_of(less[top as usize].statement));
 		let mut sync = HeaderSync::new(SIZES.peers, rules, 4);
 		let mut fetch = Fetch::new(SIZES, [1; 32]);
 		let claimed = work_of(&theirs, 3_000, &rules).with(&Work::from_bytes(&[1; 32]));
@@ -710,7 +835,7 @@ mod tests {
 		let (dir, store, mut file) = fresh("sync-dropped");
 		// With no chain, there's nothing to read or let go.
 		assert_eq!(file.header(1).unwrap(), None);
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		file.keep(&[1; 32], 100, &some_headers(100, 5)).unwrap();
 		file.keep(&[1; 32], 90, &some_headers(90, 10)).unwrap();
 		assert!(platform::exists(&dir.join(NEW_FILE)));
@@ -765,7 +890,8 @@ mod tests {
 		assert_eq!(sync_to(&store, &mut file, &theirs), 0, "syncing allocated");
 		assert_eq!(file.tip(), Some(100));
 		assert!(platform::exists(&dir.join(SYNC_FILE)));
-		let mut ours = Ours::new(&store, &mut file, proof_of([0; 32]));
+		let known = store.known().unwrap();
+		let mut ours = Ours::new(&known, &mut file, proof_of([0; 32]));
 		assert_eq!(ours.horizon(), 0);
 		file.forget().unwrap();
 		assert_eq!((file.tip(), file.from()), (None, None));
@@ -782,6 +908,7 @@ mod tests {
 		for header in &theirs[1..] {
 			file.extend(header, Work::default()).unwrap();
 		}
+		file.write().unwrap();
 		drop(file);
 		let path = dir.join(SYNC_FILE);
 		let whole = fs::read(&path).unwrap();
@@ -872,16 +999,16 @@ mod tests {
 		for header in &ahead.headers[4..] {
 			file.extend(header, Work::default()).unwrap();
 		}
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_eq!((file.from(), file.tip()), (Some(4), Some(6)));
 		// The store goes on along it.
 		for height in 4..=5 {
 			chain.extend(&mut store, 0).unwrap();
-			file.check(&store).unwrap();
+			file.check(&store.known().unwrap()).unwrap();
 			assert_eq!(file.tip(), Some(6), "{height}");
 		}
 		chain.extend(&mut store, 0).unwrap();
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_eq!(file.tip(), None);
 		assert!(!platform::exists(&dir.join(SYNC_FILE)));
 		// Another branch, taken instead: it doesn't go on to it.
@@ -889,27 +1016,27 @@ mod tests {
 			file.extend(header, Work::default()).unwrap();
 		}
 		chain.extend(&mut store, 2).unwrap();
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_eq!(file.tip(), None);
 		// One after the tip, and the store goes back below where it parts.
 		for header in &chain.after(0).headers[8..] {
 			file.extend(header, Work::default()).unwrap();
 		}
 		store.undo().unwrap();
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_eq!(file.tip(), None);
 		// The store's tip just below it, but not the one it goes on from.
 		chain.undo();
 		for header in &chain.after(0).headers[7..] {
 			file.extend(header, Work::default()).unwrap();
 		}
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_eq!(file.from(), Some(7));
 		store.undo().unwrap();
 		chain.undo();
 		chain.extend(&mut store, 3).unwrap();
 		assert_eq!(store.tip().height, 6);
-		file.check(&store).unwrap();
+		file.check(&store.known().unwrap()).unwrap();
 		assert_eq!(file.tip(), None);
 		drop(store);
 		fs::remove_dir_all(&dir).unwrap();
@@ -921,9 +1048,15 @@ mod tests {
 		let (dir, store, mut file) = fresh("sync-failed");
 		// Where the file is made, a directory.
 		fs::create_dir(dir.join(TMP_FILE)).unwrap();
-		let theirs = chain_of(1, 1, &rules);
-		let told = tip_of(&theirs, 1, work_of(&theirs, 1, &rules));
-		let mut ours = Ours::new(&store, &mut file, proof_of([0; 32]));
+		let top = FEW as u32 + 1;
+		let theirs = chain_of(top, 1, &rules);
+		for height in 1..top {
+			let work = work_of(&theirs, height, &rules);
+			file.extend(&theirs[height as usize], work).unwrap();
+		}
+		let told = tip_of(&theirs, top, work_of(&theirs, top, &rules));
+		let known = store.known().unwrap();
+		let mut ours = Ours::new(&known, &mut file, proof_of([0; 32]));
 		let mut sync = HeaderSync::new(SIZES.peers, rules, 4);
 		assert_eq!(sync.tip(1, &told, NOW, &mut ours), Told::Extended);
 		assert!(ours.failed().is_some());

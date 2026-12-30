@@ -14,7 +14,6 @@ use crate::console::Reply;
 use crate::domain::Hash;
 use crate::keeper::{Fetching, FileFetching, Keeper};
 use crate::mining::Hex;
-use crate::page_file::Disk;
 use std::fmt::Write as _;
 
 pub const USAGE: &str = "\
@@ -54,8 +53,8 @@ file remove HASH                Let go of a file held by file add or file get";
 pub const FILE_MAX: u64 = 1 << 30;
 
 /// The answer to `file` and its `args`. Allocates.
-pub fn file_answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+pub fn file_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	line: &str,
 ) -> Reply {
 	let args: Vec<&str> = line.split_whitespace().skip(1).collect();
@@ -136,8 +135,8 @@ pub(crate) fn file_place(files: &aux_file::Files, hash: &Hash) -> String {
 
 /// Where the files are that the leaves at or under `at` of the block at
 /// `height` name. Allocates.
-fn file_at<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn file_at<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	height: u32,
 	at: Position,
 ) -> Result<String, String> {
@@ -190,8 +189,8 @@ fn most(max: Option<&&str>) -> Result<u64, String> {
 		.ok_or(format!("'{max}' isn't max=SIZE: 1G, 512M, 65536"))
 }
 
-fn file_get<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn file_get<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	hash: &Hash,
 	max: u64,
 ) -> Result<String, String> {
@@ -210,7 +209,7 @@ fn file_get<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn files_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn files_text<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let files = &keeper.aux().expect("kept").files;
 	if files.held().is_empty() {
 		return String::from("No files are held");
@@ -286,8 +285,8 @@ fn height(text: &str) -> Result<u32, String> {
 }
 
 /// The height `text` is, or our tip's if it's `tip`.
-fn height_or_tip<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn height_or_tip<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	text: &str,
 ) -> Result<u32, String> {
 	match text.eq_ignore_ascii_case("tip") {
@@ -324,8 +323,8 @@ pub(crate) fn refusal_text(refusal: Refusal) -> String {
 }
 
 /// The answer to `aux` and its `args`. Allocates.
-pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	args: &[&str],
 ) -> String {
 	if keeper.aux().is_none() {
@@ -407,8 +406,8 @@ pub(crate) fn rule_text(rule: &Rule) -> String {
 	)
 }
 
-pub(crate) fn follow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+pub(crate) fn follow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	rule: Rule,
 ) -> Result<String, String> {
 	match keeper.aux_rules(|rules| rules.follow(rule)).expect("kept") {
@@ -435,8 +434,8 @@ pub(crate) fn follow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-pub(crate) fn unfollow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+pub(crate) fn unfollow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	at: Position,
 ) -> Result<String, String> {
 	match keeper.aux_rules(|rules| rules.unfollow(at)).expect("kept") {
@@ -449,7 +448,7 @@ pub(crate) fn unfollow_rule<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn ours<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn ours<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let mut said = mine_text(keeper);
 	let rules: Vec<String> = keeper
 		.aux()
@@ -470,7 +469,7 @@ fn ours<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -
 	said
 }
 
-fn mine_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn mine_text<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let mine = &keeper.aux().expect("kept").mine;
 	let count = mine.layout().count();
 	let mut said = match count {
@@ -508,8 +507,8 @@ fn mine_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, 
 	said
 }
 
-fn add<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn add<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	value: Hash,
 	place: Place,
 	kind: Kind,
@@ -532,8 +531,8 @@ fn add<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn change<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn change<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	verb: &str,
 	which: Which,
 ) -> Result<String, String> {
@@ -559,8 +558,8 @@ fn change<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn fetch<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn fetch<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	height: u32,
 	at: Position,
 	file: Option<u64>,
@@ -582,8 +581,8 @@ fn fetch<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The block at `height` of our chain: its id and `aux`. (The first's is a
 /// message: it has no leaves.)
-pub(crate) fn block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+pub(crate) fn block<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	height: u32,
 ) -> Result<(Hash, Hash), String> {
 	match keeper.store().header(height) {
@@ -594,8 +593,8 @@ pub(crate) fn block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn block_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn block_text<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	height: u32,
 ) -> Result<String, String> {
 	let (id, aux) = block(keeper, height)?;
@@ -625,8 +624,8 @@ fn block_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	Ok(said)
 }
 
-fn proof_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn proof_text<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	height: u32,
 	at: Position,
 ) -> Result<String, String> {
@@ -659,8 +658,8 @@ fn proof_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	Ok(said)
 }
 
-fn drop_block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn drop_block<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	height: u32,
 ) -> Result<String, String> {
 	let (id, _) = block(keeper, height)?;
@@ -674,7 +673,7 @@ fn drop_block<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn list_text<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn list_text<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let held = keeper.aux().expect("kept").kept.held();
 	if held.is_empty() {
 		return String::from("No blocks' leaves are held");

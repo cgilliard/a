@@ -455,7 +455,7 @@ pub struct HelloOutcome {
 	pub event: HelloEvent,
 }
 
-/// A connected peer, as the chain thread knows it: its address; our
+/// A connected peer, as the network thread knows it: its address; our
 /// challenge to it, which what it sends us carries; its challenge to us,
 /// which what we send it carries; whether we connected to it; and the
 /// least round trip measured, if any was.
@@ -1192,7 +1192,7 @@ impl Peers {
 	}
 
 	/// Into `out`, the connected peers, as many as it has room for: so the
-	/// chain thread has them with no lock held. Allocates nothing.
+	/// network thread has them with no lock held. Allocates nothing.
 	pub fn links_into(&self, out: &mut Vec<Link>) {
 		out.clear();
 		let connected = self.map.iter().filter(|(_, p)| p.state == State::Connected);

@@ -1,6 +1,6 @@
 //! The threads that serve peers: blocks, batches of headers, the state at a
 //! sync point, transactions, and aux leaves and files (`GET_BLOCK` and the
-//! like). They answer whatever the chain thread is busy with, as nothing they
+//! like). They answer whatever the node is busy with, as nothing they
 //! read is locked while it works. See "Threads" in `docs/protocol.md`.
 //!
 //! - **The serving thread** takes the asks from a queue of its own, which the
@@ -16,7 +16,7 @@
 //! what it reads is the chain as it was after some block, whatever's being
 //! written.
 //!
-//! A read of the chain that fails stops the chain, as one of the chain thread's
+//! A read of the chain that fails stops the chain, as one of the network thread's
 //! does, and this too. One of a leaf or a file is only logged.
 
 use crate::aux_file;

@@ -12,7 +12,7 @@
 //!
 //! # Following the chain
 //!
-//! The chain thread owns the wallet and tells it of each block it takes
+//! The network thread owns the wallet and tells it of each block it takes
 //! ([`Wallet::taken`]) and undoes ([`Wallet::undone`]). An output paid to
 //! one of its addresses is its own; one of its own that a block spends is
 //! spent. What blocks that can still be undone spent is kept, so an undone
@@ -32,7 +32,7 @@
 //! (`send all` to oneself gathers them). The fee is so much a byte of the
 //! whole transaction. Change less than dust is left to the fee. Whoever
 //! holds the keys signs the plan ([`Keys::sign`]), which takes about a
-//! quarter of a second a key: not on the chain thread. What's spent is held
+//! quarter of a second a key: not on the network thread. What's spent is held
 //! back while the pool has the transaction. A transaction can be replaced
 //! by one that pays more ([`Wallet::bump`]), or by one that pays all of it
 //! back to the wallet ([`Wallet::cancel`]); the pool takes a replacement
@@ -466,7 +466,7 @@ pub const fn bytes(signers: usize, inputs: usize, outputs: usize) -> usize {
 	COUNTS + signers * (SIGNER + SIGNATURE_SIZE) + inputs * INPUT + outputs * OUTPUT
 }
 
-/// The wallet, as the chain thread holds it.
+/// The wallet, as the network thread holds it.
 pub struct Wallet {
 	/// Its file, and the one it's written to first.
 	path: PathBuf,

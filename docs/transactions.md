@@ -131,12 +131,12 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   sign, for the addresses signing, or when the wallet or `--max-addresses`
   grows. The password is asked for then, and as the node starts only for
   those two.
-- **Who does what:** the chain thread owns the wallet, and follows each block
+- **Who does what:** the network thread owns the wallet, and follows each block
   taken or undone; it allocates nothing for a block that doesn't touch the
   wallet. A payment is handed to the [mempool thread](protocol.md#mempool-thread). The prompt is a thread of its own, on the
-  node's terminal: it asks the chain thread, and signs (about 250 ms a
-  signer) and asks for the password itself, so the chain thread never waits
-  for either.
+  node's terminal: it asks the network thread, and signs (about 250 ms a
+  signer) and asks for the password itself, so the network thread never waits
+  for either. What's asked while a block is applied is answered after it.
 - **What's spent:** an output can be spent once it's in a block. The
   fewest outputs that pay it are spent, the largest first, so the rest stay
   spendable while it waits for a block; `send all` to an own address
@@ -159,7 +159,7 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
 - **Catching up:** at start, from the blocks kept since the last it followed;
   if those aren't kept (a state was taken, or it's older than the store
   goes back), by reading the whole state, as when restoring. Reading the
-  state is done on the chain thread, so the node doesn't follow the chain
+  state is done on the network thread, so the node doesn't follow the chain
   while it does: about as long as reading the state (see
   [Recovery](#recovery)). Not yet measured at scale.
 - **Options:** `--no-wallet`; `--restore` (asks for the 12 words, never
@@ -559,7 +559,7 @@ name; the names key is the hash of the seed, which is of the phrase. So a
 wallet made again from its phrase reveals what it committed to all the
 same (with `reveal NAME ADDRESS` if the commitment wasn't to address 0),
 whatever its password, which goes into neither. The names key is kept in
-`wallet.dat`, so the chain thread works out commitments without the
+`wallet.dat`, so the network thread works out commitments without the
 password; it shows only the salts, nothing of the keys. A wallet file from
 before names has its names key made once, as it's opened.
 

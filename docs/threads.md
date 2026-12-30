@@ -1,7 +1,7 @@
 # Threads, and the node under load: design
 
 Status, 2026-12-30: being built, in the [order below](#order-of-work); steps 1 to
-3 and 5 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
+5 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
 forward here and still needs a decision, **[built]** what's in the node. Once
 agreed, it replaces "Threads" in [the protocol](protocol.md#threads).
 
@@ -15,8 +15,8 @@ not taken as given.
 
 ## What was wrong
 
-This is as it was on 2026-12-28. (Serving and the mempool are on threads of their
-own since.)
+This is as it was on 2026-12-28. (Serving, the mempool and applying blocks are each on
+threads of their own since.)
 
 One thread, the chain thread, applies blocks and also does nearly all the
 networking. While it does one thing it does nothing else. Only `HELLO`, `PING` and
@@ -79,17 +79,35 @@ UDP ─► reader ┼─ transactions ───► mempool thread
 |---|---|---|
 | Reader | Receives, answers `HELLO` and `PING`, sorts packets into queues. As now | |
 | Timer | Peers: introductions, pings, dialing. As now | |
-| **Network** | Headers, `TIP`s, fetching blocks, state, leaves and files, how fast to ask, passing on new blocks | Applies blocks, syncs files |
+| **Network** [built] | Headers, `TIP`s, fetching blocks, state, leaves and files, how fast to ask, passing on new blocks | Applies blocks, syncs files |
 | **Serving** [built] | Sends what peers ask for | Reads what it sends from the disk |
 | **Disk readers** (4) [built] | Read what serving asks for | |
 | **Mempool** [built] | Checks, keeps and relays transactions | Waits for the chain thread |
-| **Chain** | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
+| **Chain** [built] | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
 | **Wallet** | Follows blocks, reads the state when restoring, answers the prompt | |
 | **Files** | Syncs and names finished files and leaves, `sync.dat`, lets old ones go | |
 | Miner | As now, but reads the state itself to prepare its job | |
 
 Most of them sleep nearly always. The point isn't to use more processors but
 that none waits for another.
+
+**[built] How the network and chain threads share the chain.** They don't: it's handed
+over. The network thread has the chain's files, and gives them to the chain thread
+with one thing to do, to apply a block or to undo one. It gets them back with what
+came of it. So there's never a second writer, nor a lock. Meanwhile the network
+thread goes by what it knew of the chain before: the last headers and their work.
+
+**Until step 6 the network thread still does more than its row says.** It puts in the
+pieces of a state being taken, keeps the wallet, answers the prompt, syncs `sync.dat`
+and the files of leaves, and chooses what the miner's next block has. Three of those
+need the chain's files, so they wait while a block is applied, a second or two for a
+full one: an answer at the prompt, the miner's next job, and beginning to take a
+state. Nothing that peers ask for or send does.
+
+**Its longest step** is checking a full block as the last of it comes: about 15 to
+25 ms, nearly all of it hashing the block and checking its chain's proof. That's once a
+block, and nobody who asks for anything waits for it. [Step 7](#order-of-work) makes it
+shorter.
 
 ### How the others read the chain while it's written
 
@@ -146,25 +164,43 @@ and a thread that was slow catches up the same way as one that just started.
 
 ### Passing a block on before it's applied
 
-**[proposed]** A node offers a block to its peers as soon as its header's work and
-its chain's proof are checked, about 5 ms, and serves it from memory. Bitcoin
+**[agreed, 2026-12-30] [built]** A node offers a block to its peers as soon as it has
+been checked, but for what it does to the state, and serves it from memory. Bitcoin
 does much the same (compact blocks, BIP 152).
 
-What isn't known by then is whether the block's lists do to the state what its
-header says. A block that lies about that still cost its maker a whole block's
-work, every node refuses it when applying it, and passing it on is no offence,
-as now.
+**Its proof of work is checked first,** always. If it weren't, anyone could make up a
+block for nothing, and each node would send its 2 MB on to others: an attack that the
+network makes larger. What has been checked before a node offers a block:
 
-The node's own tip, the one it mines on and syncs others to, moves only once the
-block is applied.
+1. **Its header's work,** at the target our chain has there, as its `TIP` comes: before
+   any of the block is even asked for.
+2. **That these are the header's bytes:** the header has the hash of all that the block
+   spends and makes.
+3. **Its chain's proof,** and that its header says rightly how far the chain comes.
+
+What isn't known by then is whether what it spends is there, and so whether the state
+after it is what its header says. A block that lies about that still cost its maker a
+whole block's work. Every node refuses it when applying it, and passing it on is no
+offence, as before. A node that finds one tells its peers of its real tip again.
+
+- **As many as four** can be offered ahead of the state, each on the one before.
+- **A block that's mined here** goes the same way: it's told of, and then applied.
+- **On the way to another chain,** its tip is offered once our own blocks that aren't
+  on it are undone, and all of its are here.
+- **The node's own tip,** the one it mines on, moves only once the block is applied.
+
+Measured (a laptop, 2 million outputs in the state, 241 peers): a full block is offered
+0 to 7 ms after its last part has come, where it was 2.1 to 2.35 s
+([load test](load-test.md#what-it-found)).
 
 ### A reorg
 
-Each block undone or applied is a commit, and is published, so readers go along
-with it and freed space is used again. Peers are told of a new tip only at the
-end. The pool takes no new transactions into account for mining until then, but
-goes on relaying. **[built, for the pool]** It goes on taking them in too, each held
-to the state there is as it comes, and once more if the chain has moved on since.
+**[built]** Each block undone or applied is a commit, and is published, so readers go
+along with it and freed space is used again. The network thread hands each over by
+itself, and does all else between them and meanwhile. Peers are told of the new tip once
+no more than four blocks are left to apply. Nothing is mined until all are, but the pool
+goes on relaying. It goes on taking transactions in too, each held to the state there is
+as it comes, and once more if the chain has moved on since.
 
 ### Serving
 
@@ -327,25 +363,25 @@ last), then this, so that it's measured with all of them in.
    [what it does](protocol.md#serving-threads). While full blocks are applied, the
    longest wait for a payment asked for fell from 2.05 s to 36 to 45 ms. (A payment
    *sent to* the node still waited for the chain thread, until step 5.)
-4. **The network and chain threads parted,** and blocks passed on before they're
-   applied.
+4. **[built, after step 5] The network and chain threads parted,** and blocks
+   [passed on before they're applied](#passing-a-block-on-before-its-applied): within
+   10 ms of having all of one, where it was over 2 s.
 5. **[built, before step 4] The mempool thread:** see
    [what it does](protocol.md#mempool-thread). While full blocks are applied, 99 of
    100 payments are passed on within 0.25 s, as when no block is, where it was 1.6 s.
    With it, a full pool makes room without moving what it holds: 0.035 ms for each
    payment put in a full 128 MiB, where it was 24 ms half the time and 61 ms at the
    most (a laptop, 2026-12-30).
-6. **The wallet and files threads,** and the miner reading its own job.
+6. **The wallet and files threads,** and the miner reading its own job; and what
+   else the network thread [still does](#the-threads) that's another's.
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**
 9. **The public test network.**
 
 ## To decide
 
-1. **Passing a block on before it's applied.** Recommended: without it, each hop
-   costs seconds at full blocks.
-2. **The rates and the limits above.** They say what "a working server at capacity"
+1. **The rates and the limits above.** They say what "a working server at capacity"
    means here.
-3. **The least hardware a node is meant for.** Recommended: an SSD. On a hard disk
+2. **The least hardware a node is meant for.** Recommended: an SSD. On a hard disk
    it would run, but a long reorg or falling behind would take hours.
-4. **Where the public test network runs, and who pays.** Not needed until step 9.
+3. **Where the public test network runs, and who pays.** Not needed until step 9.

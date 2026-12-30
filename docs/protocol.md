@@ -180,10 +180,10 @@ any state:
 | 19 | `GET_TX` | 1, 85 to 145 bytes | The asker sends; the responder sends `TX_FRAGMENT`s | Asks for runs of parts of a transaction, laid out as `GET_BLOCK` is. *(Proposed.)* |
 | 20 | `GET_LEAVES` | 1, 86 to 146 bytes | The asker sends, for a fetch the operator asked for (`aux get`), and for each block under the follow rules, that for stamps among them; the responder sends `LEAVES` | Asks for runs of parts of the answer for a position of a block's aux tree, laid out as `GET_BLOCK` is but for the position's depth (1) and index (4, little-endian) in place of the height. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
 | 21 | `LEAVES` | 1..75 | The asker | A part of the answer, as `STATE` is of a unit: up to 2,048 leaves, or 16 hashes and up to 8 leaves above them, checked whole against the hash the asker holds. *(Implemented.)* |
-| 23 | `FOLLOWS` | 1, 23 to 53 bytes | Chain thread: sent once connected, if the node follows anything, and to every peer whenever its rules change | The subtrees of blocks' aux trees the sender follows: a count (at most 5), then for each a depth (1), an index (4, little-endian) and whether it follows files (1); none overlapping. Carries the receiver's challenge. See [Aux leaves](aux-leaves.md#following). *(Implemented.)* |
+| 23 | `FOLLOWS` | 1, 23 to 53 bytes | Network thread: sent once connected, if the node follows anything, and to every peer whenever its rules change | The subtrees of blocks' aux trees the sender follows: a count (at most 5), then for each a depth (1), an index (4, little-endian) and whether it follows files (1); none overlapping. Carries the receiver's challenge. See [Aux leaves](aux-leaves.md#following). *(Implemented.)* |
 | 24 | `GET_FOLLOWERS` | 1, exactly 1,400 bytes | Any node or wallet, to find a protocol's nodes; this node asks while fewer than 2 of its peers follow a subtree it does | "Which nodes do you know that follow this?": a depth (1) and index (4), padded to the largest packet, so the answer is never larger. Answered at most once a second a peer. *(Implemented.)* |
-| 25 | `FOLLOWERS` | 1, 29 to 1,229 bytes | Chain thread | The answer: the position, then a count (2) and up to 200 addresses (6 each) of the answerer's other peers whose `FOLLOWS` overlap it; addresses on the answerer's own network only to an asker on it. Ignored unless asked for; the asker tries 2 of them. *(Implemented.)* |
-| 26 | `HAVE_LEAVES` | 1, exactly 59 bytes | Chain thread | "I hold the leaves of this block under this subtree": the block's id (32), the subtree's depth (1) and index (4, little-endian): sent, as the sender comes to hold them (by mining or fetching), to the peers that follow an overlapping subtree. Never what they are: a peer fetching them asks the sender next; one that isn't, for a block among its last 8, under a rule of its own, fetches them; otherwise it's dropped. *(Implemented.)* |
+| 25 | `FOLLOWERS` | 1, 29 to 1,229 bytes | Network thread | The answer: the position, then a count (2) and up to 200 addresses (6 each) of the answerer's other peers whose `FOLLOWS` overlap it; addresses on the answerer's own network only to an asker on it. Ignored unless asked for; the asker tries 2 of them. *(Implemented.)* |
+| 26 | `HAVE_LEAVES` | 1, exactly 59 bytes | Network thread | "I hold the leaves of this block under this subtree": the block's id (32), the subtree's depth (1) and index (4, little-endian): sent, as the sender comes to hold them (by mining or fetching), to the peers that follow an overlapping subtree. Never what they are: a peer fetching them asks the sender next; one that isn't, for a block among its last 8, under a rule of its own, fetches them; otherwise it's dropped. *(Implemented.)* |
 | 27 | `GET_FILE` | 1, 97 to 157 bytes | The asker sends, only for a fetch the operator asked for (`file get`, or a follow rule with `files`); the responder sends `FILE` | Asks for runs of parts of the answer for a part of a held file's tree, laid out as `GET_BLOCK` is but for the file's BLAKE3 hash in place of the block's id, and the part's first chunk and count of chunks (8 each, little-endian; a count of 0 for the root, whatever it is) in place of the height. See [Aux leaves](aux-leaves.md#files). *(Implemented.)* |
 | 28 | `FILE` | 1..75 | The asker | A part of the answer: up to 64 KiB of the file, or the chaining values of up to 1,024 parts below; for the root, after the file's length and with what proves it. Checked whole against the value the asker holds (the hash, at the root); one that doesn't hold bans its sender. *(Implemented.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
@@ -1068,8 +1068,8 @@ neighbours and ask them. Bitcoin has the same push alongside its pull.
 
 ## Blocks between nodes
 
-**Decided, implemented** (the chain thread, see [Chain
-thread](#chain-thread)). How a block gets from the node that has it to the
+**Decided, implemented** (the network thread, see [Network and chain
+threads](#network-and-chain-threads)). How a block gets from the node that has it to the
 nodes that don't. A node that's behind gets the headers first
 (see [Sync](#sync)); then the blocks. How the blocks are fetched in block
 sync and once synced, and so whether the `TIP` keeps its section hashes, is
@@ -1138,9 +1138,10 @@ cheapest first:
    hashing;
 2. whether it knows the header already: then it only notes that this peer
    has that block;
-3. the header after our tip: whether it follows it (its time, and the
-   result it claims against its target: two hashes) and its work, about
-   3 ms; then it's our chain's next header;
+3. the header after our tip: whether what it states is how far the chain has
+   come, by the next position the `TIP` says (one hash); whether it follows our tip
+   (its time, and the result it claims against its target: two hashes); and its work,
+   about 3 ms. Then it's our chain's next header;
 4. another, of a chain of more work claimed than ours: whether what it
    states is how far the chain has come, by the next position it says (one
    hash), and its work, about 3 ms, once per new tip. Then it's a chain to
@@ -1184,8 +1185,12 @@ whose `count` isn't the block's other parts'.
 **`NO_BLOCK` (12): "I don't have that block."** The header alone (22
 bytes), its `id` the `GET_BLOCK`'s request ID: never bigger than what it
 answers. Sent for a block the responder doesn't hold (pruned below its
-window, or never had). The asker stops asking that peer for that block for
-a while and asks the others, without waiting for a timeout. It's no mark
+window, or never had). The asker asks the others, without waiting for a
+timeout, and that peer no more, until a `TIP` of it says it may have the block by
+now: one of the block itself, or of a later one on the chain the asker goes by. (A
+node on its way from one chain to another has the blocks of neither for a while.
+Until 2026-12-30 it was never asked again: so if each of a node's peers had said
+so once, the block didn't come till another connected.) It's no mark
 against the peer: having another chain isn't misbehaving.
 
 ### Following a chain
@@ -1220,10 +1225,20 @@ false, not whoever sent it. So nobody is banned; the header and the
 chain's tip are refused as above (kept with those, so a `TIP` of either is
 known at once, and a chain through the header is refused as its headers
 come), the chain is let go, and the block isn't asked for again. (Until
-2026-12-26 this stopped the chain thread: one block's work could stop
-every node that took it.) One
-that parts within
-it but below the oldest block we can undo (a node that has taken the state
+2026-12-26 this stopped the node's chain: one block's work could stop
+every node that took it.) If it makes more or fewer outputs than its header
+states, that's seen as it comes, before it's passed on: so whoever sent it
+knew, and is banned for a while. (Until 2026-12-30 the header was kept then, and
+the node waited for a block that couldn't come.)
+
+A block is passed on as soon as it's here and all but that is known, **before it's
+applied** (**decided** 2026-12-30): so it may have been told of and sent on by then.
+Its header's work is always checked first, before the block is even fetched. Else
+anyone could make up blocks for nothing, and have the network send them around. See
+[threads](threads.md#passing-a-block-on-before-its-applied).
+
+A chain that parts within
+the horizon but below the oldest block we can undo (a node that has taken the state
 lately) is gone over to by taking the state at a point of it (see
 [State download](#state-download)).
 
@@ -1232,8 +1247,8 @@ lately) is gone over to by taking the state at a point of it (see
 - **Rooms:** each block being fetched has a room of `block_bytes::MOST`
   bytes, a bitmap of the parts that have come (183 bytes), and who sent
   each part. `--fetch-rooms` of them (**implemented**, default 4, 1 to 64,
-  about 8 MB, and as much again for the blocks held as they come before the
-  one they go on from), made once. Parts go straight to their place. When every room
+  about 8 MB, and as many again and one more for the blocks held till they're
+  applied), made once. Parts go straight to their place. When every room
   is taken, the block that the chain of most work needs next goes first.
 - **Lists:** peers that sent the same block's `TIP` with the same section
   hashes back that list. Honest peers all send the block's own. The lists
@@ -1301,7 +1316,7 @@ lately) is gone over to by taking the state at a point of it (see
   trip and a few parts' time (between 100 ms and 10 s). An ask behind
   another to the same peer isn't judged until it's at the front. What's
   missing goes back to be asked for; a part that comes late for an ask
-  that's over is still taken, while its room holds that block. The chain
+  that's over is still taken, while its room holds that block. The network
   thread sleeps until the first of these is due, those asks counted that
   were just sent or just came to the front. (Until 2026-12-28 they weren't:
   a lost end of an ask was seen only after a second, for each block. Tested
@@ -1411,7 +1426,7 @@ the slot and how many times it was used, under a key only the node knows: a
 part is matched to its ask in one look, and nobody else can make an ID that
 matches.
 
-**Proving it** (**implemented**, `src/fetch.rs`, in the chain thread): a
+**Proving it** (**implemented**, `src/fetch.rs`, in the network thread): a
 simulator in the unit tests of ways between nodes, each way how fast, how
 long, how much it holds before it loses (about 50 ms of it), how many it
 loses at random, and when it's down; and peers that send what they're asked
@@ -1445,8 +1460,8 @@ is kept for the next.
    serves: taking blocks, going over to a chain of more work,
    `--fetch-peers` and `--fetch-rooms`. The miner thread keeps only the
    provers: it's given what a block's proof needs, and sends the block back
-   to be checked and taken as any is. *(Done: [Chain
-   thread](#chain-thread).)*
+   to be checked and taken as any is. *(Done; two threads since: [Network and
+   chain threads](#network-and-chain-threads).)*
 6. Two nodes on 127.0.0.1: one mines, the other follows. *(Done: the
    follower takes each block about 0.1 s after it's mined, the first in
    0.85 s while each way is found; stopped for two blocks and started
@@ -1683,7 +1698,7 @@ spare. If the leaves before have no more room, what's left in the policies' leav
 to ordinary payments. A miner with `--mine-leaves 1` mines none that spend from
 policies or change a name.
 
-The miner has no store: the chain thread puts in its job, with the tip,
+The miner has no store: the network thread puts in its job, with the tip,
 the transactions chosen, the outputs they spend and the paths of every
 change of the block, read from the state at the tip. A job has room for
 1,024 changes, 192 policies and 4 MiB of transactions, made at startup: our
@@ -1741,7 +1756,7 @@ known, and banned), is to be decided with block sync.
 ### Header sync
 
 **Decided, implemented** (`src/header_sync.rs`, through `src/fetch.rs`;
-in the chain thread). Down from the tip, never up from genesis.
+in the network thread). Down from the tip, never up from genesis.
 Going up, the headers can't be held to the tip until they reach it: a liar
 can send a branch that looks right header by header and never gets there.
 (Bitcoin goes up, holding each header to its work, and still had to add a
@@ -1936,7 +1951,7 @@ named on the command line with `@<file>`:
   node warns as it starts. The lines have a queue of their own, of whole
   packets (12 MB at the default length), in place of the 24-byte entries'.
   **Without it none of that's made** (**Decided**): the reader, the timer
-  and the chain thread look once a packet at an `Option` that's `None`.
+  and the network thread look once a packet at an `Option` that's `None`.
 - **The request log** (`src/request_log.rs`) has a line for each packet the
   reader acts on from a sender whose address is proven: a PING it answers, a
   PONG it accepts, a HELLO echoing our challenge (completing a handshake, or
@@ -2048,14 +2063,14 @@ socket      │   HELLO, PING, PONG: handled here              │◄──►�
 ```
 
 Today, beside the reader, the timer, the stat and the request-log
-threads: a **chain thread**, which owns the chain ([Chain
-thread](#chain-thread)); a **mempool thread**, which owns the pool ([Mempool
+threads: a **network thread**, which owns the chain, and a **chain thread**, which
+applies blocks to it ([Network and chain threads](#network-and-chain-threads)); a
+**mempool thread**, which owns the pool ([Mempool
 thread](#mempool-thread)); a **serving thread** and its four **disk readers**
 ([Serving threads](#serving-threads)); and unless `--no-mine`, a **miner thread**, and the
 prover's threads it works on (see [Mining, for trying the node
 out](#mining-for-trying-the-node-out)). The workers and the state thread
-drawn above are the plan; the chain thread is the state thread's first
-part.
+drawn above were the first plan; [threads](threads.md) has the one it's built by.
 
 ### Mining, for trying the node out
 
@@ -2071,7 +2086,7 @@ applied to the state. Each is logged to the main log. Measured on 12
 threads: a block every 20 s or so (proven in 19 to 20 s, its work 60 to
 240 ms), 417 to 419 KB each.
 
-The miner has no store: the [chain thread](#chain-thread) hands it a
+The miner has no store: the [network thread](#network-and-chain-threads) hands it a
 **job** each time the tip moves (`mining::Job`): the tip's header and the
 times before it, what a block of no transactions reads of the state (its
 hash, the next position, and the path there, where the reward goes:
@@ -2144,7 +2159,7 @@ between wallets that are peers of them: see
 
 ### State download
 
-**Implemented** (the chain thread's part: `src/keeper/take.rs`, with the
+**Implemented** (the network thread's part: `src/keeper/take.rs`, with the
 units fetched by `src/fetch.rs`). It
 follows (`tmp/z`) closely: the
 state goes in fixed pieces of the tree, each checked on its own; any synced
@@ -2242,7 +2257,7 @@ has at the point (**Decided** 2026-12-27):
 - **Implemented** (`src/state_unit.rs`: units, their forms and the
   receiver's checks; `State::unit` reads one at a point, from the live tree
   and the pasts, allocating nothing). Served (`GET_STATE`, below), and
-  asked for by the chain thread.
+  asked for by the network thread.
 
 **The names and the slots** (**Decided** and **Implemented** 2026-12-27, the
 slots as they are now 2026-12-28: `src/state_unit.rs`, `src/past.rs`,
@@ -2349,7 +2364,7 @@ lists that as open.)
   asked that may be a list (room for 16 lists' parts), and alone if not. So
   what's yet to fetch stays bounded: 1,376 parts, made at startup.
 - A part empty at the point is emptied in what's taken, a batch a commit, a
-  few each time the chain thread is polled. So is one where what's taken
+  few each time the network thread is polled. So is one where what's taken
   has more than 2,048 outputs, before its piece is put (it's asked again,
   as its bytes aren't kept meanwhile): so putting a piece never reads more
   than a piece's worth of what's there.
@@ -2368,7 +2383,7 @@ lists that as open.)
   100 ms away, 34.7 s and 2.7 s; from eight, 3.5 s and 0.58 s, and 6.6 s
   and 1.3 s. (The first second or so is the rate rising, as for a block.)
   At 256 rooms and a 100 ms way, that's up to about 2,500 pieces a
-  second, more than the chain thread puts.
+  second, more than the network thread puts.
 - Rooms and the pool are made at startup: 8 MiB, and under 1 KB a room.
   Nothing allocates while a state is taken (tested from the top to the
   blocks after).
@@ -2403,8 +2418,8 @@ ours, not with the state's size.
   worked out at once, one piece a part; one that isn't its list's isn't
   put, but fetched again, and the connection that sent it all, if one did,
   is banned. Measured (`tests/scale.rs`, 20M outputs): checking was about
-  38% of the chain thread's work in taking a state, and putting the pieces
-  the rest; the chain thread was the limit, at about 1,500 pieces a
+  38% of the network thread's work in taking a state, and putting the pieces
+  the rest; that thread was the limit, at about 1,500 pieces a
   second.
 - **One rule for both trees:** a change to either never frees a page the
   other still has. A tree's layout depends only on its outputs, so a shared
@@ -2538,15 +2553,23 @@ About 16 minutes from one server at the reference's pace, less from more.
    checkpoint): it stops a rewrite of history, and leaves no reason to try
    one, since it would only split the network.
 
-### Chain thread
+### Network and chain threads
 
-**Decided, implemented** (`src/chain.rs`, with the logic in `src/keeper.rs`).
-One thread owns the chain: the store, `sync.dat`, header sync and fetching.
-The reader hands it the messages of these (`TIP`, `BLOCK_FRAGMENT`, `HEADERS`,
-`NO_BLOCK` and the like) from connected peers, by a queue of 2,048 packets
+**Decided, implemented** (`src/networking.rs`, with its logic in `src/keeper.rs`; and
+`src/chain.rs`). The network thread owns the chain: the store, `sync.dat`, header sync
+and fetching. The chain thread applies blocks to the store and undoes them, which
+takes seconds for a full one, and does nothing else. (Until 2026-12-30 they were one.)
+
+The reader hands the network thread the messages of these (`TIP`, `BLOCK_FRAGMENT`,
+`HEADERS`, `NO_BLOCK` and the like) from connected peers, by a queue of 2,048 packets
 (about 3 MB, made once; what doesn't fit is dropped, and asked for again). It
 sends through its own copy of the socket.
 
+- **The store is handed over** to the chain thread with one thing to do: apply the
+  next block, or undo the last. It comes back, by the same queue as packets do, with
+  what came of it. So there's never more than one thread that could write it, nor a
+  lock. Meanwhile the network thread goes by what it knew of the chain before (`Known`:
+  the last headers, their work, and how far the state comes).
 - **Peers:** the peer table's connected ones, copied under its lock every
   250 ms, and when a packet comes from an address it has no slot for (no
   more often than every 50 ms). A peer whose challenges changed (it
@@ -2555,26 +2578,32 @@ sends through its own copy of the socket.
   begins, `sync.dat`'s: header sync keeps there a chain of more work, or
   the headers after the store's tip, told of in `TIP`s.
 - **Blocks along it** are fetched in turn, from the first that isn't the
-  store's: as many at once as there are rooms (`--fetch-rooms`), and as
-  many again held as they come before the one they go on from. Each is held
-  to its header, and its chain's proof checked, as it comes; the one after
-  the store's tip is then taken (`block_check`, and applied), and those held
-  after it. Where the chain parts from the store's, the store's blocks are
-  undone back to there once the first of the other's has come, never more
-  than `MAX_REORG`. With the last block, `sync.dat` goes.
+  store's: as many at once as there are rooms (`--fetch-rooms`), and held as
+  they come, one more than that. None is asked for that there will be no room to
+  hold. Each is held to its header, and its chain's proof checked, as it comes; the
+  one after the store's tip is then applied, and those held after it, one at a time.
+  Where the chain parts from the store's, the store's blocks are undone back to there
+  once the first of the other's has come, never more than `MAX_REORG`. With the last
+  block, `sync.dat` goes.
+- **A block is passed on before it's applied** (see [Following a
+  chain](#following-a-chain)): up to 4 of them are read by the serving thread from
+  where they're held.
 - **A block mined here** is taken as any is, if it's after the tip and
   nothing is synced.
-- **`TIP`s:** of the store's tip, to each peer as it connects, to all when
-  the tip moves, and to all every 30 seconds; and back to a peer whose `TIP`
+- **`TIP`s:** of the last block passed on, to each peer as it connects, to all when
+  that changes, and to all every 30 seconds; and back to a peer whose `TIP`
   claims less work, at most once a second (`ANSWER_EVERY`). None of the
   first header, which has no block.
+- **What needs the store itself waits for it:** what's asked at the prompt, the miner's
+  next job, and taking a state. Each comes before the next block is applied, so a long
+  sync doesn't keep the prompt waiting.
 - **Its wait** is on the queue, for as long as nothing is due, at most
   250 ms.
-- A read or write of the chain's files that fails stops it, as it can't go
-  on: it's logged, and the node goes on without a chain.
+- A read or write of the chain's files that fails, on either thread, stops the chain,
+  as it can't go on: it's logged, and the node goes on without one.
 
 Its memory, made at startup: the rooms and the blocks held, 4 MB a room
-(16 MB by default); and a block's room besides. Following a
+(16 MB by default); one more block held; and a block's room besides. Following a
 chain allocates nothing, from the headers synced to the blocks taken
 (tested). Logged to the main log: each block taken, each mined, blocks
 undone. With `--debug`, the parts of blocks and of batches aren't logged as
@@ -2584,12 +2613,12 @@ they come, as other packets are: a block is up to 1,463 of them.
 
 **Decided, implemented** (`src/mempool.rs`). One thread owns the pool: it takes in
 the transactions that peers tell of, checks them, keeps them, and tells other peers.
-It never waits for the chain thread. While a block is applied, it goes on holding
+It never waits for a block to be applied. Meanwhile it goes on holding
 transactions to the state as it was just before that block.
 
 - **It gets** `HAVE` and `TX_FRAGMENT` from the reader, by a queue of its own of 1,024
-  (about 1.5 MB), and `NO_BLOCK`, which goes to the chain thread too, as it may answer
-  either's ask. The wallet's own payments come by the same queue from the chain thread,
+  (about 1.5 MB), and `NO_BLOCK`, which goes to the network thread too, as it may answer
+  either's ask. The wallet's own payments come by the same queue from the network thread,
   which waits for the answer.
 - **It has its own way to the chain's files,** a view of them after the last block
   applied, as the disk readers have.
@@ -2610,7 +2639,7 @@ transactions to the state as it was just before that block.
   anew.
 - **Mining waits for it:** the miner's next job is made once the pool has followed the
   tip, so that it's of what the next block can have.
-- **An error** reading the chain's files stops the chain thread as one of its own does,
+- **An error** reading the chain's files stops the network thread as one of its own does,
   and this one with it.
 
 Measured (a laptop, 2026-12-30), as for the serving threads below: 30 payments a second
@@ -2631,7 +2660,7 @@ it asked again after its 2 s.
 ### Serving threads
 
 **Decided, implemented** (`src/serving.rs`, by the rules of
-[Serving](#serving)). Peers are answered whatever the chain thread is doing: a
+[Serving](#serving)). Peers are answered whatever the node is doing: a
 full block takes it over a second to apply, and undoing many for a reorg takes
 minutes. So what peers ask for doesn't go by it.
 
@@ -2651,7 +2680,7 @@ minutes. So what peers ask for doesn't go by it.
   some block, whatever is being written (see
   [threads](threads.md#how-the-others-read-the-chain-while-its-written)). The last
   1,009 headers, which a reorg changes, are kept in memory for them.
-- **An error** reading the chain's files stops the chain thread as one of its own
+- **An error** reading the chain's files stops the network thread as one of its own
   does, and serving with it. If a leaf or a file can't be read, it's logged and
   answered `NO_BLOCK`.
 
@@ -3063,7 +3092,10 @@ files in `<data dir>/state/`, and a fourth while syncing:
   cut short is (`sync.new` and `sync.tmp` go when it's opened). The headers
   are cheap to sync again. It goes once the store's tip is its tip, or
   isn't on it. A file of that name that isn't one isn't let go: it's an
-  error, as for the others.
+  error, as for the others. **Up to 16 headers after our tip are kept in memory
+  alone:** for a node that has caught up that's all there ever is, so it waits for no
+  disk as a block is told of. With more, they go to the file. (If the node stops
+  before it has their blocks, it's told of them again.)
 
 The order for a block: write it and its header to `blocks.dat`, and sync;
 then the new tree and its undo record, and sync; then the state's root
@@ -3396,8 +3428,8 @@ and correctness comes from always being able to recover from that.
 | `doing` and `part` modules: what such a list says, done to the state in a leaf of a block, which a tie (`node`) holds to the proof of the list | done: tested, and proven in a chain's proof of blocks known only after their transactions were proven |
 | `chained` module: a chain's proof, a leaf at a time, the first wrapped and each block's first after it a step, the rest wrapped, tied and joined, one after another or many at once; in one room for every leaf and node | done: proven and checked at the main network's level, at most 4.7 GB, or 5.3 GB for blocks of more than one leaf; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (7 zero bits, where the difficulty starts) and, apart from it, the floor (6 zero bits, the easiest it may go), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
-| mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the chain thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
-| `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the chain thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
+| mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the network thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
+| `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the network thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
 | `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |
 | `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][operations on names][secrets shown][proof]`, with a count of the inputs in 3 bytes and of each of the others in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,991 bytes; tested |
@@ -3413,10 +3445,10 @@ and correctness comes from always being able to recover from that.
 | `wots` module: the proof's table of WOTS+ keys, each from a signature of a message, at a layer: 273 rows of chain steps and the ends' one hash, every hash asked of the compression table, the key said on the bus; held row by row, with no program; no allocation after setup | done, not used yet |
 | `compression` and `ask` modules: the table of BLAKE3 compressions that every other table asks to hash for it, matched on the bus by the list that says each; keyed hashes of any length gathered as BLAKE3 does them, a compression a block or parent; no allocation after setup | done, not used yet |
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
-| Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the chain thread (`chain`, `keeper`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
-| The mempool on a thread of its own, whatever the chain thread does: `mempool`, with `pool` and `relay`; see [Mempool thread](#mempool-thread) | done: it follows the chain by itself, and a full pool is as quick as an empty one |
-| Serving on threads of its own, whatever the chain thread does: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
-| Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the chain thread; state download next |
+| Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a network thread and a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the threads (`networking` with `keeper`, and `chain`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
+| The mempool on a thread of its own, whatever block is being applied: `mempool`, with `pool` and `relay`; see [Mempool thread](#mempool-thread) | done: it follows the chain by itself, and a full pool is as quick as an empty one |
+| Serving on threads of its own, whatever block is being applied: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
+| Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the network thread |
 | Workers, routing | later |
 | Bans: temporary, escalating, of an IP, in the peer table; see [Bans](#bans) | done (`bans`, `peers`) |
 | Flood counters, budgets, retransmission | later |

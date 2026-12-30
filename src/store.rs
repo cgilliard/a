@@ -31,9 +31,10 @@
 //!
 //! The best chain's last headers, from the horizon to the tip: 1,009 of
 //! them, 238 KB, however long the chain, with the chain's work to each; and
-//! a copy of them, with their ids, for other threads ([`Reader`]). Below, a header is a read of `headers.dat`. The work to
-//! the horizon is added up from the first header as the store opens: a
-//! read of `headers.dat`, 12.4 MB for a year of the chain.
+//! a copy of them, with their ids, for other threads ([`Reader`]), and one for the
+//! thread that hands the store to another ([`Known`]). Below, a header is a read of
+//! `headers.dat`. The work to the horizon is added up from the first header as the
+//! store opens: a read of `headers.dat`, 12.4 MB for a year of the chain.
 
 use crate::block_check::Rules;
 use crate::blocks::{self, Blocks};
@@ -50,10 +51,12 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod known;
 mod read;
 
+pub use known::Known;
 use read::Last;
-pub use read::Reader;
+pub use read::{AHEAD, Ahead, Reader};
 
 pub const HEADERS_FILE: &str = "headers.dat";
 pub const BLOCKS_FILE: &str = "blocks.dat";
@@ -155,6 +158,43 @@ impl Along for crate::sync_file::SyncFile {
 	fn along(&self, height: u32) -> Result<Option<Header>, Error> {
 		self.header(height)
 	}
+}
+
+/// The work of the chain to the header at `height`, added up from the first: a
+/// read of all of them below it, which are final, by `read` (a run of them, from
+/// the height it's given). What the header after each adds is what `adds` says.
+fn work_below(
+	height: u32,
+	read: impl Fn(u32, &mut [u8]) -> Result<(), Error>,
+	adds: impl Fn(&Header) -> Work,
+) -> Result<Work, Error> {
+	const RUN: usize = 64;
+	let mut buf = [0; RUN * header::BYTES];
+	let (mut work, mut at) = (Work::default(), 0);
+	while at < height {
+		let n = ((height - at) as usize).min(RUN);
+		let run = &mut buf[..n * header::BYTES];
+		read(at, run)?;
+		for line in run.as_chunks::<{ header::BYTES }>().0 {
+			work = work.with(&adds(&Header::from_bytes(line)));
+		}
+		at += n as u32;
+	}
+	Ok(work)
+}
+
+/// The times of `tip` and of up to ten headers before it, which `header` gives by
+/// their heights, the latest last, into `times`: how many.
+fn times_to(
+	tip: &Header,
+	times: &mut [u64; MEDIAN],
+	header: impl Fn(u32) -> Result<Option<Header>, Error>,
+) -> Result<usize, Error> {
+	let n = (tip.height as usize + 1).min(MEDIAN);
+	for (time, height) in times[..n].iter_mut().rev().zip((0..=tip.height).rev()) {
+		*time = header(height)?.expect("a header below the tip").time;
+	}
+	Ok(n)
 }
 
 /// A header whose height isn't its place in `headers.dat`.
@@ -262,22 +302,11 @@ impl<D: Disk> Store<D> {
 		Ok(())
 	}
 
-	/// The chain's work to `height`, at most the tip's, added up from the
-	/// first header: a read of every header below it.
+	/// The chain's work to `height`, no higher than the lowest of `recent`, added
+	/// up from the first header.
 	fn added_to(&self, height: u32) -> Result<Work, Error> {
-		const RUN: usize = 64;
-		let mut buf = [0; RUN * header::BYTES];
-		let (mut work, mut at) = (Work::default(), 0);
-		while at < height {
-			let n = ((height - at) as usize).min(RUN);
-			let run = &mut buf[..n * header::BYTES];
-			self.headers_into(at, run)?;
-			for line in run.as_chunks::<{ header::BYTES }>().0 {
-				work = work.with(&self.adds(&Header::from_bytes(line)));
-			}
-			at += n as u32;
-		}
-		Ok(work)
+		let read = |first, run: &mut [u8]| self.headers.read_run(first, run);
+		work_below(height, read, |header| self.adds(header))
 	}
 
 	fn set_work(&mut self, height: u32, work: Work) {
@@ -610,38 +639,10 @@ impl<D: Disk> Store<D> {
 		self.added_to(height).map(Some)
 	}
 
-	/// The best chain's headers from the height `first` into `out`, a whole
-	/// number of them, to the tip at most: those below `reorg` under the
-	/// tip in one read.
-	fn headers_into(&self, first: u32, out: &mut [u8]) -> Result<(), Error> {
-		let (lines, rest) = out.as_chunks_mut::<{ header::BYTES }>();
-		assert!(rest.is_empty(), "whole headers");
-		let end = u64::from(first) + lines.len() as u64;
-		assert!(end <= u64::from(self.tip.height) + 1, "headers to the tip");
-		let lowest = self.tip.height.saturating_sub(self.reorg);
-		// Those below the lowest of `recent` are final, so in the file.
-		let in_file = (lowest.saturating_sub(first) as usize).min(lines.len());
-		let (finals, recent) = lines.split_at_mut(in_file);
-		// None from the file, for a batch above its last header.
-		if !finals.is_empty() {
-			self.headers.read_run(first, finals.as_flattened_mut())?;
-		}
-		for (at, line) in recent.iter_mut().enumerate() {
-			let height = first + (in_file + at) as u32;
-			*line = self.recent[self.place(height)].to_bytes();
-		}
-		Ok(())
-	}
-
 	/// The times of the tip and of up to ten headers before it, the latest
 	/// last, into `times`: how many. (All in memory: `MAX_REORG` is more.)
 	pub fn times(&self, times: &mut [u64; MEDIAN]) -> Result<usize, Error> {
-		let n = (self.tip.height as usize + 1).min(MEDIAN);
-		for (time, height) in times[..n].iter_mut().rev().zip((0..=self.tip.height).rev()) {
-			let header = self.header(height)?;
-			*time = header.expect("a header below the tip").time;
-		}
-		Ok(n)
+		times_to(&self.tip, times, |height| self.header(height))
 	}
 
 	/// The block of the best chain's header at `height`, read into the
@@ -927,6 +928,7 @@ pub(crate) mod tests {
 
 	/// The store has `chain`, as it should be kept.
 	fn assert_is(store: &mut Store<SimDisk>, chain: &Chain) {
+		assert_known(&known(store), store, chain);
 		let tip = *chain.headers.last().unwrap();
 		assert_eq!(*store.tip(), tip);
 		assert_eq!(
@@ -1017,6 +1019,136 @@ pub(crate) mod tests {
 			assert!(works[at] > works[at - 1]);
 			assert_ne!(works[at].without(&works[at - 1]), works[1], "{at}");
 		}
+	}
+
+	/// What's known of `store`, now.
+	fn known(store: &Store<SimDisk>) -> Known<SimDisk> {
+		let finals = store.headers.disk().clone();
+		store.known_by(store.headers.reader(finals))
+	}
+
+	/// `known` is what `store` would tell of `chain`, which it had when it was told.
+	fn assert_known<D: Disk>(known: &Known<D>, store: &Store<D>, chain: &Chain) {
+		let tip = *chain.headers.last().unwrap();
+		assert_eq!(*known.tip(), tip);
+		assert_eq!(known.reorg(), store.reorg());
+		for header in &chain.headers {
+			assert_eq!(known.header(header.height).unwrap(), Some(*header));
+		}
+		assert_eq!(known.header(tip.height + 1).unwrap(), None);
+		let mut work = Work::default();
+		for (header, after) in chain.headers.iter().zip(1..) {
+			assert_eq!(known.work_to(header.height).unwrap(), Some(work));
+			if after < chain.headers.len() {
+				work = work.with(&store.adds(header));
+				assert_eq!(known.adds(header), store.adds(header));
+			}
+		}
+		assert_eq!(known.work_to(tip.height + 1).unwrap(), None);
+		assert_eq!(known.work(), work);
+		let state = known.state();
+		assert_eq!(state.hash, state_at(chain.models.last().unwrap()));
+		assert_eq!(state.next, chain.models.last().unwrap().len() as u64);
+		assert_eq!(state.tip, if tip.height == 0 { [0; 32] } else { tip.id() });
+	}
+
+	#[test]
+	fn what_s_known_stays_as_it_was_till_it_s_told() {
+		let mut chain = Chain::new();
+		let dir = temp_dir("store-known");
+		let mut store = super::open_reorging(&dir, &first(), &rules(), REORG).unwrap();
+		let mut known = store.known().unwrap();
+		for undo in [0, 0, 0, 0, 0, 1, 2, 3, 0, 1] {
+			// What's done to the store isn't known.
+			let was = chain.clone();
+			for _ in 0..undo {
+				store.undo().unwrap();
+				chain.undo();
+			}
+			for _ in 0..=undo {
+				chain.extend(&mut store, undo).unwrap();
+			}
+			assert_known(&known, &store, &was);
+			let undoable = known.state().undoable;
+			assert_eq!(undoable, (was.headers.len() - 1).min(REORG));
+			store.tell_known(&mut known);
+			assert_known(&known, &store, &chain);
+			assert_eq!(known.horizon(), store.horizon());
+			let mut times = [[0; MEDIAN]; 2];
+			let count = store.times(&mut times[0]).unwrap();
+			assert_eq!(known.times(&mut times[1]).unwrap(), count);
+			assert_eq!(times[0], times[1]);
+		}
+		drop((known, store));
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_block_is_read_before_it_s_applied() {
+		let mut chain = Chain::new();
+		let mut store = on(fresh()).unwrap();
+		let ahead = store.ahead();
+		let mut longer = chain.clone();
+		for n in 0..9 {
+			longer = longer.after(n);
+		}
+		let block = |height: usize| Arc::new(longer.blocks[height].clone());
+		let push = |height: usize| ahead.push(&longer.headers[height], &block(height));
+		// The chain to `height`, as it's read when the tip is at `tip`; or that it
+		// can't be.
+		let read = |store: &Store<SimDisk>, height: usize, there: bool| {
+			let (id, mut reader) = (longer.headers[height].id(), reader(store));
+			let mut buf = vec![0; 100];
+			assert_eq!(reader.has_block(height as u32, &id).unwrap(), there);
+			let len = reader.block(height as u32, &id, &mut buf).unwrap();
+			let block = len.map(|len| &buf[..len]);
+			assert_eq!(block, there.then_some(&longer.blocks[height][..]));
+			let headers = longer.headers[..height].iter();
+			let headers = headers.flat_map(Header::to_bytes).collect::<Vec<u8>>();
+			assert_eq!(batch(store, &id, 0), there.then_some(headers), "{height}");
+		};
+		for height in 1..=4 {
+			chain.extend(&mut store, height - 1).unwrap();
+		}
+		assert_eq!(chain.headers[..], longer.headers[..5]);
+		read(&store, 5, false);
+		// Only what's after the tip, and after that.
+		assert!(!push(3) && !push(6));
+		assert!(push(5) && push(6));
+		// Once each: what's there already is.
+		assert!(push(4) && push(5) && push(6));
+		assert_eq!(store.last.lock().unwrap().ahead.len(), 2);
+		read(&store, 5, true);
+		read(&store, 6, true);
+		read(&store, 7, false);
+		// Applied, it's the tip, and the next goes on from it.
+		chain.extend(&mut store, 4).unwrap();
+		assert_eq!(store.last.lock().unwrap().ahead.len(), 1);
+		read(&store, 5, true);
+		read(&store, 6, true);
+		assert!(push(5) && push(7));
+		// Undone, neither goes on from the tip.
+		store.undo().unwrap();
+		chain.undo();
+		for header in &longer.headers[5..=7] {
+			assert!(batch(&store, &header.id(), 0).is_none());
+		}
+		assert!(push(5) && push(6));
+		// Nor from another.
+		chain.extend(&mut store, 9).unwrap();
+		read(&store, 6, false);
+		assert!(!push(5) && !push(6));
+		store.undo().unwrap();
+		// There's room for so many; and all can be let go of.
+		assert!((5..5 + read::AHEAD).all(push));
+		assert!(!push(5 + read::AHEAD));
+		read(&store, 8, true);
+		ahead.forget(&longer.headers[7].id());
+		read(&store, 6, true);
+		(7..=8).for_each(|height| read(&store, height, false));
+		assert!(push(7));
+		ahead.clear();
+		(6..=8).for_each(|height| read(&store, height, false));
 	}
 
 	/// What another thread would read the chain by, of the disks as they are
@@ -1143,13 +1275,6 @@ pub(crate) mod tests {
 		assert!(!reader.has_block(4, &[9; 32]).unwrap());
 		assert!(!reader.has_block(9, &chain.headers[4].id()).unwrap());
 		assert_eq!(reader.block(4, &[9; 32], &mut buf).unwrap(), None);
-	}
-
-	#[test]
-	#[should_panic(expected = "headers to the tip")]
-	fn headers_past_the_tip() {
-		let store = on(fresh()).unwrap();
-		store.headers_into(0, &mut [0; 2 * header::BYTES]).unwrap();
 	}
 
 	#[test]

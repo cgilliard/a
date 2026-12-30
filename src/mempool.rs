@@ -6,14 +6,14 @@
 //!
 //! - **It gets** `HAVE` and `TX_FRAGMENT` from the reader by a queue of its own,
 //!   and `NO_BLOCK`, which may answer what it asked for; and the wallet's own
-//!   transactions from the chain thread, by the same queue ([`Handle::offer`]).
+//!   transactions from the network thread, by the same queue ([`Handle::offer`]).
 //! - **It holds them to the state** by a reader of its own of the chain's files
 //!   ([`crate::state::Reader`]): the state after the last block applied, whatever
 //!   is being written.
 //! - **It follows the chain by itself.** It looks at which block the state is
 //!   after, and goes there from the last it followed: down to where the two
 //!   chains part, if they do, and up through the blocks, which are kept for a
-//!   week. The chain thread wakes it, but it needs nobody to tell it: a wake lost
+//!   week. The network thread wakes it, but it needs nobody to tell it: a wake lost
 //!   only means it looks a moment later ([`LINKS_EVERY`]).
 //! - **A full block takes thousands** out of the pool, and that's done a few at a
 //!   time ([`AT_ONCE`]), between packets. What comes meanwhile is held to the
@@ -24,7 +24,7 @@
 //! - **Others read** what it holds ([`crate::pool::Texts`]), and none of them ever
 //!   waits for it, but the wallet, for the answer to its own.
 //!
-//! A read of the chain that fails stops the chain, as one of the chain thread's
+//! A read of the chain that fails stops the chain, as one of the network thread's
 //! does, and this too.
 
 use crate::block_body::changes;
@@ -579,7 +579,7 @@ enum Message {
 #[derive(Clone)]
 pub struct Queue(Arc<SyncSender<Message>>);
 
-/// The chain thread's end. It doesn't keep the mempool thread going.
+/// The network thread's end. It doesn't keep the mempool thread going.
 #[derive(Clone)]
 pub struct Handle(Weak<SyncSender<Message>>);
 
@@ -659,7 +659,7 @@ pub fn spawn(
 	failed: impl FnOnce(Error) + Send + 'static,
 ) -> thread::JoinHandle<()> {
 	named_thread("mempool", move || {
-		// (Its end of the queue is gone before that's told: the chain thread may
+		// (Its end of the queue is gone before that's told: the network thread may
 		// be waiting for an answer.)
 		if let Err(error) = run(parts, followed) {
 			failed(error);
@@ -1298,7 +1298,7 @@ mod tests {
 			assert_eq!(it.texts.follows(), world.store.tip().id());
 			assert!(!it.texts.has(&id_of(&pays[at])));
 		}
-		// It ends with the queue, which the chain thread's end doesn't keep.
+		// It ends with the queue, which the network thread's end doesn't keep.
 		drop(it.queue);
 		it.thread.join().unwrap();
 		assert!(it.failed.try_recv().is_err());

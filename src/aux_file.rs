@@ -357,7 +357,7 @@ fn make_tree(data: &Path, tree: &Path, len: u64) -> io::Result<Hash> {
 }
 
 /// Copies the file at `from` into `dir` as a held file, with its tree:
-/// its hash and length. On the prompt's thread, so the chain thread never
+/// its hash and length. On the prompt's thread, so the network thread never
 /// waits on it. Allocates.
 pub fn import(dir: &Path, from: &Path) -> Result<(Hash, u64), Error> {
 	let mut source = File::open(from).map_err(|e| io_error(&e))?;

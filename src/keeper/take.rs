@@ -38,7 +38,6 @@ use crate::fetch::{Batch, Fetch, MILLI, Micros, Who};
 use crate::header::Header;
 use crate::mining::Hex;
 use crate::names::{Names, NamesTree};
-use crate::page_file::Disk;
 use crate::par;
 use crate::slots::{SLOT, Slots, SlotsTree};
 use crate::state::Point;
@@ -46,7 +45,9 @@ use crate::state_tree::{Record, RecordOf, StateTree};
 use crate::state_unit::{
 	self, Form, LIST, MOST_HEIGHTS, PIECE_NAMES, PIECE_OUTPUTS, PIECE_SLOTS, Tree, Unit,
 };
+use crate::store::Store;
 use crate::touch;
+use std::fs::File;
 
 /// What's yet to fetch has room, before another unit that may be a list is
 /// asked beside others, for this and the parts of every one asked that may
@@ -65,6 +66,11 @@ pub(super) const BATCH: usize = if cfg!(test) { 3 } else { 32 };
 /// How long the first piece of a batch waits, at most, for the rest to
 /// come: on a slow way the state goes on meanwhile.
 pub(super) const BATCH_WAIT: Micros = 100 * MILLI;
+
+/// The store: it's here while a state is taken, as no block is applied then.
+fn here(store: &mut Option<Box<Store<File>>>) -> &mut Store<File> {
+	store.as_deref_mut().expect("the store is here")
+}
 
 /// Whether a chain that's ours below `from` parts from ours below the
 /// horizon (`Store::horizon`): then it's refused.
@@ -255,29 +261,19 @@ impl Taking {
 	}
 }
 
-impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
+impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	/// Whether the chain synced parts from ours more than the horizon below
 	/// our tip: it's refused.
 	pub(super) fn parts_too_deep(&mut self) -> bool {
-		let Some(from) = self.sync.from() else {
-			return false;
-		};
-		// Once our tip is on it (its blocks taken, from `from` up), it parts
-		// from ours at our tip, however far above `from` that is.
-		let ours = *self.store.tip();
-		let on = self.sync.header(ours.height);
-		if ours.height >= from && self.kept(on, None) == Some(ours) {
-			return false;
-		}
-		too_deep(from, self.store.horizon())
+		let base = self.base();
+		// (Not while it goes on from our tip.)
+		base < self.known.tip().height && too_deep(base + 1, self.known.horizon())
 	}
 
 	/// The header of the sync point whose state is to be taken now, if one
 	/// is (see the module's doc).
 	fn sync_point(&mut self, out: &mut impl Out) -> Option<Header> {
-		let (Some(best), Some(from)) = (self.sync.tip(), self.sync.from()) else {
-			return None;
-		};
+		let best = self.sync.tip()?;
 		if self.parts_too_deep() {
 			// Not to be: `SyncFile::check` lets a chain go once our tip moves
 			// off it, and header sync refuses one that parts too deep. If it
@@ -291,22 +287,16 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			self.kept(forgot, ());
 			return None;
 		}
-		// Ours to undo: none if our tip is on the chain.
-		let ours = *self.store.tip();
-		let on = self.sync.header(ours.height);
-		let undo = match self.kept(on, None) == Some(ours) {
-			true => 0,
-			false => ours.height - (from - 1),
-		};
-		let state = self.store.state();
+		let (tip, base) = (self.known.tip().height, self.base());
+		let every = self.store().state().sync_every() as u32;
 		let heights = Heights {
 			best,
-			from,
-			tip: ours.height,
-			undo,
-			undoable: state.undoable() as u32,
+			from: base + 1,
+			tip,
+			undo: tip - base,
+			undoable: self.known.state().undoable as u32,
 		};
-		let point = point_of(heights, state.sync_every() as u32)?;
+		let point = point_of(heights, every)?;
 		self.ours(point)
 	}
 
@@ -314,15 +304,19 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// point, gives up, asks for units, empties parts, swaps; and frees what
 	/// went, a batch at a time. Whether there's more to do at once.
 	pub(super) fn take_state(&mut self, fetch: &mut Fetch, out: &mut impl Out) -> bool {
+		// (Once a block that's being applied has been.)
+		if self.store.is_none() {
+			return false;
+		}
 		let wanted = self.sync_point(out);
 		let Some(header) = wanted else {
 			self.taking.stop(fetch);
-			if let Some((point, _)) = self.store.state().taking() {
+			if let Some((point, _)) = self.store().state().taking() {
 				out.log(format_args!(
 					"Gave up the state at {}: it's no longer wanted",
 					point.height
 				));
-				let given = self.store.state_mut().give_up();
+				let given = here(&mut self.store).state_mut().give_up();
 				self.kept(given, ());
 			}
 			return self.tidy();
@@ -335,8 +329,12 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			}
 			self.asked.clear();
 			for held in &mut self.held {
-				held.bytes.clear();
+				held.live = false;
 			}
+			self.ahead.clear();
+			// If the power goes as it's swapped in, the rest is made from there.
+			let written = self.sync.write();
+			self.kept(written, ());
 			out.log(format_args!(
 				"Taking the state at {} {}",
 				header.height,
@@ -350,7 +348,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		let Some((_, Some(next))) = self.taking.point else {
 			// The top first, once what went before is freed.
 			let more = self.tidy();
-			if self.store.state().can_take()
+			if self.store().state().can_take()
 				&& self.taking.asked.is_empty()
 				&& fetch.want_unit(&id, Unit::TOP)
 			{
@@ -372,7 +370,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		while let Some(&(unit, hash)) = self.taking.todo.last() {
 			if hash == self.taking.empty(unit) {
 				// Emptied here, nothing fetched: as many rooms or none.
-				let cleared = self.store.state_mut().clear(unit);
+				let cleared = here(&mut self.store).state_mut().clear(unit);
 				clears += 1;
 				if !self.kept(cleared, true) {
 					more = true;
@@ -409,11 +407,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// Frees a batch of what went, if anything is going and no state is
 	/// being taken. Whether there's more.
 	fn tidy(&mut self) -> bool {
-		let state = self.store.state();
+		let state = self.store().state();
 		if state.can_take() || state.taking().is_some() {
 			return false;
 		}
-		let tidied = self.store.state_mut().tidy();
+		let tidied = here(&mut self.store).state_mut().tidy();
 		self.kept(tidied, false)
 	}
 
@@ -421,7 +419,9 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// the point's, else the top is asked for again.
 	fn swap(&mut self, header: &Header, next: u64, fetch: &mut Fetch, out: &mut impl Out) {
 		let pieces = self.taking.pieces;
-		let swapped = self.store.swap(&self.sync);
+		let store = here(&mut self.store);
+		let swapped = store.swap(&self.sync);
+		store.tell_known(&mut self.known);
 		if !self.kept(swapped, true) {
 			// What's taken differs, though no list said so: from the top
 			// again.
@@ -444,10 +444,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			next,
 			pieces
 		));
-		let after = self
-			.sync
-			.check(&self.store)
-			.and_then(|()| self.refresh_tip());
+		let after = (self.sync.check(&self.known)).and_then(|()| self.read_tip());
 		self.kept(after, ());
 		self.moves += 1;
 		self.told_at = None;
@@ -538,7 +535,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 		if form == Form::List {
 			return self.parts_of(unit, next);
 		}
-		if unit.below().is_some() && self.store.state().crowded(unit)? {
+		if unit.below().is_some() && self.store().state().crowded(unit)? {
 			// The last pushed is first: emptied, then asked again. (Room: it
 			// was asked as one that may be a list.)
 			let t = &mut self.taking;
@@ -632,7 +629,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 				bans += 1;
 			}
 		}
-		let state = self.store.state_mut();
+		let state = here(&mut self.store).state_mut();
 		state.put_pieces(&t.batch, (&t.batched, &t.batched_names, &t.batched_slots))?;
 		t.pieces += t.batch.len() as u64;
 		t.batch.clear();
@@ -670,7 +667,7 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 			tip: header.id(),
 			next,
 		};
-		let state = self.store.state_mut();
+		let state = here(&mut self.store).state_mut();
 		if state.taking().map(|(at, _)| at) != Some(point)
 			&& let Err(e) = state.take(point)
 		{
@@ -684,9 +681,8 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> World<D, P> {
 	/// to fetch is at most `TODO`.
 	fn parts_of(&mut self, unit: Unit, next: u64) -> Result<(), Error> {
 		let t = &mut self.taking;
-		self.store
-			.state_mut()
-			.differs(unit, &t.hashes, &mut t.differ)?;
+		let state = here(&mut self.store).state_mut();
+		state.differs(unit, &t.hashes, &mut t.differ)?;
 		let first = unit.parts(next).start;
 		let empty = t.empty(unit.part(first));
 		for &index in &t.differ {

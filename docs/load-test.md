@@ -324,11 +324,16 @@ what fails there can be run here.
 | When | What | Fails if |
 |---|---|---|
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
+| Every push (`ci.yml`, "full blocks") | two minutes of `make blocks`, on a state of 2 million outputs (`run.sh --full-blocks`) | the same, with limits of its own |
 | Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
 
 - **The limits** are in `run.sh`, above what's measured now: 3 s for the longest wait,
   which is about 1.3 s. They're to be tightened as the node gets better. They only catch
   what's very wrong, as runners differ too much for more.
+- **With full blocks** a node has to tell of a block within 2 s: it does in 0.15 s, and
+  took over 2 s when it applied a block first. A payment has to be passed on within 4 s,
+  as one that's lost on the way is asked for again only after 2 s. The longest wait may
+  be 15 s: that's a host waiting for its turn at a new block, 8 at a time.
 - **Clearly slower** is half as long again, and a tenth of a second longer. Both nodes run
   on the same machine, and of each one's two runs the better counts. `replay --save` keeps
   the numbers and `compare` compares them.
@@ -384,17 +389,23 @@ These 2 s are with the whole state in the system's memory, on a fast disk. With 
 outputs that don't fit there, a full block takes 5 to 8 s. That nothing waits for it is
 what the [threads](threads.md) are for.
 
-**[2026-12-30] Payments no longer wait for a full block.** Serving and the mempool have
-threads of their own since. The same minute, with full blocks:
+**[2026-12-30] Neither payments nor blocks wait for a full block to be applied.** Serving,
+the mempool and applying blocks each have a thread of their own since. The same minute,
+with full blocks:
 
-| | One thread for all | Serving apart | The mempool too |
-|---|---|---|---|
-| A payment asked for, 99 of 100 within | 17 ms | 10 ms | 6 ms |
-| The longest | 2.05 s | 36 to 45 ms | 19 to 20 ms |
-| A payment sent to the node and passed on, 99 of 100 within | | 1.54 to 1.62 s | 0.25 s |
-| All | | 2.08 to 3.51 s | 0.25 s; 2.07 s in one run of two |
-| Packets lost, as the node didn't take them in | 183 | 30 to 377 | 375 to 437 |
-| The node's memory at its peak | 253 MB | 259 MB | 267 MB |
+| | One thread for all | Serving apart | The mempool too | Applying blocks too |
+|---|---|---|---|---|
+| A payment asked for, 99 of 100 within | 17 ms | 10 ms | 6 ms | 6 ms |
+| The longest | 2.05 s | 36 to 45 ms | 19 to 20 ms | 13 to 18 ms |
+| A payment sent to the node and passed on, 99 of 100 within | | 1.54 to 1.62 s | 0.25 s | 0.25 s |
+| All | | 2.08 to 3.51 s | 0.25 s; 2.07 s in one run of two | 0.25 to 0.27 s |
+| A block sent to the node and told of, all within | | | 2.1 to 2.35 s | 0.06 to 0.14 s |
+| Packets lost, as the node didn't take them in | 183 | 30 to 377 | 375 to 437 | 123 to 621 |
+| The node's memory at its peak | 253 MB | 259 MB | 267 MB | 269 MB |
+
+(The time to a block being told of is from when the last of its parts was first sent to
+the node. Half are told of within 2 to 12 ms of that. The longest had parts that were lost
+on the way, and so were asked for again.)
 
 What's left: the packets lost, while a block's parts come from many peers at once. In the
 run with the 2.07 s, an answer the node waited for never reached it, most likely one of

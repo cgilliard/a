@@ -1,12 +1,12 @@
 //! Mining in the node (unless `--no-mine`): a thread of its own that makes a block
-//! after each tip the chain thread gives it ([`Job`]), proves it, does its
+//! after each tip the network thread gives it ([`Job`]), proves it, does its
 //! work, and hands it back ([`Exchange`]), to be checked and taken as any
 //! block is ([`crate::keeper`]), and sent on as any is.
 //!
 //! The miner has no store. What a block reads of the state is in the job:
 //! the hash and the next position ([`AtTip`]), and the outputs the
 //! transactions chosen for it spend, with the paths of all it changes, read
-//! by the chain thread at the tip; and the chain's proof in the tip's
+//! by the network thread at the tip; and the chain's proof in the tip's
 //! block: it's gone on from as it was received, as another node's would
 //! be. The prover's threads are started as mining begins, and the provers
 //! are made then, once: some gigabytes, and a few seconds. The nodes'
@@ -461,7 +461,7 @@ pub struct Made {
 	pub worked: Duration,
 }
 
-/// Where the chain thread hands the miner jobs, and the miner hands back
+/// Where the network thread hands the miner jobs, and the miner hands back
 /// blocks. Its lock is taken a few times a block, and held for a copy.
 pub struct Exchange {
 	desk: Mutex<Desk>,
@@ -1022,8 +1022,34 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// `header`, after `before`, states how far the chain comes, the next output going
+	/// to `next`; and its work is done.
+	pub(crate) fn state_and_work(
+		header: &mut Header,
+		next: u64,
+		(rules, before): (&Rules, &Header),
+	) {
+		let height = before.height + 1;
+		let reach = crate::reach::Reach {
+			height,
+			next,
+			state: header.state,
+			tip: header.before,
+		};
+		header.statement = reach.hash();
+		let target = (rules.schedule).after(rules.began, before.height, before.time);
+		for n in 0u64.. {
+			header.nonce[..8].copy_from_slice(&n.to_le_bytes());
+			let worked = crate::work::work(&rules.work, height, &header.work(), &header.nonce);
+			if target.met(&worked.result) {
+				header.mix = worked.mix;
+				return;
+			}
+		}
+	}
+
 	/// Mines with `provers`, of a chain that begins as `begins` does, to
-	/// the height `last` in the store in `dir`, as the chain thread has it
+	/// the height `last` in the store in `dir`, as the network thread has it
 	/// done: a job of the tip, the block mined on it, and taken as any
 	/// block is. Why it stopped, if before `last`.
 	fn mine_to(

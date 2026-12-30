@@ -14,7 +14,6 @@ use crate::domain::Hash;
 use crate::keeper::Keeper;
 use crate::logger::UtcTime;
 use crate::mining::Hex;
-use crate::page_file::Disk;
 use crate::stamp::{BRANCH, Stamp};
 use crate::wallet::{Kind as RowKind, Stage};
 use std::fmt::Write as _;
@@ -114,8 +113,8 @@ pub fn is_command(command: &str) -> bool {
 
 /// The answer to `line`, whose first word is `command`, one of these.
 /// Allocates.
-pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	command: &str,
 	line: &str,
 ) -> Reply {
@@ -192,8 +191,8 @@ pub fn answer<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// Whether a file can be published at `at`; or why not.
-fn may_publish<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn may_publish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	at: Position,
 ) -> Result<(), String> {
 	if at.overlaps(BRANCH) {
@@ -207,8 +206,8 @@ fn may_publish<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		.map_err(aux_console::refusal_text)
 }
 
-fn publish<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn publish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	at: Position,
 	hash: &Hash,
 ) -> Result<String, String> {
@@ -240,8 +239,8 @@ fn publish<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	Ok(said)
 }
 
-fn unpublish<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn unpublish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	at: Position,
 ) -> Result<String, String> {
 	let mine = &keeper.aux().expect("kept").mine;
@@ -262,8 +261,8 @@ fn unpublish<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// What we publish, and which of our last blocks named each: so it's seen
 /// if they don't.
-fn published<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn published<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 ) -> Result<String, String> {
 	let from = (keeper.tip().height + 1).saturating_sub(LAST);
 	let mut ours = Vec::new();
@@ -320,7 +319,7 @@ fn unreadable(e: crate::error::Error) -> String {
 	format!("The held leaves couldn't be read: {e}")
 }
 
-fn following<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn following<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let rules: Vec<String> = (keeper.aux().expect("kept").rules.all())
 		.map(rule_text)
 		.collect();
@@ -330,8 +329,8 @@ fn following<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, 
 	}
 }
 
-fn follow<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn follow<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	words: &[&str],
 ) -> Result<String, String> {
 	let mut words = words.to_vec();
@@ -376,8 +375,8 @@ fn follow<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 /// What the last blocks name at or under `at`: each file, how many name it,
 /// and where it is. It counts and no more: which of them to go by is for
 /// whatever reads the file. Allocates.
-fn show<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn show<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	at: Position,
 ) -> Result<String, String> {
 	struct Named {
@@ -512,8 +511,8 @@ fn stamp_words(text: &str, is_there: impl Fn(&str) -> bool) -> Option<ToStamp> {
 
 /// `stamp`, of `text`: a document's path, or its hash, to go with a payment
 /// in whoever's block takes it; or, if it says so, in a block of ours alone.
-fn to_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn to_stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	text: &str,
 ) -> Result<Reply, String> {
 	let is_there = |path: &str| std::path::Path::new(path).is_file();
@@ -543,10 +542,7 @@ fn to_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// `why` a stamp can't be sent; and, if we mine, what can be done instead.
-fn or_mine<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
-	why: &str,
-) -> String {
+fn or_mine<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>, why: &str) -> String {
 	match keeper.aux().expect("kept").mines {
 		true => format!("{why}. This node mines: 'stamp FILE mine' puts it in its own next block"),
 		false => String::from(why),
@@ -554,9 +550,7 @@ fn or_mine<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// Whether a stamp can be sent with a payment, and its proof got back.
-fn may_pay<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
-) -> Result<(), String> {
+fn may_pay<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> Result<(), String> {
 	if keeper.wallet().is_none() {
 		let why = format!(
 			"{} A stamp is sent with a payment",
@@ -576,8 +570,8 @@ fn may_pay<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The document `hash`, called `name`, to be stamped with a payment of
 /// `fee` units a byte, or the pool's least: to be agreed to.
-fn pay_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn pay_stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	hash: &Hash,
 	name: Option<&str>,
 	fee: Option<u64>,
@@ -609,8 +603,8 @@ fn pay_stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 /// The stamp of `hash` was sent with a payment: it waits for a block of ours
 /// no more, if it did, or a later one would take the place of the one it's
 /// about to have. What there is to say. Allocates.
-pub(crate) fn sent<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+pub(crate) fn sent<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	hash: &Hash,
 ) -> String {
 	let then = "\nThe stamp is made once a block has it: 'stamp' says how far it is";
@@ -624,8 +618,8 @@ pub(crate) fn sent<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 /// How far the stamp of `hash` last sent with a payment is, if there's one
 /// that may be made still, or that came to nothing in the last week; and
 /// whether there's nothing to do but wait.
-fn sent_state<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn sent_state<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	hash: &Hash,
 ) -> Option<(String, bool)> {
 	let aux = keeper.aux().expect("kept");
@@ -675,8 +669,8 @@ fn sent_state<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// What to say if `hash` has a stamp that stands: one made already is older,
 /// so better.
-fn stamped_already<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn stamped_already<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	hash: &Hash,
 	name: Option<&str>,
 ) -> Option<String> {
@@ -696,8 +690,8 @@ fn verify_text(name: Option<&str>, hash: &Hash) -> String {
 	}
 }
 
-fn stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<D, P>,
+fn stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
 	hash: &Hash,
 	name: Option<&str>,
 ) -> Result<String, String> {
@@ -726,7 +720,7 @@ fn stamp<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-fn stamps<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>) -> String {
+fn stamps<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let aux = keeper.aux().expect("kept");
 	let mut said = Vec::new();
 	for own in aux.mine.leaves() {
@@ -768,8 +762,8 @@ fn stamps<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<D, P>)
 
 /// When the block of `stamp` was made, if it's our chain's and has the
 /// stamp's leaf; or why it doesn't stand.
-fn stands<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn stands<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	stamp: &Stamp,
 ) -> Result<u64, String> {
 	let (id, height) = stamp.block;
@@ -796,8 +790,8 @@ fn stands<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// When it was, and whether that can change, for a stamp of `height` whose
 /// block was made at `time`.
-fn when<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn when<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	height: u32,
 	time: u64,
 ) -> String {
@@ -823,8 +817,8 @@ fn called(name: &str) -> String {
 
 /// What `verify` says of the document called `name`, by what this node has,
 /// and its proof, if there's one. Allocates.
-fn stamp_of<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+fn stamp_of<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	hash: &Hash,
 	name: &str,
 ) -> Reply {
@@ -914,8 +908,8 @@ fn path_text(stamp: &Stamp) -> String {
 
 /// What `verify-proof` says of `stamp`: of the document called `name`, whose
 /// hash it's been found to have; or of the hash alone. Allocates.
-pub fn proven<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<D, P>,
+pub fn proven<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &Keeper<P>,
 	stamp: &Stamp,
 	name: Option<&str>,
 ) -> String {

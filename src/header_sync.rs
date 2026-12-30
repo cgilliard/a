@@ -6,8 +6,9 @@
 //! [`Fetch`] for them; what it keeps, and what it holds headers to, is the
 //! [`Chain`]'s.
 //!
-//! 1. **A `TIP` of the header after ours** is checked in full, its work too
-//!    (2.4 ms), and is the chain's next header.
+//! 1. **A `TIP` of the header after ours** is checked in full: that what it states
+//!    is how far the chain has come (with the `next` the `TIP` says), and its work
+//!    too (2.4 ms). Then it's the chain's next header.
 //! 2. **A `TIP` of a chain of more work than ours** is checked for what it
 //!    can be without the headers below it: its work, and that what it
 //!    states is how far the chain has come (with the `next` the `TIP`
@@ -227,13 +228,12 @@ impl HeaderSync {
 		}
 	}
 
-	/// The header `header` is false, as is any chain through it: refused
+	/// The header `id` is false, as is any chain through it: refused
 	/// from now on, as a chain that parts too deep is, but not told of
 	/// ([`HeaderSync::refused`]).
-	pub fn refuse_false(&mut self, header: &Header) {
-		let id = header.id();
-		if !self.is_refused(&id) {
-			self.refused[self.refusals % REFUSED] = id;
+	pub fn refuse_false(&mut self, id: &Hash) {
+		if !self.is_refused(id) {
+			self.refused[self.refusals % REFUSED] = *id;
 			self.refusals += 1;
 		}
 	}
@@ -276,7 +276,10 @@ impl HeaderSync {
 		}
 		let top = chain.height();
 		if Self::after_ours(&header, chain) {
-			return self.extend(peer, &header, chain);
+			return match states(&header, tip.next) && self.extended(&header, chain) {
+				true => Told::Extended,
+				false => self.false_(peer),
+			};
 		}
 		let Some(claimed) = Work::of_rounded(tip.work) else {
 			return self.false_(peer);
@@ -288,13 +291,7 @@ impl HeaderSync {
 			Some(c) => c,
 			None => {
 				// What it can be held to without the headers below it.
-				let reach = Reach {
-					height,
-					next: tip.next,
-					state: header.state,
-					tip: header.before,
-				};
-				if reach.hash() != header.statement || header.worked(&self.rules.work).is_none() {
+				if !states(&header, tip.next) || header.worked(&self.rules.work).is_none() {
 					return self.false_(peer);
 				}
 				let Some(c) = self.room_for(peer, tip.work) else {
@@ -316,14 +313,6 @@ impl HeaderSync {
 		candidate.claims[peer] = tip.work;
 		candidate.best = candidate.best.max(tip.work);
 		Told::Synced
-	}
-
-	/// The header after ours, from `peer`: checked in full, and ours.
-	fn extend(&mut self, peer: usize, header: &Header, chain: &mut impl Chain) -> Told {
-		match self.extended(header, chain) {
-			true => Told::Extended,
-			false => self.false_(peer),
-		}
 	}
 
 	/// Whether `header` is the one after our tip.
@@ -656,6 +645,18 @@ impl HeaderSync {
 		self.stage = Stage::Idle;
 		self.forget = self.syncing.take();
 	}
+}
+
+/// Whether what `header` states is how far the chain has come with it, if the
+/// position the next output takes after it is `next`.
+pub fn states(header: &Header, next: u64) -> bool {
+	let reach = Reach {
+		height: header.height,
+		next,
+		state: header.state,
+		tip: header.before,
+	};
+	reach.hash() == header.statement
 }
 
 /// The times of the header below `height` and of up to ten below it, into
@@ -1480,7 +1481,11 @@ pub(crate) mod tests {
 			};
 			assert_eq!(sync.tip(3, &tip, NOW, &mut chain), Told::False);
 		}
-		assert_eq!(sync.bans().collect::<Vec<_>>(), [3]);
+		// Nor one that isn't what's told of it: of other outputs, say.
+		let next = good.next + 1;
+		let other = Tip { next, ..good };
+		assert_eq!(sync.tip(4, &other, NOW, &mut chain), Told::False);
+		assert_eq!(sync.bans().collect::<Vec<_>>(), [3, 4]);
 		assert_eq!(sync.tip(3, &good, NOW, &mut chain), Told::Extended);
 	}
 

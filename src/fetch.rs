@@ -1248,8 +1248,27 @@ impl Fetch {
 		changed
 	}
 
+	/// The peer `peer` says its tip is the block `tip`, at `height`; and that's of our
+	/// chain if `ours`. What it said it hasn't of the chain there it may have by now, as
+	/// a node on its way from one chain to another has neither's: so it's asked again,
+	/// for that block and for headers to it; and for those below it, if it's ours.
+	pub fn is_at(&mut self, peer: usize, (tip, height): (&Hash, u32), ours: bool) {
+		let words = self.sizes.peers.div_ceil(64);
+		for (w, want) in self.wants.iter().enumerate() {
+			let may_have = match want.asked {
+				Asked::Block => want.id == *tip || (ours && want.height <= height),
+				Asked::Headers => want.id == *tip,
+				_ => false,
+			};
+			if want.live && may_have {
+				self.refused[w * words + peer / 64] &= !(1 << (peer % 64));
+			}
+		}
+	}
+
 	/// A `NO_BLOCK` from `peer`, with the request ID `id`: it hasn't the
-	/// block, and isn't asked for it again. Returns whether to poll soon.
+	/// block, and isn't asked for it again, unless it may have it by now
+	/// ([`Fetch::is_at`]). Returns whether to poll soon.
 	pub fn no_block(&mut self, peer: usize, id: &[u8; 16], now: Micros) -> bool {
 		let Some(a) = self.ask_of(peer, id) else {
 			return false;
@@ -2836,7 +2855,7 @@ mod tests {
 			world.aux(fetch);
 			let mut wake = 0;
 			self.allocations += allocations_during(|| wake = fetch.poll(now, world));
-			// As the chain thread has it: polled next when it was last told, and
+			// As the network thread has it: polled next when it was last told, and
 			// not when it was told before.
 			if wake != self.wake_at {
 				self.wake_at = wake;
@@ -3999,6 +4018,54 @@ mod tests {
 		assert!(at.is_some());
 		assert_eq!(sim.world.banned, [liar]);
 		assert_eq!(sim.world.failed, 1);
+	}
+
+	/// What a peer said it hasn't it's asked for again once its tip is one that comes
+	/// after it, and not before.
+	#[test]
+	fn what_a_peer_hadnt_its_asked_for_once_it_may_have_it() {
+		let mut sim = Sim::new(SIZES);
+		let truth = block(50_000, 1);
+		let id = id_of(&truth);
+		let (tip, batch) = ([4; 32], vec![1; 2 * crate::header::BYTES]);
+		sim.world.truth.push((id, truth.clone()));
+		let way = Way::new(mbit(10), 20 * MILLI, 0);
+		for _ in 0..2 {
+			sim.peer(way.clone(), way.clone(), None);
+		}
+		assert!(sim.fetch.want(&id, 9) && sim.fetch.want_headers(&tip, 0, 2));
+		assert!(sim.run(&[id], 2 * SECOND).is_none());
+		let asks = |sim: &Sim| [0, 1].map(|peer| sim.nodes[peer].asks_got);
+		let refused = |sim: &Sim| {
+			let find = |asked, id, height| sim.fetch.find_want(asked, id, height).unwrap();
+			let wants = [find(Asked::Block, &id, 9), find(Asked::Headers, &tip, 0)];
+			[0, 1].map(|peer| wants.map(|w| sim.fetch.refused(w, peer)))
+		};
+		assert_eq!((asks(&sim), refused(&sim)), ([2, 2], [[true; 2]; 2]));
+		// They have both by now. It's not known of a tip below it, nor of one that
+		// isn't of our chain.
+		sim.nodes[1].more.push(truth.clone());
+		for node in &mut sim.nodes {
+			node.batches.push((tip, 0, batch.clone()));
+		}
+		sim.world.true_batches.push((tip, 0, batch));
+		sim.fetch.is_at(1, (&[8; 32], 8), true);
+		sim.fetch.is_at(1, (&[9; 32], 20), false);
+		assert_eq!(refused(&sim), [[true; 2]; 2]);
+		sim.fetch.is_at(0, (&tip, 20), false);
+		assert_eq!(refused(&sim), [[true, false], [true; 2]]);
+		sim.fetch.is_at(1, (&[9; 32], 9), true);
+		assert_eq!(refused(&sim), [[true, false], [false, true]]);
+		let at = sim.run(&[id], 4 * SECOND);
+		assert!(at.is_some() && sim.world.banned.is_empty());
+		// Of the block itself, whoever's chain it's on.
+		assert!(sim.fetch.want(&id, 9));
+		let w = sim.fetch.find_want(Asked::Block, &id, 9).unwrap();
+		sim.fetch.refuse(w, 0);
+		sim.fetch.is_at(1, (&id, 9), false);
+		assert!(sim.fetch.refused(w, 0));
+		sim.fetch.is_at(0, (&id, 9), false);
+		assert!(!sim.fetch.refused(w, 0));
 	}
 
 	#[test]

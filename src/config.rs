@@ -559,7 +559,7 @@ options:
 	/// its peers.dat every 15 minutes), and only if it changed.
 	pub const DEFAULT_PEERS_WRITE_INTERVAL: Duration = Duration::from_secs(60);
 
-	/// Each room is 2 MB, and as many again are held: 16 MB.
+	/// Each room is 2 MB, and as many again and one more are held: 18 MB.
 	pub const DEFAULT_FETCH_ROOMS: usize = 4;
 
 	/// The largest `--max-tx`: 128 KiB, which `GET_TX` and `TX_FRAGMENT`

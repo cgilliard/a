@@ -1,5 +1,5 @@
 //! The peers a thread sends to: a slot for each while it's connected, as the
-//! peer table has them. The chain thread, the serving thread and the mempool
+//! peer table has them. The network thread, the serving thread and the mempool
 //! thread each have their own, so none waits for another to know who's there.
 //!
 //! The peer table is looked at every [`LINKS_EVERY`], under its lock (a copy,
