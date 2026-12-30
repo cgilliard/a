@@ -196,6 +196,10 @@ answers (a made one doesn't):
 - connections the node ended;
 - packets the system dropped, as the node or the tool didn't take them in fast enough
   (Linux says how many);
+- **the node's memory:** the most it had at once since it was started, and what it had as
+  the log began and at its end. It's what's in the machine's memory (resident), as Linux
+  has it for a node on the same machine. What the system keeps of the node's files isn't
+  part of it;
 - how late the tool itself was in sending, at the most. The two share a machine, so a
   slow tool isn't to be taken for a slow node.
 
@@ -216,8 +220,8 @@ In a recorded log one host alone may tell of a payment. If a packet of it is los
 the payment, as nobody else is asked. That's what `--lost` is for. In a made log three
 tell.
 
-With `--save numbers`, how long things took is also written to a file, for `compare`: if
-nothing was wrong, but that it may have been slow.
+With `--save numbers`, how long things took and the most memory it had are also written
+to a file, for `compare`: if nothing was wrong, but that it may have been slow.
 
 It's over when the node has the last tip and all is answered and passed on, or when
 nothing new has come for 10 s.
@@ -263,6 +267,7 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 | `--for 3m` | how long they come for |
 | `--blocks-every 15s` | how often a block comes |
 | `--mined 8` | payments in each block; 0 is a reward alone |
+| `--outputs 0` | how many outputs the chain begins with: the size of the state |
 | `--hosts 240` | how many are connected |
 | `--seed 1` | another one makes another log |
 | `--signatures kept.sigs` | signatures are kept in this file, and used again |
@@ -273,7 +278,27 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
   node runs with `--no-proofs`.
 - **Size:** a minute at 30 a second is 39 MB of log.
 - **What it doesn't show** is how long the node stops for a full block, as these blocks
-  are nearly empty. That takes a scenario of its own.
+  are nearly empty. That's what the next one is for.
+
+### The same, with full blocks
+
+**[done]** `make blocks` is the same load of payments, but each block is as full as one
+may be: 2 MB, with about 31,500 outputs spent and as many made, or 12,600 payments of 2.5
+inputs and 2.5 outputs. A block comes every 30 s if not told otherwise.
+
+```
+target/release/make blocks --for 3m --signatures kept.sigs blocks.log
+```
+
+- **The state is large:** the chain begins with 2 million outputs, or as many as
+  `--outputs` says, and each block spends some from all over it. The node is started with
+  the same number (`--debug-fill-outputs`), as the log's first line says.
+- **They aren't proven or signed.** A real proof of so large a block takes far too long to
+  make for a test. What fills the block needs no signatures either, as a block doesn't
+  have them. The node checks all else, and has the whole block to apply, which is what's
+  measured. Real proofs are made and checked in the node's own tests, as before.
+- **Not shown:** a state too large for the system's memory. 180 million outputs take
+  `--outputs 180000000`, and 13 GB of disk for the node and as much to make the log.
 
 ### Others
 
@@ -281,8 +306,7 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 
 | Scenario | Has |
 |---|---|
-| Blocks | A full block each minute, told of by 3 hosts and asked for by 24 |
-| Reorgs | The same, with a reorg of 3, 10 or 100 blocks |
+| Reorgs | Full blocks, with a reorg of 3, 10 or 100 of them |
 | Files | 1 MiB of stamps a block, and files of 1 to 20 MB |
 | Peers | Hosts coming, going, and vanishing |
 | Sync | Two new nodes taking the headers and the state |
@@ -300,7 +324,7 @@ what fails there can be run here.
 | When | What | Fails if |
 |---|---|---|
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
-| Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower |
+| Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
 
 - **The limits** are in `run.sh`, above what's measured now: 3 s for the longest wait,
   which is about 1.3 s. They're to be tightened as the node gets better. They only catch
@@ -308,6 +332,8 @@ what fails there can be run here.
 - **Clearly slower** is half as long again, and a tenth of a second longer. Both nodes run
   on the same machine, and of each one's two runs the better counts. `replay --save` keeps
   the numbers and `compare` compares them.
+- **Clearly more memory** is a fifth more at its peak. It hardly differs from run to run,
+  as the node takes nearly all it needs when it starts.
 - **An older node may not do all it's asked,** if the rules or the packets have changed
   since, or it has faults that are now mended. Then the run says so, and nothing is
   compared: a node that does less may well be quicker. `--against <commit>` compares with
@@ -341,9 +367,22 @@ second is first in line instead. One minute at 30 a second, 240 hosts:
 | The longest | | 5.30 s | 1.21 s |
 
 **What's left is a block being applied.** Every wait of more than 20 ms was while the node
-took a block in, which took it about 60 ms with a few payments in it. A full block takes
-seconds, and all that a node does waits for that: it's what the [threads](threads.md) are
-for.
+took a block in, which took it about 60 ms with a few payments in it.
+
+**With a full block it's 2 s, and all that a node does waits for that.** The same minute
+of payments, with two full blocks in it (`make blocks`, 2 million outputs):
+
+| | Nearly empty blocks | Full blocks |
+|---|---|---|
+| A payment asked for, half began to be answered within | 0.15 ms | 0.15 ms |
+| 99 of 100 within | 9.7 ms | 17 ms |
+| The longest | 72 ms | 2.05 s |
+| Packets lost, as the node didn't take them in | 0 | 183 |
+| The node's memory at its peak | 252 MB | 253 MB |
+
+These 2 s are with the whole state in the system's memory, on a fast disk. With 180 million
+outputs that don't fit there, a full block takes 5 to 8 s. That nothing waits for it is
+what the [threads](threads.md) are for.
 
 ## Order of work
 
@@ -357,5 +396,6 @@ for.
 4. **[done]** `make mempool`, and what `replay` says of transactions. A test makes a small
    one and sends it to a new node, in CI.
 5. **[done]** The scenario [in CI](#in-ci).
-6. **[proposed]** The others, one at a time, full blocks first. They should show the node
-   stopping for each block. That's the target for [threads](threads.md).
+6. **[done]** `make blocks`. It shows the node [stopping](#what-it-found) for each full
+   block: that's the target for [threads](threads.md).
+7. **[proposed]** The others, one at a time.

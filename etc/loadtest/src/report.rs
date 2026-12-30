@@ -44,6 +44,11 @@ pub fn said(time: Option<Duration>) -> String {
 	}
 }
 
+/// So many bytes as they're said: `511 MB`.
+pub fn megabytes(bytes: u64) -> String {
+	format!("{:.0} MB", bytes as f64 / 1e6)
+}
+
 /// How many of each kind: `3 GET_TX, 1 GET_BLOCK`, or `none`.
 fn counts(kinds: &BTreeMap<String, usize>) -> String {
 	let kinds: Vec<_> = kinds
@@ -201,6 +206,14 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 			 {node} of the node's, {hosts} of the hosts'."
 		));
 	}
+	if let Some(memory) = &played.memory {
+		line(format!(
+			"The node's memory: {} at its peak; {} as this began, and {} at its end.",
+			megabytes(memory.peak),
+			megabytes(memory.before),
+			megabytes(memory.after)
+		));
+	}
 	let tip = |tip: Option<crate::traffic::Tip>| match tip {
 		Some(tip) => {
 			let id: String = tip.id.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -277,6 +290,7 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 mod tests {
 	use super::*;
 	use crate::made::{Block, Made};
+	use crate::memory::Memory;
 	use crate::traffic::Pool;
 	use tabminer::packet::{Header, Type};
 
@@ -354,7 +368,15 @@ mod tests {
 		limits.lost = 1;
 		let few = faults(&traffic, &played, &limits);
 		assert!(!few.iter().any(|fault| fault.contains("passed on")));
+		assert!(!report(&traffic, &played).contains("memory"));
+		played.memory = Some(Memory {
+			peak: 511_400_000,
+			before: 90_000_000,
+			after: 500_600_000,
+		});
 		let said = report(&traffic, &played);
+		let memory = "The node's memory: 511 MB at its peak; 90 MB as this began, and 501 MB at";
+		assert!(said.contains(memory), "{said}");
 		assert!(
 			said.contains("The longest wait of all: 30.00 ms, for a PING;"),
 			"{said}"

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 Compares what replay --save kept of runs at two nodes, by the best of each one's runs,
 and fails if today's node is clearly slower than the older one: something took half
-as long again, and a tenth of a second longer.
+as long again, and a tenth of a second longer. Or if it had a fifth more memory.
 
 Usage: compare <older node's file>... -- <today's file>...
 ";

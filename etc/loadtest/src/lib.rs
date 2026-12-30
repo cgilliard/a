@@ -6,6 +6,7 @@ pub mod log;
 #[cfg(test)]
 mod made;
 pub mod measure;
+pub mod memory;
 pub mod numbers;
 pub mod options;
 pub mod payments;

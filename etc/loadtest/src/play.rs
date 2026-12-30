@@ -6,6 +6,7 @@
 //! and the system drops what isn't taken in.
 
 use crate::measure::Measured;
+use crate::memory::{Memory, Process};
 use crate::traffic::{Do, Id, Store, Tip, Told, Traffic, batch};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -73,6 +74,8 @@ pub struct Played {
 	/// Packets the system dropped, as whoever they were for didn't take them in
 	/// time: the node, and the hosts. None, if it doesn't say.
 	pub lost: Option<(u64, u64)>,
+	/// The node's memory: if it's on this machine, which says.
+	pub memory: Option<Memory>,
 }
 
 /// How many packets have been dropped at each port of this machine, as Linux
@@ -115,6 +118,7 @@ pub fn play(traffic: &Traffic, node: SocketAddrV4, speed: f64) -> Result<Played,
 	let at = |ports: &HashMap<u16, u64>, port| ports.get(&port).copied().unwrap_or(0);
 	// (A node elsewhere isn't among them.)
 	let before = dropped().filter(|_| node.ip().is_loopback());
+	let process = (node.ip().is_loopback()).then(|| Process::at(node.port()));
 	let mut played = thread::scope(|scope| {
 		let (hears, heard) = channel();
 		for (host, socket) in sockets.iter().enumerate() {
@@ -131,6 +135,7 @@ pub fn play(traffic: &Traffic, node: SocketAddrV4, speed: f64) -> Result<Played,
 		let node = at(&after, node.port()).saturating_sub(at(&before, node.port()));
 		played.lost = Some((node, hosts));
 	}
+	played.memory = process.flatten().and_then(|process| process.memory());
 	Ok(played)
 }
 

@@ -2,7 +2,7 @@
 
 use crate::measure::Times;
 use crate::play::Played;
-use crate::report::said;
+use crate::report::{megabytes, said};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -11,16 +11,28 @@ use std::time::Duration;
 /// longer by this much too: a millisecond is easily doubled.
 const TIMES: f64 = 1.5;
 const LONGER: Duration = Duration::from_millis(100);
+/// So many times as much memory is clearly more.
+const MORE: f64 = 1.2;
 
-/// How long things took, by what they are.
+/// What the most memory the node had is called in the file. (All else is times.)
+const PEAK: &str = "bytes of memory at its peak";
+
+/// How long things took, by what they are; and the most memory the node had, if
+/// that's known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Numbers(BTreeMap<String, Duration>);
+pub struct Numbers {
+	times: BTreeMap<String, Duration>,
+	peak: Option<u64>,
+}
 
 impl Numbers {
 	/// Those of `played`: until the first part of each kind of ask's answer, and
 	/// until blocks and transactions were passed on.
 	pub fn of(played: &Played) -> Self {
-		let mut numbers = Self::default();
+		let mut numbers = Self {
+			peak: played.memory.map(|memory| memory.peak),
+			..Self::default()
+		};
 		for (kind, how) in played.measured.by_kind() {
 			numbers.add(&kind, &how.first);
 		}
@@ -36,50 +48,63 @@ impl Numbers {
 			("the longest", times.longest()),
 		] {
 			let name = format!("{what}, {which}");
-			self.0.extend(time.map(|time| (name, time)));
+			self.times.extend(time.map(|time| (name, time)));
 		}
 	}
 
 	/// A line for each: its microseconds, and what it is.
 	pub fn write(&self) -> String {
-		let lines = self.0.iter();
-		lines
-			.map(|(what, time)| format!("{} {what}\n", time.as_micros()))
-			.collect()
+		let times = self.times.iter();
+		let times = times.map(|(what, time)| format!("{} {what}\n", time.as_micros()));
+		let peak = self.peak.map(|peak| format!("{peak} {PEAK}\n"));
+		times.chain(peak).collect()
 	}
 
 	/// What [`Self::write`] wrote.
 	pub fn read(text: &str) -> Option<Self> {
-		let line = |line: &str| {
-			let (time, what) = line.split_once(' ')?;
-			Some((what.to_string(), Duration::from_micros(time.parse().ok()?)))
-		};
-		let numbers = text.lines().map(line).collect::<Option<_>>().map(Self);
-		numbers.filter(|numbers| !numbers.0.is_empty())
+		let mut numbers = Self::default();
+		for line in text.lines() {
+			let (number, what) = line.split_once(' ')?;
+			let number = number.parse().ok()?;
+			if what == PEAK {
+				numbers.peak = Some(number);
+				continue;
+			}
+			let time = Duration::from_micros(number);
+			numbers.times.insert(what.to_string(), time);
+		}
+		(!numbers.times.is_empty()).then_some(numbers)
 	}
 
 	/// The least of each, in several runs: what else the machine did only makes
 	/// them longer.
 	pub fn best(runs: &[Self]) -> Self {
-		let mut best = Self::default();
-		for (what, time) in runs.iter().flat_map(|run| &run.0) {
-			let least = best.0.entry(what.clone()).or_insert(*time);
+		let mut best = Self {
+			peak: runs.iter().filter_map(|run| run.peak).min(),
+			..Self::default()
+		};
+		for (what, time) in runs.iter().flat_map(|run| &run.times) {
+			let least = best.times.entry(what.clone()).or_insert(*time);
 			*least = (*least).min(*time);
 		}
 		best
 	}
 }
 
-/// Today's numbers beside an older node's, and those that are clearly longer.
+/// Today's numbers beside an older node's, and those that are clearly longer, or
+/// more.
 /// (Not all runs have all: a ping comes only after 25 s.)
 pub fn compare(older: &Numbers, today: &Numbers) -> (String, Vec<String>) {
 	let (mut table, mut faults) = (String::new(), Vec::new());
 	let _ = writeln!(table, "{:<36}{:>12}{:>12}", "", "older", "today's");
-	let mut all: Vec<_> = older.0.keys().chain(today.0.keys()).collect();
+	let mut all: Vec<_> = older.times.keys().chain(today.times.keys()).collect();
 	all.sort_unstable();
 	all.dedup();
 	for what in all {
-		let (was, is) = (older.0.get(what).copied(), today.0.get(what).copied());
+		let (was, is) = (
+			older.times.get(what).copied(),
+			today.times.get(what).copied(),
+		);
 		let (old, new) = (said(was), said(is));
 		let _ = writeln!(table, "{what:<36}{old:>12}{new:>12}");
 		match (was, is) {
@@ -89,6 +114,15 @@ pub fn compare(older: &Numbers, today: &Numbers) -> (String, Vec<String>) {
 			_ => {}
 		}
 	}
+	let said = |peak: Option<u64>| peak.map_or("-".to_string(), megabytes);
+	let (old, new) = (said(older.peak), said(today.peak));
+	let what = "the node's memory at its peak";
+	let _ = writeln!(table, "{what:<36}{old:>12}{new:>12}");
+	if let (Some(was), Some(is)) = (older.peak, today.peak)
+		&& is as f64 > was as f64 * MORE
+	{
+		faults.push(format!("{what}: {new} now, {old} before"));
+	}
 	(table, faults)
 }
 
@@ -96,11 +130,15 @@ pub fn compare(older: &Numbers, today: &Numbers) -> (String, Vec<String>) {
 mod tests {
 	use super::*;
 	use crate::measure::Measured;
+	use crate::memory::Memory;
 	use tabminer::packet::{self, Header};
 
 	fn numbers(times: &[(&str, u64)]) -> Numbers {
 		let time = |&(what, ms): &(&str, u64)| (what.to_string(), Duration::from_millis(ms));
-		Numbers(times.iter().map(time).collect())
+		Numbers {
+			times: times.iter().map(time).collect(),
+			peak: None,
+		}
 	}
 
 	#[test]
@@ -131,7 +169,18 @@ mod tests {
 		];
 		assert_eq!(of, numbers(&expected));
 		assert!(of.write().starts_with("7000 PING, 99 of 100\n"));
-		assert_eq!(Numbers::read(&of.write()), Some(of));
+		assert_eq!(Numbers::read(&of.write()), Some(of.clone()));
+		let memory = Memory {
+			peak: 7 << 30,
+			..Memory::default()
+		};
+		let played = Played {
+			memory: Some(memory),
+			..played
+		};
+		let with = Numbers::of(&played);
+		assert_eq!((with.peak, &with.times), (Some(7 << 30), &of.times));
+		assert_eq!(Numbers::read(&with.write()), Some(with));
 		for wrong in ["", "\n", "7000", "seven PING, half\n", "7 a\n\n"] {
 			assert_eq!(Numbers::read(wrong), None, "{wrong:?}");
 		}
@@ -149,10 +198,12 @@ mod tests {
 		// As long as it may be; and a new one is no fault.
 		let least = [("a", 300), ("b", 3000), ("c", 101), ("d", 150), ("gone", 0)];
 		let mut today = numbers(&least);
-		today.0.insert("new".to_string(), Duration::from_secs(9));
+		today
+			.times
+			.insert("new".to_string(), Duration::from_secs(9));
 		let (table, faults) = compare(&older, &today);
 		assert_eq!(faults, [""; 0]);
-		assert_eq!(table.lines().count(), 7);
+		assert_eq!(table.lines().count(), 8);
 		assert!(table.contains(&format!("\n{:<36}{:>12}{:>12}\n", "b", "2.00 s", "3.00 s")));
 		assert!(table.contains(&format!("\n{:<36}{:>12}{:>12}\n", "new", "-", "9.00 s")));
 		// A little longer: that's each of them, but not one there's none of.
@@ -167,5 +218,25 @@ mod tests {
 				"d: 151.00 ms now, 50.00 ms before",
 			]
 		);
+	}
+
+	#[test]
+	fn clearly_more_memory_is_a_fault() {
+		let of = |peak| Numbers {
+			peak,
+			..numbers(&[("a", 1)])
+		};
+		let mb = |n: u64| Some(n * 1_000_000);
+		let older = Numbers::best(&[of(mb(520)), of(None), of(mb(500))]);
+		assert_eq!(older.peak, mb(500));
+		for (today, faults) in [(mb(600), 0), (mb(601), 1), (mb(1), 0), (None, 0)] {
+			let (table, found) = compare(&older, &of(today));
+			assert_eq!(found.len(), faults, "{today:?}");
+			assert!(table.contains("  500 MB"), "{table}");
+		}
+		let (_, faults) = compare(&older, &of(mb(700)));
+		let said = "the node's memory at its peak: 700 MB now, 500 MB before";
+		assert_eq!(faults, [said]);
+		assert_eq!(compare(&of(None), &of(mb(700))).1, [""; 0]);
 	}
 }

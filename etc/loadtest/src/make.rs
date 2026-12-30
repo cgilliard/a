@@ -2,7 +2,7 @@
 
 use loadtest::options::time;
 use loadtest::payments::Signer;
-use loadtest::scenario::Mempool;
+use loadtest::scenario::{Load, OUTPUTS};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -14,14 +14,20 @@ Makes a log for replay to send to a node, of a load no network of ours has yet. 
 same options make the same log.
 
 Usage: make mempool [options] <log>
+       make blocks [options] <log>
 
 mempool: a steady load of payments, with blocks meanwhile that each have a few of
 them. A host that connects at the end is told of all the node still has.
+blocks:  the same, but each block is as full as one may be. It spends outputs from
+all over the state, which has many.
 
       --rate <n>             payments a second (default 30)
       --for <time>           how long they come for (default 3m)
-      --blocks-every <time>  a block this often (default 15s)
+      --blocks-every <time>  a block this often (default 15s, or 30s for blocks)
       --mined <n>            payments in each block, besides its reward (default 8)
+      --outputs <n>          the state's size: how many outputs the chain begins with
+                             (default 0, or 2000000 for blocks). 180000000 is about
+                             what Bitcoin has, and takes 13 GB of disk here too
       --hosts <n>            how many are connected (default 240)
       --seed <n>             another one makes another log (default 1)
       --signatures <file>    keep signatures there, and use those that are: each
@@ -31,13 +37,15 @@ them. A host that connects at the end is told of all the node still has.
 The node is to be started with:
 ";
 
-/// What a node a made log is sent to is started with.
+/// What a node a made log is sent to is started with; and if the chain begins
+/// with outputs, [`FILL`] and how many.
 const NODE: &str = "tabminer --network dev --no-proofs --no-mine --no-wallet --seed none \
 	--max-outbound-peers 0";
+const FILL: &str = "--debug-fill-outputs";
 
 #[derive(Debug, PartialEq)]
 struct Options {
-	mempool: Mempool,
+	load: Load,
 	signatures: Option<PathBuf>,
 	threads: usize,
 	log: PathBuf,
@@ -45,12 +53,12 @@ struct Options {
 
 fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 	let mut args = args.into_iter();
-	match args.next().as_deref() {
-		Some("mempool") => {}
+	let mut load = match args.next().as_deref() {
+		Some("mempool") => Load::mempool(),
+		Some("blocks") => Load::blocks(),
 		Some(other) => return Err(format!("{other}: no such scenario")),
 		None => return Err("which scenario?".to_string()),
-	}
-	let mut mempool = Mempool::default();
+	};
 	let (mut signatures, mut threads, mut log) = (None, None, None);
 	while let Some(arg) = args.next() {
 		if !arg.starts_with("--") && log.is_none() {
@@ -72,14 +80,15 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 			"--rate" => {
 				let rate = value.parse().ok();
 				let rate = rate.filter(|rate: &f64| (0.01..=1000.0).contains(rate));
-				mempool.rate = rate.ok_or_else(wrong)?;
+				load.rate = rate.ok_or_else(wrong)?;
 			}
-			"--for" => mempool.length = millis(Duration::from_secs(12 * 3600))?,
-			"--blocks-every" => mempool.blocks_every = millis(Duration::from_secs(24 * 3600))?,
-			"--mined" => mempool.mined = number(0, 5000)?,
+			"--for" => load.length = millis(Duration::from_secs(12 * 3600))?,
+			"--blocks-every" => load.blocks_every = millis(Duration::from_secs(24 * 3600))?,
+			"--mined" => load.mined = number(0, 5000)?,
+			"--outputs" => load.outputs = number(0, OUTPUTS as usize)? as u64,
 			// (A node has room for 256, and one more comes at the end.)
-			"--hosts" => mempool.hosts = number(1, 255)?,
-			"--seed" => mempool.seed = value.parse().map_err(|_| wrong())?,
+			"--hosts" => load.hosts = number(1, 255)?,
+			"--seed" => load.seed = value.parse().map_err(|_| wrong())?,
 			"--signatures" => signatures = Some(PathBuf::from(&value)),
 			"--threads" => threads = Some(number(1, 1024)?),
 			_ => return Err(format!("{arg}: no such option")),
@@ -87,7 +96,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 	}
 	let all = || std::thread::available_parallelism().map_or(1, |n| n.get());
 	Ok(Options {
-		mempool,
+		load,
 		signatures,
 		threads: threads.unwrap_or_else(all),
 		log: log.ok_or("which log is it to make?")?,
@@ -96,20 +105,24 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 
 fn run(options: &Options) -> Result<(), String> {
 	let Options {
-		mempool,
+		load,
 		signatures,
 		threads,
 		log: path,
 	} = options;
 	let of = |path: &PathBuf, error: std::io::Error| format!("{}: {error}", path.display());
-	let mut signer = Signer::new(mempool.seed, *threads);
+	let mut signer = Signer::new(load.seed, *threads);
 	if let Some(path) = signatures {
 		signer.keep(path).map_err(|error| of(path, error))?;
 	}
-	println!("Making {}", mempool.about());
-	let log = mempool.log(&mut signer)?;
+	println!("Making {}", load.about());
+	let log = load.log(&mut signer)?;
 	let file = File::create(path).map_err(|error| of(path, error))?;
-	let written = log.write(&[NODE, &mempool.about()], &mut BufWriter::new(file));
+	let node = match load.outputs {
+		0 => NODE.to_string(),
+		outputs => format!("{NODE} {FILL} {outputs}"),
+	};
+	let written = log.write(&[&node, &load.about()], &mut BufWriter::new(file));
 	written.map_err(|error| of(path, error))?;
 	println!(
 		"{}: {} packets; {} signatures made",
@@ -123,7 +136,7 @@ fn run(options: &Options) -> Result<(), String> {
 fn main() -> ExitCode {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-		println!("{USAGE}  {NODE}");
+		println!("{USAGE}  {NODE}\nand, unless the chain begins with none, {FILL} <n>.");
 		return ExitCode::SUCCESS;
 	}
 	match options(args).and_then(|options| run(&options)) {
@@ -146,24 +159,27 @@ mod tests {
 	#[test]
 	fn options_are_read() {
 		let line = "mempool --rate 45.5 --for 2m --blocks-every 500ms --mined 0 a.log --hosts 9 \
-		            --seed 77 --signatures b --threads 3";
+		            --seed 77 --signatures b --threads 3 --outputs 1000";
 		let options = read(line).unwrap();
-		let mempool = Mempool {
+		let load = Load {
 			hosts: 9,
 			rate: 45.5,
 			length: 120_000,
 			blocks_every: 500,
 			mined: 0,
+			full: false,
+			outputs: 1000,
 			seed: 77,
 		};
 		let expected = Options {
-			mempool,
+			load,
 			signatures: Some("b".into()),
 			threads: 3,
 			log: "a.log".into(),
 		};
 		assert_eq!(options, expected);
-		assert_eq!(read("mempool a").unwrap().mempool, Mempool::default());
+		assert_eq!(read("mempool a").unwrap().load, Load::mempool());
+		assert_eq!(read("blocks a").unwrap().load, Load::blocks());
 	}
 
 	#[test]
@@ -179,6 +195,7 @@ mod tests {
 			("mempool --for 13h a.log", "--for 13h"),
 			("mempool --blocks-every 0s a.log", "--blocks-every 0s"),
 			("mempool a.log --seed", "--seed"),
+			("blocks a.log --outputs 1000000001", "--outputs 1000000001"),
 		] {
 			let said = read(line).unwrap_err();
 			assert!(said.contains(why), "{line}: {said}");

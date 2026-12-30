@@ -31,9 +31,12 @@ const PAYMENT: usize = 6_364;
 /// milliseconds: whoever mined it had to hear of them too.
 const HEARD: u64 = 5_000;
 
-/// A node's pool under a steady load of payments, while blocks come.
+/// The most outputs a chain begins with, that's made here.
+pub const OUTPUTS: u64 = 1_000_000_000;
+
+/// A steady load of payments on a node's pool, while blocks come.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Mempool {
+pub struct Load {
 	/// How many are connected.
 	pub hosts: usize,
 	/// Payments a second.
@@ -44,23 +47,39 @@ pub struct Mempool {
 	pub blocks_every: u64,
 	/// How many of the payments waiting each block has, besides its reward.
 	pub mined: usize,
+	/// Whether each block is as full as one may be: with payments besides that
+	/// the node wasn't told of.
+	pub full: bool,
+	/// How many outputs the chain begins with: the size of the state.
+	pub outputs: u64,
 	pub seed: u64,
 }
 
-impl Default for Mempool {
-	fn default() -> Self {
+impl Load {
+	/// A full pool, while blocks come that are nearly empty.
+	pub fn mempool() -> Self {
 		Self {
 			hosts: 240,
 			rate: 30.0,
 			length: 180_000,
 			blocks_every: 15_000,
 			mined: 8,
+			full: false,
+			outputs: 0,
 			seed: 1,
 		}
 	}
-}
 
-impl Mempool {
+	/// The same, while full blocks come.
+	pub fn blocks() -> Self {
+		Self {
+			blocks_every: 30_000,
+			full: true,
+			outputs: 2_000_000,
+			..Self::mempool()
+		}
+	}
+
 	/// How many payments it has.
 	pub fn payments(&self) -> usize {
 		(self.length as f64 / 1000.0 * self.rate) as usize
@@ -69,13 +88,16 @@ impl Mempool {
 	/// What it is, in a line.
 	pub fn about(&self) -> String {
 		format!(
-			"mempool: {} payments, {} a second; a block every {} s, with {} of them; \
-			 {} hosts; seed {}",
+			"{}: {} payments, {} a second; a block every {} s, with {} of them{}; \
+			 {} hosts; {} outputs before; seed {}",
+			if self.full { "blocks" } else { "mempool" },
 			self.payments(),
 			self.rate,
 			self.blocks_every as f64 / 1000.0,
 			self.mined,
+			if self.full { ", and full" } else { "" },
 			self.hosts,
+			self.outputs,
 			self.seed
 		)
 	}
@@ -94,7 +116,16 @@ impl Mempool {
 			stage.joins(at);
 		}
 		let count = self.payments();
-		let mut chain = Chain::new(signer.address, count.min(SPLIT) + 2 + 2 * self.mined)?;
+		let blocks = self.length / self.blocks_every;
+		let least = if self.full { blocks * Chain::FULL } else { 0 };
+		if self.outputs < least {
+			let outputs = self.outputs;
+			return Err(format!(
+				"{blocks} full blocks spend {least} outputs, and there are {outputs}"
+			));
+		}
+		let changes = count.min(SPLIT) + 2 + 2 * self.mined;
+		let mut chain = Chain::new(signer.address, changes, self.outputs)?;
 		let mut now = 6_000;
 		let coins = self.split(&mut stage, &mut chain, signer, &mut now)?;
 
@@ -184,7 +215,10 @@ impl Mempool {
 		let mined: Vec<_> = waiting.drain(..heard).collect();
 		let signed = mined.iter().map(|(_, _, tx)| read(tx).verify(&MAIN));
 		let signed: Vec<_> = signed.map(|tx| tx.expect("signed by us")).collect();
-		let block = chain.block(&signed)?;
+		let block = match self.full {
+			true => chain.full_block(&signed, &mut stage.dice)?,
+			false => chain.block(&signed)?,
+		};
 		self.pass_on(stage, at, &block);
 		Ok(())
 	}
@@ -222,12 +256,14 @@ mod tests {
 	use std::time::Duration;
 	use tabminer::packet::{self, Header, Type};
 
-	const SMALL: Mempool = Mempool {
+	const SMALL: Load = Load {
 		hosts: 40,
 		rate: 2.0,
 		length: 12_000,
 		blocks_every: 5_000,
 		mined: 3,
+		full: false,
+		outputs: 0,
 		seed: 3,
 	};
 
@@ -241,10 +277,10 @@ mod tests {
 		assert_eq!(signer.made, 25);
 		// Other hosts give the same payments; and a longer one has them too, but
 		// that the reward is split into more.
-		let other = Mempool { hosts: 30, ..SMALL };
+		let other = Load { hosts: 30, ..SMALL };
 		other.log(&mut signer).unwrap();
 		assert_eq!(signer.made, 25);
-		let longer = Mempool {
+		let longer = Load {
 			length: 13_000,
 			..SMALL
 		};
@@ -326,18 +362,47 @@ mod tests {
 
 	#[test]
 	fn a_few_hosts_do_and_no_blocks_or_mining() {
-		let few = Mempool {
+		let few = Load {
 			hosts: 2,
 			rate: 1.0,
 			length: 2_000,
 			blocks_every: 60_000,
 			mined: 0,
 			seed: 4,
+			..SMALL
 		};
 		let log = few.log(&mut Signer::new(few.seed, 8)).unwrap();
 		let mut traffic = Traffic::default();
 		traffic.add(&log);
 		assert_eq!(traffic.tip.map(|tip| tip.height), Some(2));
 		assert_eq!(traffic.pool.unwrap().ids.len(), 2);
+	}
+
+	#[test]
+	fn full_blocks_come_as_payments_do() {
+		let full = Load {
+			full: true,
+			outputs: 2 * Chain::FULL,
+			..SMALL
+		};
+		let log = full.log(&mut Signer::new(full.seed, 8)).unwrap();
+		let mut traffic = Traffic::default();
+		traffic.add(&log);
+		assert_eq!(traffic.tip.map(|tip| tip.height), Some(4));
+		// The same payments are mined, and the same are left.
+		assert_eq!(traffic.pool.unwrap().ids.len(), 24 - 3);
+		// In as many asks as a block of 2 MB takes, but for the first two.
+		let asks = log
+			.lines
+			.iter()
+			.filter(|line| line.way == Way::Came && line.kind() == Some(Type::GetBlock));
+		let each = usize::from((packet::MAX_BLOCK_FRAGMENTS - 10).div_ceil(packet::MAX_ASKED));
+		assert_eq!(asks.count(), (2 * 2 + 2 * each) * TAKE_BLOCK);
+
+		let few = Load {
+			outputs: 2 * Chain::FULL - 1,
+			..full
+		};
+		assert!(few.log(&mut Signer::new(few.seed, 8)).is_err());
 	}
 }

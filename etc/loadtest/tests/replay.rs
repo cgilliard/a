@@ -5,10 +5,11 @@
 //! mines and pays nothing itself, so its log has all there is. Then the log is
 //! sent to a new node, which has to come to the same chain.
 //!
-//! And a log that's made, of payments and blocks, sent to a new node.
+//! And logs that are made, of payments and blocks, each sent to a new node.
 //!
 //! The node is built here first, in a target directory of its own. The nodes
-//! listen on 127.0.0.1, on five ports from `TABMINER_REPLAY_PORT`, or 62070.
+//! listen on 127.0.0.1, on ports from `TABMINER_REPLAY_PORT`, or 62070: that and
+//! the four after it, and the one two after those.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -184,6 +185,8 @@ fn a_node_takes_payments_and_blocks_that_were_made() {
 	let numbers = numbers.to_str().unwrap();
 	let said = replay(&log, port() + 4, &["--ended", "0", "--save", numbers]);
 	assert!(said.contains("60 told of; the node passed on 60,"));
+	let known = Path::new("/proc/net/udp").exists();
+	assert_eq!(said.contains("\nThe node's memory: "), known);
 	// The last block has four of them.
 	assert!(said.contains("56 transactions. Of the log's 56, 0 missing; and 0 others."));
 	assert!(node.tip().starts_with("Block 4 "));
@@ -193,6 +196,43 @@ fn a_node_takes_payments_and_blocks_that_were_made() {
 		.args([numbers, "--", numbers])
 		.status();
 	assert!(compared.unwrap().success());
+}
+
+/// Blocks as full as they may be, which spend from all over a state that's
+/// filled before.
+#[test]
+fn a_node_takes_full_blocks_that_were_made() {
+	let program = program();
+	let dir = TestDir(std::env::temp_dir().join(format!("tabminer-full-{}", std::process::id())));
+	let outputs = "64000";
+	let args = [&QUIET[..], &["--debug-fill-outputs", outputs]].concat();
+	let port = port() + 6;
+	let mut node = Node::start(&program, dir.0.join("node"), port, &args);
+	let log = dir.0.join("blocks.log");
+	let made = Command::new(env!("CARGO_BIN_EXE_make"))
+		.args([
+			"blocks",
+			"--outputs",
+			outputs,
+			"--rate",
+			"2",
+			"--for",
+			"10s",
+		])
+		.args(["--blocks-every", "5s", "--mined", "1", "--hosts", "12"])
+		.arg(&log)
+		.status();
+	assert!(made.unwrap().success());
+	// What it says the node is to be started with is what it was.
+	let first = std::fs::read_to_string(&log).unwrap();
+	let first = first.lines().next().unwrap();
+	assert!(first.ends_with(&args[2..].join(" ")), "{first}");
+	let said = replay(&log, port, &["--ended", "0"]);
+	assert!(said.contains("20 told of; the node passed on 20,"));
+	// (The first came too soon to have any of them.)
+	assert!(said.contains("19 transactions. Of the log's 19, 0 missing; and 0 others."));
+	assert!(node.tip().starts_with("Block 4 "));
+	node.quit();
 }
 
 #[test]

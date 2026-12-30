@@ -11,6 +11,8 @@
 #     clearly slower. If that one didn't do all it was asked, as the rules have
 #     changed since or it has faults of its own, it says so and doesn't compare.
 #   --for <time>                            so long instead, such as 30s
+#   --full-blocks                           blocks as full as they may be, on a state
+#     of 2 million outputs, instead of nearly empty ones
 #
 # What it made and measured is in etc/loadtest/target/run/, and what there is to
 # read in summary.txt there. The payments' signatures are kept in
@@ -23,15 +25,25 @@ cd "$(dirname "$0")"
 # The longest wait today is about 1.2 s, of a host that asks for a new block. To be
 # tightened as the node gets better. (A few asks are lost on the way, when the
 # system's buffers are full: the tool doesn't ask again, as a node would.)
+scenario=mempool
 limits=(--longest-wait 3s --block-told 2s --tx-told 2s --lost 0 --ended 0 --unanswered 50)
+
+# With full blocks, 24 hosts take 2 MB each, 8 at a time, a second or two each. And
+# the node does nothing else for 2 s as it applies one, so all it's to pass on waits.
+full_limits=(--longest-wait 15s --block-told 6s --tx-told 6s "${limits[@]:6}")
 
 against="" length=""
 while [ $# -gt 0 ]; do
 	case "$1 ${2:-}" in
+		"--full-blocks "*)
+			scenario=blocks limits=("${full_limits[@]}")
+			shift
+			continue
+			;;
 		"--against "?*) against=$2 ;;
 		"--for "?*) length=$2 ;;
 		*)
-			echo "usage: run.sh [--against <commit>] [--for <time>]" >&2
+			echo "usage: run.sh [--full-blocks] [--against <commit>] [--for <time>]" >&2
 			exit 1
 			;;
 	esac
@@ -96,8 +108,8 @@ cargo build --release --locked
 build ../.. target/node
 today=target/node/release/tabminer
 
-log=$out/mempool.log
-target/release/make mempool --for "$length" --signatures target/signatures "$log"
+log=$out/$scenario.log
+target/release/make "$scenario" --for "$length" --signatures target/signatures "$log"
 # What the node is started with is the log's first line: "# tabminer --network ..."
 read -r _ _ first < "$log"
 read -ra options <<< "$first"
