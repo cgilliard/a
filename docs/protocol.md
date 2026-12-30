@@ -1788,6 +1788,15 @@ that's proven, every header is held to the one above it as it comes.
    peer that hasn't said it's not on that chain, split among them, paced, and
    taken over from a slow one. Batches above our tip are fetched up to four
    at a time; below it, one at a time, as ours is likely soon met.
+   A chain can go while its headers are fetched: the peer that told of it goes
+   over to another, and then nobody has it. So it's let go once nothing of them
+   has come for 60 s (`HEADERS_WAIT`), if another tip is waiting, or if every
+   peer connected has said it isn't on that chain. (With neither, our own way
+   may be down, and it's waited for.) While another is waiting, a batch is to be
+   whole within 10 minutes (`BATCH_WAIT`), so parts sent one a minute don't hold
+   header sync for good. Those who claim it still are doubted, as above. And at
+   any stage it's let go once our own chain has as much work as was ever claimed
+   for it.
 4. **Each header is checked as it's linked**, from the top of a batch down.
    It's the one whose id the header above names, or it's false: its part's
    sender is banned, and what that peer sent and wasn't checked is dropped,

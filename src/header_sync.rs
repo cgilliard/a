@@ -35,7 +35,7 @@
 use crate::block_bytes;
 use crate::block_check::Rules;
 use crate::domain::Hash;
-use crate::fetch::{Batch, Fetch};
+use crate::fetch::{Batch, Fetch, Micros, SECOND};
 use crate::header::{self, Header, MEDIAN};
 use crate::packet::{self, BATCH, Tip};
 use crate::reach::Reach;
@@ -93,10 +93,17 @@ const REFUSED: usize = 8;
 const WINDOW: usize = MEDIAN + 1;
 /// No claim.
 const NONE: u64 = u64::MAX;
-/// How long a tip's block is fetched for, in seconds, before its claimants
-/// are doubted: well over what the most a block may be takes over a slow
-/// way.
-pub const ANCHOR_WAIT: u64 = 60;
+/// How long a tip's block is fetched for before its claimants are doubted: well
+/// over what the most a block may be takes over a slow way.
+pub const ANCHOR_WAIT: Micros = 60 * SECOND;
+/// How long header sync waits while nothing comes of the headers it's fetching, before
+/// it goes on to another chain that's waiting, or gives up one nobody has. (With
+/// neither, our own way may be down: it's waited for.)
+pub const HEADERS_WAIT: Micros = 60 * SECOND;
+/// How long it waits for a batch to be whole, while another chain is waiting: well over
+/// what as many as are fetched at once take over a slow way (about five minutes at 56
+/// kbit/s). So parts sent one a minute don't hold it for good.
+pub const BATCH_WAIT: Micros = 600 * SECOND;
 
 /// A tip to sync to, and what each peer claimed its chain's work is.
 struct Candidate {
@@ -107,6 +114,8 @@ struct Candidate {
 	claims: Vec<u64>,
 	/// The most claimed.
 	best: u64,
+	/// The most ever claimed, by those too who have told of another tip since.
+	most: u64,
 }
 
 impl Candidate {
@@ -117,6 +126,7 @@ impl Candidate {
 			id: [0; 32],
 			claims: vec![NONE; peers],
 			best: 0,
+			most: 0,
 		}
 	}
 }
@@ -139,7 +149,12 @@ pub struct HeaderSync {
 	stage: Stage,
 	/// The candidate being synced, and when its block began to be fetched.
 	target: usize,
-	anchored_at: u64,
+	anchored_at: Micros,
+	/// Of its headers: when some last came, and when a batch was last whole, from
+	/// when it's next polled if none; and how many parts had come by then.
+	came_at: Option<Micros>,
+	batch_at: Option<Micros>,
+	came: u64,
 	/// The peers whose claims are doubted: they claimed a tip whose block
 	/// didn't come in time. A claim of a peer not doubted goes first.
 	doubted: Vec<bool>,
@@ -184,6 +199,9 @@ impl HeaderSync {
 			stage: Stage::Idle,
 			target: 0,
 			anchored_at: 0,
+			came_at: None,
+			batch_at: None,
+			came: 0,
 			doubted: vec![false; peers],
 			syncing: None,
 			forget: None,
@@ -302,7 +320,7 @@ impl HeaderSync {
 				candidate.header = header;
 				candidate.id = id;
 				candidate.claims.fill(NONE);
-				candidate.best = 0;
+				(candidate.best, candidate.most) = (0, 0);
 				c
 			}
 		};
@@ -312,6 +330,7 @@ impl HeaderSync {
 		let candidate = &mut self.candidates[c];
 		candidate.claims[peer] = tip.work;
 		candidate.best = candidate.best.max(tip.work);
+		candidate.most = candidate.most.max(tip.work);
 		Told::Synced
 	}
 
@@ -385,35 +404,68 @@ impl HeaderSync {
 			.unwrap_or(0);
 	}
 
-	/// Does what's due at `now` (seconds): the next chain to sync, and the
-	/// block or batches of it to fetch.
-	pub fn poll(&mut self, now: u64, fetch: &mut Fetch, chain: &mut impl Chain) {
-		self.now = now;
+	/// What becomes of the chain being synced at `now`, ours being of the work `ours`,
+	/// rounded: whether it's let go; and if so, whether those who claim it still are
+	/// doubted, as it's for what didn't come.
+	fn gives_way(&mut self, now: Micros, ours: u64, fetch: &Fetch) -> Option<bool> {
+		let candidate = &self.candidates[self.target];
+		if self.stage == Stage::Idle {
+			return None;
+		}
+		if candidate.most <= ours {
+			// Ours has gone as far meanwhile: there's no use for it.
+			return Some(false);
+		}
+		if self.stage == Stage::Anchoring {
+			// Nobody claims it now; or its block didn't come.
+			let late = now >= self.anchored_at + ANCHOR_WAIT;
+			return (candidate.best == 0 || late).then_some(true);
+		}
+		// (Those that claimed it may well tell of a later tip by now, on the same
+		// chain: so it isn't let go for that.)
+		let came = fetch.headers_came();
+		if self.came != came {
+			(self.came, self.came_at) = (came, Some(now));
+		}
+		let came_at = *self.came_at.get_or_insert(now);
+		let batch_at = *self.batch_at.get_or_insert(now);
+		let waits = (0..CANDIDATES).any(|c| c != self.target && self.is_due(c, ours));
+		let silent = now >= came_at + HEADERS_WAIT;
+		let slow = now >= batch_at + BATCH_WAIT;
+		let nobody = silent && fetch.nobody_has_headers(&candidate.id);
+		(nobody || (waits && (silent || slow))).then_some(true)
+	}
+
+	/// Whether the candidate `c` is one to sync to, ours being of the work `ours`,
+	/// rounded.
+	fn is_due(&self, c: usize, ours: u64) -> bool {
+		self.candidates[c].live && self.candidates[c].best > ours
+	}
+
+	/// Does what's due at `now` (and `secs`, the time in seconds): the next chain to
+	/// sync, and the block or batches of it to fetch.
+	pub fn poll(&mut self, (now, secs): (Micros, u64), fetch: &mut Fetch, chain: &mut impl Chain) {
+		self.now = secs;
 		if let Some(tip) = self.forget.take() {
 			fetch.forget_headers(&tip);
 			fetch.forget(&tip);
 		}
-		if self.stage == Stage::Anchoring {
+		let top = chain.height();
+		let ours = chain.work_to(top).rounded();
+		if let Some(doubted) = self.gives_way(now, ours, fetch) {
+			// (So a claim of another goes first.)
 			let candidate = &self.candidates[self.target];
-			if candidate.best == 0 {
-				// Nobody claims it now: let go, for another.
-				chain.dropped(&candidate.id);
-				self.end();
-			} else if now >= self.anchored_at + ANCHOR_WAIT {
-				// Its block didn't come: those who claimed it are doubted,
-				// so a claim of another goes first.
-				for (doubted, &claim) in self.doubted.iter_mut().zip(&candidate.claims) {
-					*doubted |= claim != NONE;
-				}
-				chain.dropped(&candidate.id);
-				self.end();
+			for (peers, &claim) in self.doubted.iter_mut().zip(&candidate.claims) {
+				*peers |= doubted && claim != NONE;
 			}
+			chain.dropped(&candidate.id);
+			self.end();
 		}
 		while self.stage == Stage::Idle {
 			let top = chain.height();
 			let ours = chain.work_to(top).rounded();
 			let best = (0..CANDIDATES)
-				.filter(|&c| self.candidates[c].live && self.candidates[c].best > ours)
+				.filter(|&c| self.is_due(c, ours))
 				.max_by_key(|&c| self.rank(c));
 			let Some(c) = best else {
 				return;
@@ -475,6 +527,7 @@ impl HeaderSync {
 			return Some(false);
 		}
 		self.stage = Stage::Syncing;
+		(self.came_at, self.batch_at) = (None, None);
 		// Whoever claimed it told the truth so far.
 		for (doubted, &claim) in self
 			.doubted
@@ -565,6 +618,7 @@ impl HeaderSync {
 		}
 		chain.keep(tip, first, headers);
 		self.frontier = first;
+		self.batch_at = None;
 		Batch::Held
 	}
 
@@ -955,7 +1009,11 @@ pub(crate) mod tests {
 		}
 
 		fn poll(&mut self) {
-			self.sync.poll(NOW, &mut self.fetch, &mut self.chain);
+			self.poll_at(0);
+		}
+
+		fn poll_at(&mut self, now: Micros) {
+			(self.sync).poll((now, NOW), &mut self.fetch, &mut self.chain);
 		}
 
 		/// The batch from `first`, as it truly is.
@@ -1223,22 +1281,21 @@ pub(crate) mod tests {
 			assert_eq!(run.sync.tip(peer, &tip, NOW, &mut run.chain), Told::Synced);
 			fakes[k][10].id()
 		};
-		let poll = |run: &mut Run, now: u64| run.sync.poll(now, &mut run.fetch, &mut run.chain);
 		// Peer 5 claims one, then another: the first, claimed by nobody now,
 		// gives way.
 		let first = fake(&mut run, 5, 0);
-		poll(&mut run, NOW);
+		run.poll();
 		assert_eq!(run.sync.syncing(), Some(first));
 		let second = fake(&mut run, 5, 1);
-		poll(&mut run, NOW);
+		run.poll();
 		assert_eq!(run.chain.dropped, [first]);
 		assert_eq!(run.sync.syncing(), Some(second));
 		// The true chain, of less work than claimed, waits; till the block
 		// of the second hasn't come in time.
 		assert_eq!(run.told(3, truth), Told::Synced);
-		poll(&mut run, NOW + ANCHOR_WAIT - 1);
+		run.poll_at(ANCHOR_WAIT - 1);
 		assert_eq!(run.sync.syncing(), Some(second));
-		poll(&mut run, NOW + ANCHOR_WAIT);
+		run.poll_at(ANCHOR_WAIT);
 		assert_eq!(run.chain.dropped, [first, second]);
 		assert_eq!(run.sync.syncing(), Some(run.tip_id()));
 		// Peer 5 is doubted: a chain it claims goes after one claimed by a
@@ -1248,7 +1305,7 @@ pub(crate) mod tests {
 		let tip = tip_of(&other, 100, truth);
 		assert_eq!(run.sync.tip(4, &tip, NOW, &mut run.chain), Told::Synced);
 		run.sync.disconnect(3);
-		poll(&mut run, NOW + ANCHOR_WAIT);
+		run.poll_at(ANCHOR_WAIT);
 		assert_eq!(run.sync.syncing(), Some(other[100].id()));
 		// Nobody is banned for a block that didn't come.
 		assert_eq!(run.sync.bans().count(), 0);
@@ -1260,6 +1317,252 @@ pub(crate) mod tests {
 		let held = run.sync.block(&other[100].id(), &block, &mut run.chain);
 		assert_eq!(held, Some(true));
 		assert!(!run.sync.doubted[5]);
+	}
+
+	/// What fetching sends, and to whom: nothing it asks for comes whole.
+	#[derive(Default)]
+	struct Asked(Vec<(usize, Vec<u8>)>);
+
+	impl crate::fetch::Net for Asked {
+		fn send(&mut self, peer: usize, packet: &[u8]) {
+			self.0.push((peer, packet.to_vec()));
+		}
+
+		fn ban(&mut self, _: usize) {
+			unreachable!("nobody lies");
+		}
+
+		fn whole(&mut self, _: &Hash, _: &[u8]) -> bool {
+			unreachable!("no block comes");
+		}
+
+		fn bad(&mut self, _: &Hash) {
+			unreachable!("no block comes");
+		}
+
+		fn batch(&mut self, _: &Hash, _: u32, _: &[u8]) -> Batch {
+			unreachable!("no batch comes whole");
+		}
+
+		fn unit(
+			&mut self,
+			_: &Hash,
+			_: crate::state_unit::Unit,
+			_: &[u8],
+			_: Option<crate::fetch::Who>,
+		) -> Batch {
+			unreachable!("no unit is asked for");
+		}
+
+		fn piece(&mut self, _: &Hash, _: packet::Asked, _: &[u8]) -> bool {
+			unreachable!("no piece is asked for");
+		}
+	}
+
+	/// A chain of 3,000 told of and proven by peer 5, with peer 3 connected too: its
+	/// headers are being fetched.
+	fn heading() -> Run {
+		let rules = easy();
+		let mut run = Run::new(&[genesis()], chain_of(3_000, 1, &rules), rules);
+		for peer in [3, 5] {
+			run.fetch.connect(peer, [peer as u8; 16], true, 1_000);
+		}
+		run.anchored(5);
+		run.poll();
+		assert_eq!(run.sync.syncing(), Some(run.tip_id()));
+		run
+	}
+
+	/// `peer` tells of a chain of `height`, which it says is of twice the work of
+	/// `run`'s: its tip's id.
+	fn another(run: &mut Run, peer: usize, height: u32) -> Hash {
+		let other = chain_of(height, 2, &easy());
+		let work = run.true_work();
+		let tip = tip_of(&other, height, work.with(&work));
+		assert_eq!(run.sync.tip(peer, &tip, NOW, &mut run.chain), Told::Synced);
+		other[height as usize].id()
+	}
+
+	#[test]
+	fn a_chain_whose_headers_dont_come_gives_way_to_another() {
+		let mut run = heading();
+		let first = run.tip_id();
+		// With no other it's waited for, as our own way may be down.
+		run.poll_at(100 * HEADERS_WAIT);
+		assert_eq!(run.sync.syncing(), Some(first));
+		// (A tip of no more work than ours is no other.)
+		let mut run = heading();
+		run.poll_at(HEADERS_WAIT - 1);
+		let second = another(&mut run, 3, 40);
+		run.poll_at(HEADERS_WAIT - 1);
+		assert_eq!(run.sync.syncing(), Some(first));
+		assert!(run.chain.dropped.is_empty());
+		run.poll_at(HEADERS_WAIT);
+		assert_eq!(run.sync.syncing(), Some(second));
+		assert_eq!(run.chain.dropped, [first]);
+		// Who told of it is doubted, and nobody banned; and it's asked for no more.
+		assert!(run.sync.doubted[5] && !run.sync.doubted[3]);
+		assert_eq!(run.sync.bans().count(), 0);
+		run.poll_at(HEADERS_WAIT);
+		assert!(!run.fetch.wanted_headers(&first, BATCH));
+		// The next has as long: from when its own headers are fetched.
+		let other = chain_of(40, 2, &easy());
+		run.chain.proven.push(other[40].statement);
+		let block = block_of(&other[40], GOOD);
+		let held = run.sync.block(&second, &block, &mut run.chain);
+		assert_eq!(held, Some(true));
+		assert_eq!(run.told(5, run.true_work()), Told::Synced);
+		run.poll_at(HEADERS_WAIT + 1);
+		run.poll_at(2 * HEADERS_WAIT);
+		assert_eq!(run.sync.syncing(), Some(second));
+		run.poll_at(2 * HEADERS_WAIT + 1);
+		assert_eq!(run.sync.syncing(), Some(first));
+	}
+
+	/// Answers one part of the last batch asked for, at `now`: whether one was.
+	fn part_comes(run: &mut Run, now: Micros) -> bool {
+		let mut asked = Asked::default();
+		run.fetch.poll(now, &mut asked);
+		let Some((peer, bytes)) = asked.0.pop() else {
+			return false;
+		};
+		let ask = packet::read_get_block(&bytes).unwrap();
+		assert_eq!(ask.asked, packet::Asked::Headers);
+		let id = packet::Header::parse(&bytes).unwrap().id;
+		let headers = batch_bytes(&run.theirs, run.top(), ask.height);
+		let mut out = [0; packet::MAX_PACKET_SIZE];
+		let len = packet::headers_fragment(id, &headers, ask.runs()[0].first, &mut out);
+		let header = packet::Header::parse(&out[..len]).unwrap();
+		(run.fetch).fragment(peer, &header, &out[..len], now, &mut asked);
+		true
+	}
+
+	#[test]
+	fn a_chain_whose_headers_come_slowly_is_waited_for_but_not_for_good() {
+		let mut run = heading();
+		let first = run.tip_id();
+		let second = another(&mut run, 3, 40);
+		// A part comes at least twice in the time it waits for one.
+		let (mut now, mut parts) = (0, 0);
+		while run.sync.syncing() == Some(first) {
+			assert!(now < 2 * BATCH_WAIT, "it's never let go");
+			now += HEADERS_WAIT / 3;
+			parts += usize::from(part_comes(&mut run, now));
+			run.poll_at(now);
+		}
+		assert!(parts >= 10, "{parts}");
+		assert!(
+			(BATCH_WAIT..BATCH_WAIT + HEADERS_WAIT).contains(&now),
+			"{now}"
+		);
+		assert_eq!(run.sync.syncing(), Some(second));
+		// A batch that's whole in time gives the next as long.
+		let mut run = heading();
+		another(&mut run, 3, 40);
+		run.poll_at(HEADERS_WAIT - 1);
+		assert_eq!(run.batch(BATCH), Batch::Held);
+		run.poll_at(HEADERS_WAIT - 1);
+		assert_eq!(run.sync.batch_at, Some(HEADERS_WAIT - 1));
+	}
+
+	#[test]
+	fn a_chain_nobody_has_any_more_is_let_go() {
+		let mut run = heading();
+		let first = run.tip_id();
+		// Each says it isn't on it, for each batch it's asked for.
+		let mut asked = Asked::default();
+		let says_no = |run: &mut Run, asked: &mut Asked, who: &[usize]| {
+			run.fetch.poll(0, asked);
+			for (peer, bytes) in std::mem::take(&mut asked.0) {
+				if who.contains(&peer) {
+					let id = packet::Header::parse(&bytes).unwrap().id;
+					run.fetch.no_block(peer, &id, 0);
+				}
+			}
+		};
+		assert!(!run.fetch.nobody_has_headers(&first));
+		(0..4).for_each(|_| says_no(&mut run, &mut asked, &[3]));
+		assert!(!run.fetch.nobody_has_headers(&first));
+		run.poll_at(10 * HEADERS_WAIT);
+		assert_eq!(run.sync.syncing(), Some(first));
+		// (They're asked for by both, or one: so both say so.)
+		let mut run = heading();
+		(0..4).for_each(|_| says_no(&mut run, &mut asked, &[3, 5]));
+		assert!(run.fetch.nobody_has_headers(&first));
+		assert!(!run.fetch.nobody_has_headers(&[1; 32]));
+		// It may be on its way between two chains: so not at once.
+		run.poll_at(HEADERS_WAIT - 1);
+		assert_eq!(run.sync.syncing(), Some(first));
+		run.poll_at(HEADERS_WAIT);
+		assert_eq!(
+			(run.sync.syncing(), &run.chain.dropped[..]),
+			(None, &[first][..])
+		);
+		// With nobody connected, nobody has said so.
+		let mut run = heading();
+		(0..4).for_each(|_| says_no(&mut run, &mut asked, &[3, 5]));
+		for peer in [3, 5] {
+			run.fetch.disconnect(peer);
+		}
+		assert!(!run.fetch.nobody_has_headers(&first));
+		run.poll_at(10 * HEADERS_WAIT);
+		assert_eq!(run.sync.syncing(), Some(first));
+	}
+
+	#[test]
+	fn a_chain_ours_has_caught_up_with_is_let_go() {
+		let rules = easy();
+		for anchored in [false, true] {
+			let mut run = Run::new(&[genesis()], chain_of(20, 1, &rules), rules);
+			let first = run.tip_id();
+			match anchored {
+				true => run.anchored(5),
+				false => assert_eq!(run.told(5, run.true_work()), Told::Synced),
+			}
+			// Ours comes to a header short of as much work: it's still of use. (Who
+			// claimed it tells of a later tip by now, which has nothing to do with it.)
+			grow(&mut run.chain.ours, 19, 3, &rules);
+			let other = chain_of(21, 4, &rules);
+			let tip = tip_of(&other, 21, work_of(&other, 21, &rules));
+			if anchored {
+				assert_eq!(run.sync.tip(5, &tip, NOW, &mut run.chain), Told::Synced);
+				run.sync.disconnect(5);
+			}
+			run.poll();
+			assert_eq!(run.sync.syncing(), Some(first), "{anchored}");
+			// And then to as much: it's let go at once, and nobody doubted.
+			grow(&mut run.chain.ours, 1, 3, &rules);
+			run.poll();
+			assert_eq!(run.sync.syncing(), None, "{anchored}");
+			assert_eq!(run.chain.dropped, [first]);
+			assert!(!run.sync.doubted[5]);
+		}
+		// It's as much as was ever claimed that counts, though who claimed it is gone,
+		// and another says less.
+		let long = chain_of(20, 1, &rules);
+		let mut run = Run::new(&[genesis()], long.clone(), rules);
+		let id = run.tip_id();
+		assert_eq!(run.told(5, run.true_work()), Told::Synced);
+		run.sync.disconnect(5);
+		assert_eq!(run.told(3, work_of(&long, 10, &rules)), Told::Synced);
+		grow(&mut run.chain.ours, 9, 3, &rules);
+		run.poll();
+		grow(&mut run.chain.ours, 1, 3, &rules);
+		run.poll();
+		assert_eq!(run.sync.syncing(), Some(id));
+		// And of that chain, not of one before it in its place.
+		let mut run = Run::new(&[genesis()], long, rules);
+		another(&mut run, 3, 30);
+		run.poll();
+		run.sync.disconnect(3);
+		run.poll();
+		assert_eq!(run.sync.syncing(), None);
+		assert_eq!(run.told(5, run.true_work()), Told::Synced);
+		run.poll();
+		assert_eq!(run.sync.syncing(), Some(run.tip_id()));
+		grow(&mut run.chain.ours, 20, 3, &rules);
+		run.poll();
+		assert_eq!(run.sync.syncing(), None);
 	}
 
 	#[test]
@@ -1512,7 +1815,7 @@ pub(crate) mod tests {
 		}
 		assert_eq!(sync.tip(9, &tip(0), NOW, &mut chain), Told::Known);
 		assert_eq!(sync.tip(5, &tip(5), NOW, &mut chain), Told::Synced);
-		sync.poll(NOW, &mut fetch, &mut chain);
+		sync.poll((0, NOW), &mut fetch, &mut chain);
 		assert_eq!(sync.syncing(), Some(chains[5].last().unwrap().id()));
 		// Its claimer gone, the one being synced stays; the rest are told of
 		// by whoever's left.

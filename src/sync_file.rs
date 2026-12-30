@@ -621,7 +621,7 @@ mod tests {
 		let mut ours = Ours::new(&known, file, proof_of(tip.statement));
 		let told = tip_of(theirs, top, work_of(theirs, top, &rules));
 		assert_eq!(sync.tip(1, &told, NOW, &mut ours), Told::Synced);
-		sync.poll(NOW, &mut fetch, &mut ours);
+		sync.poll((0, NOW), &mut fetch, &mut ours);
 		let id = tip.id();
 		assert!(fetch.wanted(&id));
 		assert_eq!(
@@ -631,7 +631,7 @@ mod tests {
 		fetch.forget(&id);
 		let mut allocations = 0;
 		loop {
-			sync.poll(NOW, &mut fetch, &mut ours);
+			sync.poll((0, NOW), &mut fetch, &mut ours);
 			let wanted = (0..=top / BATCH)
 				.rev()
 				.map(|k| k * BATCH)
@@ -795,14 +795,14 @@ mod tests {
 		let claimed = work_of(&theirs, 3_000, &rules).with(&Work::from_bytes(&[1; 32]));
 		let told = tip_of(&less, top, claimed);
 		assert_eq!(sync.tip(1, &told, NOW, &mut ours), Told::Synced);
-		sync.poll(NOW, &mut fetch, &mut ours);
+		sync.poll((0, NOW), &mut fetch, &mut ours);
 		let id = less[top as usize].id();
 		let block = block_of(&less[top as usize], GOOD);
 		assert_eq!(sync.block(&id, &block, &mut ours), Some(true));
 		fetch.forget(&id);
 		// Below our tip, one batch at a time: where it parts is in the second.
 		for first in [BATCH, 0] {
-			sync.poll(NOW, &mut fetch, &mut ours);
+			sync.poll((0, NOW), &mut fetch, &mut ours);
 			assert!(fetch.wanted_headers(&id, first), "{first}");
 			assert!(!fetch.wanted_headers(&id, BATCH - first), "{first}");
 			let bytes = batch_bytes(&less, top, first);

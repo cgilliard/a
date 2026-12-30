@@ -812,6 +812,8 @@ pub struct Fetch {
 	block_asks: usize,
 	/// Whether an ask was over since the wake was last reckoned.
 	over: bool,
+	/// Parts of batches of headers that have come, in all.
+	headers_came: u64,
 	/// Units' bytes, and its chunks not taken.
 	pool: Vec<u8>,
 	free_chunks: Vec<u16>,
@@ -867,6 +869,7 @@ impl Fetch {
 			next_ask: [0; 2],
 			block_asks: sizes.peers * ASKS,
 			over: false,
+			headers_came: 0,
 			pool,
 			free_chunks: (0..POOL_CHUNKS as u16).rev().collect(),
 			unit_parts: FIRST_UNIT_PARTS,
@@ -1099,6 +1102,21 @@ impl Fetch {
 		self.find_want(Asked::Headers, tip, first).is_some()
 	}
 
+	/// How many parts of batches of headers have come, in all: while that grows,
+	/// some are coming.
+	pub fn headers_came(&self) -> u64 {
+		self.headers_came
+	}
+
+	/// Whether every peer connected has said it isn't on the chain to `tip`, asked
+	/// for a batch of its headers. (Not if none is connected.)
+	pub fn nobody_has_headers(&self, tip: &Hash) -> bool {
+		let nobody = |w: usize| (self.online.iter()).all(|&p| self.refused(w, usize::from(p)));
+		let its = |want: &Want| want.live && want.asked == Asked::Headers && want.id == *tip;
+		!self.online.is_empty()
+			&& (self.wants.iter().enumerate()).any(|(w, want)| its(want) && nobody(w))
+	}
+
 	/// A `BLOCK_FRAGMENT` or `HEADERS` from `peer`, its header `header`
 	/// parsed. Returns whether to [`poll`](Self::poll) soon: an ask is over,
 	/// or a section, block or batch was checked.
@@ -1175,6 +1193,8 @@ impl Fetch {
 		}
 		room.got.set(seq);
 		room.from[seq] = self.peers[peer].who(peer);
+		self.headers_came += u64::from(asked == Asked::Headers);
+		let room = &self.rooms[r];
 		if room.list != NO_LIST {
 			changed |= self.check_section(r, seq / SPAN, net);
 		}
@@ -2846,7 +2866,7 @@ mod tests {
 			let (fetch, world) = (&mut self.fetch, &mut self.world);
 			if let Some((sync, chain)) = &mut world.sync {
 				self.allocations +=
-					allocations_during(|| sync.poll(header_sync::NOW, fetch, chain));
+					allocations_during(|| sync.poll((now, header_sync::NOW), fetch, chain));
 				for peer in sync.bans() {
 					world.banned.push(peer);
 					fetch.disconnect(peer);
@@ -3038,6 +3058,8 @@ mod tests {
 		sim.peers(peers, way, &truth);
 		sim.tips();
 		let at = sim.run(&[id], limit);
+		// (A block's parts are no headers.)
+		assert_eq!(sim.fetch.headers_came(), 0);
 		(sim, at)
 	}
 
@@ -4585,6 +4607,7 @@ mod tests {
 				.fragment(0, &header, &out[..len], 0, &mut sim.world)
 		);
 		assert!(!sim.fetch.rooms[0].got.get(0));
+		assert_eq!(sim.fetch.headers_came(), 0);
 		// Its own is.
 		let len = packet::headers_fragment(id, &headers, 0, &mut out);
 		let header = Header::parse(&out[..len]).unwrap();
@@ -4593,6 +4616,10 @@ mod tests {
 				.fragment(0, &header, &out[..len], 0, &mut sim.world)
 		);
 		assert!(sim.fetch.rooms[0].got.get(0));
+		assert_eq!(sim.fetch.headers_came(), 1);
+		// And come again, it's no more of them.
+		(sim.fetch).fragment(0, &header, &out[..len], 0, &mut sim.world);
+		assert_eq!(sim.fetch.headers_came(), 1);
 	}
 
 	#[test]

@@ -722,7 +722,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		let world = &mut self.world;
 		(world.now, world.secs) = (now, secs);
 		let fetch = &mut self.fetch;
-		world.with_ours(|headers, ours| headers.poll(secs, fetch, ours));
+		world.with_ours(|headers, ours| headers.poll((now, secs), fetch, ours));
 		world.bans(fetch, out);
 		world.clean(fetch);
 		let busy = world.take_state(fetch, out);
@@ -7801,7 +7801,14 @@ mod tests {
 	#[test]
 	fn nodes_that_apply_blocks_slowly_agree_in_the_end() {
 		// (The last few each found something once.)
-		let found = [1_000_224, 2_000_201, 3_000_229, 4_000_718, 3_000_621];
+		let found = [
+			1_000_224,
+			2_000_201,
+			3_000_229,
+			4_000_718,
+			3_000_621,
+			123_000_000_123,
+		];
 		for seed in (0..12).chain(found) {
 			round(seed);
 		}
