@@ -152,7 +152,8 @@ pub struct Sizes {
 	pub rooms: usize,
 	/// The most peers a block is asked of at once (`--fetch-peers`).
 	pub crew: usize,
-	/// Hosts served at once, each a room of 2 MB (8 in a node).
+	/// Hosts sent one block, or one of anything else, at once; and blocks held to
+	/// be sent, each a room of 2 MB (8 in a node).
 	pub serving: usize,
 	/// What's sent in all, in bytes a second (`--serve-rate`), if it's held
 	/// to a rate.

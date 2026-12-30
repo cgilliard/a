@@ -302,8 +302,8 @@ what fails there can be run here.
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
 | Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower |
 
-- **The limits** are in `run.sh`, above what's measured now: 10 s for the longest wait,
-  which is 5.4 to 6.1 s. They're to be tightened as the node gets better. They only catch
+- **The limits** are in `run.sh`, above what's measured now: 3 s for the longest wait,
+  which is about 1.3 s. They're to be tightened as the node gets better. They only catch
   what's very wrong, as runners differ too much for more.
 - **Clearly slower** is half as long again, and a tenth of a second longer. Both nodes run
   on the same machine, and of each one's two runs the better counts. `replay --save` keeps
@@ -321,24 +321,29 @@ what fails there can be run here.
 
 **A node with 240 peers couldn't pass payments on.** It serves 8 hosts at a time. A host
 that had been sent all it asked for kept its turn a second more, in case it asked for what
-follows. That's right for blocks. For payments, which take a millisecond to send, it meant
-about 8 hosts a second. Now a turn isn't kept after a transaction while others wait. One
-minute at 30 a second, 240 hosts:
+follows. For payments, which take a millisecond to send, it meant about 8 hosts a second.
 
-| Asks for payments (`GET_TX`) | Before | After |
-|---|---|---|
-| Half began to be answered within | 31.5 s | 0.17 ms |
-| 99 of 100 within | 56.9 s | 1.14 s |
-| The longest | 59.5 s | 1.53 s |
-| Not answered, of 27,000 | 4,426 | 0 |
+First, no turn was kept after a payment. But the 8 were of all that a node sends, so
+payments still waited while a new block went out. Now it's 8 for each block, each payment
+and each file, and nobody's turn is kept: a host that asks for more of the same within a
+second is first in line instead. One minute at 30 a second, 240 hosts:
 
-A node gives up on an ask after 2 s, and asks another. At 50 a second for 40 s it's much
-the same: all 30,000 asks answered, the longest in 1.79 s. In both, every payment was
-passed on, and what the node had at the end was what it was to have.
+| Asks for payments (`GET_TX`) | At first | No turn kept after a payment | 8 for each thing |
+|---|---|---|---|
+| Half began to be answered within | 31.5 s | 0.17 ms | 0.14 ms |
+| 99 of 100 within | 56.9 s | 1.14 s | 9.5 ms |
+| The longest | 59.5 s | 1.53 s | 63 to 73 ms |
+| Not answered, of 27,000 | 4,426 | 0 | 0 |
 
-**[proposed]** What's left of the wait is blocks: the 24 hosts that ask for a new one do
-keep their turns a second, so the last of them have it after 5 s, and a payment asked for
-meanwhile waits for a turn. That's to be looked at with the [threads](threads.md).
+| Asks for a block (`GET_BLOCK`), by 24 hosts | | | |
+|---|---|---|---|
+| Half began to be answered within | | 1.08 s | 0.45 s |
+| The longest | | 5.30 s | 1.21 s |
+
+**What's left is a block being applied.** Every wait of more than 20 ms was while the node
+took a block in, which took it about 60 ms with a few payments in it. A full block takes
+seconds, and all that a node does waits for that: it's what the [threads](threads.md) are
+for.
 
 ## Order of work
 

@@ -1350,32 +1350,39 @@ multiply it.
 
 **Decided, implemented** (`src/serve.rs`, in the chain thread; as the
 reference's `serve.rs`, but with the pace the asker sets, and jobs that are
-only what was asked). Each `GET_BLOCK` or `GET_HEADERS` is a job, which
-waits in a line for its host (an address; on the machine itself, the
-address and port, as every node there is at one address). What isn't there
-is answered `NO_BLOCK` at once.
+only what was asked). What's served is a **resource**: a block, a transaction,
+a batch of headers, a unit of the state, a whole file, or a block's leaves
+under one position. Each ask is a job, which waits in a line of its host (an
+address; on the machine itself, the address and port, as every node there is
+at one address). What isn't there is answered `NO_BLOCK` at once.
 
-- **A few hosts at once** (8), in the order they began to ask; each until
-  it has had a share (a block's parts, 1,463) or two seconds (`TURN`)
-  while others wait, and then it goes to the back; or until it has nothing
-  more, and a second after, as it may ask for what follows. (But not after
-  a transaction, if others wait: with a turn kept for each, a node with 240
-  peers sent payments to 8 of them a second.) (With only the
-  share, a few hosts asking a part a second, as slow as a node asks, held
-  every turn for 24 minutes each.) So where many ask for the same new block, a
-  few have it soon and can send it on, where all would else have it late
-  and together.
-- **What the chain needs first:** a host's asks for aux leaves and files
-  (`GET_LEAVES`, `GET_FILE`) wait behind its others. A host that asks for
-  nothing else waits behind those that do, but for no more than a second
-  (`YIELD`), so it's never starved; its share is a piece, 75 parts
-  (`PIECE_SHARE`), and it doesn't keep its turn once it has nothing more.
+- **A few hosts at once for each resource** (8), in the order they came to it.
+  So where many ask for the same new block, a few have it soon and can send it
+  on, where all would else have it late and together. Different resources don't
+  wait for each other, so a payment isn't held up by a block that many want.
+  (With 8 hosts in all, whatever they asked for, a node with 240 peers kept
+  payments waiting up to 1.5 s after each block.)
+- **A turn** lasts until a host has had a share (a block's parts, 1,463) or two
+  seconds (`TURN`) while others wait, and then it goes to the back; or until it
+  has nothing more of that resource. (With only the share, a few hosts asking a
+  part a second, as slow as a node asks, held every turn for 24 minutes each.)
+- **Back soon, first in line:** a host may ask for more of a block once it has
+  what it was sent. If that's within a second (`BACK`), it goes on with the turn
+  it had, before those that wait. No place is kept for it meanwhile. (With its
+  place kept for that second, the last of 24 hosts had a block after 5.3 s, and
+  now after 1.2 s.)
+- **Two lines a host:** one for transactions, and one for all else, each sent in
+  the order asked. A node that downloads takes a part that comes as a sign that
+  what it asked for before is over, so those stay in order; it asks for
+  transactions apart from them.
+- **What the chain needs first:** in a host's line, its asks for aux leaves and
+  files (`GET_LEAVES`, `GET_FILE`) wait behind its others.
 - **At the pace asked:** a host served sends its first job's parts at the
   job's rate, a burst at a time. Sending that falls behind (a thread woken
   late) catches up 50 ms at the most, so it never bursts into a way after
   a pause. With `--serve-rate`, what's sent in all is held to it too, the
   hosts served sending in turn.
-- **Bounded:** 67 jobs a host, as many asks as a peer has out at once
+- **Bounded:** 67 jobs a line, as many asks as a peer has out at once
   (3 for blocks and 64 for units: `fetch::ASKS_EACH`); an ask past that
   isn't answered, and is asked again as lost parts are. (With fewer, a
   peer far away asking for many small units had asks dropped, each one
@@ -1383,9 +1390,10 @@ is answered `NO_BLOCK` at once.
   of a node that has fewer waiting than another of its host, by more than
   one, takes the place of that one's newest.
 - **Memory:** a job is the ask, about 100 bytes; the parts are cut as
-  they're sent, from the blocks and batches being served, read whole: one
-  for each host served at once, 2 MB each, 16 MB in all, used at startup.
-  Nearly everyone asks for the same block, so it's read once.
+  they're sent, from what's read whole: 8 blocks or batches, 2 MB each, and 64
+  units and pieces, about 110 KB each; 23 MB in all, used at startup. Nearly
+  everyone asks for the same block, so it's read once. With all of a kind in
+  use, the next waits for one. A transaction is in memory already.
 - **From the store:** blocks of any branch it keeps; batches of the chain
   to one of its last 1,009 headers (`Store::batch`). A tip it's moved on
   from, or a block it doesn't have, is `NO_BLOCK`.
@@ -2558,7 +2566,7 @@ through its own copy of the socket.
   on: it's logged, and the node goes on without a chain.
 
 Its memory, made at startup: the rooms and the blocks held, 4 MB a room
-(16 MB by default); serving, 16 MB; and a block's room besides. Following a
+(16 MB by default); serving, 23 MB; and a block's room besides. Following a
 chain allocates nothing, from the headers synced to the blocks taken
 (tested). Logged to the main log: each block taken, each mined, blocks
 undone. With `--debug`, the parts of blocks and of batches aren't logged as

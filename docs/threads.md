@@ -145,23 +145,25 @@ goes on relaying.
 leaves under one position; each batch of headers and piece of the state is one of
 its own.
 
-- **Eight peers at a time for each resource,** not in all. With 256 peers after one
-  new block, the first eight have it soon and pass it on, where all at once would
-  all have it late. Different resources don't wait for each other.
-- **No rule by type.** What was added for leaves and files (waiting behind the
-  chain's needs, smaller turns) goes.
+- **[built] Eight peers at a time for each resource,** not in all. With 256 peers
+  after one new block, the first eight have it soon and pass it on, where all at once
+  would all have it late. Different resources don't wait for each other.
+- **[built, but within one peer] No rule by type.** What was added for leaves and
+  files (waiting behind the chain's needs, smaller turns) is gone between peers. A
+  peer's own asks for them still wait behind its others, as its downloader counts on
+  the order.
 
 **[proposed]**
 
 - **One stream to a peer at a time,** since the peer sets the pace for its own
   connection. If what it asked for first has no place free, it's sent the next
-  thing that has.
-- **A peer with nothing left to ask gives up its place** while others wait, and is
-  first in line if it asks again within a second.
+  thing that has. **Today** it waits, in order, and transactions are a second stream.
+- **[built] A peer with nothing left to ask gives up its place,** and is first in line
+  if it asks for the same again within a second.
 - **The downloader** takes a later part as a sign that an earlier ask was lost only
   within one resource, as resources may now come out of order.
-- **Memory:** eight blocks are held whole at once, 2 MB each. The rest are
-  pieces of 64 KiB or so.
+- **[built] Memory:** eight blocks are held whole at once, 2 MB each, and 64 of the
+  smaller things, about 110 KB each.
 
 ### Making the worst block faster
 
@@ -294,7 +296,8 @@ last), then this, so that it's measured with all of them in.
    compare with. The other drivers follow, one at a time.
 2. **Views** in the page file, with its tests of power cuts, and new ones of
    reading while it's written.
-3. **The serving thread,** with eight a resource.
+3. **The serving thread.** (Eight a resource is built already, in the chain thread: it
+   was what kept payments waiting while a block went out.)
 4. **The network and chain threads parted,** and blocks passed on before they're
    applied.
 5. **The pool thread.**

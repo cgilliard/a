@@ -2,24 +2,32 @@
 //! and of units of the state at a sync point (`GET_BLOCK`, `GET_HEADERS`,
 //! `GET_STATE`), each ask at the pace its asker set.
 //!
-//! Each ask is a job, which waits in a line for its host (an address, as
-//! two nodes may be behind one). Not every host that waits is served at
-//! once, but a few ([`AT_ONCE`]), in the order they began to ask; each
-//! until it has had a share ([`SHARE`], a block's parts) or a turn's time
-//! ([`TURN`]) while others wait, and then it goes to the back; or until it
-//! has nothing more, and a moment after ([`HOLD`]), as it may ask for what
-//! follows: but not after a transaction, as those are small and many, and
-//! nothing follows one. (So a host that asks to be sent slowly holds a turn
-//! for no longer than one that asks quickly.) So where many
-//! ask for the same block at once, a few have it soon and can send it on,
-//! where all would else have it late and together. A host served sends
-//! its first job's parts at the job's pace: its rate, a burst at a time.
+//! What's served is a resource ([`What::resource`]): a block, a transaction, a
+//! batch of headers, a unit of the state, a whole file, or a block's leaves
+//! under one position. Each is sent to a few hosts at a time ([`AT_ONCE`]), in
+//! the order they came to it. So where many ask for the same block at once, a
+//! few have it soon and can send it on, where all would else have it late and
+//! together. Different resources don't wait for each other: a payment isn't
+//! held up by a block.
 //!
-//! What the chain needs goes first: a host's asks of leaves and files
-//! ([`Asked::Leaves`], [`Asked::File`]) wait behind all else it asks for,
-//! and a host that asks for nothing else waits behind those that do, but for
-//! no longer than [`YIELD`], has a smaller share ([`PIECE_SHARE`]), and
-//! keeps no turn it has nothing for while others wait.
+//! Each ask is a job, which waits in a line of its host (an address, as two
+//! nodes may be behind one). A host has two: one for what it downloads, and one
+//! for transactions. Each line's jobs are sent one after another, as a node
+//! that downloads takes a part that comes as a sign that what it asked for
+//! before is over; but it asks for transactions apart from all else.
+//!
+//! A line whose first job's resource has a place free has a turn: until it has
+//! had a share ([`SHARE`], a block's parts) or a turn's time ([`TURN`]) while
+//! others wait, and then it goes to the back; or until it has nothing more of
+//! that resource. (So a host that asks to be sent slowly holds a turn for no
+//! longer than one that asks quickly.) It may ask for more of it once it has
+//! what it was sent. If it does so soon ([`BACK`]), it's the first in line, and
+//! goes on with the turn it had; but no place is kept for it meanwhile. In its
+//! turn it's sent its first job's parts at the job's pace: its rate, a burst at
+//! a time.
+//!
+//! What the chain needs goes first in a host's line: its asks of leaves and
+//! files ([`Asked::Leaves`], [`Asked::File`]) wait behind all else it asks for.
 //!
 //! What the node sends in all may be held to a rate too (`--serve-rate`);
 //! by default it isn't.
@@ -29,9 +37,11 @@
 //! But no place is kept by coming first: an ask of a node that has fewer
 //! jobs waiting than another of its host, by more than one, takes the
 //! place of that one's newest. A job is only what was asked, so a line is
-//! small; the parts are cut as they're sent, from a few blocks and batches
-//! read whole ([`AT_ONCE`] of them, about 2 MB each): nearly everyone asks
-//! for the same block, read once.
+//! small; the parts are cut as they're sent, from what's read whole: a few
+//! blocks and batches ([`AT_ONCE`] of them, about 2 MB each), as nearly
+//! everyone asks for the same block; and more of the units and pieces, which
+//! are small ([`SMALL_EACH`]). With all of those in use, a line waits for one.
+//! A transaction is in memory, so it waits for none.
 //!
 //! Nothing here has a clock or a socket: what's asked is given, and what's
 //! due is sent at a time, in microseconds. Nothing is allocated after it's
@@ -42,17 +52,17 @@ use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::{Micros, SECOND};
 use crate::header;
-use crate::packet::{self, Asked, BATCH, GetBlock, MAX_PACKET_SIZE, MAX_RUNS, Run};
+use crate::packet::{self, Asked, BATCH, GetBlock, MAX_PACKET_SIZE, MAX_RUNS, Run, TX_MOST};
 use crate::page_file::Disk;
 use crate::state_unit::Unit;
 use crate::store::Store;
 use crate::touch;
 use std::net::{IpAddr, SocketAddr};
 
-/// How many hosts are served at once, at the most.
+/// How many hosts are sent one resource at once, at the most.
 pub const AT_ONCE: usize = 8;
-/// How many jobs of one host wait, at the most: as many asks as a peer
-/// has out of it at once.
+/// How many jobs wait in a line, at the most: as many asks as a peer has out
+/// of a host at once.
 pub const JOBS_EACH: usize = crate::fetch::ASKS_EACH;
 /// How many parts a host is sent in its turn before it goes to the back,
 /// if others wait: a block's worth, at the most a block has.
@@ -61,14 +71,11 @@ pub const SHARE: u32 = block_bytes::MOST.div_ceil(packet::PART_SIZE) as u32;
 /// asks to be sent slowly can't keep a turn for long. (A block, its
 /// `SHARE`, goes in well under it over a fast way.)
 pub const TURN: Micros = 2 * SECOND;
-/// How many parts a host is sent in its turn while it's of leaves or files:
-/// a piece's, at the most a piece has.
-pub const PIECE_SHARE: u32 = packet::STATE_PARTS as u32;
-/// How long a host that asks only for leaves and files waits behind those
-/// that ask for what the chain needs, before it's as they are.
-pub const YIELD: Micros = SECOND;
-/// How long a host whose line is done keeps its turn.
-pub const HOLD: Micros = SECOND;
+/// How soon a host that had nothing more has to ask for the same again to be
+/// the first in line: longer than it takes a peer anywhere to answer.
+pub const BACK: Micros = SECOND;
+/// How many units and pieces are held to be sent for each block that is.
+pub const SMALL_EACH: usize = 8;
 /// How far sending may fall behind and still catch up: past a thread
 /// that wakes late (Windows' clock ticks every 16 ms), but not so far that
 /// it bursts into a way after a long pause.
@@ -76,7 +83,9 @@ const CATCH_UP: Micros = 50_000;
 /// The most bytes of what's served: a block, or a batch of headers.
 const ROOM: usize = block_bytes::MOST;
 const _: () = assert!(BATCH as usize * header::BYTES <= ROOM);
-const _: () = assert!(crate::state_unit::MOST <= ROOM);
+/// The most bytes of a unit of the state, or of an answer of leaves or a file.
+const SMALL_ROOM: usize = packet::STATE_PARTS as usize * packet::PART_SIZE;
+const _: () = assert!(crate::state_unit::MOST <= SMALL_ROOM);
 
 /// What a host is: its address; or, on the machine itself, where every
 /// node is at one address, the address and its port.
@@ -94,8 +103,8 @@ pub fn host_of(addr: &SocketAddr) -> Host {
 pub trait Source {
 	/// Whether there's what `what` names, now.
 	fn has(&mut self, what: &What) -> Result<bool, Error>;
-	/// Its bytes, into the front of `buf` (room for a block): how many, or
-	/// `None` if it isn't there now.
+	/// Its bytes, into the front of `buf` (room for the longest of its kind):
+	/// how many, or `None` if it isn't there now.
 	fn read(&mut self, what: &What, buf: &mut [u8]) -> Result<Option<usize>, Error>;
 }
 
@@ -120,11 +129,24 @@ impl What {
 		matches!(self.asked, Asked::Leaves(_) | Asked::File(_))
 	}
 
-	/// Whether a host that was sent this keeps its turn a moment ([`HOLD`]).
-	/// It may ask for what follows a block, a batch or a unit. With a turn
-	/// kept for each transaction, only [`AT_ONCE`] hosts a second had one.
-	fn holds(&self) -> bool {
-		!self.is_piece() && self.asked != Asked::Tx
+	/// The resource it's of: all of a file, if it's a piece of one; else itself.
+	fn resource(&self) -> Self {
+		match self.asked {
+			Asked::File(_) => Self {
+				asked: Asked::File(crate::aux_file::Part::ROOT),
+				..*self
+			},
+			_ => *self,
+		}
+	}
+
+	/// What it's held in to be sent.
+	fn size(&self) -> Size {
+		match self.asked {
+			Asked::Block | Asked::Headers => Size::Large,
+			Asked::State(_) | Asked::Leaves(_) | Asked::File(_) => Size::Small,
+			Asked::Tx => Size::Tx,
+		}
 	}
 }
 
@@ -162,12 +184,23 @@ pub fn unit_of(what: &What) -> Unit {
 	unit
 }
 
+/// Which of the slots something's read into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Size {
+	Large,
+	Small,
+	/// The one for transactions, which no line keeps: each is read again if
+	/// another was sent in between.
+	Tx,
+}
+
 /// How much room there is.
 #[derive(Clone, Copy, Debug)]
 pub struct Sizes {
 	/// Hosts with a line at once: as many as there are peers.
 	pub hosts: usize,
 	pub jobs_each: usize,
+	/// Hosts sent one resource at once; and blocks held to be sent.
 	pub at_once: usize,
 }
 
@@ -191,36 +224,59 @@ struct Job {
 struct Line {
 	host: Option<Host>,
 	jobs: Vec<Job>,
-	/// Its place among those that wait for a turn, if it waits; and since
-	/// when.
+	/// The resource its first job's of, while it waits or is served.
+	of: What,
+	/// Its place among those that wait, if it waits; and since when.
 	place: Option<u64>,
 	placed_at: Micros,
 	serving: bool,
-	/// Parts sent in its turn, and when it began.
-	sent: u32,
-	began: Micros,
-	/// Since when it has had nothing to send, in its turn; and whether it
-	/// keeps its turn then, though others wait ([`What::holds`]).
-	idle_since: Option<Micros>,
-	holds: bool,
+	/// Its turn; or its last, if it may go on with that one ([`BACK`]).
+	turn: Option<Turn>,
 	/// When its next burst is due.
 	next_at: Micros,
-	/// The block or batch its first job's parts are cut from.
+	/// What its first job's parts are cut from, while it's served.
 	slot: Option<usize>,
 }
 
 impl Line {
-	/// Whether it waits for nothing but leaves and files: the first is.
-	fn yields(&self) -> bool {
-		self.jobs.first().is_some_and(|job| job.what.is_piece())
+	fn waits(&self) -> bool {
+		self.place.is_some()
 	}
 }
 
-/// A block or batch read whole.
+/// A line's turn at a resource.
+#[derive(Clone, Copy)]
+struct Turn {
+	of: What,
+	/// The place it waited in for it.
+	place: u64,
+	began: Micros,
+	/// Parts sent in it.
+	sent: u32,
+	/// When it had nothing more to send.
+	ended: Option<Micros>,
+}
+
+impl Turn {
+	/// Whether it's had all it may while others wait.
+	fn is_over(&self, now: Micros) -> bool {
+		self.sent >= SHARE || now >= self.began + TURN
+	}
+
+	/// Whether a line that waits for `of` from `now` goes on with it.
+	fn goes_on(&self, of: &What, now: Micros) -> bool {
+		self.of == *of && !self.is_over(now) && self.ended.is_some_and(|at| now < at + BACK)
+	}
+}
+
+/// Something read whole, or to be.
 struct Slot {
+	size: Size,
 	bytes: Vec<u8>,
 	len: usize,
 	what: Option<What>,
+	/// Whether it's been read.
+	read: bool,
 	/// When it was last used, for which to read over.
 	used: u64,
 	/// How many lines cut parts from it now.
@@ -233,8 +289,13 @@ pub struct Serve {
 	/// Bytes a second, in all, if held to a rate; and when the next may go.
 	cap: Option<u64>,
 	cap_at: Micros,
+	/// So many for downloads as there are hosts, and then so many for
+	/// transactions.
 	lines: Vec<Line>,
 	slots: Vec<Slot>,
+	/// Whether one that waits may have a turn now: a place or a slot that it
+	/// waits for was given up.
+	look: bool,
 	/// The next place in the order of waiting, and the next use.
 	places: u64,
 	uses: u64,
@@ -250,41 +311,47 @@ impl Serve {
 	pub fn new(sizes: Sizes, cap: Option<u64>) -> Self {
 		assert!(sizes.hosts > 0 && sizes.jobs_each > 0 && sizes.at_once > 0);
 		assert!(cap.is_none_or(|cap| cap > 0), "a rate");
-		let lines = (0..sizes.hosts)
+		let lines = (0..2 * sizes.hosts)
 			.map(|_| {
 				let mut jobs = Vec::with_capacity(sizes.jobs_each);
 				touch::vec(&mut jobs, EMPTY_JOB);
 				Line {
 					host: None,
 					jobs,
+					of: EMPTY_JOB.what,
 					place: None,
 					placed_at: 0,
 					serving: false,
-					sent: 0,
-					began: 0,
-					idle_since: None,
-					holds: true,
+					turn: None,
 					next_at: 0,
 					slot: None,
 				}
 			})
 			.collect();
-		// One for each host served at once: each cuts from one at a time.
-		let slots = (0..sizes.at_once)
-			.map(|_| Slot {
-				bytes: touch::zeros(ROOM),
+		let slots = [
+			(Size::Large, sizes.at_once, ROOM),
+			(Size::Small, sizes.at_once * SMALL_EACH, SMALL_ROOM),
+			(Size::Tx, 1, TX_MOST),
+		];
+		let slots = slots.into_iter().flat_map(|(size, count, room)| {
+			(0..count).map(move |_| Slot {
+				size,
+				bytes: touch::zeros(room),
 				len: 0,
 				what: None,
+				read: false,
 				used: 0,
 				users: 0,
 			})
-			.collect();
+		});
+		let slots = slots.collect();
 		Self {
 			sizes,
 			cap,
 			cap_at: 0,
 			lines,
 			slots,
+			look: false,
 			places: 0,
 			uses: 0,
 			turn: 0,
@@ -319,12 +386,13 @@ impl Serve {
 			id: ask.block,
 			height: ask.height,
 		};
-		let cached = self.slots.iter().any(|slot| slot.what == Some(what));
+		let mut slots = self.slots.iter();
+		let cached = slots.any(|slot| slot.read && slot.what == Some(what));
 		if !cached && !source.has(&what)? {
 			out.send(peer, &packet::no_block(id));
 			return Ok(());
 		}
-		let Some(l) = self.line_of(host) else {
+		let Some(l) = self.line_of(host, what.asked == Asked::Tx) else {
 			self.refused += 1;
 			return Ok(());
 		};
@@ -338,10 +406,6 @@ impl Serve {
 			true => line.jobs.len(),
 			false => line.jobs.partition_point(|job| !job.what.is_piece()),
 		};
-		if at == 0 {
-			self.release(l);
-		}
-		let line = &mut self.lines[l];
 		let job = Job {
 			peer: peer as u16,
 			id,
@@ -353,23 +417,37 @@ impl Serve {
 			rate: ask.rate,
 			burst: ask.burst,
 		};
-		line.jobs.insert(at, job);
-		if !line.serving && line.place.is_none() {
-			(line.place, line.placed_at) = (Some(self.places), now);
-			self.places += 1;
-		}
-		if line.serving && line.idle_since.take().is_some() {
+		if line.jobs.is_empty() {
+			// It's paced from now: no pause is caught up.
 			line.next_at = line.next_at.max(now);
+		}
+		line.jobs.insert(at, job);
+		if at == 0 {
+			// The first now, and maybe of another resource.
+			if line.serving {
+				self.stop(l, now);
+			}
+			self.wait(l, now);
 		}
 		Ok(())
 	}
 
-	/// The line of `host`, or a free one for it.
-	fn line_of(&mut self, host: Host) -> Option<usize> {
-		let at = (self.lines.iter().position(|line| line.host == Some(host)))
-			.or_else(|| self.lines.iter().position(|line| line.host.is_none()))?;
-		self.lines[at].host = Some(host);
-		Some(at)
+	/// The line of `host`, for transactions if `txs`; or a free one for it: of
+	/// those, the one whose host was served last the longest ago.
+	fn line_of(&mut self, host: Host, txs: bool) -> Option<usize> {
+		let from = if txs { self.sizes.hosts } else { 0 };
+		let lines = &self.lines[from..from + self.sizes.hosts];
+		let at = (lines.iter().position(|line| line.host == Some(host))).or_else(|| {
+			let free = lines.iter().enumerate();
+			let free = free.filter(|(_, line)| line.jobs.is_empty());
+			let last = |line: &Line| line.turn.and_then(|turn| turn.ended);
+			free.min_by_key(|(_, line)| last(line)).map(|(at, _)| at)
+		})?;
+		let line = &mut self.lines[from + at];
+		if line.host != Some(host) {
+			(line.host, line.turn, line.next_at) = (Some(host), None, 0);
+		}
+		Some(from + at)
 	}
 
 	/// Room in the full line `l` for an ask of `peer`: the newest job of
@@ -402,74 +480,152 @@ impl Serve {
 			while let Some(at) =
 				(self.lines[l].jobs.iter()).position(|job| usize::from(job.peer) == peer)
 			{
-				self.drop_job(l, at);
-			}
-			let line = &mut self.lines[l];
-			if line.jobs.is_empty() && !line.serving {
-				(line.host, line.place) = (None, None);
+				// (Its turn wasn't at an end: no matter, as it's not back.)
+				let since = self.lines[l].placed_at;
+				self.drop_job(l, at, since);
 			}
 		}
 	}
 
-	/// Line `l`'s job at `at` goes.
-	fn drop_job(&mut self, l: usize, at: usize) {
+	/// Line `l`'s job at `at` goes; and with the first, its turn, unless the next
+	/// goes on with it.
+	fn drop_job(&mut self, l: usize, at: usize, now: Micros) {
 		let line = &mut self.lines[l];
 		line.jobs.remove(at);
-		if at == 0 && line.serving {
-			self.release(l);
+		if at > 0 {
+			return;
+		}
+		if line.serving {
+			self.stop(l, now);
+		}
+		let line = &mut self.lines[l];
+		let next = line.jobs.first().map(|job| job.what.resource());
+		if next != Some(line.of) {
+			line.place = None;
+		}
+		if next.is_some() && !line.waits() {
+			self.wait(l, now);
 		}
 	}
 
-	/// Line `l` cuts from its slot no more.
-	fn release(&mut self, l: usize) {
-		if let Some(slot) = self.lines[l].slot.take() {
-			self.slots[slot].users -= 1;
+	/// Line `l` waits from `now` for what its first job is of: at the front, if
+	/// it goes on with its turn. If it may have it at once, it does.
+	fn wait(&mut self, l: usize, now: Micros) {
+		let line = &mut self.lines[l];
+		(line.of, line.placed_at) = (line.jobs[0].what.resource(), now);
+		line.turn = line.turn.filter(|turn| turn.goes_on(&line.of, now));
+		line.place = Some(line.turn.map_or(self.places, |turn| turn.place));
+		self.places += 1;
+		// (If there's to be a look, one before it may be first.)
+		if !self.look && self.may_begin(l) {
+			self.begin(l, now);
 		}
+	}
+
+	/// Whether line `l`, which waits, may have its turn: there's a place, and a
+	/// slot.
+	fn may_begin(&self, l: usize) -> bool {
+		let line = &self.lines[l];
+		let served = |other: &&Line| other.serving && other.of == line.of;
+		self.lines.iter().filter(served).count() < self.sizes.at_once
+			&& self.slot_for(&line.jobs[0].what).is_some()
+	}
+
+	/// The slot that has `what`, or is to; else the free one that was used last
+	/// the longest ago.
+	fn slot_for(&self, what: &What) -> Option<usize> {
+		let has = |slot: &Slot| slot.what == Some(*what);
+		self.slots.iter().position(has).or_else(|| {
+			let slots = self.slots.iter().enumerate();
+			let free = slots.filter(|(_, slot)| slot.size == what.size() && slot.users == 0);
+			free.min_by_key(|(_, slot)| slot.used).map(|(at, _)| at)
+		})
+	}
+
+	/// Line `l`, which waits, has its turn from `now`.
+	fn begin(&mut self, l: usize, now: Micros) {
+		let what = self.lines[l].jobs[0].what;
+		if what.size() != Size::Tx {
+			let slot = self.take_slot(&what);
+			self.slots[slot].users += 1;
+			self.lines[l].slot = Some(slot);
+		}
+		let line = &mut self.lines[l];
+		let place = line.place.take().expect("one that waits");
+		let turn = line.turn.get_or_insert(Turn {
+			of: line.of,
+			place,
+			began: now,
+			sent: 0,
+			ended: None,
+		});
+		turn.ended = None;
+		line.serving = true;
+		if line.placed_at < now {
+			// Nor is the time it waited caught up.
+			line.next_at = line.next_at.max(now);
+		}
+	}
+
+	/// A slot for `what`, which there is.
+	fn take_slot(&mut self, what: &What) -> usize {
+		let at = self.slot_for(what).expect("a slot for a line served");
+		self.uses += 1;
+		let slot = &mut self.slots[at];
+		slot.used = self.uses;
+		if slot.what != Some(*what) {
+			(slot.what, slot.read) = (Some(*what), false);
+		}
+		at
+	}
+
+	/// Line `l` is served no more, from `now`.
+	fn stop(&mut self, l: usize, now: Micros) {
+		let line = &mut self.lines[l];
+		line.serving = false;
+		if let Some(turn) = &mut line.turn {
+			turn.ended = Some(now);
+		}
+		let of = line.of;
+		let freed = line.slot.take().and_then(|at| {
+			let slot = &mut self.slots[at];
+			slot.users -= 1;
+			(slot.users == 0).then_some(slot.size)
+		});
+		self.look |= self.lines.iter().any(|line| {
+			line.waits() && (line.of == of || freed.is_some_and(|size| size == line.of.size()))
+		});
 	}
 
 	/// Who's served, and who waits, at `now`.
 	fn turns(&mut self, now: Micros) {
-		let waits = self.lines.iter().any(|line| line.place.is_some());
-		for l in 0..self.lines.len() {
-			let line = &mut self.lines[l];
-			if !line.serving {
-				continue;
-			}
-			if line.jobs.is_empty() {
-				let since = *line.idle_since.get_or_insert(now);
-				if now >= since + HOLD || (waits && !line.holds) {
-					line.serving = false;
-					line.host = None;
-					self.release(l);
+		if self.lines.iter().any(Line::waits) {
+			for l in 0..self.lines.len() {
+				let line = &self.lines[l];
+				if line.serving && line.turn.is_some_and(|turn| turn.is_over(now)) {
+					// To the back: if nobody waits for what it had, it has it
+					// again at once.
+					self.stop(l, now);
+					self.wait(l, now);
 				}
-				continue;
-			}
-			let share = match line.yields() {
-				true => PIECE_SHARE,
-				false => SHARE,
-			};
-			if waits && (line.sent >= share || now >= line.began + TURN) {
-				line.serving = false;
-				(line.place, line.placed_at) = (Some(self.places), now);
-				self.places += 1;
-				self.release(l);
 			}
 		}
-		let mut serving = self.lines.iter().filter(|line| line.serving).count();
-		while serving < self.sizes.at_once {
-			let next = (self.lines.iter().enumerate())
-				.filter_map(|(l, line)| {
-					let yields = line.yields() && now < line.placed_at + YIELD;
-					line.place.map(|place| (yields, place, l))
-				})
-				.min();
-			let Some((_, _, l)) = next else {
-				break;
+		if !std::mem::take(&mut self.look) {
+			return;
+		}
+		// Each that waits, in order. (One that begins takes from those after it,
+		// and gives nothing to those before.)
+		let mut from = 0;
+		loop {
+			let waiting = self.lines.iter().enumerate();
+			let waiting = waiting.filter_map(|(l, line)| line.place.map(|place| (place, l)));
+			let Some((place, l)) = waiting.filter(|(place, _)| *place >= from).min() else {
+				return;
 			};
-			let line = &mut self.lines[l];
-			(line.place, line.serving, line.sent, line.began) = (None, true, 0, now);
-			(line.idle_since, line.next_at) = (None, now);
-			serving += 1;
+			if self.may_begin(l) {
+				self.begin(l, now);
+			}
+			from = place + 1;
 		}
 	}
 
@@ -507,54 +663,23 @@ impl Serve {
 
 	/// When something is due next, if anything waits: 0 if it's due now.
 	pub fn wake(&self) -> Option<Micros> {
-		let serving = self.lines.iter().filter(|line| line.serving).count();
-		let waits = self.lines.iter().any(|line| line.place.is_some());
-		if waits && serving < self.sizes.at_once {
+		if self.look {
 			return Some(0);
 		}
-		let due = self.lines.iter().filter(|line| line.serving);
-		let due = due.map(|line| match line.jobs.is_empty() {
-			// (The time it was idle from is set as it's seen to be.)
-			true if waits && !line.holds => 0,
-			true => line.idle_since.map_or(0, |since| since + HOLD),
-			false => {
-				let next = match self.cap {
-					Some(_) => line.next_at.max(self.cap_at),
-					None => line.next_at,
-				};
-				// Its turn ends, if others wait.
-				match waits {
-					true => next.min(line.began + TURN),
-					false => next,
-				}
+		let waits = self.lines.iter().any(Line::waits);
+		let serving = self.lines.iter().filter(|line| line.serving);
+		let due = serving.map(|line| {
+			let next = match self.cap {
+				Some(_) => line.next_at.max(self.cap_at),
+				None => line.next_at,
+			};
+			// Its turn ends, if others wait.
+			match line.turn.filter(|_| waits) {
+				Some(turn) => next.min(turn.began + TURN),
+				None => next,
 			}
 		});
 		due.min()
-	}
-
-	/// The slot that has `what`, read into one if none has: `None` if it
-	/// isn't there now.
-	fn load(&mut self, what: &What, source: &mut impl Source) -> Result<Option<usize>, Error> {
-		self.uses += 1;
-		if let Some(at) = self.slots.iter().position(|slot| slot.what == Some(*what)) {
-			self.slots[at].used = self.uses;
-			return Ok(Some(at));
-		}
-		let free = self
-			.slots
-			.iter()
-			.enumerate()
-			.filter(|(_, slot)| slot.users == 0);
-		let (at, _) = free
-			.min_by_key(|(_, slot)| slot.used)
-			.expect("a slot for each line served");
-		let slot = &mut self.slots[at];
-		slot.what = None;
-		let Some(len) = source.read(what, &mut slot.bytes)? else {
-			return Ok(None);
-		};
-		(slot.what, slot.len, slot.used) = (Some(*what), len, self.uses);
-		Ok(Some(at))
 	}
 
 	/// A burst of line `l`'s first job, at `now`.
@@ -568,19 +693,19 @@ impl Serve {
 		let job = self.lines[l].jobs[0];
 		let slot = match self.lines[l].slot {
 			Some(slot) => slot,
-			None => {
-				let Some(slot) = self.load(&job.what, source)? else {
-					// It went since it was asked for.
-					out.send(usize::from(job.peer), &packet::no_block(job.id));
-					self.drop_job(l, 0);
-					return Ok(());
-				};
-				self.slots[slot].users += 1;
-				self.lines[l].slot = Some(slot);
-				slot
-			}
+			None => self.take_slot(&job.what),
 		};
-		let bytes = &self.slots[slot].bytes[..self.slots[slot].len];
+		let slot = &mut self.slots[slot];
+		if !slot.read {
+			let Some(len) = source.read(&job.what, &mut slot.bytes)? else {
+				// It went since it was asked for.
+				out.send(usize::from(job.peer), &packet::no_block(job.id));
+				self.drop_job(l, 0, now);
+				return Ok(());
+			};
+			(slot.len, slot.read) = (len, true);
+		}
+		let bytes = &slot.bytes[..slot.len];
 		let count = match job.what.asked {
 			Asked::Headers => packet::headers_parts_of(bytes.len() / header::BYTES),
 			_ => packet::parts_of(bytes.len()),
@@ -626,13 +751,14 @@ impl Serve {
 			}
 		}
 		let line = &mut self.lines[l];
-		line.sent += u32::from(sent);
+		if let Some(turn) = &mut line.turn {
+			turn.sent += u32::from(sent);
+		}
 		line.next_at = line.next_at.max(now.saturating_sub(CATCH_UP))
 			+ bytes_sent * SECOND / u64::from(job.rate);
 		line.jobs[0] = job;
-		line.holds = job.what.holds();
 		if finished {
-			self.drop_job(l, 0);
+			self.drop_job(l, 0, now);
 		}
 		Ok(())
 	}
@@ -799,15 +925,7 @@ mod tests {
 		}
 		assert_eq!(serve.jobs(), 0);
 		assert_eq!(kept.reads, 1);
-		// The line keeps its turn a moment, then lets go.
-		let mut serve = Serve::new(SIZES, None);
-		let mut sent = Sent::default();
-		serve
-			.ask((3, host(1)), [9; 16], &ask, 0, &mut kept, &mut sent)
-			.unwrap();
-		run(&mut serve, &mut kept, &mut sent, times[49]);
-		assert_eq!(serve.wake(), Some(times[49] + HOLD));
-		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		// Nothing more to send: nothing more is due.
 		assert_eq!(serve.wake(), None);
 	}
 
@@ -876,10 +994,11 @@ mod tests {
 		run(&mut serve, &mut kept, &mut sent, u64::MAX);
 		let first = |peer: usize| sent.packets.iter().find(|(_, p, _)| *p == peer).unwrap().0;
 		let last = |peer: usize| sent.packets.iter().rfind(|(_, p, _)| *p == peer).unwrap().0;
-		// Two at once; the others when their turns are let go.
+		// Two at once; each of the others as one of those has it all.
 		assert_eq!((first(0), first(1)), (0, 0));
-		assert_eq!(first(2), last(0) + HOLD);
-		assert_eq!(first(3), last(1) + HOLD);
+		assert!(last(0) > 0);
+		assert_eq!(first(2), last(0));
+		assert_eq!(first(3), last(1));
 		for peer in 0..4 {
 			assert_eq!(of(&sent, peer).len(), 20);
 		}
@@ -887,58 +1006,181 @@ mod tests {
 		assert_eq!(kept.reads, 1);
 	}
 
-	#[test]
-	fn a_turn_isn_t_kept_after_a_transaction() {
-		let tx = What {
+	fn tx(n: u8) -> What {
+		What {
 			asked: Asked::Tx,
-			id: [9; 32],
+			id: [n; 32],
 			height: 0,
-		};
-		let mut kept = kept(1, 20 * packet::PART_SIZE);
-		kept.items.push((tx, bytes_of(9, 5 * packet::PART_SIZE)));
+		}
+	}
+
+	/// `peer`, a host of its own, asks for `parts` of `what` now.
+	fn give(
+		serve: &mut Serve,
+		(kept, sent): (&mut Kept, &mut Sent),
+		peer: usize,
+		what: &What,
+		parts: (u16, u16),
+	) {
+		let ask = ask(what, &[parts], 1_000_000, 5);
+		let asker = (peer, host(peer as u8));
+		serve
+			.ask(asker, [peer as u8; 16], &ask, sent.now, kept, sent)
+			.unwrap();
+	}
+
+	fn first(sent: &Sent, peer: usize) -> Micros {
+		sent.packets.iter().find(|(_, p, _)| *p == peer).unwrap().0
+	}
+
+	fn last(sent: &Sent, peer: usize) -> Micros {
+		sent.packets.iter().rfind(|(_, p, _)| *p == peer).unwrap().0
+	}
+
+	/// Payments aren't held up by a block, however many wait for it: nor to a
+	/// host that's being sent it, or waits for it.
+	#[test]
+	fn different_resources_don_t_wait_for_each_other() {
+		let len = 1_000 * packet::PART_SIZE;
+		let mut kept = kept(1, len);
+		for n in 2..=4 {
+			kept.items.push((tx(n), bytes_of(n, 5 * packet::PART_SIZE)));
+		}
 		let sizes = Sizes { hosts: 60, ..SIZES };
 		let mut serve = Serve::new(sizes, None);
 		let mut sent = Sent::default();
-		let rate = 10_000_000;
-		let give = |serve: &mut Serve,
-		            kept: &mut Kept,
-		            sent: &mut Sent,
-		            peer: usize,
-		            what: &What,
-		            parts| {
-			let ask = ask(what, &[(0, parts)], rate, 5);
-			let asker = (peer, host(peer as u8));
-			serve
-				.ask(asker, [peer as u8; 16], &ask, sent.now, kept, sent)
-				.unwrap();
+		for peer in 0..10 {
+			give(
+				&mut serve,
+				(&mut kept, &mut sent),
+				peer,
+				&block(1),
+				(0, 200),
+			);
+		}
+		serve.poll(0, &mut kept, &mut sent).unwrap();
+		sent.now = 100;
+		let before = sent.packets.len();
+		// Of one, the hosts have it a few at a time: but each at once, as it's
+		// sent in one burst.
+		for n in 2..=4 {
+			for peer in 0..60 {
+				give(&mut serve, (&mut kept, &mut sent), peer, &tx(n), (0, 5));
+			}
+		}
+		serve.poll(100, &mut kept, &mut sent).unwrap();
+		let paid = |sent: &Sent, peer: usize| {
+			let of_tx = (sent.packets[before..].iter()).filter(|(at, p, packet)| {
+				let header = packet::Header::parse(packet).unwrap();
+				*at == 100 && *p == peer && header.kind == packet::Type::TxFragment
+			});
+			of_tx.count()
 		};
-		// Fifty hosts ask for it at once, and then one for a block, and one
-		// more for the transaction.
-		for peer in 0..50 {
-			give(&mut serve, &mut kept, &mut sent, peer, &tx, 5);
+		for peer in 0..60 {
+			// The first of the three: the others at the pace asked.
+			assert_eq!(paid(&sent, peer), 5, "{peer}");
 		}
-		give(&mut serve, &mut kept, &mut sent, 50, &block(1), 20);
-		give(&mut serve, &mut kept, &mut sent, 51, &tx, 5);
-		run(&mut serve, &mut kept, &mut sent, HOLD / 10);
-		// The last two still have their turns, as nobody waits. One who comes
-		// now has that of the one with a transaction, at once.
-		sent.now = HOLD / 10;
-		give(&mut serve, &mut kept, &mut sent, 52, &tx, 5);
 		run(&mut serve, &mut kept, &mut sent, u64::MAX);
-		let last = |peer: usize| sent.packets.iter().rfind(|(_, p, _)| *p == peer).unwrap().0;
-		assert_eq!(last(52), HOLD / 10);
-		for peer in 0..53 {
-			let parts = if peer == 50 { 20 } else { 5 };
-			assert_eq!(of(&sent, peer).len(), parts, "{peer}");
-			// None waits for another's turn to run out.
-			assert!(last(peer) <= HOLD / 10, "{peer}: {}", last(peer));
+		for peer in 0..60 {
+			let parts = if peer < 10 { 200 } else { 0 };
+			assert_eq!(of(&sent, peer).len(), 15 + parts, "{peer}");
 		}
+	}
+
+	/// A host that had all it asked for gives its place up. It's the first in
+	/// line if it asks for more of the same soon, but not once it's had its
+	/// share, nor later.
+	#[test]
+	fn a_host_that_asks_again_soon_is_first_in_line() {
+		let len = block_bytes::MOST;
+		let sizes = Sizes {
+			at_once: 1,
+			jobs_each: 8,
+			..SIZES
+		};
+		// Host 0 is sent `first` parts; then 1, 2 and 3 wait; and after `later`
+		// it asks for more. In which order are they sent some?
+		let order = |first: u16, later: Micros| {
+			let mut kept = kept(1, len);
+			let mut serve = Serve::new(sizes, None);
+			let mut sent = Sent::default();
+			let asked = packet::MAX_ASKED;
+			for from in (0..first).step_by(usize::from(asked)) {
+				let runs = [(from, asked.min(first - from))];
+				let ask = ask(&block(1), &runs, 1 << 30, 128);
+				serve
+					.ask((0, host(0)), [0; 16], &ask, 0, &mut kept, &mut sent)
+					.unwrap();
+			}
+			run(&mut serve, &mut kept, &mut sent, u64::MAX);
+			let before = sent.packets.len();
+			assert_eq!(before, usize::from(first));
+			sent.now = last(&sent, 0) + later;
+			for peer in 1..4 {
+				give(
+					&mut serve,
+					(&mut kept, &mut sent),
+					peer,
+					&block(1),
+					(0, 100),
+				);
+			}
+			// (The first of them has the place that was given up.)
+			give(&mut serve, (&mut kept, &mut sent), 0, &block(1), (0, 100));
+			run(&mut serve, &mut kept, &mut sent, u64::MAX);
+			let mut order: Vec<usize> = sent.packets[before..].iter().map(|sent| sent.1).collect();
+			assert_eq!(order.len(), 400);
+			order.dedup();
+			order
+		};
+		assert_eq!(order(500, 0), [1, 0, 2, 3]);
+		assert_eq!(order(500, BACK - MILLI), [1, 0, 2, 3]);
+		assert_eq!(order(500, BACK), [1, 2, 3, 0]);
+		// (A burst more, and it's had its share.)
+		assert_eq!(order(SHARE as u16 - 1, 0), [1, 0, 2, 3, 0]);
+		assert_eq!(order(SHARE as u16, 0), [1, 2, 3, 0]);
+	}
+
+	/// What's read whole to be sent is held in so many slots: with all in use,
+	/// the next waits for one. Units and pieces have their own.
+	#[test]
+	fn with_all_slots_in_use_the_next_waits_for_one() {
+		let len = 40 * packet::PART_SIZE;
+		let mut kept = kept(3, len);
+		let small = (SIZES.at_once * SMALL_EACH) as u8;
+		// Each of a file of its own.
+		let file = |n: u8| What {
+			id: [n; 32],
+			..piece(1)
+		};
+		let files = (0..=small).map(|n| (file(n), bytes_of(n, len)));
+		kept.items.extend(files);
+		let sizes = Sizes { hosts: 40, ..SIZES };
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		for peer in 0..=usize::from(small) {
+			let what = file(peer as u8);
+			give(&mut serve, (&mut kept, &mut sent), peer, &what, (0, 40));
+		}
+		for n in 1..=3 {
+			let peer = 30 + usize::from(n);
+			give(&mut serve, (&mut kept, &mut sent), peer, &block(n), (0, 40));
+		}
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		for peer in (0..usize::from(small)).chain([31, 32]) {
+			assert_eq!(first(&sent, peer), 0, "{peer}");
+		}
+		let took = last(&sent, 0);
+		assert!(took > 0);
+		assert_eq!(first(&sent, usize::from(small)), took);
+		assert_eq!(first(&sent, 33), took);
+		assert_eq!(kept.reads, usize::from(small) + 1 + 3);
 	}
 
 	#[test]
 	fn a_host_that_has_had_its_share_goes_to_the_back() {
 		let len = block_bytes::MOST;
-		let mut kept = kept(3, len);
+		let mut kept = kept(1, len);
 		let sizes = Sizes {
 			at_once: 1,
 			jobs_each: 8,
@@ -947,21 +1189,19 @@ mod tests {
 		let mut serve = Serve::new(sizes, None);
 		let mut sent = Sent::default();
 		let count = packet::parts_of(len);
-		// Host 1 asks for part of block 3, and the whole of block 1: more
-		// than a share, which ends in the middle of block 1.
+		// Host 1 asks for a part of the block, and then for the whole: more
+		// than a share, which ends in the middle of the whole.
 		let asked = packet::MAX_ASKED;
-		let whole = (0..count)
-			.step_by(usize::from(asked))
-			.map(|first| (1, first));
-		let asks: Vec<(u8, u16)> = [(3, 0)].into_iter().chain(whole).collect();
-		for (n, &(b, first)) in asks.iter().enumerate() {
-			let ask = ask(&block(b), &[(first, asked.min(count - first))], 1 << 30, 64);
+		let whole = (0..count).step_by(usize::from(asked));
+		let asks: Vec<u16> = [0].into_iter().chain(whole).collect();
+		for (n, &first) in asks.iter().enumerate() {
+			let ask = ask(&block(1), &[(first, asked.min(count - first))], 1 << 30, 64);
 			let id = [n as u8; 16];
 			serve
 				.ask((0, host(1)), id, &ask, 0, &mut kept, &mut sent)
 				.unwrap();
 		}
-		let ask = super::tests::ask(&block(2), &[(0, 10)], 1 << 30, 64);
+		let ask = super::tests::ask(&block(1), &[(0, 10)], 1 << 30, 64);
 		serve
 			.ask((1, host(2)), [99; 16], &ask, 0, &mut kept, &mut sent)
 			.unwrap();
@@ -979,13 +1219,12 @@ mod tests {
 		assert!(sent.packets.len() > firsts + 10);
 		// Each of its asks' parts, in the order asked, though cut off in
 		// the middle.
-		let expected = asks.iter().enumerate().flat_map(|(n, &(b, first))| {
+		let expected = asks.iter().enumerate().flat_map(|(n, &first)| {
 			let end = (first + asked).min(count);
-			parts([n as u8; 16], &bytes_of(b, len), first..end)
+			parts([n as u8; 16], &bytes_of(1, len), first..end)
 		});
 		assert_eq!(of(&sent, 0), expected.collect::<Vec<_>>());
-		// The block it was cut off in was read again: 3, 1, 2, 1.
-		assert_eq!(kept.reads, 4);
+		assert_eq!(kept.reads, 1);
 	}
 
 	#[test]
@@ -1083,69 +1322,34 @@ mod tests {
 		));
 	}
 
-	/// With every turn taken by hosts that ask for files, one that asks for
-	/// a block waits for no more than a piece, though others asked for files
-	/// before it; and they aren't kept waiting for good by those that ask
-	/// for blocks.
+	/// A whole file is one resource, whichever pieces of it are asked for; and
+	/// another is another.
 	#[test]
-	fn a_host_that_asks_for_files_yields_its_turn_but_not_for_good() {
-		let len = crate::state_unit::MOST;
-		let mut kept = kept(40, len);
+	fn a_file_is_sent_to_a_few_hosts_at_once_whatever_the_pieces() {
+		let len = 40 * packet::PART_SIZE;
+		let mut kept = kept(0, len);
 		kept.items
-			.extend((1..=6).map(|n| (piece(n), bytes_of(n, len))));
-		let sizes = Sizes {
-			at_once: 1,
-			hosts: 45,
-			jobs_each: 8,
+			.extend((0..8).map(|n| (piece(n), bytes_of(n, len))));
+		let other = What {
+			id: [78; 32],
+			..piece(0)
 		};
-		let mut serve = Serve::new(sizes, None);
+		kept.items.push((other, bytes_of(8, len)));
+		let mut serve = Serve::new(SIZES, None);
 		let mut sent = Sent::default();
-		let rate = 1_000_000;
-		let burst = 5;
-		let give =
-			|serve: &mut Serve, kept: &mut Kept, sent: &mut Sent, peer: usize, what: &What| {
-				let id = peer as u8;
-				let ask = ask(what, &[(0, 75)], rate, burst);
-				let asker = (peer, host(peer as u8));
-				serve
-					.ask(asker, [id; 16], &ask, sent.now, kept, sent)
-					.unwrap();
-			};
-		// Hosts 1 and 2 ask for three pieces each, then 3 for a block.
-		for n in 0..3 {
-			give(&mut serve, &mut kept, &mut sent, 1, &piece(1 + n));
-			give(&mut serve, &mut kept, &mut sent, 2, &piece(4 + n));
+		for peer in 0..3 {
+			for n in 0..2 {
+				let what = piece(2 * peer as u8 + n);
+				give(&mut serve, (&mut kept, &mut sent), peer, &what, (0, 40));
+			}
 		}
-		serve.poll(0, &mut kept, &mut sent).unwrap();
-		give(&mut serve, &mut kept, &mut sent, 3, &block(1));
+		give(&mut serve, (&mut kept, &mut sent), 3, &other, (0, 40));
 		run(&mut serve, &mut kept, &mut sent, u64::MAX);
-		let peers: Vec<usize> = sent.packets.iter().map(|(_, peer, _)| *peer).collect();
-		let mut order = peers.clone();
-		order.dedup();
-		assert_eq!(&order[..3], &[1, 3, 2]);
-		assert_eq!(peers.iter().position(|&p| p == 3).unwrap(), 75);
-		assert_eq!(peers.len(), 7 * 75);
-		// A host done with its file gives its turn at once: the block's
-		// host keeps its a moment.
-		let first =
-			|sent: &Sent, peer: usize| sent.packets.iter().find(|(_, p, _)| *p == peer).unwrap().0;
-		let a_piece = 80 * MAX_PACKET_SIZE as u64;
-		assert!(first(&sent, 3) <= a_piece, "{}", first(&sent, 3));
-		assert!(first(&sent, 2) >= first(&sent, 3) + HOLD);
-		// Host 4 asks for a file as thirty hosts ask for a block each: it
-		// isn't last.
-		let mut serve = Serve::new(sizes, None);
-		let mut sent = Sent::default();
-		give(&mut serve, &mut kept, &mut sent, 5, &block(1));
-		give(&mut serve, &mut kept, &mut sent, 4, &piece(1));
-		for peer in 6..35 {
-			give(&mut serve, &mut kept, &mut sent, peer, &block(peer as u8));
-		}
-		run(&mut serve, &mut kept, &mut sent, u64::MAX);
-		let mut order: Vec<usize> = sent.packets.iter().map(|(_, peer, _)| *peer).collect();
-		order.dedup();
-		let at = order.iter().position(|&peer| peer == 4).unwrap();
-		assert!((1..5).contains(&at), "{order:?}");
+		assert_eq!([0, 1, 3].map(|peer| first(&sent, peer)), [0; 3]);
+		// The third when the first has both its pieces.
+		assert_eq!(first(&sent, 2), last(&sent, 0));
+		assert_eq!(sent.packets.len(), 7 * 40);
+		assert_eq!(kept.reads, 7);
 	}
 
 	#[test]
@@ -1460,6 +1664,105 @@ mod tests {
 			caught_up <= most && caught_up + 2 >= most,
 			"{caught_up} {most}"
 		);
+	}
+
+	/// A host that asked for nothing for a while, or waited for its turn, begins
+	/// with one burst, as any does.
+	#[test]
+	fn neither_idling_nor_waiting_is_caught_up() {
+		let mut kept = kept(1, 300 * packet::PART_SIZE);
+		let sizes = Sizes {
+			at_once: 1,
+			..SIZES
+		};
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		let begins = |sent: &Sent, peer: usize, from: Micros| {
+			let of_it = (sent.packets.iter()).filter(|(at, p, _)| *p == peer && *at >= from);
+			let first = of_it.clone().map(|(at, _, _)| *at).min().unwrap();
+			(first, of_it.filter(|(at, _, _)| *at == first).count())
+		};
+		give(&mut serve, (&mut kept, &mut sent), 0, &block(1), (0, 100));
+		give(&mut serve, (&mut kept, &mut sent), 1, &block(1), (0, 100));
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		assert_eq!(begins(&sent, 0, 0), (0, 5));
+		assert_eq!(begins(&sent, 1, 0), (last(&sent, 0), 5));
+		sent.now += SECOND / 2;
+		let now = sent.now;
+		give(&mut serve, (&mut kept, &mut sent), 0, &block(1), (0, 100));
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		assert_eq!(begins(&sent, 0, now), (now, 5));
+	}
+
+	/// The one waited for goes with the peer that asked for it: the next in the
+	/// line is of another thing, and needn't wait for that.
+	#[test]
+	fn a_line_waits_only_for_what_s_first_in_it() {
+		let mut kept = kept(2, 100 * packet::PART_SIZE);
+		let mut serve = Serve::new(SIZES, None);
+		let mut sent = Sent::default();
+		for peer in 0..3 {
+			give(
+				&mut serve,
+				(&mut kept, &mut sent),
+				peer,
+				&block(1),
+				(0, 100),
+			);
+		}
+		// Another node of the third host, which waits.
+		let asked = ask(&block(2), &[(0, 100)], 1_000_000, 5);
+		serve
+			.ask((3, host(2)), [3; 16], &asked, 0, &mut kept, &mut sent)
+			.unwrap();
+		serve.poll(0, &mut kept, &mut sent).unwrap();
+		assert_eq!(sent.packets.len(), 10);
+		serve.disconnect(2);
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		assert_eq!(first(&sent, 3), 0);
+		assert_eq!(sent.packets.len(), 300);
+	}
+
+	#[test]
+	fn what_was_sent_last_is_kept_to_be_sent_again() {
+		let mut kept = kept(3, 10 * packet::PART_SIZE);
+		let mut serve = Serve::new(SIZES, None);
+		let mut sent = Sent::default();
+		// Two are held: the third is read over the first.
+		for (n, reads) in [(1, 1), (2, 2), (3, 3), (2, 3), (3, 3), (1, 4)] {
+			give(&mut serve, (&mut kept, &mut sent), 0, &block(n), (0, 10));
+			run(&mut serve, &mut kept, &mut sent, u64::MAX);
+			assert_eq!(kept.reads, reads, "{n}");
+		}
+	}
+
+	/// A new host has the line of the one that was served last the longest ago,
+	/// but not that one's place.
+	#[test]
+	fn a_new_host_has_the_oldest_line_and_a_place_of_its_own() {
+		let mut kept = kept(1, 100 * packet::PART_SIZE);
+		let sizes = Sizes {
+			hosts: 4,
+			at_once: 1,
+			..SIZES
+		};
+		let mut serve = Serve::new(sizes, None);
+		let mut sent = Sent::default();
+		for peer in [0, 1, 0] {
+			give(&mut serve, (&mut kept, &mut sent), peer, &block(1), (0, 10));
+			run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		}
+		let before = sent.packets.len();
+		// 2 and 3 have the lines nobody had, and 4 that of 1. And 0, back soon,
+		// is before those that wait.
+		for peer in [2, 3, 4, 0] {
+			give(&mut serve, (&mut kept, &mut sent), peer, &block(1), (0, 50));
+		}
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		let mut order: Vec<usize> = sent.packets[before..].iter().map(|sent| sent.1).collect();
+		assert_eq!(order.len(), 200);
+		order.dedup();
+		assert_eq!(order, [2, 0, 3, 4]);
 	}
 
 	#[test]

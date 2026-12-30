@@ -20,10 +20,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# The longest wait today is 5.4 to 6.1 s, of a host that asks for a new block. To
-# be tightened as the node gets better. (A few asks are lost on the way, when the
+# The longest wait today is about 1.2 s, of a host that asks for a new block. To be
+# tightened as the node gets better. (A few asks are lost on the way, when the
 # system's buffers are full: the tool doesn't ask again, as a node would.)
-limits=(--longest-wait 10s --block-told 2s --tx-told 5s --lost 0 --ended 0 --unanswered 50)
+limits=(--longest-wait 3s --block-told 2s --tx-told 2s --lost 0 --ended 0 --unanswered 50)
 
 against="" length=""
 while [ $# -gt 0 ]; do

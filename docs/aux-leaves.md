@@ -235,8 +235,7 @@ fetches blocks and the state (`src/fetch.rs`) and sent by what serves them
   more of that block or file, until all are asked again.
 - **What the chain needs goes first.** A node asks for blocks, headers and the state
   before pieces. A node serving sends a peer what it asked for of those before its
-  pieces; and peers that ask only for pieces wait behind those that ask for the rest,
-  but for no more than a second, so they're never starved.
+  pieces. Peers that ask for different things don't wait for each other.
 
 Each is given up on only when every peer connected has said it hasn't it, or nothing
 came for 20 seconds, so many rounds in a row, 10 seconds apart (8 when the operator
