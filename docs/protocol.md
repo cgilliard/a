@@ -2631,8 +2631,9 @@ ours, not with the state's size.
    again: the final headers (to 1,008 below the point) are appended to
    `headers.dat`, a run at a time with one sync each; the heights below them
    go from `blocks.dat`; and the point's last 1,008 headers go to
-   `blocks.dat`, headers only, no blocks (`GET_BLOCK` for one gets
-   `NO_BLOCK`). After a power cut, opening the store finds the state's tip
+   `blocks.dat` in one commit, headers only, no blocks (`GET_BLOCK` for one gets
+   `NO_BLOCK`). (One at a time, they took about 2,000 syncs: 11 to 26 s on CI's
+   Windows machines, 2026-12-31.) After a power cut, opening the store finds the state's tip
    isn't in `blocks.dat`, and makes the rest again, mending the end of
    `headers.dat` first: from the first header that isn't whole or isn't the
    chain's.
@@ -3340,7 +3341,7 @@ files in `<data dir>/state/`, and a fourth while syncing:
   a height's page has its headers, each with a reference to its block's
   list of pages, or zeros until the block has come. A block is one page
   (pages are at most 8 MiB; the list lets the unit tests' small pages hold
-  one too). Each change is one commit. Blocks are fetched only for a branch
+  one too). Each change is one commit, a run of headers too. Blocks are fetched only for a branch
   with more work than ours. A reorg writes nothing to `headers.dat`: the
   new branch is here, and its tip is committed with the state. As a height
   passes the horizon, every block and header at the height below it goes

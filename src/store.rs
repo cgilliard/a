@@ -563,17 +563,17 @@ impl<D: Disk> Store<D> {
 			self.headers.append_all(&self.recent[..n])?;
 		}
 		self.blocks.prune(finals.saturating_sub(1) as u32)?;
-		// The rest, `along`'s, in `blocks.dat`, headers only.
+		// The rest, `along`'s, in `blocks.dat`, headers only: in one commit, as
+		// there are a thousand, and some disks take 10 ms to sync.
 		let lowest = height
 			.saturating_sub(self.reorg)
 			.max(from)
 			.max(self.blocks.low());
-		for at in lowest..=height {
-			let Some(header) = along.along(at)? else {
-				return Err(not_in_step(self));
-			};
-			self.blocks.put(&header)?;
-		}
+		let dir = &self.dir;
+		self.blocks.put_run(lowest..=height, |at| {
+			let missing = || problem(&dir.join(STATE_FILE), StoreFileProblem::NotInStep);
+			along.along(at)?.ok_or_else(missing)
+		})?;
 		Ok(())
 	}
 
@@ -1620,7 +1620,10 @@ pub(crate) mod tests {
 		store.state_mut().put_piece(piece, &[]).unwrap();
 		assert!(!store.swap(&along).unwrap());
 		take(&mut store, &target, 11);
+		let commits = store.blocks.commits();
 		assert!(store.swap(&along).unwrap());
+		// What was there goes, and then the point's last headers come, all at once.
+		assert_eq!(store.blocks.commits(), commits + 2);
 		let mut chain = taken(&target, 11);
 		assert_is(&mut store, &chain);
 		assert_eq!(store.undo().unwrap_err().code(), &Code::NothingToUndo);

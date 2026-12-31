@@ -31,11 +31,12 @@ use crate::block_bytes;
 use crate::domain::Hash;
 use crate::error::{Error, StoreFileProblem};
 use crate::header::{self, Header};
-use crate::page_file::{self, Disk, PageFile, PageRef, View};
+use crate::page_file::{self, Disk, PageFile, PageRef, Transaction, View};
 use crate::state::MAX_REORG;
 use crate::state_tree::Pages;
 use crate::touch;
 use std::fs::File;
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"TABBLOCK";
@@ -168,6 +169,13 @@ impl Heights {
 			None => return Err(wrong()),
 		}
 		Ok(())
+	}
+
+	/// See [`Blocks::holds`].
+	fn holds(&self, height: u32) -> bool {
+		height
+			.checked_sub(self.low)
+			.is_some_and(|above| (above as usize) < HEIGHTS)
 	}
 
 	/// The page of the headers at `height`, if there's one.
@@ -352,9 +360,7 @@ impl<D: Disk> Blocks<D> {
 	/// The heights that can be kept now: from [`Blocks::low`], [`HEIGHTS`]
 	/// of them.
 	pub fn holds(&self, height: u32) -> bool {
-		height
-			.checked_sub(self.low())
-			.is_some_and(|above| (above as usize) < HEIGHTS)
+		self.kept.holds(height)
 	}
 
 	/// The headers kept at `height`, in the order they came.
@@ -388,22 +394,51 @@ impl<D: Disk> Blocks<D> {
 	/// miner of most of the work, going back and forth between branches,
 	/// could leave a height with no room for the chain's.)
 	pub fn put(&mut self, header: &Header) -> Result<Put, Error> {
-		assert!(self.holds(header.height), "a height that's held");
-		let n = self.kept.read_height(&self.file, header.height)?;
-		if self.kept.find(n, &header.id()).is_some() {
-			return Ok(Put::There);
+		let height = header.height;
+		let added = self.put_run(height..=height, |_| Ok(*header))?;
+		Ok(if added { Put::Added } else { Put::There })
+	}
+
+	/// Keeps a header at each of `heights`, the one `header` has for it, as
+	/// [`Blocks::put`] does one: but all in one commit, so it takes no more
+	/// syncs than one does, and after a power cut they're all there or none is.
+	/// Whether any wasn't there already. If `header` fails, none is kept.
+	pub fn put_run(
+		&mut self,
+		heights: RangeInclusive<u32>,
+		mut header: impl FnMut(u32) -> Result<Header, Error>,
+	) -> Result<bool, Error> {
+		let (kept, list) = (&mut self.kept, &mut self.spare);
+		list.clone_from(&kept.list);
+		let mut added = false;
+		let mut txn = self.file.begin()?;
+		for height in heights {
+			let header = header(height)?;
+			assert_eq!(header.height, height, "a header of its height");
+			assert!(kept.holds(height), "a height that's held");
+			let n = kept.read_height(&txn, height)?;
+			if kept.find(n, &header.id()).is_some() {
+				continue;
+			}
+			let (from, gone) = match n == AT_HEIGHT {
+				true => (1, entry(&kept.entries(n)[0]).1),
+				false => (0, None),
+			};
+			self.new.clear();
+			self.new
+				.extend_from_slice(&kept.page[from * ENTRY..n * ENTRY]);
+			self.new.extend_from_slice(&header.to_bytes());
+			self.new.extend_from_slice(&NONE);
+			if let Some(block) = gone {
+				free_block(&mut txn, block, &mut kept.parts)?;
+			}
+			write_height(&mut txn, list, (height - kept.low) as usize, &self.new)?;
+			added = true;
 		}
-		let (from, gone) = match n == AT_HEIGHT {
-			true => (1, entry(&self.kept.entries(n)[0]).1),
-			false => (0, None),
-		};
-		self.new.clear();
-		self.new
-			.extend_from_slice(&self.kept.page[from * ENTRY..n * ENTRY]);
-		self.new.extend_from_slice(&header.to_bytes());
-		self.new.extend_from_slice(&NONE);
-		self.write_height(header.height, None, gone)?;
-		Ok(Put::Added)
+		if added {
+			commit(txn, kept, kept.low, list)?;
+		}
+		Ok(added)
 	}
 
 	/// Keeps `bytes` (at most `block_bytes::MOST`) as the block of the header
@@ -411,67 +446,27 @@ impl<D: Disk> Blocks<D> {
 	/// for good when this returns.
 	pub fn put_block(&mut self, height: u32, id: &Hash, bytes: &[u8]) -> Result<bool, Error> {
 		assert!(bytes.len() <= block_bytes::MOST, "a block");
-		let n = self.kept.read_height(&self.file, height)?;
-		let at = self.kept.find(n, id).expect("a header that's kept");
-		if entry(&self.kept.entries(n)[at]).1.is_some() {
+		let (kept, list) = (&mut self.kept, &mut self.spare);
+		let n = kept.read_height(&self.file, height)?;
+		let at = kept.find(n, id).expect("a header that's kept");
+		if entry(&kept.entries(n)[at]).1.is_some() {
 			return Ok(false);
 		}
 		self.new.clear();
-		self.new.extend_from_slice(&self.kept.page[..n * ENTRY]);
-		self.write_height(height, Some((at, bytes)), None)?;
-		Ok(true)
-	}
-
-	/// Writes `self.new` as `height`'s page, with the block, if any, of the
-	/// entry it's for; frees the block `gone`, if any, of an entry that's
-	/// gone; writes the list; and commits.
-	fn write_height(
-		&mut self,
-		height: u32,
-		block: Option<(usize, &[u8])>,
-		gone: Option<PageRef>,
-	) -> Result<(), Error> {
-		let at = (height - self.kept.low) as usize;
-		let old = self.kept.height_page(height);
-		let old_list = self.kept.list_page;
+		self.new.extend_from_slice(&kept.page[..n * ENTRY]);
+		list.clone_from(&kept.list);
 		let mut txn = self.file.begin()?;
-		if let Some(list) = gone {
-			for part in read_parts(&txn, list, &mut self.kept.parts)? {
-				txn.free(PageRef::from_bytes(part))?;
-			}
-			txn.free(list)?;
+		kept.parts.clear();
+		for part in bytes.chunks(page_file::MAX_PAGE) {
+			kept.parts.extend_from_slice(&txn.write(part)?.to_bytes());
 		}
-		if let Some((entry_at, bytes)) = block {
-			self.kept.parts.clear();
-			for part in bytes.chunks(page_file::MAX_PAGE) {
-				self.kept
-					.parts
-					.extend_from_slice(&txn.write(part)?.to_bytes());
-			}
-			let list = txn.write_index(&self.kept.parts);
-			self.kept.parts.resize(PARTS * PageRef::SIZE, 0);
-			let to = &mut self.new[entry_at * ENTRY + header::BYTES..][..PageRef::SIZE];
-			to.copy_from_slice(&list?.to_bytes());
-		}
-		let page = txn.write_index(&self.new)?;
-		if let Some(old) = old {
-			txn.free(old)?;
-		}
-		let list = &mut self.spare;
-		list.clear();
-		list.extend_from_slice(&self.kept.list);
-		if list.len() <= at {
-			list.resize(at + 1, None);
-		}
-		list[at] = Some(page);
-		let list_page = write_list(&mut txn, list, &mut self.kept.page)?;
-		if let Some(old) = old_list {
-			txn.free(old)?;
-		}
-		txn.commit(&root(self.kept.low, list.len(), list_page))?;
-		std::mem::swap(&mut self.kept.list, &mut self.spare);
-		self.kept.list_page = list_page;
-		Ok(())
+		let block = txn.write_index(&kept.parts);
+		kept.parts.resize(PARTS * PageRef::SIZE, 0);
+		let to = &mut self.new[at * ENTRY + header::BYTES..][..PageRef::SIZE];
+		to.copy_from_slice(&block?.to_bytes());
+		write_height(&mut txn, list, (height - kept.low) as usize, &self.new)?;
+		commit(txn, kept, kept.low, list)?;
+		Ok(true)
 	}
 
 	/// Lets go of every height below `below`, with their headers and
@@ -482,36 +477,24 @@ impl<D: Disk> Blocks<D> {
 		if below <= self.kept.low {
 			return Ok(());
 		}
-		let gone = ((below - self.kept.low) as usize).min(self.kept.list.len());
-		let old_list = self.kept.list_page;
+		let (kept, list) = (&mut self.kept, &mut self.spare);
+		let gone = ((below - kept.low) as usize).min(kept.list.len());
 		let mut txn = self.file.begin()?;
-		for page in self.kept.list[..gone].iter().flatten() {
+		for page in kept.list[..gone].iter().flatten() {
 			if page.len() > AT_HEIGHT * ENTRY || !page.len().is_multiple_of(ENTRY) {
 				return Err(txn.bad_page(*page));
 			}
-			let bytes = txn.read(*page, &mut self.kept.page)?;
+			let bytes = txn.read(*page, &mut kept.page)?;
 			for e in bytes.as_chunks::<ENTRY>().0 {
-				if let Some(list) = entry(e).1 {
-					for part in read_parts(&txn, list, &mut self.kept.parts)? {
-						txn.free(PageRef::from_bytes(part))?;
-					}
-					txn.free(list)?;
+				if let Some(block) = entry(e).1 {
+					free_block(&mut txn, block, &mut kept.parts)?;
 				}
 			}
 			txn.free(*page)?;
 		}
-		let list = &mut self.spare;
 		list.clear();
-		list.extend_from_slice(&self.kept.list[gone..]);
-		let list_page = write_list(&mut txn, list, &mut self.kept.page)?;
-		if let Some(old) = old_list {
-			txn.free(old)?;
-		}
-		txn.commit(&root(below, list.len(), list_page))?;
-		self.kept.low = below;
-		std::mem::swap(&mut self.kept.list, &mut self.spare);
-		self.kept.list_page = list_page;
-		Ok(())
+		list.extend_from_slice(&kept.list[gone..]);
+		commit(txn, kept, below, list)
 	}
 
 	/// Compares the free-space map with the pages kept: they must be the
@@ -534,6 +517,12 @@ impl<D: Disk> Blocks<D> {
 			}
 		}
 		check.finish()
+	}
+
+	/// How many commits there were so far.
+	#[cfg(test)]
+	pub(crate) fn commits(&self) -> u64 {
+		self.file.sequence()
 	}
 
 	#[cfg(test)]
@@ -586,10 +575,58 @@ fn root(low: u32, heights: usize, list: Option<PageRef>) -> [u8; ROOT] {
 	root
 }
 
+/// Frees a block's pages: `block` is its list, read into `room`.
+fn free_block<D: Disk>(
+	txn: &mut Transaction<'_, D>,
+	block: PageRef,
+	room: &mut [u8],
+) -> Result<(), Error> {
+	for part in read_parts(txn, block, room)? {
+		txn.free(PageRef::from_bytes(part))?;
+	}
+	txn.free(block)
+}
+
+/// Writes a height's page, `entries`, in place of the one that `list` has
+/// for it, at `at`.
+fn write_height<D: Disk>(
+	txn: &mut Transaction<'_, D>,
+	list: &mut Vec<Option<PageRef>>,
+	at: usize,
+	entries: &[u8],
+) -> Result<(), Error> {
+	let page = txn.write_index(entries)?;
+	if list.len() <= at {
+		list.resize(at + 1, None);
+	}
+	match list[at].replace(page) {
+		Some(old) => txn.free(old),
+		None => Ok(()),
+	}
+}
+
+/// Commits `txn`, after which the heights kept are those from `low` whose
+/// pages `list` has: it's in `kept` then, and the one from before in `list`.
+fn commit<D: Disk>(
+	mut txn: Transaction<'_, D>,
+	kept: &mut Heights,
+	low: u32,
+	list: &mut Vec<Option<PageRef>>,
+) -> Result<(), Error> {
+	let list_page = write_list(&mut txn, list, &mut kept.page)?;
+	if let Some(old) = kept.list_page {
+		txn.free(old)?;
+	}
+	txn.commit(&root(low, list.len(), list_page))?;
+	(kept.low, kept.list_page) = (low, list_page);
+	std::mem::swap(&mut kept.list, list);
+	Ok(())
+}
+
 /// Writes the list's page, with `room` to build it in: `None` for an empty
 /// list.
 fn write_list<D: Disk>(
-	txn: &mut page_file::Transaction<'_, D>,
+	txn: &mut Transaction<'_, D>,
 	list: &[Option<PageRef>],
 	room: &mut Vec<u8>,
 ) -> Result<Option<PageRef>, Error> {
@@ -658,7 +695,7 @@ pub(crate) mod tests {
 		/// A change, made to the model and to `blocks`.
 		fn change<D: Disk>(&mut self, rng: &mut FuzzRng, blocks: &mut Blocks<D>) {
 			let height = self.low + rng.below(6) as u32;
-			match rng.below(10) {
+			match rng.below(12) {
 				0..5 => {
 					let header = header(height, rng.below(4) as u8);
 					assert_eq!(blocks.put(&header).unwrap(), self.put(header));
@@ -679,6 +716,13 @@ pub(crate) mod tests {
 					assert!(blocks.put_block(h, &entry.0.id(), &bytes).unwrap());
 					assert!(!blocks.put_block(h, &entry.0.id(), &[1]).unwrap());
 					entry.1 = Some(bytes);
+				}
+				9..11 => {
+					let last = height + rng.below(6) as u32;
+					let n = rng.below(4) as u8;
+					let put = blocks.put_run(height..=last, |at| Ok(header(at, n)));
+					let new = (height..=last).filter(|at| self.put(header(*at, n)) == Put::Added);
+					assert_eq!(put.unwrap(), new.count() > 0);
 				}
 				_ => {
 					let below = self.low + rng.below(3) as u32;
@@ -852,6 +896,38 @@ pub(crate) mod tests {
 		assert_eq!(blocks.put(&header(4, 200)).unwrap(), Put::Added);
 	}
 
+	/// A run of headers is one commit, of those that aren't there yet: or none,
+	/// if all are, or if one can't be had.
+	#[test]
+	fn a_run_of_headers_is_one_commit() {
+		let mut blocks = load(SimDisk::new());
+		blocks.put(&header(5, 1)).unwrap();
+		assert!(blocks.put_block(5, &header(5, 1).id(), b"5's").unwrap());
+		let mut model = Model::default();
+		model
+			.at
+			.insert(5, vec![(header(5, 1), Some(b"5's".into()))]);
+		let other = open_disk(SimDisk::new()).unwrap();
+		let commits = blocks.commits();
+		let failed = blocks.put_run(3..=8, |at| match at {
+			8 => Err(other.problem(StoreFileProblem::NotInStep)),
+			at => Ok(header(at, 1)),
+		});
+		assert!(failed.is_err());
+		assert_is(&mut blocks, &model);
+		assert_eq!(blocks.commits(), commits);
+		for (added, commits) in [(true, commits + 1), (false, commits + 1)] {
+			let put = blocks.put_run(3..=8, |at| Ok(header(at, 1)));
+			assert_eq!(put.unwrap(), added);
+			assert_eq!(blocks.commits(), commits);
+		}
+		for at in [3, 4, 6, 7, 8] {
+			model.put(header(at, 1));
+		}
+		assert_is(&mut blocks, &model);
+		assert_is(&mut load(blocks.into_disk()), &model);
+	}
+
 	#[test]
 	fn the_heights_held() {
 		let mut blocks = load(SimDisk::new());
@@ -1003,7 +1079,7 @@ pub(crate) mod tests {
 
 	/// Three headers at height 2, on a disk; a large block; each kind of
 	/// change, and what it makes of them.
-	fn three_changes() -> (SimDisk, Model, Vec<u8>, [(Change, Model); 3]) {
+	fn each_change() -> (SimDisk, Model, Vec<u8>, [(Change, Model); 4]) {
 		let mut blocks = load(SimDisk::new());
 		let mut model = Model::default();
 		for n in 0..3 {
@@ -1016,9 +1092,18 @@ pub(crate) mod tests {
 		with_block.at.get_mut(&2).unwrap()[1].1 = Some(big.clone());
 		let mut added = model.clone();
 		added.put(header(2, 7));
+		let mut run = model.clone();
+		(1..=9).for_each(|at| _ = run.put(header(at, 7)));
 		let mut pruned = model.clone();
 		pruned.prune(3);
-		let changes: [(Change, Model); 3] = [
+		let changes: [(Change, Model); 4] = [
+			(
+				|b, _| {
+					b.put_run(1..=9, |at| Ok(header(at, 7)))
+						.map(|added| assert!(added))
+				},
+				run,
+			),
 			(
 				|b, _| b.put(&header(2, 7)).map(|put| assert_eq!(put, Put::Added)),
 				added,
@@ -1049,7 +1134,7 @@ pub(crate) mod tests {
 	#[test]
 	fn a_power_cut_leaves_it_whole() {
 		let mut rng = FuzzRng::new(11);
-		let (disk, model, big, changes) = three_changes();
+		let (disk, model, big, changes) = each_change();
 		for (change, after) in &changes {
 			let mut outcomes = [0, 0];
 			for at in 0.. {
@@ -1075,7 +1160,7 @@ pub(crate) mod tests {
 	/// after when it's opened again.
 	#[test]
 	fn a_failure_at_any_moment_is_the_change_or_none() {
-		let (disk, model, big, changes) = three_changes();
+		let (disk, model, big, changes) = each_change();
 		let faults: [fn(usize) -> Fault; 2] = [Fault::Fails, Fault::ReadFails];
 		for fault in faults {
 			for (change, after) in &changes {
@@ -1121,6 +1206,8 @@ pub(crate) mod tests {
 				}
 				blocks.at(height, |_| {}).unwrap();
 			}
+			let run = 10..=9 + HEIGHTS as u32 / 2;
+			assert!(blocks.put_run(run, |at| Ok(header(at, 4))).unwrap());
 			blocks.prune(15).unwrap();
 		});
 		assert_eq!(allocations, 0);
