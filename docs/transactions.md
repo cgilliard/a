@@ -124,19 +124,20 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   then ChaCha20-Poly1305), the addresses, what's held and spent, the
   rows of what was paid and sent, and what's in the pool. A check at the end
   finds a damaged one. Written to `wallet.dat.tmp`, synced, then renamed
-  over it, by the [files thread](protocol.md#files-thread): at once when the
-  wallet changed, else (only the last block followed) a minute at most later.
+  over it: at once when the wallet changed, else (only the last block followed) a
+  minute at most later.
 - **Keys are slow to make:** about 70 ms each in release (20 in 1.4 s), and
   800 ms in a debug build. So the file keeps the addresses, and keys are made only to
   sign, for the addresses signing, or when the wallet or `--max-addresses`
   grows. The password is asked for then, and as the node starts only for
   those two.
-- **Who does what:** the network thread owns the wallet, and follows each block
-  taken or undone; it allocates nothing for a block that doesn't touch the
-  wallet. A payment is handed to the [mempool thread](protocol.md#mempool-thread). The prompt is a thread of its own, on the
-  node's terminal: it asks the network thread, and signs (about 250 ms a
-  signer) and asks for the password itself, so the network thread never waits
-  for either. What's asked while a block is applied is answered after it.
+- **Who does what:** the [wallet thread](protocol.md#wallet-thread) owns the wallet,
+  follows each block taken or undone, and writes its file. A payment is handed to the
+  [mempool thread](protocol.md#mempool-thread). The prompt is a thread of its own, on the
+  node's terminal: it asks the wallet thread, or the network thread for what's not the
+  wallet's; and signs (about 250 ms a signer) and asks for the password itself, so
+  neither waits for that. What's asked while a block is applied is answered at once, as of
+  the block before it.
 - **What's spent:** an output can be spent once it's in a block. The
   fewest outputs that pay it are spent, the largest first, so the rest stay
   spendable while it waits for a block; `send all` to an own address
@@ -148,7 +149,7 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   pool's rule above the last. Whichever version is mined, the others are
   let go.
 - **A reorg:** what the wallet held at or above the block undone goes, and
-  what it spent there comes back if the state still has it. What it spent
+  what was spent of it there comes back. What it spent
   is kept for good, for `outputs all`; a restored wallet has none of it, as
   the state doesn't. Its payments undone are
   given to the pool again.
@@ -158,10 +159,9 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   it had in it when the node starts.
 - **Catching up:** at start, from the blocks kept since the last it followed;
   if those aren't kept (a state was taken, or it's older than the store
-  goes back), by reading the whole state, as when restoring. Reading the
-  state is done on the network thread, so the node doesn't follow the chain
-  while it does: about as long as reading the state (see
-  [Recovery](#recovery)). Not yet measured at scale.
+  goes back), by reading the whole state, as when restoring. The node does all else
+  meanwhile, and the prompt says how far it is: see
+  [Wallet thread](protocol.md#wallet-thread).
 - **Options:** `--no-wallet`; `--restore` (asks for the 12 words, never
   writes over a wallet); `--password-file`; `--max-addresses` (1 to 10,000);
   what's mined pays address 0, unless `--no-mine`.
@@ -559,7 +559,7 @@ name; the names key is the hash of the seed, which is of the phrase. So a
 wallet made again from its phrase reveals what it committed to all the
 same (with `reveal NAME ADDRESS` if the commitment wasn't to address 0),
 whatever its password, which goes into neither. The names key is kept in
-`wallet.dat`, so the network thread works out commitments without the
+`wallet.dat`, so the wallet thread works out commitments without the
 password; it shows only the salts, nothing of the keys. A wallet file from
 before names has its names key made once, as it's opened.
 

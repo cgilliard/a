@@ -12,15 +12,15 @@
 //!
 //! # Following the chain
 //!
-//! The network thread owns the wallet and tells it of each block it takes
-//! ([`Wallet::taken`]) and undoes ([`Wallet::undone`]). An output paid to
+//! A thread of its own keeps the wallet ([`crate::wallet_thread`]), and tells it of each
+//! block taken ([`Wallet::taken`]) and undone ([`Wallet::undone`]). An output paid to
 //! one of its addresses is its own; one of its own that a block spends is
 //! spent. What blocks that can still be undone spent is kept, so an undone
 //! block gives it back, and a transaction of its own in an undone block is
 //! given to the pool again: only the wallet can, as blocks don't hold
 //! signatures. When the node takes a state at a sync point, or the wallet
 //! is made again from its phrase, it reads all of the state's outputs
-//! instead ([`Wallet::scan`]): the balance comes back, and not the history.
+//! instead ([`Wallet::read_anew`]): the balance comes back, and not the history.
 //!
 //! An output can be spent from the block after the one that made it, as the
 //! pool takes no transaction that spends one that isn't in a block.
@@ -32,7 +32,7 @@
 //! (`send all` to oneself gathers them). The fee is so much a byte of the
 //! whole transaction. Change less than dust is left to the fee. Whoever
 //! holds the keys signs the plan ([`Keys::sign`]), which takes about a
-//! quarter of a second a key: not on the network thread. What's spent is held
+//! quarter of a second a key: not on the wallet's thread. What's spent is held
 //! back while the pool has the transaction. A transaction can be replaced
 //! by one that pays more ([`Wallet::bump`]), or by one that pays all of it
 //! back to the wallet ([`Wallet::cancel`]); the pool takes a replacement
@@ -47,7 +47,7 @@
 //! a commitment is of the wallet's names key and the name ([`Wallet::salt`]),
 //! and the names key of its seed ([`names_key`]): so a wallet made again from
 //! its phrase can still reveal what it committed to, finding its commitment
-//! in the state's slots. The names key is kept in the file, so the chain
+//! in the state's slots. The names key is kept in the file, so the wallet
 //! thread works out commitments without the password; it shows only salts,
 //! and nothing of the keys. The wallet keeps the records it's committed to
 //! and the names its addresses have owned, to show them; what's so of each
@@ -55,8 +55,8 @@
 //!
 //! # The file
 //!
-//! `wallet.dat` in the data directory, written whole by the files thread
-//! ([`crate::filing`]) to `wallet.dat.tmp`, synced, and renamed over it. In it are the secret,
+//! `wallet.dat` in the data directory, written whole to `wallet.dat.tmp`, synced, and
+//! renamed over it ([`crate::filing::Small`]). In it are the secret,
 //! plain or locked under a password ([`seal`]), and what the wallet holds:
 //! its outputs, what blocks that can be undone spent, the history, the
 //! transactions not yet beyond undoing, and its names key, the records it's
@@ -415,6 +415,25 @@ impl Incoming {
 	}
 }
 
+/// A payment of the wallet's that sends a stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StampSent {
+	/// Its row, and the stamp's hash.
+	pub row: u32,
+	pub hash: Hash,
+	pub stage: Stage,
+	/// When it was made, in seconds.
+	pub secs: u64,
+}
+
+/// Those there are, as after the block `at` ([`crate::follow::At`]): what the network
+/// thread knows of the wallet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StampsSent {
+	pub at: (u32, Hash),
+	pub all: Vec<StampSent>,
+}
+
 /// How much is to be paid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Amount {
@@ -467,7 +486,7 @@ pub const fn bytes(signers: usize, inputs: usize, outputs: usize) -> usize {
 	COUNTS + signers * (SIGNER + SIGNATURE_SIZE) + inputs * INPUT + outputs * OUTPUT
 }
 
-/// The wallet, as the network thread holds it.
+/// The wallet, as its thread holds it.
 pub struct Wallet {
 	/// Where its file stands: but for the block followed last, if that's all it doesn't
 	/// have.
@@ -498,6 +517,9 @@ pub struct Wallet {
 	saved_followed: (u64, Hash),
 	/// Made just now, from new entropy: nothing's been paid to it.
 	fresh: bool,
+	/// It's reading the state, and what it holds may not all be found yet. Its file says
+	/// that it's to read it: cut short, it begins again.
+	reading: bool,
 }
 
 /// What the file begins with.
@@ -530,6 +552,7 @@ impl Wallet {
 			names: Vec::new(),
 			saved_followed: (0, [0; 32]),
 			fresh: false,
+			reading: false,
 		};
 		wallet.page.change();
 		wallet.reindex();
@@ -596,7 +619,7 @@ impl Wallet {
 	fn owns(&mut self, name: Name) {
 		if let Err(at) = self.names.binary_search(&name) {
 			self.names.insert(at, name);
-			self.page.change();
+			self.page.change_if(!self.reading);
 		}
 	}
 
@@ -626,25 +649,6 @@ impl Wallet {
 		self.committed
 			.retain(|c| height <= c.since.saturating_add(most));
 		self.page.change_if(self.committed.len() != len);
-	}
-
-	/// Reads all of the state's names, `read`, for those its addresses own.
-	pub fn scan_names(
-		&mut self,
-		read: impl FnOnce(&mut dyn FnMut(&name::Record) -> bool) -> Result<(), Error>,
-	) -> Result<(), Error> {
-		let mut found = Vec::new();
-		let index = &self.index;
-		read(&mut |record| {
-			if number_in(index, &record.owner).is_some() {
-				found.push(record.name);
-			}
-			true
-		})?;
-		for name in found {
-			self.owns(name);
-		}
-		Ok(())
 	}
 
 	pub fn addresses(&self) -> &[Address] {
@@ -699,9 +703,9 @@ impl Wallet {
 	}
 
 	/// The block it followed last: its height and ID; none if it's to read
-	/// the state.
+	/// the state, or hasn't read all of it.
 	pub fn followed(&self) -> Option<(u64, Hash)> {
-		(self.followed.1 != [0; 32]).then_some(self.followed)
+		(self.followed.1 != [0; 32] && !self.reading).then_some(self.followed)
 	}
 
 	pub fn outputs(&self) -> &[Owned] {
@@ -884,16 +888,10 @@ impl Wallet {
 		None
 	}
 
-	/// The block at the tip was undone: the tip is now the block at `height`
-	/// with the ID `id`, and the state's next position `next`. `unspent`
-	/// says what of the state's is unspent. The wallet's transactions that
-	/// were in it: to be given to the pool again.
-	pub fn undone(
-		&mut self,
-		(height, id): (u64, &Hash),
-		next: u64,
-		mut unspent: impl FnMut(u64) -> Result<Option<Output>, Error>,
-	) -> Result<Vec<Vec<u8>>, Error> {
+	/// The blocks after the one at `height` with the ID `id` were undone: it's the last
+	/// now, and the next position after it is `next`. The wallet's transactions that
+	/// were in them: to be given to the pool again.
+	pub fn undone(&mut self, (height, id): (u64, &Hash), next: u64) -> Vec<Vec<u8>> {
 		self.followed = (height, *id);
 		let gone: Vec<Owned> = self
 			.outputs
@@ -906,21 +904,15 @@ impl Wallet {
 			let hash = domain::hash(Domain::Output, &[&owned.output]);
 			(self.rows).retain(|row| !(row.kind == Kind::Received && row.id == hash));
 		}
-		let mut back = Vec::new();
 		for at in (0..self.spent.len()).rev() {
 			if self.spent[at].height <= height {
 				continue;
 			}
-			let spent = self.spent.remove(at);
-			if unspent(spent.owned.position)? == Some(spent.owned.output) {
-				back.push(spent.owned);
+			let Spent { owned, .. } = self.spent.remove(at);
+			// (One made since went with its block.)
+			if owned.position < next {
+				self.holds(owned);
 			}
-		}
-		for owned in back {
-			let at = self
-				.outputs
-				.partition_point(|o| o.position < owned.position);
-			self.outputs.insert(at, owned);
 		}
 		let mut again = Vec::new();
 		for at in 0..self.sending.len() {
@@ -933,66 +925,105 @@ impl Wallet {
 			again.push(self.sending[at].bytes.clone());
 		}
 		self.page.change();
-		Ok(again)
+		again
 	}
 
-	/// The node began from a state, whose last block is at `height` with the
-	/// ID `id`: what the wallet holds is what `outputs` gives, each unspent
-	/// output of the state with its position, in order. Its transactions
-	/// not in the state are let go.
-	pub fn scan(&mut self, at: (u64, &Hash), outputs: impl IntoIterator<Item = (u64, Output)>) {
-		let read = |each: &mut dyn FnMut(&(u64, Output)) -> bool| {
-			for output in outputs {
-				each(&output);
-			}
-			Ok(())
-		};
-		self.scan_with(at, read).expect("nothing to fail");
+	/// `owned` is its own, if that wasn't known.
+	fn holds(&mut self, owned: Owned) {
+		let at = (self.outputs).binary_search_by_key(&owned.position, |owned| owned.position);
+		if let Err(at) = at {
+			self.outputs.insert(at, owned);
+		}
 	}
 
-	/// The same, of the outputs that `read` gives to what it's given: as the
-	/// state reads them. Allocates nothing but for what's the wallet's.
-	pub fn scan_with(
-		&mut self,
-		(height, id): (u64, &Hash),
-		read: impl FnOnce(&mut dyn FnMut(&(u64, Output)) -> bool) -> Result<(), Error>,
-	) -> Result<(), Error> {
-		self.followed = (height, *id);
-		self.fresh = false;
+	/// It's to read the state from the start, for what it holds: each output and name
+	/// there is to be given it ([`Wallet::found`], [`Wallet::found_name`]), and then
+	/// [`Wallet::all_read`]. Its transactions not in a block are let go. It can go on
+	/// following blocks meanwhile, if what it's given is of the state after the last.
+	pub fn read_anew(&mut self) {
+		(self.reading, self.fresh) = (true, false);
 		self.outputs.clear();
 		self.spent.clear();
-		let (index, outputs) = (&self.index, &mut self.outputs);
-		read(&mut |(position, output)| {
-			if number_in(index, transaction::address(output)).is_some() {
-				outputs.push(Owned {
-					position: *position,
-					output: *output,
-					height: 0,
-				});
-			}
-			true
-		})?;
 		let stale: Vec<u32> = self.pending().map(|sending| sending.row).collect();
-		for row in stale {
-			self.set_stage(row, Stage::Dropped);
-		}
+		self.dropped(&stale);
 		self.sending.clear();
 		self.page.change();
-		Ok(())
 	}
 
-	/// Those of its transactions in the pool that `held` says the pool no
-	/// longer holds: dropped, and what they spent the wallet's again.
-	pub fn dropped(&mut self, mut held: impl FnMut(&Hash) -> bool) {
+	/// The state has `output`, at `position`: it's its own, if it's paid to it. (Which
+	/// block made it, the state doesn't say.) It's for one that reads the state, or that
+	/// blocks were undone of. Allocates nothing if it isn't its own.
+	pub fn found(&mut self, position: u64, output: &Output) {
+		if self.number(transaction::address(output)).is_some() {
+			let owned = Owned {
+				position,
+				output: *output,
+				height: 0,
+			};
+			self.holds(owned);
+		}
+	}
+
+	/// The state has the name of `record`: it's to be shown, if one of its addresses
+	/// owns it.
+	pub fn found_name(&mut self, record: &name::Record) {
+		if self.number(&record.owner).is_some() {
+			self.owns(record.name);
+		}
+	}
+
+	/// It has read all of the state, as after the block at `height` with the ID `id`.
+	pub fn all_read(&mut self, (height, id): (u64, &Hash)) {
+		(self.followed, self.reading) = ((height, *id), false);
+		self.page.change();
+	}
+
+	/// Reads a state of `outputs`, each with its position, at once, as
+	/// [`Wallet::read_anew`] and those after it do.
+	pub fn scan(&mut self, at: (u64, &Hash), outputs: impl IntoIterator<Item = (u64, Output)>) {
+		self.read_anew();
+		for (position, output) in outputs {
+			self.found(position, &output);
+		}
+		self.all_read(at);
+	}
+
+	/// The rows of its transactions in the pool that `held` says the pool doesn't have.
+	/// Allocates only if there are any.
+	pub fn missing(&self, mut held: impl FnMut(&Hash) -> bool) -> Vec<u32> {
 		let network = self.network;
-		let gone: Vec<u32> = self
-			.pending()
+		self.pending()
 			.filter(|sending| !held(&sending.transaction().commitment(&network)))
 			.map(|sending| sending.row)
-			.collect();
-		for row in gone {
-			self.set_stage(row, Stage::Dropped);
+			.collect()
+	}
+
+	/// The transactions of `rows` were let go by the pool: what they spent is the
+	/// wallet's to spend again.
+	pub fn dropped(&mut self, rows: &[u32]) {
+		for row in rows {
+			self.set_stage(*row, Stage::Dropped);
 		}
+	}
+
+	/// Its payments that send stamps, in the order they were sent, for whoever finds the
+	/// stamps' proofs: but those that others took the place of, or that are in a block
+	/// below the height `since`. Allocates only if there are any.
+	pub fn stamps_sent(&self, since: u64) -> Vec<StampSent> {
+		let is_done = |stage| match stage {
+			Stage::Replaced(_) => true,
+			Stage::Confirmed(height) => height < since,
+			Stage::Pending | Stage::Dropped => false,
+		};
+		(self.rows.iter())
+			.filter(|row| row.kind == Kind::Stamped && !is_done(row.stage))
+			.map(|row| StampSent {
+				row: row.number,
+				hash: row.to,
+				stage: row.stage,
+				secs: row.secs,
+			})
+			.collect()
 	}
 
 	fn set_stage(&mut self, number: u32, stage: Stage) {
@@ -1470,7 +1501,7 @@ impl Wallet {
 
 	/// Whether it's followed another block since its file was written.
 	pub fn moved(&self) -> bool {
-		self.followed != self.saved_followed
+		self.followed != self.saved_followed && !self.reading
 	}
 
 	/// Whether it was made just now from new entropy, so nothing's been paid
@@ -1489,8 +1520,9 @@ impl Wallet {
 		for address in &self.addresses {
 			out.extend(address);
 		}
-		out.extend(self.followed.0.to_le_bytes());
-		out.extend(self.followed.1);
+		let (height, id) = self.followed().unwrap_or_default();
+		out.extend(height.to_le_bytes());
+		out.extend(id);
 		out.extend(self.next_row.to_le_bytes());
 		let owned = |out: &mut Vec<u8>, owned: &Owned| {
 			out.extend(owned.position.to_le_bytes());
@@ -1965,10 +1997,8 @@ mod tests {
 			self.next = next;
 			self.height -= 1;
 			let id = [self.height as u8; 32];
+			let again = self.wallet.undone((self.height, &id), next);
 			let state = &self.state;
-			let again = (self.wallet)
-				.undone((self.height, &id), next, |p| Ok(state.get(&p).copied()))
-				.unwrap();
 			let mut unspent = |p| Ok(state.get(&p).copied());
 			let now = self.pool.now_at(&id);
 			let looked = self.pool.look_through(0, next, &mut unspent);
@@ -2908,11 +2938,14 @@ mod tests {
 		let a = world.address(0);
 		world.block(&[], &[transaction::output(&a, COIN, &[0; 4])]);
 		let row = world.send(&world.pay(COIN / 4).unwrap()).unwrap();
-		world.wallet.dropped(|_| true);
+		assert_eq!(world.wallet.missing(|_| true), []);
 		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
 		world.pool.clear();
 		let pool = &world.pool;
-		world.wallet.dropped(|id| pool.get(id).is_some());
+		let missing = world.wallet.missing(|id| pool.get(id).is_some());
+		assert_eq!(missing, [row]);
+		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Pending);
+		world.wallet.dropped(&missing);
 		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Dropped);
 		assert_eq!(world.wallet.balance(), (COIN, COIN));
 		// Sent again, it's pending; the next block lets go of none that is.
@@ -2926,7 +2959,8 @@ mod tests {
 		let other = world.send(&world.pay(COIN / 8).unwrap()).unwrap();
 		world.pool.clear();
 		let pool = &world.pool;
-		world.wallet.dropped(|id| pool.get(id).is_some());
+		let missing = world.wallet.missing(|id| pool.get(id).is_some());
+		world.wallet.dropped(&missing);
 		world.block(&[], &[]);
 		assert!(world.wallet.bytes_of(other).is_none());
 		assert!(world.wallet.bytes_of(row).is_some());
@@ -2994,8 +3028,9 @@ mod tests {
 			.take(2)
 			.collect();
 		wallet.taken((at, &[1; 32]), &spent, (u64::MAX / 2, &[paid]), 5, 1);
-		wallet.dropped(|_| r.one_in(2));
-		let _ = wallet.undone((at - 1, &[2; 32]), at, |_| Ok(None));
+		let missing = wallet.missing(|_| r.one_in(2));
+		wallet.dropped(&missing);
+		let _ = wallet.undone((at - 1, &[2; 32]), at);
 		let _ = wallet.balance();
 	}
 

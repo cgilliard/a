@@ -404,6 +404,13 @@ fn blocks(what: &str, count: usize, mut apply: impl FnMut() -> Duration) {
 	);
 }
 
+/// How much a file grew, of what's in use of it and in all, from `before` to `now`.
+fn grown(before: (u64, u64), now: (u64, u64)) -> String {
+	let [used, all] =
+		[(before.0, now.0), (before.1, now.1)].map(|(a, b)| megabytes(b.saturating_sub(a)));
+	format!("{all}, and what's in use by {used}")
+}
+
 /// Looks up outputs of the state at `path`, one after another, until `over`:
 /// each in the state as it is then. Returns how long each took, the shortest
 /// first.
@@ -421,6 +428,32 @@ fn look_up(mut reader: Reader<File>, over: &AtomicBool) -> Vec<Duration> {
 	}
 	times.sort_unstable();
 	times
+}
+
+/// Reads the whole state again and again, until `over` and at least once, as a wallet made
+/// again from its words does (`wallet_thread`): some outputs at a time, each lot in the
+/// state as it is then. Returns how long each time through took, and the longest lot.
+fn read_through(mut reader: Reader<File>, over: &AtomicBool) -> (Vec<Duration>, Duration) {
+	const AT_ONCE: usize = 1 << 14;
+	let (mut times, mut longest) = (Vec::new(), Duration::ZERO);
+	while times.is_empty() || !over.load(Relaxed) {
+		let (start, mut from) = (Instant::now(), Some(0));
+		while let Some(first) = from.take() {
+			longest = longest.max(measured(|| {
+				let view = reader.view().unwrap();
+				let mut left = AT_ONCE;
+				let each = view.reading().each(first, &mut |(position, output)| {
+					from = (left == 0).then_some(*position);
+					left = left.saturating_sub(1);
+					std::hint::black_box(output);
+					from.is_none()
+				});
+				each.unwrap();
+			}));
+		}
+		times.push(start.elapsed());
+	}
+	(times, longest)
 }
 
 /// A number from the environment.
@@ -496,7 +529,7 @@ fn store_at_scale() {
 	// The same while another thread reads the state. (How long it waits is
 	// what a node's peers would.)
 	let over = AtomicBool::new(false);
-	let before = state.space().1;
+	let before = state.space();
 	let times = thread::scope(|scope| {
 		let reader = state.reader(File::open(path).unwrap());
 		let reads = scope.spawn(|| look_up(reader, &over));
@@ -512,8 +545,29 @@ fn store_at_scale() {
 		&format!("{} outputs looked up meanwhile", times.len()),
 		format!("median {half:.1?}, 999 of 1000 within {most:.1?}, longest {longest:.1?}"),
 	);
-	let grew = state.space().1.saturating_sub(before);
-	report("the file grew meanwhile by", megabytes(grew));
+	report("the file grew meanwhile by", grown(before, state.space()));
+	// And while a wallet reads all of it, as often as there's time for in five blocks, or
+	// once.
+	let over = AtomicBool::new(false);
+	let before = state.space();
+	let (times, longest) = thread::scope(|scope| {
+		let reader = state.reader(File::open(path).unwrap());
+		let reads = scope.spawn(|| read_through(reader, &over));
+		let what = "full block, payments, while a wallet reads the state";
+		blocks(what, 5, || chain.apply(&mut state, payments));
+		over.store(true, Relaxed);
+		reads.join().unwrap()
+	});
+	report(
+		"a wallet reads the state meanwhile",
+		format!(
+			"{:.1?} at the longest, of {}; {longest:.1?} the longest {}",
+			times.iter().max().unwrap(),
+			times.len(),
+			"16,384 outputs"
+		),
+	);
+	report("the file grew meanwhile by", grown(before, state.space()));
 	let hash = state.hash();
 	drop(state);
 

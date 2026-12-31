@@ -79,8 +79,8 @@ use crate::past::{
 use crate::read_ahead::ReadAhead;
 use crate::slots::{self, Kept, SLOT, SLOTS_HEIGHT, Slot, Slots, SlotsRoot, SlotsTree};
 use crate::state_tree::{
-	Ahead, BesideOf, Change, Edit, EditOf, HEIGHT, OUTPUT, Output, Pages, Record, RecordOf,
-	RemovedOf, Root, RootOf, Shape, StateTree, TreeOf,
+	Ahead, BesideOf, Change, Edit, EditOf, HEIGHT, OUTPUT, Output, Pages, RecordOf, RemovedOf,
+	Root, RootOf, Shape, StateTree, TreeOf,
 };
 use crate::state_unit::{self, LIST, PIECE_SLOTS, Tree, Unit, UnitRoom};
 use crate::touch;
@@ -715,18 +715,6 @@ impl<D: Disk> State<D> {
 		out: &mut Vec<u8>,
 	) -> Result<bool, Error> {
 		self.reading().unit(tip, unit, room, out)
-	}
-
-	/// Each output that isn't spent, with its position, in order, until
-	/// `each` says to stop: as a wallet reads what it holds.
-	pub fn each(&self, each: &mut impl FnMut(&Record) -> bool) -> Result<(), Error> {
-		self.reading().each(each)
-	}
-
-	/// Each registered name's record, in order of place, until `each` says to
-	/// stop: as a wallet reads which are its.
-	pub fn each_name(&self, each: &mut impl FnMut(&name::Record) -> bool) -> Result<(), Error> {
-		self.reading().each_name(each)
 	}
 
 	/// The output at `position`, if there's one that isn't spent.
@@ -2574,7 +2562,7 @@ pub(crate) mod tests {
 			let look = || {
 				let now = view.reading();
 				let mut all = Model::new();
-				now.each(&mut |(position, output)| {
+				now.each(0, &mut |(position, output)| {
 					all.insert(*position, *output);
 					true
 				})

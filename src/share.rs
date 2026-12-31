@@ -9,13 +9,14 @@ use crate::aux_follow::Rule;
 use crate::aux_kept::Why;
 use crate::aux_own::{self, Kind, Own, Place, Which};
 use crate::aux_tree::Position;
-use crate::console::Reply;
+use crate::console::{Reply, Request, StampToPay};
 use crate::domain::Hash;
 use crate::keeper::Keeper;
 use crate::logger::UtcTime;
 use crate::mining::Hex;
+use crate::pool::Rules;
 use crate::stamp::{BRANCH, Stamp};
-use crate::wallet::{Kind as RowKind, Stage};
+use crate::wallet::{Stage, Wallet};
 use std::fmt::Write as _;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -539,9 +540,9 @@ fn to_stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 }
 
-/// `why` a stamp can't be sent; and, if we mine, what can be done instead.
-fn or_mine<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>, why: &str) -> String {
-	match keeper.aux().expect("kept").mines {
+/// `why` a stamp can't be sent; and, if the node `mines`, what can be done instead.
+fn or_mine(mines: bool, why: &str) -> String {
+	match mines {
 		true => format!("{why}. This node mines: 'stamp FILE mine' puts it in its own next block"),
 		false => String::from(why),
 	}
@@ -549,25 +550,25 @@ fn or_mine<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>, why: &str)
 
 /// Whether a stamp can be sent with a payment, and its proof got back.
 fn may_pay<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> Result<(), String> {
-	if keeper.wallet().is_none() {
+	let aux = keeper.aux().expect("kept");
+	if !aux.pays {
 		let why = format!(
 			"{} A stamp is sent with a payment",
 			crate::console::NO_WALLET
 		);
-		return Err(or_mine(keeper, &why));
+		return Err(or_mine(aux.mines, &why));
 	}
-	let rules = &keeper.aux().expect("kept").rules;
-	match rules.over(BRANCH) {
+	match aux.rules.over(BRANCH) {
 		Some(rule) if rule.at.contains(BRANCH) => Ok(()),
 		_ => Err(or_mine(
-			keeper,
+			aux.mines,
 			"This node doesn't follow (4, 15), where stamps go, so the proof wouldn't get here: 'follow 4 15' first",
 		)),
 	}
 }
 
 /// The document `hash`, called `name`, to be stamped with a payment of
-/// `fee` units a byte, or the pool's least: to be agreed to.
+/// `fee` units a byte, or the pool's least: the wallet's to go on with ([`to_pay`]).
 fn pay_stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<P>,
 	hash: &Hash,
@@ -581,37 +582,38 @@ fn pay_stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	if let Some((state, true)) = sent_state(keeper, hash) {
 		return Err(format!("That's being stamped already: {state}"));
 	}
-	let (wallet, rules) = (keeper.wallet().expect("one"), keeper.rules());
-	let plan = wallet.plan_stamp(hash, fee.unwrap_or(rules.min_fee), &rules);
+	Ok(Reply::Ask(Request::Stamp(StampToPay {
+		hash: *hash,
+		name: name.map(String::from),
+		fee,
+		mines: keeper.aux().expect("kept").mines,
+	})))
+}
+
+/// The payment `wallet` sends `stamp` with, by the pool's `rules`: to be agreed to; or
+/// why there's none.
+pub(crate) fn to_pay(wallet: &Wallet, rules: &Rules, stamp: &StampToPay) -> Reply {
+	let plan = wallet.plan_stamp(&stamp.hash, stamp.fee.unwrap_or(rules.min_fee), rules);
 	let mut reply = crate::console::to_sign(wallet, plan);
 	match &mut reply {
 		Reply::Sign { plan, ask, .. } => {
-			let what = name.map_or_else(|| Hex(hash).to_string(), |name| format!("'{name}'"));
+			let what = match &stamp.name {
+				Some(name) => format!("'{name}'"),
+				None => Hex(&stamp.hash).to_string(),
+			};
 			*ask = format!(
 				"Stamp {what} with a payment to yourself, fee: {}?",
 				crate::console::coins(plan.fee)
 			);
 		}
-		Reply::Text(why) => *why = or_mine(keeper, why),
+		Reply::Text(why) => *why = or_mine(stamp.mines, why),
 		_ => {}
 	}
-	Ok(reply)
+	reply
 }
 
-/// The stamp of `hash` was sent with a payment: it waits for a block of ours
-/// no more, if it did, or a later one would take the place of the one it's
-/// about to have. What there is to say. Allocates.
-pub(crate) fn sent<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &mut Keeper<P>,
-	hash: &Hash,
-) -> String {
-	let then = "\nThe stamp is made once a block has it: 'stamp' says how far it is";
-	// (Not by `aux_mine`: the miner would begin its block again.)
-	if let Some(aux) = keeper.aux_mut() {
-		aux.mine.unstamp(hash);
-	}
-	String::from(then)
-}
+/// What there is to say once a stamp's been sent with a payment.
+pub(crate) const SENT: &str = "\nThe stamp is made once a block has it: 'stamp' says how far it is";
 
 /// How far the stamp of `hash` last sent with a payment is, if there's one
 /// that may be made still, or that came to nothing in the last week; and
@@ -621,13 +623,11 @@ fn sent_state<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	hash: &Hash,
 ) -> Option<(String, bool)> {
 	let aux = keeper.aux().expect("kept");
-	let stamps = (keeper.wallet()?.rows().iter()).filter(|row| row.kind == RowKind::Stamped);
 	// (One replaced by a payment that pays more is that one's.)
-	let mut stands = stamps.filter(|row| !matches!(row.stage, Stage::Replaced(_)));
-	let row = stands.rfind(|row| row.to == *hash)?;
+	let sent = (aux.sent.all.iter()).rfind(|sent| sent.hash == *hash)?;
 	let tip = keeper.tip();
-	let number = row.number;
-	Some(match row.stage {
+	let number = sent.row;
+	Some(match sent.stage {
 		Stage::Pending => (
 			format!(
 				"waiting for a block to take its payment, row {number} ('bump {number}' pays more)"
@@ -637,7 +637,7 @@ fn sent_state<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		Stage::Confirmed(height) => {
 			let height = height as u32;
 			let deep = tip.height.saturating_sub(height);
-			let header = keeper.store().header(height).ok().flatten()?;
+			let header = keeper.header(height).ok().flatten()?;
 			let id = header.id();
 			if (aux.stamps.get(hash)).is_some_and(|stamp| stamp.block.0 == id) {
 				(format!("in block {height}"), true)
@@ -657,7 +657,7 @@ fn sent_state<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				)
 			}
 		}
-		_ if row.secs + 7 * 86_400 > tip.time => (
+		_ if sent.secs + 7 * 86_400 > tip.time => (
 			String::from("its payment was dropped before a block took it: 'stamp' it again"),
 			false,
 		),
@@ -734,16 +734,15 @@ fn stamps<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 		.tip()
 		.height
 		.saturating_sub(crate::state::MAX_REORG as u32);
-	let rows = keeper.wallet().map_or(&[][..], |wallet| wallet.rows());
 	let mut seen = Vec::new();
-	for row in rows.iter().filter(|row| row.kind == RowKind::Stamped) {
-		let old = matches!(row.stage, Stage::Confirmed(height) if height < u64::from(since));
-		if old || seen.contains(&row.to) {
+	for sent in &aux.sent.all {
+		let old = matches!(sent.stage, Stage::Confirmed(height) if height < u64::from(since));
+		if old || seen.contains(&sent.hash) {
 			continue;
 		}
-		seen.push(row.to);
-		if let Some((state, _)) = sent_state(keeper, &row.to) {
-			said.push(format!("{} {state}", Hex(&row.to)));
+		seen.push(sent.hash);
+		if let Some((state, _)) = sent_state(keeper, &sent.hash) {
+			said.push(format!("{} {state}", Hex(&sent.hash)));
 		}
 	}
 	if said.is_empty() {
@@ -764,7 +763,7 @@ fn stands<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 ) -> Result<u64, String> {
 	let (id, height) = stamp.block;
 	let tip = keeper.tip().height;
-	let header = match keeper.store().header(height) {
+	let header = match keeper.header(height) {
 		Ok(Some(header)) => header,
 		Ok(None) => {
 			return Err(format!(

@@ -115,7 +115,7 @@ pub struct Server {
 	/// Everything the network thread needs, and the miner if the node mines,
 	/// until `run` starts them.
 	network_thread: Option<NetworkThread>,
-	/// The prompt's way to the network thread, until `run` starts the prompt:
+	/// The prompt's way to the threads that answer it, until `run` starts the prompt:
 	/// none in unit tests, whose stdin may be a terminal.
 	prompt: Option<Queue>,
 	/// A new wallet's 12 words, shown on the terminal once it's ready.

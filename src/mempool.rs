@@ -6,7 +6,7 @@
 //!
 //! - **It gets** `HAVE` and `TX_FRAGMENT` from the reader by a queue of its own,
 //!   and `NO_BLOCK`, which may answer what it asked for; and the wallet's own
-//!   transactions from the network thread, by the same queue ([`Handle::offer`]).
+//!   transactions from the wallet thread, by the same queue ([`Handle::offer`]).
 //! - **It holds them to the state** by a reader of its own of the chain's files
 //!   ([`crate::state::Reader`]): the state after the last block applied, whatever
 //!   is being written.
@@ -33,6 +33,7 @@ use crate::blocks;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
+use crate::follow::{At, Way, tip_of};
 use crate::keeper::Signing;
 use crate::links::{Change, Inbound, LINKS_EVERY, Links, Wire};
 use crate::mining;
@@ -43,7 +44,7 @@ use crate::peers::{Link, Peers};
 use crate::pool::{AtTip, Pool, Refusal, Unspent};
 use crate::relay::{Came, Relay};
 use crate::serve::{self, Host, host_of};
-use crate::state::{self, MAX_CHANGES, MAX_NAMED, MAX_REORG};
+use crate::state::{self, MAX_CHANGES, MAX_NAMED};
 use crate::touch;
 use crate::transaction::Transaction;
 use std::fs::File;
@@ -102,10 +103,6 @@ pub struct Mempool<D: Disk> {
 	expired: u64,
 }
 
-/// A block of the chain: its height and id. Before the first, the id is zeros,
-/// as the state has it.
-type At = (u32, Hash);
-
 /// How far the pool has followed the chain.
 struct Following {
 	step: Step,
@@ -115,10 +112,8 @@ struct Following {
 	/// Which state is the one after `to`, and the next position there.
 	state: u64,
 	next: u64,
-	/// The blocks from `at` on to `to`, the next one last; and whether others
-	/// were undone first.
-	ahead: Vec<At>,
-	undone: bool,
+	/// How to get there: whatever is behind on it was undone first.
+	way: Way,
 	/// Outputs made by those it's gone through.
 	made: u64,
 	/// Where the next position was when the most was undone, since all was last
@@ -162,8 +157,6 @@ impl<D: Disk> Mempool<D> {
 		touch::vec(&mut spent, 0);
 		let mut named = Vec::with_capacity(MAX_NAMED);
 		touch::vec(&mut named, 0);
-		let mut ahead = Vec::with_capacity(MAX_REORG + 1);
-		touch::vec(&mut ahead, (0, [0; 32]));
 		let start = (0, [0; 32]);
 		let mut mempool = Self {
 			pool,
@@ -177,8 +170,7 @@ impl<D: Disk> Mempool<D> {
 				to: start,
 				state: 0,
 				next: 0,
-				ahead,
-				undone: false,
+				way: Way::new(),
 				made: 0,
 				low: u64::MAX,
 				named,
@@ -348,16 +340,16 @@ impl<D: Disk> Mempool<D> {
 					// (As it is while a chain's first synced.)
 					following.at = tip;
 					Step::Ready
-				} else if following.way(&mut self.blocks)? {
+				} else if (following.way).find(following.at, tip, &mut self.blocks)? {
 					Step::Blocks
 				} else {
 					self.lost()
 				}
 			}
-			Step::Blocks => match (following.done, following.ahead.last().copied()) {
+			Step::Blocks => match (following.done, following.way.ahead.last().copied()) {
 				(None, None) => {
 					following.at = following.to;
-					if following.undone {
+					if !following.way.behind.is_empty() {
 						// Where the chains part: before what's been made since.
 						let parted = following.next - following.made;
 						following.low = following.low.min(parted);
@@ -468,7 +460,7 @@ impl<D: Disk> Mempool<D> {
 		let done = all.min(done + LOOKED_FOR);
 		following.done = (done < all).then_some(done);
 		if following.done.is_none() {
-			following.at = following.ahead.pop().expect("the one gone through");
+			following.at = following.way.ahead.pop().expect("the one gone through");
 		}
 	}
 
@@ -477,55 +469,6 @@ impl<D: Disk> Mempool<D> {
 	pub fn follows(&self) -> Hash {
 		self.pool.texts().follows()
 	}
-}
-
-impl Following {
-	/// Finds the way from `at` to `to`, by the headers of `blocks`: those `ahead`,
-	/// and whether any are to be `undone` first. False if there's none.
-	fn way<D: Disk>(&mut self, blocks: &mut blocks::Reader<D>) -> Result<bool, Error> {
-		let mut view = blocks.view()?;
-		let mut before = |(height, id): At| -> Result<Option<At>, Error> {
-			let kept = match height {
-				0 => None,
-				_ => view.get(height, &id)?,
-			};
-			Ok(kept.map(|kept| match height {
-				1 => (0, [0; 32]),
-				_ => (height - 1, kept.header.before),
-			}))
-		};
-		self.ahead.clear();
-		self.undone = false;
-		let (mut ours, mut its) = (self.at, self.to);
-		while ours != its {
-			// The higher goes down, or both if they're as high.
-			let (down, up) = (ours.0 >= its.0, its.0 >= ours.0);
-			if up {
-				let Some(at) = before(its)?.filter(|_| self.ahead.len() < self.ahead.capacity())
-				else {
-					return Ok(false);
-				};
-				self.ahead.push(its);
-				its = at;
-			}
-			if down {
-				let Some(at) = before(ours)? else {
-					return Ok(false);
-				};
-				self.undone = true;
-				ours = at;
-			}
-		}
-		Ok(true)
-	}
-}
-
-/// The block that the state is after, by `state`, and the next position there.
-fn tip_of<D: Disk>(state: &mut state::Reader<D>) -> Result<(At, u64), Error> {
-	let view = state.view()?;
-	let state = view.reading();
-	let height = u32::try_from(state.blocks()).unwrap_or(u32::MAX);
-	Ok(((height, state.tip()), state.next_position()))
 }
 
 /// Offers `bytes` to `pool`, held to the state `state` has now.
@@ -659,8 +602,8 @@ pub fn spawn(
 	failed: impl FnOnce(Error) + Send + 'static,
 ) -> thread::JoinHandle<()> {
 	named_thread("mempool", move || {
-		// (Its end of the queue is gone before that's told: the network thread may
-		// be waiting for an answer.)
+		// (Its end of the queue is gone before that's told: the wallet thread may be
+		// waiting for an answer.)
 		if let Err(error) = run(parts, followed) {
 			failed(error);
 		}

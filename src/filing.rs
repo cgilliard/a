@@ -2,10 +2,11 @@
 //! ([`crate::networking`]), which answers peers and never waits. What's to be done is
 //! a [`Job`], and what came of it goes back ([`Filed`]).
 //!
-//! - **The node's small files**, each written whole ([`Small`]): the wallet, the index of
-//!   the files held, our own leaves, and our follow rules. The network thread writes one
-//!   out to a [`Sheet`], in memory. Here that goes to a file beside it, synced, and renamed
-//!   over it: so a power cut leaves what was there before, or what's there now.
+//! - **The node's small files**, each written whole ([`Small`]): the index of the files
+//!   held, our own leaves, and our follow rules. The network thread writes one out to a
+//!   [`Sheet`], in memory. Here that goes to a file beside it, synced, and renamed over it:
+//!   so a power cut leaves what was there before, or what's there now. (The wallet's is
+//!   one more, which its own thread writes, as that can wait: [`Small::write`].)
 //! - **Stamps**, as a tip has them made ([`crate::stamp::Batch`]).
 //! - **A file that was fetched**: synced, and named as one held
 //!   ([`crate::aux_file::Whole`]).
@@ -45,20 +46,18 @@ const AGAIN: u64 = 60;
 /// One of the node's small files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
-	Wallet,
 	Index,
 	Leaves,
 	Rules,
 }
 
 impl Which {
-	pub const ALL: [Self; 4] = [Self::Wallet, Self::Index, Self::Leaves, Self::Rules];
+	pub const ALL: [Self; 3] = [Self::Index, Self::Leaves, Self::Rules];
 }
 
 impl fmt::Display for Which {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.write_str(match self {
-			Self::Wallet => "The wallet's file",
 			Self::Index => "The index of held files",
 			Self::Leaves => "The file of our leaves",
 			Self::Rules => "The file of our rules",
@@ -215,6 +214,17 @@ pub trait Small {
 		sheet.bytes.clear();
 		self.write_out(&mut sheet.bytes);
 		Some(sheet)
+	}
+
+	/// The same, written at once, by a thread that can wait for the disk: whether there was
+	/// one to be. ([`Page::trouble`] says if it couldn't be.)
+	fn write(&mut self, secs: u64) -> bool {
+		let Some(sheet) = self.sheet(secs) else {
+			return false;
+		};
+		let wrote = sheet.write();
+		self.page_mut().back(sheet, wrote, secs);
+		true
 	}
 
 	/// The file has all there is once this returns: for as the node starts, as it waits

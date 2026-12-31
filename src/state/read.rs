@@ -314,18 +314,22 @@ impl<'a, P: Pages> Reading<'a, P> {
 		Ok(())
 	}
 
-	/// Each output that isn't spent, with its position, in order, until
-	/// `each` says to stop: as a wallet reads what it holds.
-	pub fn each(&self, each: &mut impl FnMut(&Record) -> bool) -> Result<(), Error> {
-		let all = 0..self.next_position();
+	/// Each output from the position `from` on that isn't spent, with its position, in
+	/// order, until `each` says to stop: as a wallet reads what it holds.
+	pub fn each(&self, from: u64, each: &mut impl FnMut(&Record) -> bool) -> Result<(), Error> {
+		let all = from..self.next_position();
 		self.outputs
 			.range_with(self.pages, &self.now.tree, all, each)
 	}
 
-	/// Each registered name's record, in order of place, until `each` says to
-	/// stop: as a wallet reads which are its.
-	pub fn each_name(&self, each: &mut impl FnMut(&name::Record) -> bool) -> Result<(), Error> {
-		let all = 0..1 << name::HEIGHT;
+	/// The record of each registered name from the place `from` on, in order of place,
+	/// until `each` says to stop: as a wallet reads which are its.
+	pub fn each_name(
+		&self,
+		from: u128,
+		each: &mut impl FnMut(&name::Record) -> bool,
+	) -> Result<(), Error> {
+		let all = from..1 << name::HEIGHT;
 		(self.names).range_with(self.pages, &self.now.names, all, &mut |(_, held)| {
 			name::Record::from_bytes(held).is_none_or(|record| each(&record))
 		})

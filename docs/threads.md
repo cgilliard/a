@@ -1,9 +1,10 @@
 # Threads, and the node under load: design
 
 Status, 2026-12-30: being built, in the [order below](#order-of-work); steps 1 to
-5 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
-forward here and still needs a decision, **[built]** what's in the node. Once
-agreed, it replaces "Threads" in [the protocol](protocol.md#threads).
+5 are done, and three of the four parts of step 6. **[agreed]** marks what has been
+settled, **[proposed]** what is put forward here and still needs a decision, **[built]**
+what's in the node. Once agreed, it replaces "Threads" in [the
+protocol](protocol.md#threads).
 
 ## The goal
 
@@ -84,8 +85,8 @@ UDP ─► reader ┼─ transactions ───► mempool thread
 | **Disk readers** (4) [built] | Read what serving asks for | |
 | **Mempool** [built] | Checks, keeps and relays transactions | Waits for the chain thread |
 | **Chain** [built] | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
-| **Wallet** | Follows blocks, reads the state when restoring, answers the prompt | |
-| **Files** [built] | Writes the wallet, our leaves, our follow rules, the index of held files and stamps; syncs and names fetched files; removes old ones | |
+| **Wallet** [built] | Follows blocks, reads the state when restoring, writes the wallet's file, answers the prompt of the wallet, the state and the pool | Holds one version of the state for long |
+| **Files** [built] | Writes our leaves, our follow rules, the index of held files and stamps; syncs and names fetched files; removes old ones | |
 | **Miner** [built] | Chooses what its next block has, proves it, does its work | Holds the network thread up |
 
 Most of them sleep nearly always. The point isn't to use more processors but
@@ -98,10 +99,9 @@ came of it. So there's never a second writer, nor a lock. Meanwhile the network
 thread goes by what it knew of the chain before: the last headers and their work.
 
 **Until step 6 is done the network thread still does more than its row says.** It puts
-in the pieces of a state being taken, keeps the wallet, and answers the prompt. Two of
-those need the chain's files, so they wait while a block is applied, a second or two for
-a full one: an answer at the prompt, and beginning to take a state. Nothing that peers
-ask for or send does.
+in the pieces of a state being taken. That needs the chain's files, so beginning to take
+a state waits while a block is applied, a second or two for a full one. Nothing that
+peers ask for or send does, nor what's asked at the prompt.
 
 It writes three things itself, as it needn't wait for them to reach the disk: the
 headers of a chain being synced ([`sync.dat`](protocol.md#chain-storage)), the leaves it
@@ -116,7 +116,7 @@ shorter.
 ### How the others read the chain while it's written
 
 **[built]** (`src/views.rs`, `page_file`, `space_map`. The serving thread, the disk
-readers, the mempool thread and the miner use it.)
+readers, the mempool thread, the wallet thread and the miner use it.)
 
 A page of `state.dat` or `blocks.dat` is never changed in place: a commit writes
 new pages, and then a root record that says which are current. So whoever has a
@@ -139,10 +139,9 @@ same: one writer, any number of readers, and neither waits.
 - **In memory** that's two more bits for each 512 bytes of the file: 6.6 MB more
   for 13 GB, 13 MB in all. Nothing changes on disk. After a crash there are no
   readers, so the map on disk is right as it is.
-- **A view held for long makes the file grow,** as nothing is freed meanwhile. The
-  serving and mempool threads take a new one for each piece of work. Only a wallet
-  reading the whole state holds one for minutes. **[measure]** how much that
-  adds under full blocks.
+- **A view held for long makes the file grow,** as nothing is freed meanwhile. So
+  nobody holds one for long: each piece of work takes a new one. A wallet reading the
+  whole state does so some at a time, and follows the blocks that come in between.
 
 What it comes to, with 2 million outputs in the state, while full blocks are
 applied one after another (`tests/store_bench.rs`, on a laptop, 2026-12-29):
@@ -164,7 +163,8 @@ has, undoing and following the blocks between, which are kept for a week. So a
 wake that's lost or late does no harm, the chain thread never waits for anyone,
 and a thread that was slow catches up the same way as one that just started.
 
-**[built]** for the mempool thread, the first to need it.
+**[built]** for the mempool thread, the miner and the wallet thread. (Nobody waits for
+the last, so it isn't woken: it looks each second, and before it answers.)
 
 ### Passing a block on before it's applied
 
@@ -381,7 +381,8 @@ last), then this, so that it's measured with all of them in.
       [Mining](protocol.md#choosing-what-a-block-has).
    2. **[built] The files thread:** see
       [what it does](protocol.md#files-thread).
-   3. **The wallet thread.**
+   3. **[built] The wallet thread:** see
+      [what it does](protocol.md#wallet-thread).
    4. **The pieces of a state being taken** put in by the chain thread. It swaps the
       state in too, and the rest of the store is made from `sync.dat` then: so headers
       that come meanwhile have to wait, as nothing may be written to that file until

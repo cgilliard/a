@@ -1,12 +1,13 @@
 //! The node's prompt: what's typed at its terminal, and what's said back.
 //!
-//! A line typed goes to the network thread, which holds the chain, the pool
-//! and the wallet, and answers it ([`answer`]): with text, or with what's to
-//! be done here first. Signing is done here, on the prompt's own thread,
-//! as it takes about a quarter of a second a key; and so is anything that
-//! needs the wallet's password, which is asked for here and kept no longer
-//! than it's needed. The keys are made from the secret as they're needed,
-//! and let go after.
+//! A line typed goes to the thread that has what it's about ([`Request::is_for_wallet`]):
+//! the wallet's own ([`answer_of_wallet`]), or the network thread, for all else
+//! ([`answer`]). That answers with text, or with what's to be done here first, or asked
+//! of the other. Neither waits for a block to be applied, so there's an answer at once.
+//! Signing is done here, on the prompt's own thread, as it takes about a quarter of a
+//! second a key; and so is anything that needs the wallet's password, which is asked for
+//! here and kept no longer than it's needed. The keys are made from the secret as they're
+//! needed, and let go after.
 //!
 //! What's said goes to stdout. Where stdin is no terminal (a node run in
 //! the background, with its input from nowhere), there's no prompt: lines
@@ -20,14 +21,17 @@ use crate::address;
 use crate::coins::COIN;
 use crate::domain::Hash;
 use crate::error::Code;
-use crate::keeper::{Keeper, Out};
+use crate::keeper::Keeper;
 use crate::mining::Hex;
 use crate::name::{self, Name, Record};
 use crate::network::Network;
 use crate::peers::{self, Peers, Report, Shown, State};
 use crate::platform;
+use crate::pool::{Refusal, Rules, Texts};
 use crate::rand::Rng;
 use crate::sphincs::{self, SIGNATURE_SIZE};
+use crate::state::Reading;
+use crate::state_tree::Pages;
 use crate::transaction::{self, Memo};
 use crate::wallet::{
 	self, Amount, Entropy, GIVE, Incoming, Keys, Kind, Naming, Plan, Stage, Unpaid, Wallet,
@@ -37,7 +41,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// What the prompt asks of the network thread.
+/// What the prompt asks of the network thread, or the wallet's.
 pub enum Request {
 	/// A line typed.
 	Line(String),
@@ -48,11 +52,45 @@ pub enum Request {
 	/// Whether this stamp stands (`verify-proof`), and the document it was
 	/// found to be of, if one was given.
 	Proof(crate::stamp::Stamp, Option<String>),
+	/// What the network thread says of the chain (`status`): for the wallet's part, after
+	/// that.
+	Status(String),
+	/// A stamp the network thread says can be sent, to be paid for.
+	Stamp(StampToPay),
 }
 
-/// What the network thread answers.
+/// A stamp to be sent with a payment.
+pub struct StampToPay {
+	pub hash: Hash,
+	/// What the document's called, if that's known.
+	pub name: Option<String>,
+	/// Units a byte, or the pool's least.
+	pub fee: Option<u64>,
+	/// Whether the node mines: then there's another way.
+	pub mines: bool,
+}
+
+impl Request {
+	/// Whether it's the wallet thread that answers it.
+	pub fn is_for_wallet(&self) -> bool {
+		match self {
+			Self::Line(line) => {
+				let command = line.split_whitespace().next().unwrap_or_default();
+				let command = command.to_ascii_lowercase();
+				let others = ["help", "status", "peers", "aux", "file"];
+				!others.contains(&&*command) && !crate::share::is_command(&command)
+			}
+			Self::Signed(..) | Self::Record(_) | Self::Status(_) | Self::Stamp(_) => true,
+			Self::Proof(..) => false,
+		}
+	}
+}
+
+/// What's answered.
 pub enum Reply {
 	Text(String),
+	/// This is to be asked, and answers it.
+	Ask(Request),
 	/// A plan to be signed, once `ask` is said yes to; and the wallet's
 	/// secret, for its keys.
 	Sign {
@@ -193,14 +231,11 @@ fn memo_text(memo: &Memo) -> u32 {
 	u32::from_le_bytes(*memo)
 }
 
-/// The network thread's answer to `request`, with `keeper`'s chain, pool and
-/// wallet, at `secs`, and the peer table `peers` if there's one; addresses
-/// given out are those below `give_out`. A payment goes to the mempool by `out`.
+/// The network thread's answer to `request`, with `keeper`'s chain and aux leaves, and
+/// the peer table `peers` if there's one.
 pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	(keeper, out): (&mut Keeper<P>, &mut impl Out),
+	keeper: &mut Keeper<P>,
 	request: Request,
-	secs: u64,
-	give_out: u32,
 	peers: Option<&Mutex<Peers>>,
 ) -> Reply {
 	match request {
@@ -214,20 +249,90 @@ pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 					peers_text(&report, all)
 				}
 			}),
-			None => line_answer((keeper, out), &line, give_out),
-		},
-		Request::Signed(plan, bytes) => Reply::Text(signed((keeper, out), &plan, bytes, secs)),
-		Request::Record(record) => match keeper.wallet_mut() {
-			Some(wallet) => {
-				wallet.set_record(record);
-				Reply::Text(String::from("The wallet's password is set."))
-			}
-			None => Reply::Text(String::from(NO_WALLET)),
+			None => line_answer(keeper, &line),
 		},
 		Request::Proof(stamp, name) => {
 			Reply::Text(crate::share::proven(keeper, &stamp, name.as_deref()))
 		}
+		request => Reply::Ask(request),
 	}
+}
+
+/// How a transaction's given to the pool: what came of it, or none if it has stopped.
+pub type Offer<'a> = dyn FnMut(&[u8]) -> Option<Result<Hash, Refusal>> + 'a;
+
+/// What the wallet thread answers by.
+pub struct Desk<'a, P> {
+	/// The node's wallet, if it has one; and how much of the state it has read so far, in
+	/// hundredths, if it's reading it.
+	pub wallet: Option<(&'a mut Wallet, Option<u64>)>,
+	/// The state, as after the last block applied.
+	pub state: Reading<'a, P>,
+	/// What the pool holds, by which rules; and how it's given more.
+	pub pool: (&'a Texts, Rules),
+	pub offer: &'a mut Offer<'a>,
+	/// How many of the wallet's addresses are given out.
+	pub give_out: u32,
+	/// The time, in seconds.
+	pub secs: u64,
+}
+
+/// The wallet thread's answer to `request`, by what's at `desk`.
+pub fn answer_of_wallet<P: Pages>(desk: Desk<P>, request: Request) -> Reply {
+	let text = |text: &str| Reply::Text(text.into());
+	let request = match request {
+		Request::Line(line) => return wallet_line(desk, &line),
+		request => request,
+	};
+	let Some((wallet, reading)) = desk.wallet else {
+		return match request {
+			Request::Status(said) => Reply::Text(said),
+			_ => text(NO_WALLET),
+		};
+	};
+	let (texts, rules) = desk.pool;
+	match request {
+		Request::Signed(plan, bytes) => {
+			Reply::Text(signed(wallet, desk.offer, &plan, bytes, desk.secs))
+		}
+		Request::Record(record) => {
+			wallet.set_record(record);
+			text("The wallet's password is set.")
+		}
+		Request::Status(said) => {
+			let coming = unconfirmed(wallet, texts, &desk.state);
+			Reply::Text(said + &wallet_status(wallet, &coming) + &so_far(reading))
+		}
+		Request::Stamp(stamp) => match reading {
+			Some(read) => Reply::Text(not_yet(read)),
+			None => crate::share::to_pay(wallet, &rules, &stamp),
+		},
+		request => Reply::Ask(request),
+	}
+}
+
+/// What's said with what the wallet holds, while it's reading the state for it: `read`
+/// hundredths of it so far.
+fn so_far(read: Option<u64>) -> String {
+	read.map_or_else(String::new, |read| {
+		format!("\nThe wallet is reading the state for what it holds: this is of the first {read}%")
+	})
+}
+
+/// What's said to what can't be done till it has.
+fn not_yet(read: u64) -> String {
+	format!(
+		"The wallet is reading the state for what it holds, and has read {read}% of it: try again once it's done ('status' says)"
+	)
+}
+
+/// What the pool's transactions pay `wallet`, held to `state`. Allocates.
+fn unconfirmed<P: Pages>(wallet: &Wallet, texts: &Texts, state: &Reading<P>) -> Vec<Incoming> {
+	// (One at a time, so the pool can change meanwhile.)
+	let held = texts.ids().into_iter().filter_map(|id| texts.get(&id));
+	// Those our tip's block took may be in the pool for a moment more.
+	let there = |position| matches!(state.get(position), Ok(Some(_)));
+	wallet.unconfirmed(held, |transaction| transaction.positions().all(there))
 }
 
 /// The mempool stops only as the chain does, which is logged.
@@ -363,37 +468,40 @@ fn peers_text(report: &Report, all: bool) -> String {
 	said
 }
 
-fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	(keeper, out): (&mut Keeper<P>, &mut impl Out),
-	line: &str,
-	give_out: u32,
-) -> Reply {
+fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &mut Keeper<P>, line: &str) -> Reply {
+	let words: Vec<&str> = line.split_whitespace().collect();
+	let (command, args) = words.split_first().unwrap_or((&"", &[]));
+	match command.to_ascii_lowercase().as_str() {
+		"help" => Reply::Text(String::from(HELP)),
+		"status" => Reply::Ask(Request::Status(status(keeper))),
+		"aux" => Reply::Text(crate::aux_console::answer(keeper, args)),
+		"file" => crate::aux_console::file_answer(keeper, line),
+		command if crate::share::is_command(command) => crate::share::answer(keeper, command, line),
+		_ => Reply::Ask(Request::Line(line.into())),
+	}
+}
+
+/// How the pool stands, `held` being how many it holds and their bytes.
+fn pool_text((count, bytes): (usize, usize)) -> String {
+	format!("The pool holds {count} transactions, {bytes} bytes")
+}
+
+fn wallet_line<P: Pages>(desk: Desk<P>, line: &str) -> Reply {
 	let words: Vec<&str> = line.split_whitespace().collect();
 	let Some((&command, args)) = words.split_first() else {
 		return Reply::Text(String::new());
 	};
 	let command = command.to_ascii_lowercase();
 	let text = |text: String| Reply::Text(text);
+	let (state, (texts, rules)) = (&desk.state, desk.pool);
 	match command.as_str() {
-		"help" => return text(String::from(HELP)),
-		"status" => return text(status(keeper)),
-		"pool" => {
-			let (count, bytes) = keeper.pool_size();
-			return text(format!(
-				"The pool holds {count} transactions, {bytes} bytes"
-			));
-		}
-		"aux" => return text(crate::aux_console::answer(keeper, args)),
-		"file" => return crate::aux_console::file_answer(keeper, line),
-		_ if crate::share::is_command(&command) => {
-			return crate::share::answer(keeper, &command, line);
-		}
+		"pool" => return text(pool_text(texts.held())),
 		"name" => {
 			let Some(name) = args.first() else {
 				return text(String::from("name NAME"));
 			};
 			return text(
-				match name_of(name).and_then(|name| record_of(keeper, &name)) {
+				match name_of(name).and_then(|name| record_of(state, &name)) {
 					Ok((name, None)) => format!("{name} isn't registered"),
 					Ok((_, Some(record))) => record_text(&record),
 					Err(said) => said,
@@ -402,8 +510,7 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		}
 		_ => {}
 	}
-	let rules = keeper.rules();
-	let Some(wallet) = keeper.wallet() else {
+	let Some((wallet, reading)) = desk.wallet else {
 		let known = [
 			"address", "balance", "outputs", "txs", "send", "bump", "cancel", "resend", "seed",
 			"password", "names", "commit", "reveal", "update", "give",
@@ -418,27 +525,33 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		Some(fee) => fee.parse::<u64>().ok(),
 	};
 	let row_of = |at: usize| args.get(at).and_then(|row| row.parse::<u32>().ok());
+	let pays = [
+		"send", "bump", "cancel", "resend", "commit", "reveal", "update", "give",
+	];
+	if let Some(read) = reading.filter(|_| pays.contains(&command.as_str())) {
+		return text(not_yet(read));
+	}
 	// What the pool's payments pay the wallet: read only where it's shown.
-	let coming = || keeper.unconfirmed().unwrap_or_default();
+	let coming = |wallet: &Wallet| unconfirmed(wallet, texts, state);
 	match command.as_str() {
 		"address" => {
 			let number = match args.first() {
 				None => Some(0),
 				Some(n) => n.parse::<u32>().ok(),
 			};
-			let count = give_out.min(wallet.addresses().len() as u32);
+			let count = desk.give_out.min(wallet.addresses().len() as u32);
 			match number.filter(|n| *n < count) {
 				Some(n) => text(address::encode(&wallet.addresses()[n as usize])),
 				None => text(format!("An address is a number from 0 to {}", count - 1)),
 			}
 		}
-		"balance" => text(balance(wallet, &coming())),
+		"balance" => text(balance(wallet, &coming(wallet)) + &so_far(reading)),
 		"outputs" => match args.first().copied() {
-			None => text(outputs(wallet, &coming(), false)),
-			Some("all") => text(outputs(wallet, &coming(), true)),
+			None => text(outputs(wallet, &coming(wallet), false) + &so_far(reading)),
+			Some("all") => text(outputs(wallet, &coming(wallet), true) + &so_far(reading)),
 			Some(_) => text(String::from("outputs [all]")),
 		},
-		"txs" => text(rows(wallet, &coming(), args.first().copied())),
+		"txs" => text(rows(wallet, &coming(wallet), args.first().copied())),
 		"send" => {
 			let (Some(amount), Some(to)) = (args.first(), args.get(1)) else {
 				return text(String::from("send AMOUNT|all ADDRESS [MEMO] [FEE]"));
@@ -450,7 +563,7 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			let Some(amount) = amount else {
 				return text(format!("'{}' isn't an amount of coins", args[0]));
 			};
-			let to = match address_of(keeper, to) {
+			let to = match address_of(state, to) {
 				Ok(to) => to,
 				Err(said) => return text(said),
 			};
@@ -501,23 +614,23 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 					"Row {row} is no payment of the wallet's that isn't in a block"
 				));
 			};
-			text(match out.offer(&bytes) {
-				Some(Ok(_) | Err(crate::pool::Refusal::Known)) => {
-					keeper.wallet_mut().expect("a wallet").resent(row);
+			text(match (desk.offer)(&bytes) {
+				Some(Ok(_) | Err(Refusal::Known)) => {
+					wallet.resent(row);
 					format!("Row {row} is in the pool")
 				}
 				Some(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
 				None => String::from(NO_POOL),
 			})
 		}
-		"names" => text(names(keeper, wallet)),
+		"names" => text(names(state, wallet) + &so_far(reading)),
 		"commit" | "reveal" => {
 			let Some(name) = args.first() else {
 				return text(format!("{command} NAME [ADDRESS] [FEE]"));
 			};
 			let value = match args.get(1) {
 				None => None,
-				Some(to) => match address_of(keeper, to) {
+				Some(to) => match address_of(state, to) {
 					Ok(to) => Some(to),
 					Err(said) => return text(said),
 				},
@@ -529,8 +642,8 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				));
 			};
 			let naming = match command.as_str() {
-				"commit" => to_commit(keeper, wallet, name, value),
-				_ => to_reveal(keeper, wallet, name, value),
+				"commit" => to_commit(state, wallet, name, value),
+				_ => to_reveal(state, wallet, name, value),
 			};
 			match naming {
 				Ok(naming) => to_sign(wallet, wallet.plan_names(naming, fee, &rules)),
@@ -541,7 +654,7 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			let (Some(name), Some(to)) = (args.first(), args.get(1)) else {
 				return text(format!("{command} NAME ADDRESS [FEE]"));
 			};
-			let to = match address_of(keeper, to) {
+			let to = match address_of(state, to) {
 				Ok(to) => to,
 				Err(said) => return text(said),
 			};
@@ -551,7 +664,7 @@ fn line_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 					args[2]
 				));
 			};
-			match to_update(keeper, wallet, name, to, command == "give") {
+			match to_update(state, wallet, name, to, command == "give") {
 				Ok(naming) => to_sign(wallet, wallet.plan_names(naming, fee, &rules)),
 				Err(said) => text(said),
 			}
@@ -571,12 +684,14 @@ fn name_of(text: &str) -> Result<Name, String> {
 	Name::new(text).ok_or_else(|| format!("'{text}' isn't a name: 1 to 32 of a to z, 0 to 9 and _"))
 }
 
+/// The height of the last block `state` is after.
+fn height_of<P: Pages>(state: &Reading<P>) -> u32 {
+	u32::try_from(state.blocks()).unwrap_or(u32::MAX)
+}
+
 /// The record of `name` in the state, if it's registered.
-fn record_of<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<P>,
-	name: &Name,
-) -> Result<(Name, Option<Record>), String> {
-	match keeper.store().state().name(name.place()) {
+fn record_of<P: Pages>(state: &Reading<P>, name: &Name) -> Result<(Name, Option<Record>), String> {
+	match state.name(name.place()) {
 		Ok(held) => Ok((*name, held.and_then(|held| Record::from_bytes(&held)))),
 		Err(e) => Err(format!("The state couldn't be read: {e}")),
 	}
@@ -584,12 +699,8 @@ fn record_of<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The height of the block of the commitment `commitment`, if its slot keeps
 /// it: of the blocks whose commitments may still be revealed.
-fn committed_at<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<P>,
-	commitment: &Hash,
-) -> Result<Option<u32>, String> {
-	let state = keeper.store().state();
-	let tip = u32::try_from(state.blocks()).unwrap_or(u32::MAX);
+fn committed_at<P: Pages>(state: &Reading<P>, commitment: &Hash) -> Result<Option<u32>, String> {
+	let tip = height_of(state);
 	for height in tip.saturating_sub(name::REVEAL_UNTIL - 1)..=tip {
 		let slot = state
 			.slot_of(height)
@@ -603,14 +714,11 @@ fn committed_at<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// The address `text` says: an address, or `@NAME`, the one the name stands
 /// for.
-fn address_of<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<P>,
-	text: &str,
-) -> Result<transaction::Address, String> {
+fn address_of<P: Pages>(state: &Reading<P>, text: &str) -> Result<transaction::Address, String> {
 	let Some(name) = text.strip_prefix('@') else {
 		return address::of(text).ok_or_else(|| format!("'{text}' isn't an address"));
 	};
-	match record_of(keeper, &name_of(name)?)? {
+	match record_of(state, &name_of(name)?)? {
 		(_, Some(record)) => Ok(record.value),
 		(name, None) => Err(format!("{name} isn't registered")),
 	}
@@ -640,13 +748,13 @@ fn new_record(wallet: &Wallet, name: Name, value: Option<transaction::Address>) 
 
 /// A commitment to `name`, to stand for `value`: if it isn't registered, nor
 /// committed to by the wallet still.
-fn to_commit<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<P>,
+fn to_commit<P: Pages>(
+	state: &Reading<P>,
 	wallet: &Wallet,
 	name: &str,
 	value: Option<transaction::Address>,
 ) -> Result<Naming, String> {
-	let (name, held) = record_of(keeper, &name_of(name)?)?;
+	let (name, held) = record_of(state, &name_of(name)?)?;
 	if held.is_some() {
 		return Err(format!("{name} is registered already"));
 	}
@@ -654,7 +762,7 @@ fn to_commit<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	let salt = wallet
 		.salt(&name)
 		.ok_or_else(|| unpaid_text(Unpaid::NoNamesKey))?;
-	if let Some(height) = committed_at(keeper, &record.commit(&salt))? {
+	if let Some(height) = committed_at(state, &record.commit(&salt))? {
 		return Err(format!(
 			"The wallet committed to {name} in block {height}: reveal it, from block {}",
 			height + name::REVEAL_FROM
@@ -666,13 +774,13 @@ fn to_commit<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 /// The reveal of the wallet's commitment to `name`: the record it committed
 /// to, or one standing for `value` if that's given; found in the state's
 /// slots, and in time.
-fn to_reveal<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<P>,
+fn to_reveal<P: Pages>(
+	state: &Reading<P>,
 	wallet: &Wallet,
 	name: &str,
 	value: Option<transaction::Address>,
 ) -> Result<Naming, String> {
-	let (name, held) = record_of(keeper, &name_of(name)?)?;
+	let (name, held) = record_of(state, &name_of(name)?)?;
 	if held.is_some() {
 		return Err(format!("{name} is registered already"));
 	}
@@ -684,7 +792,7 @@ fn to_reveal<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	let salt = wallet
 		.salt(&name)
 		.ok_or_else(|| unpaid_text(Unpaid::NoNamesKey))?;
-	let Some(height) = committed_at(keeper, &record.commit(&salt))? else {
+	let Some(height) = committed_at(state, &record.commit(&salt))? else {
 		return Err(format!(
 			"The state has no commitment of the wallet's to {name}{}: it isn't in a block yet, or it's too old, or it was to another address (reveal {name} ADDRESS)",
 			match value {
@@ -693,7 +801,7 @@ fn to_reveal<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			}
 		));
 	};
-	let next = keeper.tip().height + 1;
+	let next = height_of(state) + 1;
 	if next < height + name::REVEAL_FROM {
 		return Err(format!(
 			"{name} was committed to in block {height}: it can be revealed from block {}",
@@ -705,14 +813,14 @@ fn to_reveal<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 
 /// A new record of the wallet's name `name`, standing for `to`; and, if
 /// `give`, owned by it.
-fn to_update<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	keeper: &Keeper<P>,
+fn to_update<P: Pages>(
+	state: &Reading<P>,
 	wallet: &Wallet,
 	name: &str,
 	to: transaction::Address,
 	give: bool,
 ) -> Result<Naming, String> {
-	let (name, held) = record_of(keeper, &name_of(name)?)?;
+	let (name, held) = record_of(state, &name_of(name)?)?;
 	let Some(was) = held else {
 		return Err(format!("{name} isn't registered"));
 	};
@@ -734,10 +842,10 @@ fn to_update<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 }
 
 /// The wallet's names, and what it's committed to.
-fn names<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>, wallet: &Wallet) -> String {
+fn names<P: Pages>(state: &Reading<P>, wallet: &Wallet) -> String {
 	let mut said = String::new();
 	for name in wallet.names() {
-		let record = match record_of(keeper, name) {
+		let record = match record_of(state, name) {
 			Ok((_, record)) => record,
 			Err(e) => return e,
 		};
@@ -752,13 +860,13 @@ fn names<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>, wallet: &Wal
 			);
 		}
 	}
-	let next = keeper.tip().height + 1;
+	let next = height_of(state) + 1;
 	for committed in wallet.committed() {
 		let name = committed.record.name;
 		let Some(salt) = wallet.salt(&name) else {
 			continue;
 		};
-		let at = match committed_at(keeper, &committed.record.commit(&salt)) {
+		let at = match committed_at(state, &committed.record.commit(&salt)) {
 			Ok(at) => at,
 			Err(e) => return e,
 		};
@@ -801,18 +909,19 @@ fn status<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	if let Some(to) = keeper.syncing_to() {
 		let _ = write!(said, ", syncing to {to}");
 	}
-	let (count, bytes) = keeper.pool_size();
-	let _ = write!(said, "\nThe pool holds {count} transactions, {bytes} bytes");
-	if let Some(wallet) = keeper.wallet() {
-		let (all, free) = wallet.balance();
-		let unconfirmed = sum(&keeper.unconfirmed().unwrap_or_default());
-		let _ = write!(said, "\nThe wallet: {} spendable", coins(free));
-		if unconfirmed > 0 {
-			let _ = write!(said, ", {} unconfirmed", coins(unconfirmed));
-		}
-		if all > free {
-			let _ = write!(said, ", {} locked", coins(all - free));
-		}
+	said + "\n" + &pool_text(keeper.pool_size())
+}
+
+/// What `status` says of `wallet`, which the pool's payments bring `coming`.
+fn wallet_status(wallet: &Wallet, coming: &[Incoming]) -> String {
+	let (all, free) = wallet.balance();
+	let mut said = format!("\nThe wallet: {} spendable", coins(free));
+	let unconfirmed = sum(coming);
+	if unconfirmed > 0 {
+		let _ = write!(said, ", {} unconfirmed", coins(unconfirmed));
+	}
+	if all > free {
+		let _ = write!(said, ", {} locked", coins(all - free));
 	}
 	said
 }
@@ -1097,22 +1206,19 @@ fn unpaid_text(unpaid: Unpaid) -> String {
 	}
 }
 
-/// `plan`, signed as `bytes`, given to the pool.
-fn signed<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
-	(keeper, out): (&mut Keeper<P>, &mut impl Out),
+/// `plan`, signed as `bytes`, given to the pool by `offer`, and kept by `wallet`.
+fn signed(
+	wallet: &mut Wallet,
+	offer: &mut Offer,
 	plan: &Plan,
 	bytes: Vec<u8>,
 	secs: u64,
 ) -> String {
-	if keeper.wallet().is_none() {
-		return String::from(NO_WALLET);
-	}
-	match out.offer(&bytes) {
+	match offer(&bytes) {
 		Some(Ok(id)) => {
-			let wallet = keeper.wallet_mut().expect("a wallet");
 			let row = wallet.sent(plan, bytes, secs);
 			let stamp = plan.stamp.filter(|_| plan.amount == 0);
-			let then = stamp.map_or_else(String::new, |hash| crate::share::sent(keeper, &hash));
+			let then = stamp.map_or("", |_| crate::share::SENT);
 			format!("Sent, as row {row}: {}{then}", Hex(&id))
 		}
 		Some(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
@@ -1183,10 +1289,9 @@ impl Terminal for Stdio {
 	}
 }
 
-/// The prompt: each line typed at `terminal` is asked of the network thread
-/// by `chain`, and its answer said, until there's no more typed or no chain
-/// thread to answer, or `quit` or `exit` is typed: whether it was. Signs
-/// with keys of `H` on `network`.
+/// The prompt: each line typed at `terminal` is asked by `chain` of the thread it's for,
+/// and its answer said, until there's no more typed or no thread to answer, or `quit` or
+/// `exit` is typed: whether it was. Signs with keys of `H` on `network`.
 pub fn prompt<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	terminal: &mut dyn Terminal,
 	network: &Network,
@@ -1196,15 +1301,15 @@ pub fn prompt<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 		if matches!(line.trim(), "quit" | "exit") {
 			return true;
 		}
-		if !typed::<H>(terminal, network, chain, line) {
+		if !typed::<H>(terminal, network, chain, Request::Line(line)) {
 			return false;
 		}
 	}
 	false
 }
 
-/// Asks the network thread `request`, whose answer is text, and says it:
-/// whether it's still there.
+/// Asks `request`, whose answer is text, and says it: whether there's still a thread to
+/// answer.
 fn asked(
 	terminal: &mut dyn Terminal,
 	chain: &mut dyn FnMut(Request) -> Option<Reply>,
@@ -1254,18 +1359,19 @@ fn to_prove(told: &str) -> Result<Request, String> {
 	Ok(Request::Proof(stamp, document))
 }
 
-/// `line`, typed: whether the network thread is still there.
+/// `request`, asked as something was typed: whether there's still a thread to answer.
 fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 	terminal: &mut dyn Terminal,
 	network: &Network,
 	chain: &mut dyn FnMut(Request) -> Option<Reply>,
-	line: String,
+	request: Request,
 ) -> bool {
-	let Some(reply) = chain(Request::Line(line)) else {
+	let Some(reply) = chain(request) else {
 		return false;
 	};
 	match reply {
 		Reply::Text(text) => terminal.say(&text),
+		Reply::Ask(request) => return typed::<H>(terminal, network, chain, request),
 		Reply::Sign { plan, ask, record } => {
 			let yes = terminal.line(&format!("{ask} [y/N] "));
 			if !yes
@@ -1299,7 +1405,7 @@ fn typed<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 			match crate::aux_own::file_hash(document) {
 				Ok(hash) => {
 					let line = format!("{then} {} {path}", Hex(&hash));
-					return typed::<H>(terminal, network, chain, line);
+					return typed::<H>(terminal, network, chain, Request::Line(line));
 				}
 				Err(e) => terminal.say(&format!("'{path}' couldn't be read: {e}")),
 			}
@@ -1578,7 +1684,7 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// A network thread of a wallet whose password is `password`, holding one
+	/// What answers, of a wallet whose password is `password`, holding one
 	/// output: what it was given signed, and its secret as set.
 	struct Chain {
 		dir: std::path::PathBuf,
@@ -1628,6 +1734,11 @@ pub(crate) mod tests {
 					set: line == "password",
 				},
 				Request::Line(line) if line == "gone" => return None,
+				// (One thread's part, and then another's.)
+				Request::Line(line) if line == "both" => {
+					Reply::Ask(Request::Status(String::from("one")))
+				}
+				Request::Status(said) => Reply::Text(said + ", and the other"),
 				Request::Line(line) => Reply::Text(format!("said: {line}")),
 				Request::Signed(_, bytes) => {
 					let transaction = Transaction::read(&bytes).unwrap();
@@ -1639,7 +1750,7 @@ pub(crate) mod tests {
 					self.records.push(record);
 					Reply::Text(String::from("Set"))
 				}
-				Request::Proof(..) => unreachable!("no stamps here"),
+				Request::Proof(..) | Request::Stamp(_) => unreachable!("no stamps here"),
 			})
 		}
 	}
@@ -1655,15 +1766,16 @@ pub(crate) mod tests {
 	#[test]
 	fn what_is_typed_is_asked_and_its_answer_said() {
 		let mut chain = Chain::new("console-lines", "");
-		let script = run(&mut chain, &["status", "x y"]);
-		assert_eq!(script.said, ["said: status", "said: x y"]);
+		let script = run(&mut chain, &["status", "x y", "both"]);
+		let said = ["said: status", "said: x y", "one, and the other"];
+		assert_eq!(script.said, said);
 		assert!(
 			script
 				.asked
 				.iter()
 				.all(|(hidden, prompt)| !hidden && prompt == "> ")
 		);
-		// Until there's no network thread to answer.
+		// Until there's no thread to answer.
 		let script = run(&mut chain, &["gone", "status"]);
 		assert!(script.said.is_empty());
 		assert_eq!(script.typed, ["status"]);
@@ -1768,15 +1880,17 @@ pub(crate) mod tests {
 		};
 		says(wallet, "pending");
 		// The pool holds it no more.
-		wallet.dropped(|_| false);
+		let missing = wallet.missing(|_| false);
+		assert_eq!(missing, [row]);
+		wallet.dropped(&missing);
 		says(wallet, "dropped");
 		assert_eq!(rows(wallet, &[], Some("pending")), "There are no rows");
 	}
 
-	/// A network thread that stops as it's asked, after it answered: nothing
+	/// A thread that stops as it's asked, after it answered: nothing
 	/// more is asked of it.
 	#[test]
-	fn the_prompt_ends_when_the_chain_thread_does() {
+	fn the_prompt_ends_when_what_answers_it_does() {
 		let mut chain = Chain::new("console-stops", "");
 		for typed in [
 			&["send", "y", "status"][..],

@@ -15,6 +15,7 @@ use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
 use crate::stamp::Stamps;
+use crate::wallet::StampsSent;
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -108,6 +109,12 @@ pub struct Aux {
 	pub mine: Mine,
 	/// Whether the node mines: if not, no block will have our leaves.
 	pub mines: bool,
+	/// Whether it has a wallet: if not, no stamp is sent with a payment.
+	pub pays: bool,
+	/// The stamps that were, as the wallet told last; and whether that's not been looked
+	/// at yet.
+	pub sent: StampsSent,
+	pub sent_new: bool,
 	pub stamps: Stamps,
 	/// The tip stamps were last looked over at.
 	pub stamped: Option<Hash>,
@@ -164,6 +171,9 @@ impl Aux {
 			whole: Vec::with_capacity(2),
 			mine: Mine::open(dir)?,
 			mines: true,
+			pays: true,
+			sent: StampsSent::default(),
+			sent_new: false,
 			stamps: Stamps::open(dir)?,
 			stamped: None,
 			finding: Finding::new(),

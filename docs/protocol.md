@@ -2746,9 +2746,12 @@ sends through its own copy of the socket.
   that changes, and to all every 30 seconds; and back to a peer whose `TIP`
   claims less work, at most once a second (`ANSWER_EVERY`). None of the
   first header, which has no block.
-- **What needs the store itself waits for it:** what's asked at the prompt, and taking a
-  state. Each comes before the next block is applied, so a long sync doesn't keep the
-  prompt waiting. And the miner is told of the next tip once it's there.
+- **What needs the store itself waits for it:** taking a state, which comes before the
+  next block is applied. And the miner is told of the next tip once it's there.
+- **What's asked at the prompt** of the chain, the peers and aux leaves is answered here,
+  by what was known of the chain before: so it doesn't wait for a block to be applied.
+  What's asked of the wallet, the state or the pool is the [wallet
+  thread](#wallet-thread)'s to answer.
 - **Its wait** is on the queue, for as long as nothing is due, at most
   250 ms.
 - A read or write of the chain's files that fails, on either thread, stops the chain,
@@ -2768,13 +2771,15 @@ they come, as other packets are: a block is up to 1,463 of them.
 network thread doesn't: a sync takes a millisecond on a good disk, and 10 ms or more
 beside the chain thread's, or on a slow one.
 
-- **It writes the node's small files,** each whole: the wallet, the index of held files,
-  our own leaves and our follow rules. The network thread writes one out in memory. The
-  files thread puts that in a file beside it, syncs it, and renames it over the old one.
-  So after a power cut there's what was there before, or what's there now.
+- **It writes the node's small files,** each whole: the index of held files, our own
+  leaves and our follow rules. (The wallet's is written the same way by the [wallet
+  thread](#wallet-thread), which can wait for the disk itself.) The network thread writes
+  one out in memory. The files thread puts that in a file beside it, syncs it, and
+  renames it over the old one. So after a power cut there's what was there before, or
+  what's there now.
 - **One write of each at a time.** What changes meanwhile goes with the next, so however
   often a file changes, and however slow the disk is, there's one to write. With the rest
-  held to one at a time too, its queue (8) has room for all there can be, and the network
+  held to one at a time too, its queue (7) has room for all there can be, and the network
   thread never waits to put something there.
 - **An answer at the prompt that says something was changed** comes once that's on the
   disk. The network thread does other things meanwhile, and what's asked after it is
@@ -2797,7 +2802,7 @@ that writes as the chain thread does (a laptop, 2026-12-30):
 
 | | Before | After |
 |---|---|---|
-| Blocks that pay the wallet, 200 of them | 3.8 to 4.6 ms | 0.2 to 0.4 ms |
+| Blocks that pay the wallet, 200 of them (its file was written here then) | 3.8 to 4.6 ms | 0.2 to 0.4 ms |
 | A file of 64 MB fetched | 44 to 47 ms | 2.0 to 2.2 ms |
 | And let go of | 5 ms | 0.1 ms |
 
@@ -2810,7 +2815,7 @@ transactions to the state as it was just before that block.
 
 - **It gets** `HAVE` and `TX_FRAGMENT` from the reader, by a queue of its own of 1,024
   (about 1.5 MB), and `NO_BLOCK`, which goes to the network thread too, as it may answer
-  either's ask. The wallet's own payments come by the same queue from the network thread,
+  either's ask. The wallet's own payments come by the same queue from the wallet thread,
   which waits for the answer.
 - **It has its own way to the chain's files,** a view of them after the last block
   applied, as the disk readers have.
@@ -2849,6 +2854,58 @@ That's as it is with nearly empty blocks (all within 0.25 s). The one payment th
 2.07 s was asked for as a block's parts were coming in. No answer reached the node, so
 it asked again after its 2 s.
 
+### Wallet thread
+
+**Decided, implemented** (`src/wallet_thread.rs`; how it finds its way along the chain is
+`src/follow.rs`, which the mempool thread uses too). One thread owns [the
+wallet](transactions.md#the-wallet), and answers what's asked at the prompt of it, of the
+state and of the pool. (With `--no-wallet` it answers of the last two.) It waits for no
+block to be applied, and nothing in the node waits for it.
+
+- **It follows the chain by itself,** as the mempool thread does: by a view of its own,
+  from the last block it followed to the one the state is after, undoing and following
+  the blocks between. It looks each second, and before it answers.
+- **It reads the whole state** when the wallet is made again from its words, or no block
+  kept leads to where the chain is, as when a state was taken from peers. It reads 16,384
+  outputs at a time, each lot in a view of its own, and follows the chain in between. So
+  no view is held for long, which would make the state's file grow; the prompt is
+  answered meanwhile; and what a block spends or makes as it reads is right in the end.
+  - Meanwhile `balance`, `outputs`, `names` and `status` say what's been found so far, and
+    how much has been read. What would spend is refused till it's done.
+  - If the node stops first, it begins again.
+- **What was spent before the wallet read the state** isn't known to it, as the state only
+  has what's unspent. If the block that spent it is undone, it's unspent again: so for
+  such a block, what it spent is looked for in the state there is now. The same goes for
+  names it handed on.
+- **It writes its file itself,** and waits for the disk: before an answer that says
+  something was changed is given. When only the last block followed is new, a minute at
+  most later. A write that fails is told of, with the answer and in the main log, and
+  tried again each minute.
+- **Its payments** go to the mempool thread, which answers. Once a second it notes which
+  the pool has let go. Those that a block undone had are given to the pool again, and all
+  of them as the node starts.
+- **What the network thread needs of it** is which payments send stamps, and which block
+  each is in, as that finds their proofs. It's told as that changes, with the block it's
+  as of: if that isn't on the network thread's chain, it waits till it's told anew, or its
+  own tip moves.
+
+It allocates nothing for a block that doesn't touch the wallet (tested). Room for a block
+and for what it spends is made at startup, 4 MB; none with `--no-wallet`.
+
+**Measured** (a laptop, 2026-12-30, 2 million outputs in the state): the prompt asked
+`status`, `balance` or `pool` every 50 ms for 80 s, of a node given four full blocks and
+30 payments a second:
+
+| | Before | After |
+|---|---|---|
+| Half answered within | 0.7 ms | 0.7 ms |
+| 99 of 100 within | 2.6 ms | 2.8 ms |
+| The longest | 1.0 s, as a full block was applied | 40 ms, as the wallet went through one |
+
+A wallet reading the whole state while full blocks are applied (`tests/store_bench.rs`):
+0.25 s at the longest, no 16,384 outputs over 3.2 ms. The blocks took no longer for it,
+and the state's file grew by less than what they added to the state. **To measure:** the
+same at 180 million outputs, which CI's storage benchmark does.
 ### Serving threads
 
 **Decided, implemented** (`src/serving.rs`, by the rules of
@@ -3630,7 +3687,7 @@ and correctness comes from always being able to recover from that.
 | `chained` module: a chain's proof, a leaf at a time, the first wrapped and each block's first after it a step, the rest wrapped, tied and joined, one after another or many at once; in one room for every leaf and node | done: proven and checked at the main network's level, at most 4.7 GB, or 5.3 GB for blocks of more than one leaf; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (7 zero bits, where the difficulty starts) and, apart from it, the floor (6 zero bits, the easiest it may go), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
 | mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the network thread tells it of, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
-| `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the network thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
+| `wallet`, `wallet_thread`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, which follows the chain on a thread of its own (see [Wallet thread](#wallet-thread)), and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
 | `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |
 | `block_bytes` module: a block as it's sent and kept, `[header][inputs][outputs][operations on names][secrets shown][proof]`, with a count of the inputs in 3 bytes and of each of the others in 2 and the proof the rest; the header's body hash of what it spends and makes, held to before anything else | done: written and read with nothing allocated, at most 2,015,991 bytes; tested |
@@ -3648,7 +3705,7 @@ and correctness comes from always being able to recover from that.
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a network thread and a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the threads (`networking` with `keeper`, and `chain`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
 | The mempool on a thread of its own, whatever block is being applied: `mempool`, with `pool` and `relay`; see [Mempool thread](#mempool-thread) | done: it follows the chain by itself, and a full pool is as quick as an empty one |
-| What waits for the disk, on a thread of its own: `filing`; see [Files thread](#files-thread) | done: the wallet, our leaves, follow rules, stamps and fetched files; the network thread syncs nothing but a state it's taking, which is the chain thread's to do later |
+| What waits for the disk, on a thread of its own: `filing`; see [Files thread](#files-thread) | done: our leaves, follow rules, stamps and fetched files; the wallet thread writes its own; the network thread syncs nothing but a state it's taking, which is the chain thread's to do later |
 | Serving on threads of its own, whatever block is being applied: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the network thread |
 | Workers, routing | later |

@@ -577,7 +577,7 @@ pub(crate) fn block<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &Keeper<P>,
 	height: u32,
 ) -> Result<(Hash, Hash), String> {
-	match keeper.store().header(height) {
+	match keeper.header(height) {
 		Ok(Some(header)) if height == 0 => Ok((header.id(), [0; 32])),
 		Ok(Some(header)) => Ok((header.id(), header.aux)),
 		Ok(None) => Err(format!("There's no block {height}")),

@@ -439,10 +439,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			return;
 		}
 		self.taking.stop(fetch);
-		// The wallet reads what it holds of this one. (And the mempool lets go of
-		// all it held, which was held to the state before.)
-		let scanned = self.scan_wallet(out);
-		self.kept(scanned, ());
+		// (The wallet reads what it holds of this one, and the mempool lets go of all it
+		// held, which was held to the state before: each once it sees that the chain's
+		// there, by no blocks of its own.)
 		out.log(format_args!(
 			"Took the state at {} {}: {} outputs placed, {} pieces fetched",
 			header.height,
