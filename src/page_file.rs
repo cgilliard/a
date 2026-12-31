@@ -107,6 +107,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(test, feature = "dev"))]
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 pub use crate::space_map::UNIT;
 /// How much of the file is kept for the two root records.
@@ -163,12 +165,38 @@ impl Disk for File {
 	}
 
 	fn sync(&mut self) -> io::Result<()> {
+		#[cfg(any(test, feature = "dev"))]
+		if UNSYNCED.load(Relaxed) > 0 {
+			return Ok(());
+		}
 		// Data, and the file's length if it changed.
 		platform::sync_data(self)
 	}
 
 	fn size(&self) -> io::Result<u64> {
 		Ok(self.metadata()?.len())
+	}
+}
+
+/// How many [`Unsynced`] there are.
+#[cfg(any(test, feature = "dev"))]
+static UNSYNCED: AtomicU32 = AtomicU32::new(0);
+
+/// While there is one, no file is synced: what's written is on disk once its file
+/// is synced after. For a dev network's blocks made as it starts (see `dev`).
+#[cfg(any(test, feature = "dev"))]
+pub(crate) struct Unsynced(());
+
+#[cfg(any(test, feature = "dev"))]
+pub(crate) fn unsynced() -> Unsynced {
+	UNSYNCED.fetch_add(1, Relaxed);
+	Unsynced(())
+}
+
+#[cfg(any(test, feature = "dev"))]
+impl Drop for Unsynced {
+	fn drop(&mut self) {
+		UNSYNCED.fetch_sub(1, Relaxed);
 	}
 }
 

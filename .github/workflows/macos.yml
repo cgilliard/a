@@ -1,7 +1,7 @@
 name: macOS
 
 # All that runs on macOS, every night: the tests, which CI leaves out, and
-# the storage benchmark and full sync at scale, which scale.yml leaves out.
+# the storage benchmark, full sync and header sync, which scale.yml leaves out.
 # macOS runners are often not to be had, and those runs then failed for that
 # alone. Once a night, one is more likely to be given.
 on:
@@ -96,7 +96,8 @@ jobs:
           echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
       - run: |
           cargo test --release --locked --features dev --test scale -- \
-            --ignored --nocapture | tee scale.txt
+            --ignored --nocapture a_fresh_node_takes_a_large_state \
+            | tee scale.txt
       - name: Room left
         if: always()
         run: df -h "${TMPDIR:-.}" || true
@@ -114,3 +115,31 @@ jobs:
         with:
           name: full-sync-macos-arm64
           path: scale.txt
+
+  # As scale.yml has it on the other platforms.
+  header-sync:
+    name: header sync (macos-arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      TABMINER_SCALE_MINUTES: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: |
+          cargo test --release --locked --features dev --test scale -- \
+            --ignored --nocapture a_new_node_syncs_a_year_of_headers \
+            | tee scale.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### macos-arm64'
+            echo '```'
+            grep '^SCALE ' scale.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

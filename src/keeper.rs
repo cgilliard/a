@@ -1843,6 +1843,16 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			self.ban(peer, out);
 		}
 		self.log_refused(out);
+		if let Some(synced) = self.headers.synced() {
+			let took = self.now - synced.since.unwrap_or(self.now);
+			out.log(format_args!(
+				"Synced the headers of the chain to {} {}: {} above ours, in {:.1} s",
+				synced.tip.height,
+				Hex(&synced.tip.id()),
+				synced.headers,
+				took as f64 / fetch::SECOND as f64
+			));
+		}
 	}
 
 	/// The chain header sync last refused for parting from ours below the
@@ -3510,6 +3520,11 @@ mod tests {
 			net.synced(1, 0)
 		});
 		let (a, b) = (&net.nodes[0], &net.nodes[1]);
+		let synced = format!(
+			"Synced the headers of the chain to 22 {}: 22 above ours, in ",
+			Hex(&a.chain()[22].id())
+		);
+		assert!(b.logged(&synced), "{:?}", b.sent.lines);
 		assert!(b.logged("Taking the state at 16 "), "{:?}", b.sent.lines);
 		assert!(b.logged("Took the state at 16 "), "{:?}", b.sent.lines);
 		for height in 1..=16 {

@@ -815,7 +815,7 @@ impl Proves for Provers<'_, '_> {
 /// block goes a proof of nothing, as long as a real one, so blocks are as
 /// large as they'll be. On the dev network only: see `dev`.
 #[cfg(any(test, feature = "dev"))]
-struct Unproven {
+pub(crate) struct Unproven {
 	nodes: crate::node::Nodes,
 	/// How much shorter a proof of nothing is than a real one.
 	short: usize,
@@ -826,11 +826,25 @@ impl Unproven {
 	/// How long a real one is: they're 415 to 421 KB, whatever's proven.
 	const LONG: usize = 419_000;
 	const _LONG: () = assert!(Self::LONG <= crate::chained::PROOF_MOST);
+	/// What it's a proof by.
+	const NAME: Hash = *b"tabminer: a block with no proof.";
 
-	fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		let nodes = main_nodes();
 		let short = Self::LONG - Chained::of(&nodes).bytes();
 		Self { nodes, short }
+	}
+
+	/// The proof of nothing.
+	pub(crate) fn nothing(&self) -> Chained {
+		let mut chained = Chained::of(&self.nodes);
+		chained.name = Some(Self::NAME);
+		chained
+	}
+
+	/// The block `block`, whose proof is of nothing, is as long as with a real one.
+	pub(crate) fn lengthen(&self, block: &mut Vec<u8>) {
+		block.resize(block.len() + self.short, 0);
 	}
 }
 
@@ -843,7 +857,7 @@ impl Proves for Unproven {
 		_: &[Signed],
 		chained: &mut Chained,
 	) -> Result<(), Error> {
-		chained.name = Some(*b"tabminer: a block with no proof.");
+		chained.name = Some(Self::NAME);
 		Ok(())
 	}
 
@@ -856,7 +870,7 @@ impl Proves for Unproven {
 	}
 
 	fn written(&self, block: &mut Vec<u8>) {
-		block.resize(block.len() + self.short, 0);
+		self.lengthen(block);
 	}
 }
 

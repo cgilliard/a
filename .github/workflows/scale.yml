@@ -9,11 +9,14 @@ name: Scale
 # outputs from another at a sync point, on the dev network, by the chain's
 # real proof, and the blocks after it. CI runs it at 2 million for every push.
 #
+# And the header sync (tests/scale.rs too): a new node syncs a year of headers
+# from another. CI runs it on Linux for every push.
+#
 # And a node under load (docs/load-test.md), five minutes at a time: today's and
 # that of a week ago, on the same machine, so a slow one does fail this. CI has
 # two minutes of it for every push, held only to limits.
 #
-# The first two run on macOS in macos.yml: its runners are often not to be
+# The first three run on macOS in macos.yml: its runners are often not to be
 # had, and this run then failed for that alone.
 on:
   schedule:
@@ -148,7 +151,8 @@ jobs:
           "TEMP=$dir" >> $env:GITHUB_ENV
       - run: |
           cargo test --release --locked --features dev --test scale -- \
-            --ignored --nocapture | tee scale.txt
+            --ignored --nocapture a_fresh_node_takes_a_large_state \
+            | tee scale.txt
       - name: Room left
         if: always()
         run: df -h "${TMPDIR:-${TMP:-.}}" || true
@@ -166,6 +170,45 @@ jobs:
         with:
           name: full-sync-${{ matrix.name }}
           path: scale.txt
+
+  header-sync:
+    name: header sync (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: linux-arm64
+            os: ubuntu-26.04-arm
+          - name: windows-x64
+            os: windows-latest
+          - name: windows-arm64
+            os: windows-11-arm
+    env:
+      TABMINER_SCALE_MINUTES: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: |
+          cargo test --release --locked --features dev --test scale -- \
+            --ignored --nocapture a_new_node_syncs_a_year_of_headers \
+            | tee scale.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### ${{ matrix.name }}'
+            echo '```'
+            grep '^SCALE ' scale.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   full-pool:
     name: full pool (against a week ago)

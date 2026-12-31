@@ -315,7 +315,7 @@ impl Server {
 		let rules = genesis.rules();
 		let chain_store = store::open(&paths.state_dir, &genesis.first(), &rules)?;
 		#[cfg(any(test, feature = "dev"))]
-		let chain_store = config.dev.ready(chain_store, &mut logger)?;
+		let chain_store = config.dev.ready(chain_store, &genesis, &mut logger)?;
 		let sync = sync_file::open(&paths.state_dir)?;
 		// (Never in unit tests: their stdin may be a terminal.)
 		let mut stdio = console::Stdio::new();

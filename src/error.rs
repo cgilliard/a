@@ -187,6 +187,10 @@ pub enum Code {
 	BlocksWithoutMine,
 	/// `--debug-block-every` with `--no-mine`.
 	BlockEveryWithoutMine,
+	/// `--debug-fill-blocks` without `--no-proofs`.
+	FillBlocksWithProofs,
+	/// `--debug-fill-blocks` with `--debug-genesis-outputs`.
+	FillBlocksWithoutState,
 	/// The dev network's first state was left half made, as the node was
 	/// stopped while making it.
 	DevStateHalfMade,
@@ -446,6 +450,12 @@ impl fmt::Display for Code {
 			Code::BlockEveryWithoutMine => {
 				f.write_str("--debug-block-every is how often to mine: not with --no-mine")
 			}
+			Code::FillBlocksWithProofs => {
+				f.write_str("--debug-fill-blocks makes blocks without proofs: only with --no-proofs")
+			}
+			Code::FillBlocksWithoutState => f.write_str(
+				"--debug-fill-blocks needs the state: not with --debug-genesis-outputs",
+			),
 			Code::VerboseWithoutRequestLog => {
 				f.write_str("--verbose-request-log is of the request log: not with --disable-request-log")
 			}
@@ -812,6 +822,14 @@ mod tests {
 			(
 				Code::BlockEveryWithoutMine,
 				"--debug-block-every is how often to mine: not with --no-mine",
+			),
+			(
+				Code::FillBlocksWithProofs,
+				"--debug-fill-blocks makes blocks without proofs: only with --no-proofs",
+			),
+			(
+				Code::FillBlocksWithoutState,
+				"--debug-fill-blocks needs the state: not with --debug-genesis-outputs",
 			),
 			(
 				Code::VerboseWithoutRequestLog,
@@ -1187,6 +1205,8 @@ mod tests {
 				| Code::FillAndGenesisOutputs
 				| Code::BlocksWithoutMine
 				| Code::BlockEveryWithoutMine
+				| Code::FillBlocksWithProofs
+				| Code::FillBlocksWithoutState
 				| Code::VerboseWithoutRequestLog
 				| Code::DevStateHalfMade
 				| Code::InvalidSize(_)

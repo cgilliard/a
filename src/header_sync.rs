@@ -145,6 +145,16 @@ enum Stage {
 	Syncing,
 }
 
+/// A chain whose headers all came, and held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Synced {
+	pub tip: Header,
+	/// How many of them are above ours.
+	pub headers: u32,
+	/// When they were first asked for.
+	pub since: Option<Micros>,
+}
+
 /// Header sync; see the module's doc.
 pub struct HeaderSync {
 	rules: Rules,
@@ -160,6 +170,10 @@ pub struct HeaderSync {
 	came_at: Option<Micros>,
 	batch_at: Option<Micros>,
 	came: u64,
+	/// When its headers were first asked for.
+	since: Option<Micros>,
+	/// The last chain synced, to be taken.
+	newly_synced: Option<Synced>,
 	/// The peers whose claims are doubted: they claimed a tip whose block
 	/// didn't come in time. A claim of a peer not doubted goes first.
 	doubted: Vec<bool>,
@@ -207,6 +221,8 @@ impl HeaderSync {
 			came_at: None,
 			batch_at: None,
 			came: 0,
+			since: None,
+			newly_synced: None,
 			doubted: vec![false; peers],
 			syncing: None,
 			forget: None,
@@ -238,6 +254,11 @@ impl HeaderSync {
 	/// horizon, since last taken: it's for the log.
 	pub fn refused(&mut self) -> Option<Header> {
 		self.newly_refused.take()
+	}
+
+	/// The chain last synced, since last taken: it's for the log.
+	pub fn synced(&mut self) -> Option<Synced> {
+		self.newly_synced.take()
 	}
 
 	/// The tip `tip` of a chain that parts from ours below the horizon: it's
@@ -494,6 +515,7 @@ impl HeaderSync {
 				fetch.want_tip(&tip, height);
 			}
 			Stage::Syncing => {
+				self.since.get_or_insert(now);
 				// The batches below what's linked: all at once while above
 				// our tip, as they're all new; one at a time after, as ours
 				// is likely soon met.
@@ -529,7 +551,7 @@ impl HeaderSync {
 			return Some(false);
 		}
 		self.stage = Stage::Syncing;
-		(self.came_at, self.batch_at) = (None, None);
+		(self.came_at, self.batch_at, self.since) = (None, None, None);
 		// Whoever claimed it told the truth so far.
 		for (doubted, &claim) in self
 			.doubted
@@ -669,6 +691,11 @@ impl HeaderSync {
 		}
 		if work > chain.enough() {
 			chain.synced(&tip, fork + 1, work);
+			self.newly_synced = Some(Synced {
+				tip,
+				headers: tip.height - fork,
+				since: self.since,
+			});
 		} else {
 			chain.dropped(&tip.id());
 		}
@@ -1093,6 +1120,7 @@ pub(crate) mod tests {
 			run.batches();
 			assert_eq!(run.chain.ours, theirs, "{height}");
 			assert_eq!(run.chain.synced.len(), 1, "{height}");
+			assert_eq!(run.sync.synced().unwrap().headers, height, "{height}");
 		}
 		// One after genesis is the header after ours.
 		let theirs = chain_of(1, 1, &rules);
@@ -1120,6 +1148,10 @@ pub(crate) mod tests {
 			run.chain.synced,
 			[(tip, 2_501, work_of(&theirs, 4_500, &rules))]
 		);
+		// For the log, once: those above where they part.
+		let synced = run.sync.synced().unwrap();
+		assert_eq!((synced.tip.id(), synced.headers), (tip, 2_000));
+		assert_eq!(run.sync.synced(), None);
 		assert_eq!(run.chain.ours, theirs);
 		// Batches below where they part aren't fetched.
 		assert!(!run.fetch.wanted_headers(&tip, 0));
@@ -1140,6 +1172,7 @@ pub(crate) mod tests {
 		run.batches();
 		let tip = run.tip_id();
 		assert!(run.chain.synced.is_empty());
+		assert_eq!(run.sync.synced(), None);
 		assert_eq!(run.chain.dropped, [tip]);
 		assert_eq!(run.sync.bans().count(), 0);
 		assert_eq!(run.sync.refused().map(|tip| tip.id()), Some(tip));
