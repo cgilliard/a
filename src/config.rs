@@ -138,7 +138,8 @@ pub struct NodeConfig {
 	/// `--max-addresses`: how many addresses the wallet has.
 	pub max_addresses: u32,
 	/// `--fetch-rooms`: blocks fetched at once, each a room of 2 MB, with
-	/// as many held as they come before the one they go on from.
+	/// as many held as they come before the one they go on from. (Three more are
+	/// made, whatever this says.)
 	pub fetch_rooms: usize,
 	/// `--fetch-peers`: the most peers a block is asked of at once. `None`
 	/// means the default: 8, or `max_peers` if that's smaller.

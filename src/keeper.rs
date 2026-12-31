@@ -51,7 +51,7 @@ use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::{self, Batch, FIRST_RTT, Fetch, Micros, SECOND};
 use crate::header::{Header, MEDIAN};
-use crate::header_sync::{self, HeaderSync, Told};
+use crate::header_sync::{self, Chain, HeaderSync, Told};
 use crate::mempool::{self, Mempool};
 use crate::mining::{Hex, Job, Made};
 use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
@@ -96,6 +96,14 @@ const BUSY: Micros = 10 * fetch::MILLI;
 
 /// Batches of headers fetched at once, in header sync.
 const AHEAD: u32 = 4;
+/// How long the blocks of a chain of more work may not come, each next one from the
+/// one before, till we go on without them: we mine, and take blocks beside that chain.
+/// It's wanted still, and gone over to once they come.
+const STALL: Micros = 60 * SECOND;
+/// Headers after the last block we have, beside the next of the chain we go by, whose
+/// blocks are fetched too: the first to be here is taken. Each costs a block's work. One
+/// more takes the place of the oldest.
+const BESIDE: usize = 4;
 
 /// What the keeper does to the world: sends and bans, as the mempool does;
 /// gives that transactions of our own; and logs, to the main log.
@@ -164,7 +172,7 @@ pub enum Mined {
 	Taken(u32),
 	/// After a tip that isn't ours any more.
 	Old,
-	/// Not taken while a chain is synced.
+	/// Not taken while a block is being applied, or a chain of more work comes.
 	Syncing,
 	/// It isn't one: a bug ([`Keeper::is_unmade`]).
 	Refused(Refused),
@@ -211,6 +219,30 @@ struct Held {
 	/// serves them for as long as copying them takes. The room is filled again only
 	/// once nobody else has it.
 	block: Arc<Vec<u8>>,
+}
+
+/// A header after the last block we have, beside the chain we go by: checked, and its
+/// block wanted.
+#[derive(Clone, Copy, Default)]
+struct Beside {
+	live: bool,
+	header: Header,
+	id: Hash,
+	/// Whether it's been asked of fetching; and how many came before it.
+	asked: bool,
+	order: u64,
+}
+
+/// How the blocks of the chain we go by come.
+#[derive(Clone, Copy, Default)]
+struct Coming {
+	/// Which chain ([`SyncFile::which`]), and since when it's the one.
+	which: Option<u64>,
+	since: Micros,
+	/// How far its blocks have come, each after the one before; and when the last did,
+	/// if one has.
+	along: u32,
+	at: Option<Micros>,
 }
 
 /// Our tip, as it's told: its header, its block's length (none at the
@@ -270,9 +302,19 @@ struct World<P> {
 	/// Blocks asked of fetching, to be forgotten when they aren't ours.
 	asked: Vec<(Hash, u32)>,
 	tip: OurTip,
-	/// How many times the tip has moved, or syncing begun or ended.
+	/// Headers beside the chain we go by, whose blocks are fetched too; and how many
+	/// there have been.
+	beside: [Beside; BESIDE],
+	besides: u64,
+	/// One told of just now, to be put with them.
+	told_beside: Option<Header>,
+	/// How that chain's blocks come; whether they've stopped; and whether our miner is
+	/// to mine, as last looked at ([`World::look`]).
+	coming: Coming,
+	stalled: bool,
+	mines: bool,
+	/// How many times the tip has moved, or `mines` changed.
 	moves: u64,
-	syncing: bool,
 	/// When our tip was last told to all; `None` if it's to be told now.
 	told_at: Option<Micros>,
 	now: Micros,
@@ -401,8 +443,13 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 				hashes: [[0; packet::SECTION_HASH]; MAX_SECTIONS],
 				count: 0,
 			},
+			beside: [Beside::default(); BESIDE],
+			besides: 0,
+			told_beside: None,
+			coming: Coming::default(),
+			stalled: false,
+			mines: false,
 			moves: 0,
-			syncing: false,
 			told_at: None,
 			now: 0,
 			secs: 0,
@@ -423,7 +470,8 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		};
 		world.best.reserve_exact(world.texts.most());
 		world.read_tip()?;
-		world.syncing = world.is_syncing();
+		world.look();
+		world.moves = 0;
 		Ok(Self { fetch, world })
 	}
 
@@ -586,22 +634,30 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		}
 	}
 
-	/// Whether a chain is being synced: then nothing's to be mined.
+	/// Whether a chain is being synced, or a block of it awaited.
+	#[cfg(test)]
 	pub fn syncing(&self) -> bool {
-		self.world.syncing
+		self.world.sync.tip().is_some() || self.world.headers.syncing().is_some()
 	}
 
-	/// How many times the tip has moved, or syncing begun or ended: a job
+	/// Whether there's a block to mine: after the last we have. Not while one is being
+	/// applied, nor while a state is taken, nor while the blocks of a chain of more work
+	/// come. But only those stop it, which cost their work: not a header told of, nor
+	/// headers that are fetched. Else whoever told of what isn't there would stop it.
+	pub fn mines(&self) -> bool {
+		self.world.mines
+	}
+
+	/// How many times the tip has moved, or [`Keeper::mines`] changed: a job
 	/// for the miner is due when it changes.
 	pub fn moves(&self) -> u64 {
 		self.world.moves
 	}
 
 	/// Whether it's time to choose what the next block has ([`Keeper::job`]): not
-	/// until the mempool has done all that our tip asks, nor while the store isn't
-	/// here, unless there's to be no block.
+	/// until the mempool has done all that our tip asks, unless there's to be no block.
 	pub fn may_choose(&self) -> bool {
-		self.world.syncing || (!self.is_applying() && self.world.followed())
+		!self.mines() || (!self.is_applying() && self.world.followed())
 	}
 
 	/// Whether the peer `peer` is connected.
@@ -722,6 +778,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		let world = &mut self.world;
 		(world.now, world.secs) = (now, secs);
 		let fetch = &mut self.fetch;
+		world.look();
 		world.with_ours(|headers, ours| headers.poll((now, secs), fetch, ours));
 		world.bans(fetch, out);
 		world.clean(fetch);
@@ -749,6 +806,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		}
 		world.tell_wallet();
 		world.save_wallet(false, out);
+		world.look();
 		world.after()?;
 		Ok(wake)
 	}
@@ -765,7 +823,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 	) -> Result<Mined, Error> {
 		let world = &mut self.world;
 		world.secs = secs;
-		if world.syncing || world.store.is_none() {
+		world.look();
+		if !world.mines {
+			world.after()?;
 			return Ok(Mined::Syncing);
 		}
 		let before = block_bytes::read(bytes, &mut world.spent).map(|block| block.header.before);
@@ -779,17 +839,14 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 				return Ok(Mined::Refused(refused));
 			}
 		};
-		let id = header.id();
-		if !world.hold((&header, &id), outputs, bytes) {
-			// (No room is given back later than a copy of it takes.)
-			return Ok(Mined::Syncing);
-		}
-		world.with_ours(|_, ours| ours.after_tip(&header));
-		world.made = Some((id, made));
-		world.pass_on();
-		world.go_on(out);
+		let took = world.take_after((&header, &header.id()), outputs, bytes, Some(made), out);
+		world.look();
 		world.after()?;
-		Ok(Mined::Taken(header.height))
+		Ok(match took {
+			true => Mined::Taken(header.height),
+			// (No room is given back later than a copy of it takes.)
+			false => Mined::Syncing,
+		})
 	}
 
 	/// Whether a block mined here wasn't one after all: then no more is to be.
@@ -822,16 +879,17 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			(_, None) => unreachable!("a block that's held while it's applied"),
 		}
 		world.pass_on();
+		world.look();
 		world.after()
 	}
 
 	/// Into `into`, a job for the miner: of our tip, with the transactions
 	/// of the pool that pay best a byte, as many as a block may have and our
-	/// miner proves (`--mine-leaves`). False, and nothing in `into`, while a
-	/// chain is synced. Allocates nothing, but to build an error.
+	/// miner proves (`--mine-leaves`). False, and nothing in `into`, while there's
+	/// nothing to mine ([`Keeper::mines`]). Allocates nothing, but to build an error.
 	pub fn job(&mut self, into: &mut Job) -> Result<bool, Error> {
 		let world = &mut self.world;
-		let Some(store) = world.store.as_deref_mut().filter(|_| !world.syncing) else {
+		let Some(store) = world.store.as_deref_mut().filter(|_| world.mines) else {
 			return Ok(false);
 		};
 		into.of(store, &mut world.block, &mut world.spent)?;
@@ -857,17 +915,30 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		self.store.as_deref().expect("the store is here")
 	}
 
-	/// `f`, with header sync and the chain it goes by. A read or write of
-	/// that chain that failed is kept.
+	/// `f`, with header sync and the chain it goes by: if that's stalled, only as far
+	/// as there are blocks.
 	fn with_ours<T>(
 		&mut self,
 		f: impl FnOnce(&mut HeaderSync, &mut Ours<'_, File, &mut P>) -> T,
 	) -> T {
-		let mut ours = Ours::new(&self.known, &mut self.sync, &mut self.proof);
+		let here = self.stalled.then_some(self.known.tip().height);
+		self.with_ours_to(here, f)
+	}
+
+	/// The same, but `here` says as far as which block ([`Ours::here`]). A read or
+	/// write of that chain that failed is kept; and a header beside it, to be fetched.
+	fn with_ours_to<T>(
+		&mut self,
+		here: Option<u32>,
+		f: impl FnOnce(&mut HeaderSync, &mut Ours<'_, File, &mut P>) -> T,
+	) -> T {
+		let mut ours = Ours::new(&self.known, &mut self.sync, &mut self.proof).here(here);
 		let result = f(&mut self.headers, &mut ours);
-		if let Some(error) = ours.failed() {
+		let (failed, beside) = (ours.failed(), ours.beside());
+		if let Some(error) = failed {
 			self.failed.get_or_insert(error);
 		}
+		self.told_beside = beside;
 		result
 	}
 
@@ -1153,7 +1224,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				self.tell_follows(peer, true, out);
 			}
 		}
-		let syncing = self.syncing;
+		let syncing = !self.mines;
 		let World {
 			aux,
 			peers,
@@ -1463,21 +1534,172 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	}
 
 	/// After anything is done: the first read or write that failed, if one
-	/// did; and whether syncing has begun or ended.
+	/// did.
 	fn after(&mut self) -> Result<(), Error> {
-		if let Some(error) = self.failed.take() {
-			return Err(error);
-		}
-		let syncing = self.is_syncing();
-		if syncing != self.syncing {
-			self.syncing = syncing;
-			self.moves += 1;
-		}
-		Ok(())
+		self.failed.take().map_or(Ok(()), Err)
 	}
 
-	fn is_syncing(&self) -> bool {
-		self.sync.tip().is_some() || self.headers.syncing().is_some()
+	/// Looks at how the blocks of the chain we go by come, and at whether to mine: as
+	/// it's polled, and after what changes that.
+	fn look(&mut self) {
+		let along = self.along();
+		let which = self.sync.tip().map(|_| self.sync.which());
+		if which != self.coming.which {
+			(self.coming.which, self.coming.since) = (which, self.now);
+			(self.coming.along, self.coming.at) = (along, None);
+		}
+		if along > self.coming.along {
+			(self.coming.along, self.coming.at) = (along, Some(self.now));
+		}
+		let since = self.coming.at.unwrap_or(self.coming.since);
+		let tip = self.known.tip().height;
+		self.stalled = which.is_some()
+			&& self.now >= since + STALL
+			&& self.may_go_beside()
+			&& self.here() == tip;
+		// (With the store away, one or the other of the first two is so.)
+		let mines =
+			self.may_go_beside() && self.here() == tip && (self.is_in_reach() || !self.is_coming());
+		if mines != self.mines {
+			self.mines = mines;
+			self.moves += 1;
+		}
+	}
+
+	/// Whether blocks of the chain we go by have come within the last minute.
+	fn is_coming(&self) -> bool {
+		self.coming.at.is_some_and(|at| self.now < at + STALL)
+	}
+
+	/// How far the blocks of the chain we go by are here, each after the one before,
+	/// from where it's the store's too: at which height the last is.
+	fn along(&mut self) -> u32 {
+		let mut at = self.base();
+		while self.held_at(at + 1).is_some() {
+			at += 1;
+		}
+		at
+	}
+
+	/// The height of the last block we have: the store's tip's, or that of the last that's
+	/// held of those after it, if the chain we go by goes on from there.
+	fn here(&mut self) -> u32 {
+		let tip = self.known.tip().height;
+		match self.base() == tip {
+			true => self.along(),
+			false => tip,
+		}
+	}
+
+	/// The header of that block.
+	fn header_here(&mut self) -> Option<Header> {
+		let here = self.here();
+		match here == self.known.tip().height {
+			true => Some(*self.known.tip()),
+			false => self.ours(here),
+		}
+	}
+
+	/// The work of a chain that ends with a block after that one.
+	fn work_after(&mut self) -> Work {
+		let here = self.here();
+		let work = self.with_ours_to(Some(here), |_, ours| ours.work_to(here));
+		let adds = self.header_here().map(|header| self.known.adds(&header));
+		work.with(&adds.unwrap_or_default())
+	}
+
+	/// Whether a block after the last we have would make as much work as the chain we go
+	/// by has: so whichever is here first is as good. (With no such chain, it does.)
+	fn is_in_reach(&mut self) -> bool {
+		let Some(theirs) = self.sync.work() else {
+			return true;
+		};
+		self.work_after() >= theirs
+	}
+
+	/// Whether a block can be put after the last we have, beside the chain we go by, as
+	/// far as that chain's way goes: not as a state is taken, nor as our blocks are
+	/// undone to go over to it, nor while another beside it is applied.
+	fn may_go_beside(&mut self) -> bool {
+		if self.taking.is_on() || self.stateless() || self.undone > 0 {
+			return false;
+		}
+		match self.doing {
+			Some(id) => {
+				let next = self.base() + 1;
+				self.ours(next).is_some_and(|next| next.id() == id)
+			}
+			None => self.store.is_some(),
+		}
+	}
+
+	/// Whether a header after the last block we have, beside the chain we go by, is one to
+	/// fetch the block of: if it makes as much work, or if that chain's blocks have
+	/// stopped. Not while they come: a node far behind would be sent blocks after an old
+	/// tip, cheap to make.
+	fn wants_beside(&mut self) -> bool {
+		self.may_go_beside() && !self.parts_too_deep() && (self.stalled || self.is_in_reach())
+	}
+
+	/// Whether `header` is after the last block we have.
+	fn is_after_here(&mut self, header: &Header) -> bool {
+		header.height == self.here() + 1
+			&& (self.header_here()).is_some_and(|here| here.id() == header.before)
+	}
+
+	/// `header`, checked, is after the last block we have, beside the chain we go by: its
+	/// block is wanted. If there's no place for it, the oldest gives way.
+	fn add_beside(&mut self, header: Header, fetch: &mut Fetch) {
+		let id = header.id();
+		if self.beside.iter().any(|b| b.live && b.id == id) {
+			return;
+		}
+		let free = |&b: &usize| (self.beside[b].live, self.beside[b].order);
+		let b = (0..BESIDE).min_by_key(free).expect("a place");
+		if self.beside[b].live {
+			self.let_beside_go(b, fetch);
+		}
+		self.besides += 1;
+		self.beside[b] = Beside {
+			live: true,
+			header,
+			id,
+			asked: false,
+			order: self.besides,
+		};
+	}
+
+	/// Those that are no longer after the last block we have, or not wanted now, go, as do
+	/// those with no block to them.
+	fn clean_beside(&mut self, fetch: &mut Fetch) {
+		let wants = self.wants_beside();
+		for b in 0..BESIDE {
+			let Beside {
+				live,
+				header,
+				id,
+				asked,
+				..
+			} = self.beside[b];
+			let stays = wants && self.is_after_here(&header) && (!asked || fetch.wanted(&id));
+			if live && !stays {
+				self.let_beside_go(b, fetch);
+			}
+		}
+	}
+
+	/// The header at `b` of those beside the chain we go by goes, and its block isn't
+	/// wanted; unless it's one of that chain's by now, which is wanted as that.
+	fn let_beside_go(&mut self, b: usize, fetch: &mut Fetch) {
+		self.beside[b].live = false;
+		let Beside { header, id, .. } = self.beside[b];
+		if self.ours(header.height) == Some(header) && fetch.wanted(&id) {
+			fetch.want(&id, header.height);
+			self.asking(id, header.height);
+		}
+		if !self.is_asked(&id) {
+			fetch.forget(&id);
+		}
 	}
 
 	/// The header of the chain we go by at `height`, if it's that high.
@@ -1538,14 +1760,46 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		self.held.iter().any(|held| held.live && held.id == *id)
 	}
 
+	/// Which chain a header told of is held to: the one we go by, or that as far as
+	/// there are blocks, to the height this says. That's if it's after the last of
+	/// those, or if no more of them come; but not if it's one of the chain's, or after
+	/// its last.
+	fn held_to(&mut self, header: &Header) -> Option<u32> {
+		let best = self.sync.tip()?;
+		if self.ours(header.height) == Some(*header) {
+			return None;
+		}
+		let after = header.height == best + 1
+			&& (self.ours(best)).is_some_and(|best| best.id() == header.before);
+		let beside = match self.is_after_here(header) {
+			true => self.wants_beside(),
+			false => self.stalled,
+		};
+		(!after && beside).then(|| self.here())
+	}
+
+	/// Where the header `id` is among those beside the chain we go by, if it's one.
+	fn beside_at(&self, id: &Hash) -> Option<usize> {
+		self.beside.iter().position(|b| b.live && b.id == *id)
+	}
+
 	/// The peer `peer` sent the `TIP` `tip`: told to header sync; a block
-	/// of our chain that's yet to be had is fetched of it too.
+	/// of our chain that's yet to be had, or one beside it, is fetched of it too.
 	fn told(&mut self, peer: usize, tip: &Tip, fetch: &mut Fetch, out: &mut impl Out) {
 		let secs = self.secs;
-		let told = self.with_ours(|headers, ours| headers.tip(peer, tip, secs, ours));
-		self.bans(fetch, out);
 		let header = tip.header;
 		let (id, height) = (header.id(), header.height);
+		let told = match self.beside_at(&id) {
+			Some(_) => Told::Known,
+			None => {
+				let here = self.held_to(&header);
+				self.with_ours_to(here, |headers, ours| headers.tip(peer, tip, secs, ours))
+			}
+		};
+		if let Some(header) = self.told_beside.take() {
+			self.add_beside(header, fetch);
+		}
+		self.bans(fetch, out);
 		let ours = self.ours(height) == Some(header);
 		fetch.is_at(peer, (&id, height), ours);
 		if !matches!(told, Told::Known | Told::Extended) {
@@ -1565,14 +1819,21 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		{
 			self.asking(id, height);
 		}
+		if let Some(b) = self.beside_at(&id) {
+			self.beside[b].asked |= fetch.offer_beside(peer, tip);
+		}
 	}
 
 	/// The block `id`, at `height`, is wanted of fetching.
 	fn asking(&mut self, id: Hash, height: u32) {
 		let room = self.asked.len() < self.asked.capacity();
-		if room && !self.asked.iter().any(|&(at, _)| at == id) {
+		if room && !self.is_asked(&id) {
 			self.asked.push((id, height));
 		}
+	}
+
+	fn is_asked(&self, id: &Hash) -> bool {
+		self.asked.iter().any(|(at, _)| at == id)
 	}
 
 	/// Those header sync found told of what isn't are banned.
@@ -1621,6 +1882,12 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			}
 			self.asked.swap_remove(at);
 		}
+		self.clean_beside(fetch);
+		self.clean_held();
+	}
+
+	/// Blocks held that aren't of the next of our chain are let go.
+	fn clean_held(&mut self) {
 		// (One that's of our chain but isn't of the next has a room that one of those
 		// needs: so it is if a block that was being undone turns out to be ours.)
 		let next = self.next_blocks();
@@ -1638,8 +1905,12 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 
 	/// The blocks of our chain after the store's, as many as can be held:
 	/// none while a state is taken, nor of a chain refused, nor onto a
-	/// state that isn't our tip's.
+	/// state that isn't our tip's. And those beside it that nobody's told of since
+	/// they were found to be.
 	fn want_blocks(&mut self, fetch: &mut Fetch) {
+		for b in (self.beside.iter_mut()).filter(|b| b.live && !b.asked) {
+			b.asked = fetch.want_beside(&b.id, b.header.height);
+		}
 		let Some(top) = self.sync.tip() else {
 			return;
 		};
@@ -1736,6 +2007,12 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			return false;
 		}
 		let (height, outputs) = (header.height, block.outputs.len() as u64);
+		if let Some(b) = self.beside_at(id)
+			&& self.ours(height) != Some(header)
+		{
+			self.beside[b].live = false;
+			return self.beside_came((&header, id), outputs, bytes, out);
+		}
 		if height <= self.base() || self.ours(height) != Some(header) || self.is_held(id) {
 			return true;
 		}
@@ -1748,8 +2025,105 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		}
 		// (If it isn't, it's fetched again once it may be.)
 		self.hold((&header, id), outputs, bytes);
+		self.look();
 		self.pass_on();
 		self.go_on(out);
+		true
+	}
+
+	/// The block `bytes`, of the header `header` beside the chain we go by, came: whether
+	/// it holds. It's taken, if it's still after the last we have; if it isn't now,
+	/// it's let go, and may be told of again.
+	fn beside_came(
+		&mut self,
+		(header, id): (&Header, &Hash),
+		outputs: u64,
+		bytes: &[u8],
+		out: &mut impl Out,
+	) -> bool {
+		if !self.wants_beside() || !self.is_after_here(header) {
+			return true;
+		}
+		let next = match self.base() == self.known.tip().height {
+			true => self.next_before(header.height),
+			false => Some(self.known.state().next),
+		};
+		if next.is_none_or(|next| !header_sync::states(header, next + outputs)) {
+			self.log_false(header.height, id, out);
+			self.headers.refuse_false(id);
+			return false;
+		}
+		self.take_after((header, id), outputs, bytes, None, out);
+		true
+	}
+
+	/// The block `bytes`, checked, after the last we have: it's here before what else
+	/// there is at its height, so it's taken. If it makes as much work as the chain we go
+	/// by has, it's that chain's last from now on, in place of what's awaited. If that has
+	/// more still, whose blocks have stopped, it's taken meanwhile. `made` says it's of
+	/// our own miner. False if there's no room for it, or if it can't be done now.
+	fn take_after(
+		&mut self,
+		(header, id): (&Header, &Hash),
+		outputs: u64,
+		bytes: &[u8],
+		made: Option<Made>,
+		out: &mut impl Out,
+	) -> bool {
+		let work = self.work_after();
+		if self.sync.work().is_some_and(|theirs| theirs > work) {
+			return self.take_beside((header, id), outputs, (bytes, work), made, out);
+		}
+		let here = self.here();
+		if self.sync.tip().is_some_and(|best| best > here) {
+			let to = self.with_ours_to(Some(here), |_, ours| ours.work_to(here));
+			let cut = match here > self.known.tip().height {
+				true => self.sync.cut(here, to),
+				false => self.sync.forget(),
+			};
+			self.kept(cut, ());
+			self.clean_held();
+		}
+		// (One of another's is fetched again, if there's no room.)
+		if !self.hold((header, id), outputs, bytes) && made.is_some() {
+			return false;
+		}
+		self.with_ours_to(None, |_, ours| ours.extend(header, work));
+		if let Some(made) = made {
+			self.made = Some((*id, made));
+		}
+		self.look();
+		self.pass_on();
+		self.go_on(out);
+		true
+	}
+
+	/// The same, of one that makes less work than the chain we go by has, which stays: the
+	/// chain work is `work` with it. It's passed on, and applied, though that chain parts
+	/// from ours below it: it's undone again if that chain's blocks come.
+	fn take_beside(
+		&mut self,
+		(header, id): (&Header, &Hash),
+		outputs: u64,
+		(bytes, work): (&[u8], Work),
+		made: Option<Made>,
+		out: &mut impl Out,
+	) -> bool {
+		if self.store.is_none() || self.here() != self.known.tip().height {
+			return false;
+		}
+		let Some(h) = self.put((header, id), outputs, bytes) else {
+			return false;
+		};
+		if let Some(made) = made {
+			self.made = Some((*id, made));
+		}
+		if work > self.tip.work && self.ahead.push(header, &self.held[h].block) {
+			let next = self.known.state().next + outputs;
+			self.tip.is(header, &self.held[h].block, (next, work));
+			self.told_at = None;
+		}
+		self.order_take(h, out);
 		true
 	}
 
@@ -1757,21 +2131,24 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	/// which makes `outputs` outputs, is held till it's applied. False if it's not one
 	/// of the next, whose rooms those are; or if there's none yet.
 	fn hold(&mut self, (header, id): (&Header, &Hash), outputs: u64, bytes: &[u8]) -> bool {
-		if !self.next_blocks().contains(&header.height) {
-			return false;
-		}
-		for held in self.held.iter_mut().filter(|held| !held.live) {
+		self.next_blocks().contains(&header.height)
+			&& self.put((header, id), outputs, bytes).is_some()
+	}
+
+	/// The block `bytes` in a room for those that are held, if one is free: which.
+	fn put(&mut self, (header, id): (&Header, &Hash), outputs: u64, bytes: &[u8]) -> Option<usize> {
+		for (h, held) in self.held.iter_mut().enumerate() {
 			// (Not one that somebody is copying still.)
-			let Some(block) = Arc::get_mut(&mut held.block) else {
+			let Some(block) = Arc::get_mut(&mut held.block).filter(|_| !held.live) else {
 				continue;
 			};
 			block.clear();
 			block.extend_from_slice(bytes);
 			(held.live, held.outputs) = (true, outputs);
 			(held.height, held.id) = (header.height, *id);
-			return true;
+			return Some(h);
 		}
-		false
+		None
 	}
 
 	/// The room the block of our chain at `height` is held in, if it is.
@@ -1860,18 +2237,43 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			// go, as the chain is.
 			return;
 		}
-		let task = match undo {
-			0 => {
-				self.doing = Some(self.held[h].id);
-				Task::Take {
-					block: Arc::clone(&self.held[h].block),
-					secs: self.secs,
-				}
-			}
-			_ => Task::Undo,
-		};
+		if undo == 0 {
+			return self.order_take(h, out);
+		}
+		if self.undone == 0 && !self.is_worth_undoing() {
+			return;
+		}
 		let store = self.store.take().expect("the store is here");
+		let task = Task::Undo;
 		out.order(Order { store, task });
+	}
+
+	/// Has the chain thread apply the block held in room `h`, which is after the tip.
+	fn order_take(&mut self, h: usize, out: &mut impl Out) {
+		let store = self.store.take().expect("the store is here");
+		self.doing = Some(self.held[h].id);
+		let task = Task::Take {
+			block: Arc::clone(&self.held[h].block),
+			secs: self.secs,
+		};
+		out.order(Order { store, task });
+	}
+
+	/// Whether so much of the chain we go by is here that our blocks beside it can be
+	/// undone for it: more work than they are, or all there's room for. Else whoever told
+	/// of a chain, and gave only its first block, would have us undo ours for less.
+	fn is_worth_undoing(&mut self) -> bool {
+		let (base, along) = (self.base(), self.along());
+		if Some(along) == self.sync.tip() || along == *self.next_blocks().end() {
+			return true;
+		}
+		let work = self.known.work_to(base).map(Option::unwrap_or_default);
+		let mut work = self.kept(work, Work::default());
+		for before in base..along {
+			let adds = self.ours(before).map(|before| self.known.adds(&before));
+			work = work.with(&adds.unwrap_or_default());
+		}
+		work > self.known.work()
 	}
 
 	/// The tip's block has been undone.
@@ -1907,6 +2309,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		// (The chain may be another by now, whose first is yet to be taken.)
 		if self.base() == header.height {
 			self.sync.check(&self.known)?;
+		} else if self.sync.work() <= Some(self.known.work()) {
+			// One that was taken beside it: as good as it, and here.
+			self.sync.forget()?;
 		}
 		match self.made.take_if(|(made, _)| *made == id) {
 			Some((_, made)) => {
@@ -1946,22 +2351,29 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	}
 
 	/// The block held in room `h` isn't one, which was found as it was to be applied:
-	/// the chain through it is let go.
+	/// the chain through it is let go, if it's the one we go by.
 	fn refused(&mut self, refused: Refused, h: usize, out: &mut impl Out) -> Result<(), Error> {
 		self.held[h].live = false;
 		self.ahead.clear();
-		let id = self.held[h].id;
+		let (id, height) = (self.held[h].id, self.held[h].height);
+		let ours = self.ours(height).is_some_and(|ours| ours.id() == id);
 		if self.made.take_if(|(made, _)| *made == id).is_some() {
 			self.refused_ours(refused, out);
 		}
 		match refused {
 			// (Not its sender's doing: every copy of the block is the same.)
+			Refused::Change | Refused::Statement if ours => {
+				self.refuse_false((height, &id), out);
+			}
 			Refused::Change | Refused::Statement => {
-				self.refuse_false((self.held[h].height, &id), out);
+				self.log_false(height, &id, out);
+				self.headers.refuse_false(&id);
 			}
 			_ => out.log(format_args!("A block of the chain isn't one: {refused:?}")),
 		}
-		self.sync.forget()?;
+		if ours {
+			self.sync.forget()?;
+		}
 		if self.tip.header != *self.known.tip() {
 			self.read_tip()?;
 			self.told_at = None;
@@ -1972,10 +2384,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	/// The block `id`, of our chain at `height`, doesn't do what its header says: so
 	/// that's false, as is any chain through it. Ours is let go, and isn't fetched again.
 	fn refuse_false(&mut self, (height, id): (u32, &Hash), out: &mut impl Out) {
-		out.log(format_args!(
-			"Refused block {height} {}: it doesn't do what its header says, so neither it nor a chain through it is taken",
-			Hex(id)
-		));
+		self.log_false(height, id, out);
 		self.headers.refuse_false(id);
 		if let Some(best) = self.sync.tip() {
 			let tip = self.sync.header(best);
@@ -1985,6 +2394,13 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		}
 		let forgot = self.sync.forget();
 		self.kept(forgot, ());
+	}
+
+	fn log_false(&self, height: u32, id: &Hash, out: &mut impl Out) {
+		out.log(format_args!(
+			"Refused block {height} {}: it doesn't do what its header says, so neither it nor a chain through it is taken",
+			Hex(id)
+		));
 	}
 
 	/// A block mined here isn't one: no more is to be.
@@ -2028,10 +2444,6 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acting<'_, P,
 
 	fn whole(&mut self, id: &Hash, block: &[u8]) -> bool {
 		self.world.whole(id, block, self.out)
-	}
-
-	fn bad(&mut self, id: &Hash) {
-		(self.out).log(format_args!("No block holds to the header {}", Hex(id)));
 	}
 
 	fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch {
@@ -2948,6 +3360,9 @@ mod tests {
 		now: Micros,
 		allocations: usize,
 		asks: usize,
+		/// Blocks that those who have them give to nobody. And nodes that give nothing.
+		withheld: Vec<Hash>,
+		mute: Vec<usize>,
 	}
 
 	impl Net {
@@ -2957,7 +3372,28 @@ mod tests {
 				now: 0,
 				allocations: 0,
 				asks: 0,
+				withheld: Vec::new(),
+				mute: Vec::new(),
 			}
+		}
+
+		/// Whether `packet`, from the node `from` to `to`, never gets there: one that
+		/// hasn't a block says so, but one that has it and gives it to nobody is silent.
+		fn is_withheld(&self, (from, to): (usize, usize), packet: &[u8]) -> bool {
+			let kind = packet::Header::parse(packet).map(|header| header.kind);
+			let gives = matches!(
+				kind,
+				Ok(Type::BlockFragment | Type::Headers | Type::NoBlock)
+			);
+			let ask = packet::read_get_block(packet).filter(|ask| {
+				ask.asked == packet::Asked::Block && self.withheld.contains(&ask.block)
+			});
+			let has = |ask: packet::GetBlock| {
+				let known = &self.nodes[to].keeper.world.known;
+				let header = known.header(ask.height).unwrap();
+				header.is_some_and(|header| header.id() == ask.block)
+			};
+			(gives && self.mute.contains(&from)) || ask.is_some_and(has)
 		}
 
 		/// The nodes `a` and `b` are connected.
@@ -2995,6 +3431,9 @@ mod tests {
 					let ask = packet::read_get_block(&bytes[..len]);
 					self.asks +=
 						usize::from(ask.is_some_and(|ask| ask.asked == packet::Asked::Block));
+					if self.is_withheld((from, to), &bytes[..len]) {
+						continue;
+					}
 					let node = &mut self.nodes[to];
 					let mut soon = false;
 					self.allocations += allocations_during(|| {
@@ -3309,11 +3748,13 @@ mod tests {
 		net.connect(0, 1);
 		net.run(|net| !net.nodes[1].keeper.world.asked.is_empty());
 		assert!(!net.nodes[1].keeper.world.taking.is_on());
-		net.nodes[0].mine(4);
+		// (So far on that it's the same, however many it has taken meanwhile.)
+		net.nodes[0].mine(7);
 		net.run(|net| {
 			let keeper = &net.nodes[1].keeper;
 			let taking = keeper.world.taking.is_on();
 			assert!(!taking || ids.iter().all(|id| !keeper.fetch.wanted(id)));
+			assert!(!taking || !keeper.mines());
 			net.synced(1, 0)
 		});
 		let (a, b) = (&net.nodes[0], &net.nodes[1]);
@@ -7151,7 +7592,7 @@ mod tests {
 	}
 
 	#[test]
-	fn what_is_mined_while_syncing_or_on_an_old_tip_is_let_go() {
+	fn what_is_mined_as_a_chain_comes_or_on_an_old_tip_is_let_go() {
 		let mut a = Node::new("keeper-old");
 		a.mine(3);
 		let mut b = Node::new("keeper-busy");
@@ -7182,10 +7623,11 @@ mod tests {
 			Mined::Old
 		);
 		assert_eq!(b.keeper.tip().height, 1);
-		// While a chain is synced, nothing is mined, nor taken.
+		// While a chain's blocks come, nothing is mined, nor taken.
 		let mut net = Net::new(vec![a, b]);
+		net.nodes[1].slow = Some(SECOND);
 		net.connect(0, 1);
-		net.run(|net| net.nodes[1].keeper.syncing());
+		net.run(|net| !net.nodes[1].keeper.mines());
 		let b = &mut net.nodes[1];
 		assert_ne!(b.keeper.moves(), moves);
 		assert!(!b.job(&mut job));
@@ -7695,6 +8137,496 @@ mod tests {
 		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
 	}
 
+	/// A miner may tell of a block and give it to nobody. The header's work is done, so
+	/// it's our chain's next; but it stops nothing: neither our miner, nor what's mined
+	/// at its height by another, or by us.
+	#[test]
+	fn a_block_told_of_that_never_comes_stops_nothing() {
+		for ours in [false, true] {
+			let name = |n| format!("keeper-withheld-{ours}-{n}");
+			let nodes: Vec<_> = (0..3).map(|n| Node::new(&name(n))).collect();
+			let mut net = Net::new(nodes);
+			net.nodes[0].mine(1);
+			net.connect(0, 1);
+			net.connect(0, 2);
+			net.run(|net| net.synced(1, 0) && net.synced(2, 0));
+			// (The last doesn't hear of it.)
+			net.nodes[0].disconnect(2);
+			net.nodes[2].disconnect(0);
+			let moves = net.nodes[1].keeper.moves();
+			net.withheld = net.nodes[0].mine(1);
+			net.run(|net| net.nodes[1].keeper.world.sync.tip() == Some(2));
+			let mines = |net: &Net| {
+				let keeper = &net.nodes[1].keeper;
+				keeper.mines() && keeper.moves() == moves
+			};
+			for _ in 0..5_000 {
+				net.step();
+				assert!(mines(&net));
+			}
+			let other = match ours {
+				true => net.nodes[1].mine(1),
+				false => {
+					let other = net.nodes[2].mine(1);
+					net.connect(1, 2);
+					other
+				}
+			};
+			let took = net.run(|net| net.synced(1, if ours { 1 } else { 2 }));
+			assert!(took < SECOND / 4, "{took}");
+			let node = &net.nodes[1];
+			assert_eq!(node.keeper.tip().id(), other[0]);
+			assert_eq!(node.keeper.world.tip.header, *node.keeper.tip());
+			assert!(node.keeper.moves() > moves);
+			// Told of again, it's nothing.
+			let withheld = net.withheld[0];
+			net.run(|net| !net.nodes[1].keeper.fetch.wanted(&withheld));
+			net.run(|net| net.now > 100 * SECOND);
+			assert!(net.nodes[1].keeper.mines() && !net.nodes[1].keeper.syncing());
+			assert_eq!(net.nodes[1].keeper.tip().id(), other[0]);
+			assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+		}
+	}
+
+	/// The same, of the block after one that's being applied: another is taken all the
+	/// same, once that's done.
+	#[test]
+	fn the_first_block_here_is_taken_though_the_one_before_is_being_applied() {
+		let mut net = slow_between("keeper-first");
+		net.nodes[1].disconnect(2);
+		net.nodes[2].disconnect(1);
+		net.nodes[0].mine(1);
+		let id = net.nodes[0].keeper.tip().id();
+		net.run(|net| net.nodes[1].keeper.world.doing == Some(id));
+		// (It has the same first block: and then its own.)
+		net.connect(0, 2);
+		net.run(|net| net.synced(2, 0));
+		net.nodes[0].disconnect(2);
+		net.nodes[2].disconnect(0);
+		net.withheld = net.nodes[0].mine(1);
+		net.run(|net| net.nodes[1].keeper.world.sync.tip() == Some(4));
+		let other = net.nodes[2].mine(1)[0];
+		net.connect(1, 2);
+		net.run(|net| net.nodes[1].keeper.world.is_held(&other));
+		let world = &net.nodes[1].keeper.world;
+		assert_eq!((world.known.tip().height, world.doing), (2, Some(id)));
+		assert_eq!(world.tip.header, *net.nodes[2].keeper.tip());
+		net.run(|net| net.synced(1, 2));
+		assert_eq!(net.nodes[1].chain(), net.nodes[2].chain());
+	}
+
+	/// Two nodes at height 2, connected, and a third there, which isn't; and the ids of
+	/// `more` blocks the first has told the second of, and gives to nobody.
+	fn longer_withheld(name: &str, more: u32) -> Net {
+		let nodes: Vec<_> = (0..3).map(|n| Node::new(&format!("{name}-{n}"))).collect();
+		let mut net = Net::new(nodes);
+		net.nodes[0].mine(2);
+		net.connect(0, 1);
+		net.connect(0, 2);
+		net.run(|net| net.synced(1, 0) && net.synced(2, 0));
+		net.nodes[0].disconnect(2);
+		net.nodes[2].disconnect(0);
+		// (Longer after they began than what's waited.)
+		net.run(|net| net.now > 100 * SECOND);
+		for height in 3..3 + more {
+			let id = net.nodes[0].mine(1)[0];
+			net.withheld.push(id);
+			net.run(|net| net.nodes[1].keeper.world.sync.tip() == Some(height));
+		}
+		net
+	}
+
+	/// A chain of more work whose blocks don't come: after a minute what others mine is
+	/// taken, and passed on, and that chain is let go once ours has as much work.
+	#[test]
+	fn a_longer_chain_that_doesnt_come_is_gone_on_without() {
+		let mut net = longer_withheld("keeper-longer", 3);
+		assert!(net.nodes[1].keeper.mines());
+		let first = net.nodes[2].mine(1)[0];
+		net.connect(1, 2);
+		// Within the minute it's not fetched: the chain may be about to come.
+		let begun = net.nodes[1].keeper.world.coming.since;
+		net.run(|net| net.now >= begun + STALL - SECOND);
+		let node = &net.nodes[1];
+		assert!(node.keeper.mines() && !node.keeper.world.stalled);
+		assert_eq!(node.keeper.tip().height, 2);
+		assert!(!node.keeper.fetch.wanted(&first));
+		// Then it is (told of every half a minute), beside the chain, which stays; and
+		// told of as it's to be applied.
+		with_aux(&mut net.nodes[1]);
+		net.nodes[1].slow = Some(SLOW);
+		let took = net.run(|net| net.nodes[1].keeper.world.doing == Some(first));
+		assert!(took <= TIPS_EVERY + 2 * SECOND, "{took}");
+		assert_eq!(net.nodes[1].keeper.world.tip.header.id(), first);
+		// No other is, meanwhile.
+		let (other, next) = rival(&net.nodes[1]);
+		assert!(!tells(&mut net.nodes[1], (other, next), net.now));
+		net.run(|net| net.nodes[1].keeper.tip().id() == first);
+		net.nodes[1].slow = None;
+		let world = &net.nodes[1].keeper.world;
+		assert_eq!((world.sync.tip(), world.tip.header.height), (Some(5), 3));
+		assert!(world.mines);
+		// Leaves are followed on, though that chain is awaited.
+		let followed = |net: &Net| net.nodes[1].keeper.aux().unwrap().followed == Some(first);
+		net.run(followed);
+		// So is our own, and the next: that makes as much work, so the other is gone.
+		net.nodes[1].mine(1);
+		net.run(|net| net.synced(2, 1) || net.nodes[2].keeper.tip().height == 4);
+		let world = &net.nodes[1].keeper.world;
+		assert_eq!((world.known.tip().height, world.sync.tip()), (4, Some(5)));
+		net.nodes[2].mine(1);
+		let took = net.run(|net| net.synced(1, 2) && net.nodes[1].keeper.tip().height == 5);
+		assert!(took < SECOND / 4, "{took}");
+		assert_eq!(net.nodes[1].keeper.world.sync.tip(), None);
+		assert_eq!(net.nodes[1].chain(), net.nodes[2].chain());
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+	}
+
+	/// The same, but its blocks come after all: it's gone over to, what was taken
+	/// meanwhile undone.
+	#[test]
+	fn a_longer_chain_is_gone_over_to_once_it_comes() {
+		let mut net = longer_withheld("keeper-late", 3);
+		net.connect(1, 2);
+		net.run(|net| net.nodes[1].keeper.world.stalled);
+		net.nodes[1].mine(1);
+		net.run(|net| net.synced(2, 1));
+		assert_eq!(net.nodes[1].keeper.world.sync.tip(), Some(5));
+		// Its first alone isn't worth it: nothing's undone for as much work as it has.
+		let first = net.withheld.remove(0);
+		net.run(|net| net.nodes[1].keeper.world.is_held(&first));
+		let held = net.now;
+		assert!(!net.nodes[1].keeper.mines());
+		net.run(|net| net.now > held + 100 * SECOND);
+		let node = &net.nodes[1];
+		assert_eq!(node.keeper.tip().height, 3);
+		assert!(node.keeper.mines() && node.keeper.world.is_held(&first));
+		assert!(!node.logged("Undid"));
+		// With its second it's more than ours, though not all of it is here.
+		net.withheld.remove(0);
+		let took = net.run(|net| net.nodes[1].keeper.tip().height == 4);
+		assert!(took <= 2 * STALL, "{took}");
+		assert!(net.nodes[1].logged("Undid 1 blocks, to 2"));
+		assert_eq!(net.nodes[1].keeper.world.sync.tip(), Some(5));
+		net.withheld.clear();
+		net.run(|net| net.synced(1, 0) && net.synced(2, 0));
+		assert_eq!(net.nodes[1].chain(), net.nodes[0].chain());
+	}
+
+	/// Undoing many blocks may take longer than the minute after which we go on without a
+	/// chain: nothing's mined meanwhile, nor put after a tip that's about to go.
+	#[test]
+	fn nothing_is_mined_while_blocks_are_undone() {
+		let mut net = longer_withheld("keeper-undoing", 4);
+		net.run(|net| net.nodes[1].keeper.world.stalled);
+		net.nodes[1].mine(2);
+		net.withheld.clear();
+		net.nodes[1].slow = Some(STALL + 10 * SECOND);
+		net.run(|net| net.nodes[1].keeper.is_applying());
+		// As the store's back, before the next is undone: a block of ours could come.
+		let node = &mut net.nodes[1];
+		node.apply((net.now + STALL + 10 * SECOND, now()));
+		let world = &node.keeper.world;
+		assert_eq!((world.undone, world.known.tip().height), (1, 3));
+		assert!(world.store.is_some() && !world.mines && !world.stalled);
+		net.nodes[1].slow = None;
+		net.run(|net| net.synced(1, 0));
+		assert_eq!(net.nodes[1].chain(), net.nodes[0].chain());
+	}
+
+	/// A block after `node`'s tip, by its header: with little in it but its work; and
+	/// where the next output goes after it.
+	fn rival(node: &Node) -> (Header, u64) {
+		let (tip, next) = (*node.keeper.tip(), node.keeper.world.known.state().next + 1);
+		let mut rival = Header {
+			height: tip.height + 1,
+			before: tip.id(),
+			time: tip.time + 1,
+			..tip
+		};
+		state_and_work(&mut rival, next, (&node.rules, &tip));
+		(rival, next)
+	}
+
+	/// `node` is told of `header` by its first peer: whether it wants its block then.
+	fn tells(node: &mut Node, (header, next): (Header, u64), now: Micros) -> bool {
+		let hashes = [[0; packet::SECTION_HASH]];
+		let told = Tip {
+			header,
+			len: 1_000,
+			next,
+			work: 1,
+			hashes: &hashes,
+		};
+		let mut bytes = [0; MAX_PACKET_SIZE];
+		let len = packet::tip(challenge(1, 0), &told, &mut bytes);
+		node.packet(0, &bytes[..len], (now, crate::mining::now()));
+		node.keeper.fetch.wanted(&header.id())
+	}
+
+	/// One taken beside a chain that's let go meanwhile isn't undone for another that's as
+	/// good: whichever was here first stays.
+	#[test]
+	fn a_block_taken_beside_a_chain_stays_for_one_as_good() {
+		let mut net = longer_withheld("keeper-as-good", 3);
+		net.nodes[1].slow = Some(SLOW);
+		let first = net.nodes[2].mine(1)[0];
+		net.connect(1, 2);
+		net.run(|net| net.nodes[1].keeper.world.doing == Some(first));
+		let other = net.nodes[0].keeper.world.known.header(3).unwrap().unwrap();
+		net.withheld.clear();
+		net.nodes[0].disconnect(1);
+		net.nodes[1].disconnect(0);
+		let world = &mut net.nodes[1].keeper.world;
+		world.sync.forget().unwrap();
+		let work = (world.known.work()).with(&world.known.adds(world.known.tip()));
+		world.with_ours_to(None, |_, ours| ours.extend(&other, work));
+		assert_eq!(world.sync.tip(), Some(3));
+		net.run(|net| !net.nodes[1].keeper.is_applying());
+		let node = &net.nodes[1];
+		assert_eq!(
+			(node.keeper.tip().id(), node.keeper.world.sync.tip()),
+			(first, None)
+		);
+	}
+
+	/// Our miner stops for a chain of more work only as its blocks come: for a minute
+	/// after each at the most.
+	#[test]
+	fn mining_stops_for_a_minute_after_a_block_of_a_longer_chain() {
+		let mut net = longer_withheld("keeper-minute", 4);
+		for height in 3..=4 {
+			net.withheld.remove(0);
+			net.run(|net| net.nodes[1].keeper.tip().height == height);
+			let begun = net.now;
+			let took = net.run(|net| net.nodes[1].keeper.mines());
+			assert!((STALL - SECOND..=STALL + SECOND).contains(&took), "{took}");
+			let world = &net.nodes[1].keeper.world;
+			assert!(world.stalled && world.sync.tip() == Some(6), "{begun}");
+		}
+		// But not with one left: ours would make as much work.
+		net.withheld.remove(0);
+		net.run(|net| net.nodes[1].keeper.tip().height == 5);
+		let took = net.run(|net| net.nodes[1].keeper.mines());
+		assert!(took < SECOND / 4, "{took}");
+		// While they come, what's told of beside it isn't fetched: it's cheap to make,
+		// after an old tip.
+		let mut net = longer_withheld("keeper-cheap", 4);
+		net.withheld.remove(0);
+		net.run(|net| net.nodes[1].keeper.tip().height == 3);
+		let node = &mut net.nodes[1];
+		let cheap = rival(node);
+		assert!(!tells(node, cheap, net.now));
+		net.run(|net| net.nodes[1].keeper.world.stalled);
+		assert!(tells(&mut net.nodes[1], cheap, net.now));
+	}
+
+	/// A tip of a chain of more work, as it's said to be, costs next to nothing to make:
+	/// nobody can know its target. So our miner goes on as its block's awaited, and as its
+	/// headers are; and what it makes is taken.
+	#[test]
+	fn a_tip_that_isnt_there_stops_no_mining() {
+		let mut a = Node::new("keeper-fake-a");
+		a.mine(1);
+		let mut net = Net::new(vec![a, Node::new("keeper-fake-b")]);
+		net.connect(0, 1);
+		net.run(|net| net.synced(1, 0));
+		let node = &mut net.nodes[1];
+		let before = Header {
+			height: 900,
+			time: now() - 1_000,
+			..Header::default()
+		};
+		let mut fake = Header {
+			height: 901,
+			before: before.id(),
+			time: now(),
+			..Header::default()
+		};
+		state_and_work(&mut fake, 7, (&node.rules, &before));
+		let told = Tip {
+			header: fake,
+			len: 1_000,
+			next: 7,
+			work: u64::MAX >> 8,
+			hashes: &[[0; packet::SECTION_HASH]],
+		};
+		let mut bytes = [0; MAX_PACKET_SIZE];
+		let len = packet::tip(challenge(1, 0), &told, &mut bytes);
+		let moves = node.keeper.moves();
+		node.packet(0, &bytes[..len], (net.now, now()));
+		node.wake = 0;
+		net.withheld.push(fake.id());
+		net.step();
+		let node = &mut net.nodes[1];
+		assert_eq!(node.keeper.world.headers.syncing(), Some(fake.id()));
+		assert!(node.keeper.mines() && node.keeper.moves() == moves);
+		node.mine(1);
+		assert_eq!(node.keeper.tip().height, 2);
+		net.step();
+		assert!(net.nodes[1].keeper.mines());
+	}
+
+	/// A node that's behind by more than a block, whose peers' chain has less work than one
+	/// that doesn't come: it syncs theirs in that one's place.
+	#[test]
+	fn a_chain_that_comes_is_synced_in_place_of_one_that_doesnt() {
+		let mut net = longer_withheld("keeper-place", 4);
+		net.nodes[2].mine(3);
+		net.connect(1, 2);
+		net.run(|net| net.nodes[1].keeper.world.stalled);
+		assert_eq!(net.nodes[1].keeper.tip().height, 2);
+		let theirs = net.nodes[2].keeper.tip().id();
+		let took = net.run(|net| net.nodes[1].keeper.tip().id() == theirs);
+		assert!(took <= TIPS_EVERY + 2 * SECOND, "{took}");
+		assert_eq!(net.nodes[1].chain(), net.nodes[2].chain());
+		// (The other's tip is looked for again: that stops nothing.)
+		net.step();
+		assert!(net.nodes[1].keeper.mines());
+		// And the other is still gone over to, if it comes.
+		net.withheld.clear();
+		net.run(|net| net.synced(1, 0) && net.synced(2, 0));
+		assert_eq!(net.nodes[1].chain(), net.nodes[0].chain());
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+	}
+
+	/// A block taken beside the chain we go by that isn't one after all is refused, and
+	/// that chain stays.
+	#[test]
+	fn a_false_block_beside_the_chain_is_refused_and_the_chain_stays() {
+		// As it's applied; or as it comes, making more outputs than it says.
+		for as_it_comes in [false, true] {
+			let name = format!("keeper-beside-false-{as_it_comes}");
+			let mut net = longer_withheld(&name, 3);
+			net.run(|net| net.nodes[1].keeper.world.stalled);
+			// (`forged` is of a node of one block.)
+			let mut node = Node::new(&format!("{name}-f"));
+			node.mine(1);
+			let (_, bytes, _) = forged(&mut node);
+			let b = &mut net.nodes[1];
+			let (tip, known) = (*b.keeper.tip(), b.keeper.world.known.state().next);
+			let mut header = Header::from_bytes(bytes[..crate::header::BYTES].try_into().unwrap());
+			(header.height, header.before) = (3, tip.id());
+			header.time = tip.time + 1;
+			let mut spent = Vec::with_capacity(MAX_CHANGES);
+			let makes = block_bytes::read(&bytes, &mut spent).unwrap().outputs.len() as u64;
+			let next = known + makes + u64::from(as_it_comes);
+			state_and_work(&mut header, next, (&b.rules, &tip));
+			let id = header.id();
+			let mut bytes = bytes;
+			bytes[..crate::header::BYTES].copy_from_slice(&header.to_bytes());
+			let world = &mut b.keeper.world;
+			world.add_beside(header, &mut b.keeper.fetch);
+			let mut acting = Acting {
+				world,
+				out: &mut b.sent,
+			};
+			assert_eq!(fetch::Net::whole(&mut acting, &id, &bytes), !as_it_comes);
+			b.apply((net.now, now()));
+			assert!(b.logged("Refused block 3 "), "{:?}", b.sent.lines);
+			assert_eq!(told_of(b, header, next), Told::Known);
+			let world = &mut b.keeper.world;
+			assert_eq!((*world.known.tip(), world.sync.tip()), (tip, Some(5)));
+			assert_eq!(world.tip.header, tip);
+			// It still comes.
+			b.wake = 0;
+			net.withheld.clear();
+			net.run(|net| net.synced(1, 0));
+		}
+	}
+
+	/// The next block of the chain we go by may be one that was fetched beside another
+	/// before: it's wanted still, and what has come of it stays.
+	#[test]
+	fn a_block_beside_a_chain_may_be_of_the_next_we_go_by() {
+		let mut net = longer_withheld("keeper-beside-next", 4);
+		net.run(|net| net.nodes[1].keeper.world.stalled);
+		let next = net.nodes[2].mine(1)[0];
+		net.withheld.push(next);
+		net.connect(1, 2);
+		net.run(|net| net.nodes[1].keeper.world.beside_at(&next).is_some());
+		// More after it: a chain that's synced in the other's place.
+		net.nodes[2].mine(2);
+		let theirs = net.nodes[2].keeper.world.known.header(3).unwrap();
+		let order = net.nodes[1].keeper.fetch.order_of(&next);
+		assert!(order.is_some());
+		net.run(|net| net.nodes[1].keeper.world.sync.header(3).unwrap() == theirs);
+		for _ in 0..1_000 {
+			net.step();
+			let node = &net.nodes[1];
+			assert_eq!(node.keeper.fetch.order_of(&next), order);
+			assert!(node.keeper.world.is_asked(&next));
+			assert!(node.keeper.world.beside_at(&next).is_none());
+		}
+		// It may give way to others before that's seen; and it may come before.
+		let node = &mut net.nodes[1];
+		node.keeper.world.asked.retain(|(id, _)| *id != next);
+		let world = &mut node.keeper.world;
+		let of = |n: usize| Header {
+			nonce: [n as u8; 32],
+			..Header::default()
+		};
+		world.add_beside(theirs.unwrap(), &mut node.keeper.fetch);
+		(0..BESIDE).for_each(|n| world.add_beside(of(n), &mut node.keeper.fetch));
+		assert!(world.beside_at(&next).is_none() && world.is_asked(&next));
+		assert_eq!(node.keeper.fetch.order_of(&next), order);
+		world.add_beside(theirs.unwrap(), &mut node.keeper.fetch);
+		let mut bytes = vec![0; block_bytes::MOST];
+		let store = net.nodes[2].keeper.world.store.as_mut().unwrap();
+		let block = store.block(3, &mut bytes).unwrap().unwrap();
+		let node = &mut net.nodes[1];
+		let mut acting = Acting {
+			world: &mut node.keeper.world,
+			out: &mut node.sent,
+		};
+		assert!(fetch::Net::whole(&mut acting, &next, block));
+		assert!(node.keeper.world.is_held(&next));
+		net.withheld.retain(|id| *id != next);
+		let theirs = net.nodes[2].keeper.tip().id();
+		net.run(|net| net.nodes[1].keeper.tip().id() == theirs);
+	}
+
+	/// Of the headers beside the chain, the oldest gives way to one more; and all go once
+	/// they're after another tip than ours.
+	#[test]
+	fn headers_beside_the_chain_are_few() {
+		let mut net = longer_withheld("keeper-few", 3);
+		net.run(|net| net.nodes[1].keeper.world.stalled);
+		let node = &mut net.nodes[1];
+		let tip = *node.keeper.tip();
+		let of = |n: u8| Header {
+			height: 3,
+			before: tip.id(),
+			nonce: [n; 32],
+			..Header::default()
+		};
+		let ids = |node: &Node| -> Vec<u8> {
+			let live = node.keeper.world.beside.iter().filter(|b| b.live);
+			live.map(|b| b.header.nonce[0]).collect()
+		};
+		let add = |node: &mut Node, n: u8| {
+			(node.keeper.world).add_beside(of(n), &mut node.keeper.fetch);
+		};
+		for n in 0..BESIDE as u8 {
+			add(node, n);
+			add(node, n);
+		}
+		node.poll((net.now, now()));
+		assert_eq!(ids(node), [0, 1, 2, 3]);
+		assert!(node.keeper.fetch.wanted(&of(0).id()));
+		// (More than one may be told of before it's polled.)
+		add(node, 8);
+		add(node, 9);
+		node.poll((net.now, now()));
+		assert_eq!(ids(node), [8, 9, 2, 3]);
+		for (n, wanted) in [(0, false), (1, false), (2, true), (8, true), (9, true)] {
+			assert_eq!(node.keeper.fetch.wanted(&of(n).id()), wanted, "{n}");
+		}
+		node.mine(1);
+		node.poll((net.now, now()));
+		assert!(ids(node).is_empty() && !node.keeper.fetch.wanted(&of(9).id()));
+	}
+
 	/// Nodes connected at random, each with a disk as slow as it happens to be, and
 	/// mining at random: so blocks come while others are applied, and chains part and
 	/// are gone over to. In the end they're all on one.
@@ -7725,8 +8657,19 @@ mod tests {
 		for _ in 0..4 + rng.below(12) {
 			let n = rng.below(count);
 			let node = &mut net.nodes[n];
-			if !node.keeper.is_applying() && !node.keeper.syncing() {
-				node.mine(1);
+			if node.keeper.mines() {
+				let ids = node.mine(1);
+				if rng.one_in(6) {
+					net.withheld.extend(ids);
+				}
+			}
+			// Some give nothing for a while, though they tell of what they have.
+			if rng.one_in(6) {
+				net.mute.push(rng.below(count));
+			}
+			if rng.one_in(6) {
+				net.mute.clear();
+				net.withheld.clear();
 			}
 			if rng.one_in(4) {
 				net.nodes[n].slow = slow(&mut rng);
@@ -7738,6 +8681,22 @@ mod tests {
 					checked(node, told);
 				}
 			}
+		}
+		// Whatever's told of that isn't given, each mines on, after a minute at most.
+		if !net.mute.is_empty() || !net.withheld.is_empty() {
+			let quiet = net.now + 3 * STALL;
+			while net.now < quiet {
+				// (Little changes by now: looked at every so often.)
+				(0..50).for_each(|_| net.step());
+				for (node, told) in net.nodes.iter_mut().zip(&mut told) {
+					checked(node, told);
+				}
+			}
+			for (n, node) in net.nodes.iter().enumerate() {
+				assert!(node.keeper.mines(), "{n}: {:?}", node.sent.lines);
+			}
+			net.mute.clear();
+			net.withheld.clear();
 		}
 		// Two chains of the same work may be left: the next block says.
 		let done = |net: &Net| (net.nodes.iter()).all(|n| !n.keeper.syncing());
@@ -7781,7 +8740,13 @@ mod tests {
 		}
 		// A job there's none of yet isn't asked for, or it would be thought there is none.
 		let keeper = &node.keeper;
-		assert!(!keeper.may_choose() || keeper.syncing() || !keeper.is_applying());
+		assert!(!keeper.may_choose() || !keeper.mines() || !keeper.is_applying());
+		// What's mined is after the last block here, and that's applied.
+		let world = &mut node.keeper.world;
+		if world.mines {
+			assert_eq!(world.here(), world.known.tip().height);
+			assert!(world.store.is_some() && world.undone == 0 && !world.taking.is_on());
+		}
 		// Each of the next blocks that isn't here has a room of its own. (Once it's
 		// been polled.)
 		if node.wake <= node.clock {
@@ -7808,6 +8773,8 @@ mod tests {
 			4_000_718,
 			3_000_621,
 			123_000_000_123,
+			930_000_084,
+			940_000_206,
 		];
 		for seed in (0..12).chain(found) {
 			round(seed);
@@ -7948,10 +8915,11 @@ mod tests {
 		d.pool_at_tip();
 		assert!(came(d, &chain, (&before.id(), &second)));
 		assert!(!came(d, &chain, (&third.id(), &bytes)));
-		assert!(d.keeper.is_applying() && !d.keeper.world.is_syncing());
+		assert!(d.keeper.is_applying() && !d.keeper.syncing());
 		d.keeper.world.after().unwrap();
-		// (There'll be a job for the miner once it's done, not none.)
-		assert!(d.keeper.world.followed() && !d.keeper.may_choose());
+		// (There's no job for the miner till it's done.)
+		d.keeper.world.look();
+		assert!(!d.keeper.mines() && d.keeper.may_choose());
 		d.apply((0, now()));
 		lets_go(d, &third, next + 1, 2);
 		d.pool_at_tip();

@@ -345,8 +345,8 @@ As built:
   overlapping another: a `FOLLOWS` carries them all. A rule at the position of one it has replaces it. Rules given with
   `--follow` hold for the run, over any kept one they overlap; `aux unfollow`
   of one of them is for the run too.
-- A block is queued for each rule as it becomes the tip, once the node isn't
-  syncing. When a rule is made, or the node starts, the last 8 blocks
+- A block is queued for each rule as it becomes the tip, unless the blocks of a
+  longer chain are coming. When a rule is made, or the node starts, the last 8 blocks
   (`aux_node::BACK`) are looked at too: anything from before is for
   `aux get`. Each block's subtree is fetched once (a fetch given up on can be
   had again, by a `HAVE_LEAVES`); at most 64 wait, the oldest let go of.

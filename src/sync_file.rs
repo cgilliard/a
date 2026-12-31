@@ -91,6 +91,8 @@ pub struct SyncFile {
 	/// The chain's headers, if they aren't in the file: the lowest first.
 	few: Vec<Header>,
 	keeping: Option<Keeping>,
+	/// How many chains there have been, one after another.
+	chains: u64,
 	/// A write failed: nothing more is written until it's opened again, as
 	/// for `headers.dat`.
 	failed: bool,
@@ -126,6 +128,7 @@ pub fn open(dir: &Path) -> Result<SyncFile, Error> {
 		chain,
 		few,
 		keeping: None,
+		chains: 0,
 		failed: false,
 	})
 }
@@ -211,6 +214,12 @@ impl SyncFile {
 		self.chain.as_ref().map(|c| c.work)
 	}
 
+	/// Which chain it is: another number once another is synced, or begun; the same
+	/// while more headers come after its tip.
+	pub fn which(&self) -> u64 {
+		self.chains
+	}
+
 	/// The chain's header at `height`, if it has it.
 	pub fn header(&self, height: u32) -> Result<Option<Header>, Error> {
 		let Some(c) = &self.chain else {
@@ -256,6 +265,7 @@ impl SyncFile {
 		let Some(c) = &mut self.chain else {
 			self.few.clear();
 			self.few.push(*header);
+			self.chains += 1;
 			self.chain = Some(Synced {
 				file: None,
 				from: header.height,
@@ -282,6 +292,28 @@ impl SyncFile {
 		self.written(0, result)?;
 		let c = self.chain.as_mut().expect("a chain");
 		(c.tip, c.work) = (header.height, work);
+		Ok(())
+	}
+
+	/// The chain ends at `height`, one of its own, from now on: its work to there is
+	/// `work`.
+	pub fn cut(&mut self, height: u32, work: Work) -> Result<(), Error> {
+		self.writable()?;
+		let c = self.chain.as_mut().expect("a chain");
+		assert!((c.from..=c.tip).contains(&height), "a height of the chain");
+		let result = match &mut c.file {
+			None => {
+				self.few.truncate((height - c.from) as usize + 1);
+				Ok(())
+			}
+			Some(file) => file
+				.write_at(&head_of(c.from, height, &work), 0)
+				.and_then(|()| file.sync()),
+		};
+		self.written(0, result)?;
+		let c = self.chain.as_mut().expect("a chain");
+		(c.tip, c.work) = (height, work);
+		self.chains += 1;
 		Ok(())
 	}
 
@@ -357,6 +389,7 @@ impl SyncFile {
 			),
 			None => assert_eq!(from, tip.height, "the chain kept"),
 		}
+		self.chains += 1;
 		self.replace(tip, from, work, true)
 	}
 
@@ -476,10 +509,15 @@ impl SyncFile {
 /// `sync`'s. `proof` checks a chain's proof, for
 /// [`Chain::proof`]. A read or write that fails is kept, and seen by
 /// [`Ours::failed`]: the store's files can't be gone on with then.
+///
+/// Or, while the blocks of `sync`'s chain don't come, only as far as there are
+/// blocks ([`Ours::here`]).
 pub struct Ours<'a, D: Disk, P> {
 	pub known: &'a Known<D>,
 	pub sync: &'a mut SyncFile,
 	pub proof: P,
+	here: Option<u32>,
+	beside: Option<Header>,
 	failed: Option<Error>,
 }
 
@@ -489,21 +527,31 @@ impl<'a, D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Ours<'a, D, P> {
 			known,
 			sync,
 			proof,
+			here: None,
+			beside: None,
 			failed: None,
 		}
 	}
 
-	/// The first read or write that failed, if one did.
-	pub fn failed(self) -> Option<Error> {
-		self.failed
+	/// By the blocks there are: if `here` says a height, it's the chain to there, where
+	/// that's the store's tip, or above it, of blocks of `sync`'s chain that go on from
+	/// it. Nothing's put after `sync`'s chain then: a header after the last block is
+	/// [`Ours::beside`] it. And a chain is synced in its place if it has more than
+	/// half the work that it would add: so what's cheap to make, after an old tip,
+	/// doesn't put an end to a chain that's slow to come.
+	pub fn here(mut self, here: Option<u32>) -> Self {
+		self.here = here;
+		self
 	}
 
-	/// `header`, of a block made here after the store's tip, and checked: it's the
-	/// chain, as there's none.
-	pub fn after_tip(&mut self, header: &Header) {
-		let (tip, work) = (self.known.tip(), self.known.work());
-		let work = work.with(&self.known.adds(tip));
-		self.extend(header, work);
+	/// The first read or write that failed, if one did.
+	pub fn failed(&mut self) -> Option<Error> {
+		self.failed.take()
+	}
+
+	/// The header told of after the last block there is, checked, if one was.
+	pub fn beside(&mut self) -> Option<Header> {
+		self.beside.take()
 	}
 
 	fn kept<T>(&mut self, result: Result<T, Error>, or: T) -> T {
@@ -513,17 +561,25 @@ impl<'a, D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Ours<'a, D, P> {
 		})
 	}
 
+	/// Whether our header at `height` is one of `sync`'s.
 	fn above(&self, height: u32) -> bool {
-		self.sync.from().is_some_and(|from| height >= from)
+		match self.here {
+			Some(_) => height > self.known.tip().height,
+			None => self.sync.from().is_some_and(|from| height >= from),
+		}
 	}
 }
 
 impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 	fn height(&mut self) -> u32 {
-		self.sync.tip().unwrap_or(self.known.tip().height)
+		let headers = || self.sync.tip().unwrap_or(self.known.tip().height);
+		self.here.unwrap_or_else(headers)
 	}
 
 	fn ours(&mut self, height: u32) -> Option<Header> {
+		if self.here.is_some_and(|here| height > here) {
+			return None;
+		}
 		let header = match self.above(height) {
 			true => self.sync.header(height),
 			false => self.known.header(height),
@@ -535,6 +591,17 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 		if !self.above(height) {
 			let work = self.known.work_to(height).map(Option::unwrap_or_default);
 			return self.kept(work, Work::default());
+		}
+		if self.here.is_some() {
+			// Up from the store's tip: there are few.
+			let mut work = self.known.work();
+			for before in self.known.tip().height..height {
+				let Some(before) = self.ours(before) else {
+					return Work::default();
+				};
+				work = work.with(&self.known.adds(&before));
+			}
+			return work;
 		}
 		// Down from the tip, each header's work taken off.
 		let (Some(top), Some(mut work)) = (self.sync.tip(), self.sync.work()) else {
@@ -549,7 +616,20 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 		work
 	}
 
+	fn enough(&mut self) -> Work {
+		let top = self.height();
+		let ours = self.work_to(top);
+		match (self.here, self.sync.work()) {
+			(Some(_), Some(theirs)) if theirs > ours => ours.with(&theirs.without(&ours).half()),
+			_ => ours,
+		}
+	}
+
 	fn extend(&mut self, header: &Header, work: Work) {
+		if self.here.is_some() {
+			self.beside = Some(*header);
+			return;
+		}
 		let result = self.sync.extend(header, work);
 		self.kept(result, ());
 	}
@@ -560,6 +640,11 @@ impl<D: Disk, P: FnMut(&[u8], &Hash, &Hash) -> bool> Chain for Ours<'_, D, P> {
 	}
 
 	fn synced(&mut self, tip: &Header, from: u32, work: Work) {
+		if self.here.is_some() {
+			// (Its headers below `from` may not be ours.)
+			let forgot = self.sync.forget();
+			self.kept(forgot, ());
+		}
 		let result = self.sync.synced(tip, from, work);
 		self.kept(result, ());
 	}
@@ -775,6 +860,110 @@ mod tests {
 		grow(&mut more, 100, 2, &rules);
 		sync_to(&store, &mut file, &more);
 		assert_has(&file, &more, 1, &rules);
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Cut, a chain ends lower, and goes on from there: in memory and in the file.
+	#[test]
+	fn a_chain_is_cut_short() {
+		let rules = easy();
+		let (dir, _store, mut file) = fresh("sync-cut");
+		let theirs = chain_of(6, 1, &rules);
+		let extend = |file: &mut SyncFile, height: u32| {
+			let work = work_of(&theirs, height, &rules);
+			file.extend(&theirs[height as usize], work).unwrap();
+		};
+		for written in [false, true] {
+			(1..=6).for_each(|height| extend(&mut file, height));
+			if written {
+				file.write().unwrap();
+			}
+			let which = file.which();
+			file.cut(4, work_of(&theirs, 4, &rules)).unwrap();
+			assert_has(&file, &theirs[..=4], 1, &rules);
+			assert_ne!(file.which(), which);
+			if written {
+				assert_has(&open(&dir).unwrap(), &theirs[..=4], 1, &rules);
+			}
+			// (It's the same chain as it grows.)
+			let which = file.which();
+			extend(&mut file, 5);
+			assert_has(&file, &theirs[..=5], 1, &rules);
+			assert_eq!(file.which(), which);
+			file.forget().unwrap();
+			extend(&mut file, 1);
+			assert_ne!(file.which(), which);
+			file.forget().unwrap();
+		}
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// By the blocks there are, ours is the store's chain, whatever headers another has:
+	/// what's told of after it is beside that one, and a chain synced takes its place.
+	#[test]
+	fn by_the_blocks_here_the_chain_is_the_store_s() {
+		let dir = temp_dir("sync-here");
+		let mut store = store::open(&dir, &stored::first(), &stored::rules()).unwrap();
+		let mut file = open(&dir).unwrap();
+		let mut chain = stored::Chain::new();
+		(0..4).for_each(|_| chain.extend(&mut store, 0).unwrap());
+		let known = store.known().unwrap();
+		// The work of a chain to `height`.
+		let work = |chain: &stored::Chain, height: usize| {
+			let adds = chain.headers[..height].iter().map(|h| known.adds(h));
+			adds.fold(Work::default(), |work, adds| work.with(&adds))
+		};
+		assert_eq!(work(&chain, 4), known.work());
+		// One of more work, that parts from the store's after its second; and one that
+		// goes on from the store's last.
+		let mut parts = chain.clone();
+		parts.undo();
+		parts.undo();
+		(0..6).for_each(|_| parts = parts.after(1));
+		let on = (0..4).fold(chain.clone(), |on, _| on.after(2));
+		let header = |chain: &stored::Chain, height: usize| Some(chain.headers[height]);
+		for (theirs, from) in [(&parts, 3), (&on, 5)] {
+			for height in from..=8 {
+				(file.extend(&theirs.headers[height], work(theirs, height))).unwrap();
+			}
+			let (which, most) = (file.which(), work(theirs, 8));
+			// By the headers, it's theirs.
+			let mut ours = Ours::new(&known, &mut file, |_: &[u8], _: &Hash, _: &Hash| true);
+			assert_eq!((ours.height(), ours.enough()), (8, most));
+			assert_eq!(ours.ours(from as u32), header(theirs, from));
+			// By the blocks, it isn't; but half what it would add is to be beaten.
+			let mut ours = ours.here(Some(4));
+			assert_eq!((ours.height(), ours.work_to(4)), (4, known.work()));
+			assert_eq!((ours.ours(3), ours.ours(5)), (header(&chain, 3), None));
+			assert_eq!(ours.ours(4), header(&chain, 4));
+			let enough = known.work().with(&most.without(&known.work()).half());
+			assert!(enough > known.work() && enough < most);
+			assert_eq!(ours.enough(), enough);
+			// What's told of after our last is beside it.
+			let other = chain.after(3);
+			ours.extend(&other.headers[5], work(&other, 5));
+			assert_eq!(ours.beside(), header(&other, 5));
+			assert_eq!(ours.beside(), None);
+			assert!(ours.failed().is_none());
+			assert_eq!((file.which(), file.tip()), (which, Some(8)));
+			if from == 5 {
+				// With its first block here, ours is that much longer.
+				let mut ours = Ours::new(&known, &mut file, |_: &[u8], _: &Hash, _: &Hash| true);
+				ours = ours.here(Some(5));
+				assert_eq!((ours.height(), ours.work_to(5)), (5, work(&on, 5)));
+				assert_eq!((ours.ours(5), ours.ours(6)), (header(&on, 5), None));
+			}
+			// One synced has none of its headers.
+			let mut ours = Ours::new(&known, &mut file, |_: &[u8], _: &Hash, _: &Hash| true);
+			ours = ours.here(Some(4));
+			ours.synced(&other.headers[5], 5, work(&other, 5));
+			assert!(ours.failed().is_none());
+			assert_eq!((file.from(), file.tip()), (Some(5), Some(5)));
+			assert_eq!(file.header(4).unwrap(), None);
+			assert_ne!(file.which(), which);
+			file.forget().unwrap();
+		}
+		drop(store);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

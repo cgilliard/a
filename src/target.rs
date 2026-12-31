@@ -214,6 +214,11 @@ impl Work {
 		Work(less(&self.0, &other.0).expect("work that's in it"))
 	}
 
+	/// Half of it, rounded down.
+	pub fn half(&self) -> Work {
+		Work(down(&self.0, 1))
+	}
+
 	/// The work as bytes, the first the least.
 	pub fn to_bytes(&self) -> [u8; 32] {
 		bytes(&self.0)

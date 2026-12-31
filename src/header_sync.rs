@@ -50,6 +50,11 @@ pub trait Chain {
 	fn ours(&mut self, height: u32) -> Option<Header>;
 	/// Our best header chain's work to the header at `height`, it in.
 	fn work_to(&mut self, height: u32) -> Work;
+	/// The work a chain must have more of, to be ours in place of this one.
+	fn enough(&mut self) -> Work {
+		let top = self.height();
+		self.work_to(top)
+	}
 	/// `header`, checked, is after our tip: the chain's work with it is
 	/// `work`.
 	fn extend(&mut self, header: &Header, work: Work);
@@ -292,7 +297,6 @@ impl HeaderSync {
 		if self.is_refused(&id) {
 			return Told::Known;
 		}
-		let top = chain.height();
 		if Self::after_ours(&header, chain) {
 			return match states(&header, tip.next) && self.extended(&header, chain) {
 				true => Told::Extended,
@@ -302,7 +306,7 @@ impl HeaderSync {
 		let Some(claimed) = Work::of_rounded(tip.work) else {
 			return self.false_(peer);
 		};
-		if claimed <= chain.work_to(top) {
+		if claimed <= chain.enough() {
 			return Told::Known;
 		}
 		let c = match self.candidates.iter().position(|c| c.live && c.id == id) {
@@ -450,8 +454,7 @@ impl HeaderSync {
 			fetch.forget_headers(&tip);
 			fetch.forget(&tip);
 		}
-		let top = chain.height();
-		let ours = chain.work_to(top).rounded();
+		let ours = chain.enough().rounded();
 		if let Some(doubted) = self.gives_way(now, ours, fetch) {
 			// (So a claim of another goes first.)
 			let candidate = &self.candidates[self.target];
@@ -462,8 +465,7 @@ impl HeaderSync {
 			self.end();
 		}
 		while self.stage == Stage::Idle {
-			let top = chain.height();
-			let ours = chain.work_to(top).rounded();
+			let ours = chain.enough().rounded();
 			let best = (0..CANDIDATES)
 				.filter(|&c| self.is_due(c, ours))
 				.max_by_key(|&c| self.rank(c));
@@ -489,7 +491,7 @@ impl HeaderSync {
 		let (tip, height) = (candidate.id, candidate.header.height);
 		match self.stage {
 			Stage::Anchoring => {
-				fetch.want(&tip, height);
+				fetch.want_tip(&tip, height);
 			}
 			Stage::Syncing => {
 				// The batches below what's linked: all at once while above
@@ -665,8 +667,7 @@ impl HeaderSync {
 				self.ban(peer);
 			}
 		}
-		let top = chain.height();
-		if work > chain.work_to(top) {
+		if work > chain.enough() {
 			chain.synced(&tip, fork + 1, work);
 		} else {
 			chain.dropped(&tip.id());
@@ -1333,10 +1334,6 @@ pub(crate) mod tests {
 		}
 
 		fn whole(&mut self, _: &Hash, _: &[u8]) -> bool {
-			unreachable!("no block comes");
-		}
-
-		fn bad(&mut self, _: &Hash) {
 			unreachable!("no block comes");
 		}
 

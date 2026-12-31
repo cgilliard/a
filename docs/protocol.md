@@ -1237,6 +1237,42 @@ Its header's work is always checked first, before the block is even fetched. Els
 anyone could make up blocks for nothing, and have the network send them around. See
 [threads](threads.md#passing-a-block-on-before-its-applied).
 
+**Only real work stops mining** (**decided, implemented** 2026-12-30;
+`World::look` in `src/keeper.rs`). A header costs its miner one block's work, or next
+to nothing if it's the tip of a chain that isn't there, and whoever sends it may never
+give its block. So headers say what's fetched, and only blocks say whether our miner
+mines and what's taken. Without that, one block told of and withheld would stop every
+node that heard of it, for good.
+
+| What there is of a chain of more work | Our miner |
+|---|---|
+| Its tip, told of; its headers as they come | mines |
+| Its headers, all checked, none of its blocks | mines |
+| Its blocks as they come | waits, for at most a minute after each (`STALL`) |
+| Its state, being taken | waits |
+
+- **At the next height,** whichever block is here first is taken. While one told of is
+  awaited, another's told of after the same block is fetched too, and ours goes on
+  being mined: the first that's whole and holds is our chain's from then on. Up to 4 of
+  the others are fetched at once (`BESIDE`), each with its header's work checked first;
+  one more takes the place of the oldest.
+- **A chain that's further on,** whose blocks don't come for a minute, is gone on
+  without: we mine, and take the blocks and chains that others tell of after our tip
+  (**beside** it). It's still wanted. Its blocks here are kept, and once they make more
+  work than ours, or are as many as there's room for, or are all of it, ours beside it
+  are undone and it's gone over to. It's let go once ours has as much work. Another
+  chain is synced in its place only for more than half the work it would add, so that
+  blocks after an old tip, cheap to make, don't displace one that's slow to come.
+- **While its blocks come,** nothing beside it is fetched or taken. A node far behind
+  would be sent cheap blocks after its old tip otherwise.
+- A block counts as having come once: when it's the first that far along the chain. So
+  the same one sent again doesn't stop the miner for another minute.
+
+(A node with only the first block, starting out, mines block 1 till the chain's blocks
+come. At a main network's difficulty it won't find one. Mining takes little from the
+header sync: 20,000 headers, about 20 weeks of blocks, are checked in 0.05 s, or in
+0.12 to 0.20 s with all 12 cores busy; fetching them takes 4 s at 10 Mbit/s.)
+
 A chain that parts within
 the horizon but below the oldest block we can undo (a node that has taken the state
 lately) is gone over to by taking the state at a point of it (see
@@ -1250,14 +1286,42 @@ lately) is gone over to by taking the state at a point of it (see
   about 8 MB, and as many again and one more for the blocks held till they're
   applied), made once. Parts go straight to their place. When every room
   is taken, the block that the chain of most work needs next goes first.
+- **Two rooms more** (`KEPT_ROOMS`, 4 MB), that the chain's own blocks don't get: one
+  for header sync (a tip's block, or a batch), and one for a block beside the chain
+  (see [Following a chain](#following-a-chain)). A block that nobody gives holds its
+  room for good, and there may be as many of those as there are rooms. Each of the two
+  may have any other room that's free as well.
 - **Lists:** peers that sent the same block's `TIP` with the same section
-  hashes back that list. Honest peers all send the block's own. The lists
-  for a block are ranked by how many peers back them, then by whether
-  outbound peers do (we chose those, and strangers can't fill them), then
-  by which came first. The top two get a room each; the rest wait. More
-  than one list for a block is rare, and ends in bans for whoever sent a
-  false one. Which list holds is never decided by its backers, only by the
-  block's check: a list that waits is fetched once a room's block fails.
+  hashes back that list. Honest peers all send the block's own. Up to four are kept for
+  a block; another takes the place of one nobody backs any more, so one peer can't fill
+  them all. The lists are ranked by how few turns they have had (below), then by how
+  many peers back them, then by whether outbound peers do (we chose those, and
+  strangers can't fill them), then by which came first. The top two get a room each;
+  the rest wait. More than one list for a block is rare, and ends in bans for whoever
+  sent a false one. Which list holds is never decided by its backers, only by the
+  block's check.
+- **No list is needed.** Once each list of a block has had a turn, or failed, or if
+  nobody backs any, the block is also fetched as one with no list is: of any peer, one
+  at a time, and checked against its header. So however many lists are false, and
+  however many peers back them, whoever has the block is asked for it.
+- **Turns.** Whoever hears of a block can tell of it with a list of its own making and
+  then give nothing, or a part every few seconds; and so can a peer that's asked alone.
+  None is banned for being slow, so what has a room (a list, or that one peer) has it
+  for a turn, if another waits:
+  - ten seconds at the least; longer only while parts come at 24 a second (about 270
+    kbit/s, the longest block in a minute);
+  - one second, if none of the peers to ask answers;
+  - twice as long, at half the pace, for each turn before it that was too slow, up to
+    80 seconds: so a slow way that's honest has the block in the end.
+
+  Each list, and each peer asked alone, has a turn before any has two. A peer that gave
+  way is also asked last for other blocks, till it has given one whole. What it sent is
+  kept, and what it was asked for may still come, so where every way is slow turns cost
+  next to nothing. Units of the state, and pieces of leaves and files, are each asked
+  of one peer, and go by the same turns.
+  (Until 2026-12-30 there were none: two false lists with more backers than the
+  block's own, or four told of before it, or one false list that was the only one, kept
+  a block away for good, for the price of repeating its header.)
 - **The crew:** a room's block is asked of up to `--fetch-peers` peers
   that back its list (**implemented**, default 8 or `--max-peers` if
   that's less; at least 1, at most `--max-peers`), outbound first.
@@ -1286,23 +1350,34 @@ lately) is gone over to by taking the state at a point of it (see
   [temporary ban](#bans), and the section is asked of another peer. One
   of parts from two peers is asked again whole from one, and whoever's
   parts differ from that copy, once it matches, is banned for a while. A
-  bad part costs a section (44 KB), not a block.
-- **Two rooms for one block share what they agree on:** a section whose
-  hash is the same in both lists is fetched once, and copied to the other
-  room once it matches.
+  bad part costs a section (44 KB), not a block. Only who told of a list is banned by
+  it: a list nobody backs any more is asked of everyone, and if what they send doesn't
+  match, the list is let go, not they.
+- **Two rooms for one block share what they agree on:** each part of a section whose
+  hash is the same in both lists is asked for once, of the peers of either, and is in
+  both rooms as it comes; and what a slow peer of one was asked for, a peer of the other
+  takes over. (Until 2026-12-30 only the first room asked for those, so a false list
+  that differed in one section held up all the rest.)
 - **When a room's block is whole,** it's checked as any block is
   (`block_check`). The first to hold wins: the block is kept, the other
   room is let go, and every peer that sent a list other than the block's
-  is banned for a while. A block that doesn't hold, every section matching
-  its list, means its list is false: the peers that back it are banned for
-  a while, its room goes to the next list waiting. When every list has
-  failed, the block's id is kept as bad (its header's work is real, but
-  there's no block to it), and it's no more asked for.
+  is banned for a while (also if it was fetched with no list: its sections are hashed
+  then). A block that doesn't hold, every section matching its list, means its list is
+  false: the peers that back it are banned for a while, and its room goes to what
+  waits. When every list has failed it's still asked for, with none. What stops that is
+  the chain, as it goes on without the block (see
+  [Following a chain](#following-a-chain)).
 - **Blocks without a `TIP`**, a branch's earlier blocks fetched back through
   `before`, have no list: each is asked of one peer, and one that doesn't
   hold bans that peer for a while and is asked of another. The peer is the
   least busy one (fewest asks out, and not one gone quiet), so with several
   rooms, as in sync, the blocks come from several peers at once.
+- **A block with no list is spoilt once.** If a second peer sent some of it (the first
+  went quiet, or gave way) and it doesn't hold, nothing says whose part was false. So
+  from then on it's asked whole of one peer: first of the one most of it came from; and
+  if that one gives way as well, the next begins again. One that doesn't hold then says
+  whose it is. (Until 2026-12-30 a peer could send one false part, stop, and do so
+  again, for ever.)
 - **What has come is kept.** A timeout, a peer that went quiet, or another
   peer taking over, all leave the room as it is: only the parts missing
   are asked for again. A part is thrown away only with its section, when it
@@ -1315,8 +1390,11 @@ lately) is gone over to by taking the state at a point of it (see
   trips after it was sent), or when nothing has come for twice the round
   trip and a few parts' time (between 100 ms and 10 s). An ask behind
   another to the same peer isn't judged until it's at the front. What's
-  missing goes back to be asked for; a part that comes late for an ask
-  that's over is still taken, while its room holds that block. The network
+  missing goes back to be asked for, and a part that comes late for an ask that's over
+  isn't taken. But if it's the first of an ask nothing had come for, it says how long
+  that peer's next is to be waited for: on a way so slow that one part takes longer than
+  two round trips (under about 115 kbit/s at 100 ms), nothing would ever be in time.
+  (Until 2026-12-30 nothing was, and such a peer was never heard.) The network
   thread sleeps until the first of these is due, those asks counted that
   were just sent or just came to the front. (Until 2026-12-28 they weren't:
   a lost end of an ask was seen only after a second, for each block. Tested
@@ -1324,7 +1402,9 @@ lately) is gone over to by taking the state at a point of it (see
   costs it less than 250 ms.)
 - **Never giving up.** A peer that sends nothing, and hadn't been heard
   from lately when it was asked, is asked again after longer each time (half
-  a second, doubled, up to a minute), while the others are asked meanwhile.
+  a second, doubled, up to a minute), while the others are asked meanwhile. What was
+  wanted first is asked for first, as a peer is asked for little at once: what it doesn't
+  give isn't to stand before the rest.
   A peer is let go from the crew only for one that answers; one that is
   the only one stays. A temporary ban on the only peer delays the block,
   but it isn't given up. None is banned for being slow, only for what it
@@ -2105,7 +2185,9 @@ hands back (`mining::Exchange`, behind a lock taken a few times a block),
 to be checked and taken as any block is, and told of to peers. A job that
 comes while the nonce is searched for ends the search; one that comes
 while a block is proven is taken after, and the block, which is of an old
-tip, is let go. While a chain is synced there's no job, and no mining.
+tip, is let go. There's no job, and no mining, while a block is applied, while the
+blocks of a chain of more work come, or while a state is taken; but there is while
+one's only been told of (see [Following a chain](#following-a-chain)).
 
 A block this node made that isn't one is a bug: it's logged, and mining
 stops. So does a tip whose block's proof isn't one.
@@ -2592,13 +2674,16 @@ sends through its own copy of the socket.
   hold. Each is held to its header, and its chain's proof checked, as it comes; the
   one after the store's tip is then applied, and those held after it, one at a time.
   Where the chain parts from the store's, the store's blocks are undone back to there
-  once the first of the other's has come, never more than `MAX_REORG`. With the last
-  block, `sync.dat` goes.
+  once those of the other's that are here make more work, or are as many as there's room
+  for, or all; never more than `MAX_REORG`. With the last block, `sync.dat` goes.
+- **Which chain a `TIP` is held to:** that one; or, if its header is after the last
+  block we have, or that chain's blocks have stopped, only as far as there are blocks
+  (`Ours::here`).
 - **A block is passed on before it's applied** (see [Following a
   chain](#following-a-chain)): up to 4 of them are read by the serving thread from
   where they're held.
-- **A block mined here** is taken as any is, if it's after the tip and
-  nothing is synced.
+- **A block mined here** is taken as any is, if it's after the tip and we're to mine
+  (see [Following a chain](#following-a-chain)).
 - **`TIP`s:** of the last block passed on, to each peer as it connects, to all when
   that changes, and to all every 30 seconds; and back to a peer whose `TIP`
   claims less work, at most once a second (`ANSWER_EVERY`). None of the
@@ -2612,7 +2697,8 @@ sends through its own copy of the socket.
   as it can't go on: it's logged, and the node goes on without one.
 
 Its memory, made at startup: the rooms and the blocks held, 4 MB a room
-(16 MB by default); one more block held; and a block's room besides. Following a
+(16 MB by default); two rooms more (4 MB); one more block held; and a block's room
+besides. Following a
 chain allocates nothing, from the headers synced to the blocks taken
 (tested). Logged to the main log: each block taken, each mined, blocks
 undone. With `--debug`, the parts of blocks and of batches aren't logged as
