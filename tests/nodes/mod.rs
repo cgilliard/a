@@ -13,6 +13,9 @@ pub fn setting(name: &str, default: u64) -> u64 {
 	})
 }
 
+/// The file in a node's data directory of what it prints as it fails.
+const PRINTED: &str = "printed.txt";
+
 /// A node, run as its own process, of a data directory of its own.
 pub struct Node {
 	pub name: &'static str,
@@ -23,6 +26,7 @@ pub struct Node {
 impl Node {
 	pub fn start(name: &'static str, dir: PathBuf, args: &[String]) -> Self {
 		fs::create_dir_all(&dir).unwrap();
+		let printed = fs::File::create(dir.join(PRINTED)).unwrap();
 		let child = Command::new(env!("CARGO_BIN_EXE_tabminer"))
 			.args(args)
 			.arg("--data-dir")
@@ -30,7 +34,7 @@ impl Node {
 			.args(["--seed", "none", "--disable-request-log"])
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
-			.stderr(Stdio::null())
+			.stderr(printed)
 			.spawn()
 			.unwrap();
 		Self { name, child, dir }
@@ -66,7 +70,9 @@ impl Node {
 	}
 
 	pub fn fail(&self, why: &str) -> ! {
-		panic!("{}: {why}; its log ends:\n{}", self.name, self.tail());
+		let printed = fs::read_to_string(self.dir.join(PRINTED)).unwrap_or_default();
+		let (name, tail) = (self.name, self.tail());
+		panic!("{name}: {why}; it printed:\n{printed}\nand its log ends:\n{tail}");
 	}
 
 	/// How its log ends.
