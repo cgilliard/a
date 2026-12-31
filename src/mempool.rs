@@ -1327,7 +1327,7 @@ mod tests {
 	}
 
 	/// A payment that was sent: the coins it spends, its bytes, and whether it was
-	/// taken.
+	/// ever held: as it came, or once a block took what stood in its way.
 	type Given = (Vec<(u64, Output)>, Vec<u8>, bool);
 
 	/// Payments sent and made here, blocks, and chains gone over to, the mempool
@@ -1386,6 +1386,9 @@ mod tests {
 				}
 			}
 			world.mempool.pool.holds_together();
+			for (_, bytes, taken) in &mut given {
+				*taken |= world.has(bytes);
+			}
 		}
 		while world.step() {}
 		assert!(world.is_there());
@@ -1438,7 +1441,9 @@ mod tests {
 
 	#[test]
 	fn it_holds_what_it_should_wherever_the_chain_goes() {
-		for seed in 0..24 {
+		// (In the last, one that waited takes the place of one whose coin a block
+		// spent, and that block is undone.)
+		for seed in (0..24).chain([128_000_000_271]) {
 			round(seed);
 		}
 	}

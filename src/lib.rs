@@ -28,6 +28,7 @@ pub mod bus;
 pub mod chain;
 pub mod chained;
 pub mod change;
+pub mod choosing;
 pub mod circuit;
 pub mod climb;
 pub mod code;

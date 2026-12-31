@@ -35,8 +35,8 @@ use crate::reach::Reach;
 use crate::reach::Trees;
 use crate::shared::LEVELS;
 use crate::slots::{self, SLOTS_HEIGHT, Slot};
-use crate::state::State;
-use crate::state_tree::{OUTPUT, Output};
+use crate::state::{Reading, State};
+use crate::state_tree::{OUTPUT, Output, Pages};
 use crate::target::Target;
 use crate::touch;
 use crate::transaction::{Address, COUNTS, Input, Memo, Signed, Transaction, output};
@@ -139,6 +139,46 @@ impl<D: Disk> Reads for State<D> {
 
 	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error> {
 		State::slot_path(self, slot)
+	}
+}
+
+/// The same, in a view of the state: as another thread reads it.
+impl<P: Pages> Reads for Reading<'_, P> {
+	fn hash(&self) -> Hash {
+		Reading::hash(self)
+	}
+
+	fn roots(&self) -> [Hash; 3] {
+		Reading::roots(self)
+	}
+
+	fn next_position(&self) -> u64 {
+		Reading::next_position(self)
+	}
+
+	fn get(&self, position: u64) -> Result<Option<Output>, Error> {
+		Reading::get(self, position)
+	}
+
+	fn path(&self, position: u64) -> Result<Path, Error> {
+		Reading::path(self, position)
+	}
+
+	fn record(&self, place: u128) -> Result<Option<Record>, Error> {
+		let held = Reading::name(self, place)?;
+		Ok(held.and_then(|held| Record::from_bytes(&held)))
+	}
+
+	fn name_path(&self, place: u128) -> Result<NamePath, Error> {
+		Reading::name_path(self, place)
+	}
+
+	fn slot(&self, slot: u32) -> Result<Option<Slot>, Error> {
+		Reading::slot(self, slot)
+	}
+
+	fn slot_path(&self, slot: u32) -> Result<SlotPath, Error> {
+		Reading::slot_path(self, slot)
 	}
 }
 

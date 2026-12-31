@@ -102,12 +102,12 @@ with a random leaf beside the document's.
 
 ## The miner
 
-- A job takes the stamps of the transactions it takes, along with our own leaves,
-  and lays them out under (4, 15) as now. The same value twice goes in once.
+- A block has the stamps of the transactions it takes, along with the miner's own
+  leaves, laid out under (4, 15) as now. The same value twice goes in once.
 - So a block has no more of these stamps than transactions, and a transaction is
   chosen for its fee alone, stamp or not.
-- The leaves now differ from job to job. Each job carries its own, in room
-  made at the start, so what a mined block has is always known.
+- The leaves now differ from block to block. The miner's thread hands each block in
+  with its own, in room made at the start, so what a mined block has is always known.
 - Any other miner's software has to do the same for stamps to go in. Nothing makes
   it; it costs it two hashes a stamp and keeps its fee-payers happy.
 
@@ -197,8 +197,8 @@ Both have a test at that size (`slow_a_week_of_the_fullest_blocks_is_held`,
 - **Signing** with a stamp, and checking it: `src/sphincs.rs`, `src/transaction.rs`,
   and the second implementation in `src/sphincs_check.rs`.
 - **The 48 bytes** through the pool, its shelf, the relay and the wallet.
-- **The miner:** each job's stamps in its block (`Mine::with_stamps`), at most 1,024,
-  as a job takes no more transactions than that.
+- **The miner:** the stamps of a block's transactions in it (`Laid::with_stamps`), at
+  most 1,024, as ours takes no more transactions than that.
 - **What's waiting** is the wallet's own history: a stamp's row says its hash and
   which block took its payment, so nothing else is kept. A reorg puts the row back
   to waiting, and the stamp with it.

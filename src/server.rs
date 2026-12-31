@@ -112,10 +112,8 @@ pub struct Server {
 	stats: Arc<Counters>,
 	/// Everything the stat thread needs, until `run` starts it.
 	stat_log: Option<StatLog>,
-	/// When the node mines: everything the miner's thread needs, until `run`
-	/// starts it.
-	mining: Option<Mining>,
-	/// Everything the network thread needs, until `run` starts it.
+	/// Everything the network thread needs, and the miner if the node mines,
+	/// until `run` starts them.
 	network_thread: Option<NetworkThread>,
 	/// The prompt's way to the network thread, until `run` starts the prompt:
 	/// none in unit tests, whose stdin may be a terminal.
@@ -334,7 +332,6 @@ impl Server {
 		let mine_to = (wallet.as_ref())
 			.filter(|_| !config.no_mine)
 			.map(|wallet| wallet.addresses()[0]);
-		let exchange = mine_to.map(|_| Arc::new(Exchange::new()));
 		// Unit tests start many servers: each with as little room as there
 		// can be.
 		let (rooms, pool, at_once, disk_readers) = match cfg!(test) {
@@ -347,7 +344,17 @@ impl Server {
 			crew: config.fetch_peers(),
 			pool,
 			relay: config.relay,
-			mine_leaves: config.mine_leaves,
+		};
+		let mining = match mine_to {
+			Some(to) => {
+				#[cfg(any(test, feature = "dev"))]
+				let how = config.dev.mines();
+				#[cfg(not(any(test, feature = "dev")))]
+				let how = crate::mining::How::default();
+				let mining = Mining::new(to, (genesis, how), logger.try_clone()?, Rng::new()?);
+				Some((mining, config.mine_leaves))
+			}
+			None => None,
 		};
 		let (network_thread, chain) = NetworkThread::new(Parts {
 			store: chain_store,
@@ -366,26 +373,12 @@ impl Server {
 			verbose: verbose.as_ref().map(PacketLog::another),
 			#[cfg(any(test, feature = "dev"))]
 			no_proofs: config.dev.no_proofs,
-			exchange: exchange.clone(),
+			exchange: mining.is_some().then(|| Arc::new(Exchange::new())),
+			mining,
 			wallet,
 			aux: Some(Aux::open(&paths.data_dir, sizes.peers, &config.follow)?),
 			give_out: config.max_addresses,
 		});
-		let mining = match (mine_to, exchange) {
-			(Some(to), Some(exchange)) => {
-				let logger = logger.try_clone()?;
-				let queue = chain.clone();
-				let handed_in = Box::new(move || queue.mined());
-				#[cfg(any(test, feature = "dev"))]
-				let how = config.dev.mines();
-				#[cfg(not(any(test, feature = "dev")))]
-				let how = crate::mining::How::default();
-				let rng = Rng::new()?;
-				let network = (genesis, how);
-				Some(Mining::new(to, network, logger, rng, exchange, handed_in))
-			}
-			_ => None,
-		};
 		let mut server = Self {
 			socket,
 			local_addr,
@@ -396,7 +389,6 @@ impl Server {
 			timer: Some(timer),
 			stats,
 			stat_log: Some(stat_log),
-			mining,
 			network_thread: Some(network_thread),
 			prompt: (!cfg!(test)).then(|| chain.clone()),
 			phrase,
@@ -588,9 +580,6 @@ impl Server {
 		}
 		if let Some(chain) = self.network_thread.take() {
 			chain.spawn();
-		}
-		if let Some(mining) = self.mining.take() {
-			mining.spawn();
 		}
 		if let Some(queue) = self.prompt.take() {
 			crate::panic_log::named_thread("prompt", move || {
@@ -1332,7 +1321,7 @@ mod tests {
 		};
 		let config = base();
 		let server = Server::bind(&config).unwrap();
-		assert!(server.mining.is_some());
+		assert!(server.network_thread.as_ref().unwrap().mines());
 		drop(server);
 		let path = dir.join(wallet::FILE);
 		let made = Wallet::read(&path, &MAIN).unwrap().unwrap();

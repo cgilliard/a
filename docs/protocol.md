@@ -1551,8 +1551,7 @@ is kept for the next.
 4. Serving blocks and headers from the store, paced (`src/serve.rs`).
 5. A chain thread that owns the `Store`, `Fetch` and header sync, and
    serves: taking blocks, going over to a chain of more work,
-   `--fetch-peers` and `--fetch-rooms`. The miner thread keeps only the
-   provers: it's given what a block's proof needs, and sends the block back
+   `--fetch-peers` and `--fetch-rooms`. The miner thread sends its blocks back
    to be checked and taken as any is. *(Done; two threads since: [Network and
    chain threads](#network-and-chain-threads).)*
 6. Two nodes on 127.0.0.1: one mines, the other follows. *(Done: the
@@ -1795,11 +1794,10 @@ spare. If the leaves before have no more room, what's left in the policies' leav
 to ordinary payments. A miner with `--mine-leaves 1` mines none that spend from
 policies or change a name.
 
-The miner has no store: the network thread puts in its job, with the tip,
-the transactions chosen, the outputs they spend and the paths of every
-change of the block, read from the state at the tip. A job has room for
-1,024 changes, 192 policies and 4 MiB of transactions, made at startup: our
-prover is for small blocks, and a block of more is any other miner's to make.
+The miner chooses them itself, on its own thread, as it [begins a
+block](#choosing-what-a-block-has). It has room for 1,024 changes, 192 policies and
+4 MiB of transactions, made at startup: our prover is for small blocks, and a block of
+more is any other miner's to make.
 
 ### The order of the work
 
@@ -2192,22 +2190,45 @@ applied to the state. Each is logged to the main log. Measured on 12
 threads: a block every 20 s or so (proven in 19 to 20 s, its work 60 to
 240 ms), 417 to 419 KB each.
 
-The miner has no store: the [network thread](#network-and-chain-threads) hands it a
-**job** each time the tip moves (`mining::Job`): the tip's header and the
-times before it, what a block of no transactions reads of the state (its
-hash, the next position, and the path there, where the reward goes:
-`mine::AtTip`), and the chain's proof in the tip's block, which it goes on
-from as it was received, as another node's would be. The block it makes it
-hands back (`mining::Exchange`, behind a lock taken a few times a block),
-to be checked and taken as any block is, and told of to peers. A job that
-comes while the nonce is searched for ends the search; one that comes
-while a block is proven is taken after, and the block, which is of an old
-tip, is let go. There's no job, and no mining, while a block is applied, while the
-blocks of a chain of more work come, or while a state is taken; but there is while
-one's only been told of (see [Following a chain](#following-a-chain)).
+The [network thread](#network-and-chain-threads) tells it each time the tip moves
+(`mining::Post`): the tip's header, the times before it, and what our own leaves are.
+That's a few hundred bytes. The miner reads and chooses all else itself, as
+[below](#choosing-what-a-block-has). The block it makes it hands back
+(`mining::Exchange`, behind a lock taken a few times a block), with the leaves it
+commits to, to be checked and taken as any block is, and told of to peers. If it's told
+of another tip while it chooses or searches for the nonce, it stops and begins on that.
+If it's told while it proves a block, it finishes, and lets that block go, as it's of an
+old tip. It isn't told to mine while a block is applied, while the blocks of a chain of
+more work come, or while a state is taken; but it is while one's only been told of (see
+[Following a chain](#following-a-chain)).
 
 A block this node made that isn't one is a bug: it's logged, and mining
 stops. So does a tip whose block's proof isn't one.
+
+#### Choosing what a block has
+
+**Implemented** (`src/choosing.rs`), on the miner's own thread, by [views of the
+chain](threads.md#how-the-others-read-the-chain-while-its-written) of its own:
+
+- **When:** as the miner begins a block, not as the tip came. So the block has what the
+  pool took in up to then.
+- **What it reads,** all at once, from the state after the tip and the tip's block: the
+  state's hash and next position, and the path there, where the reward goes
+  (`mine::AtTip`); the outputs that the transactions chosen spend, and the paths of all
+  that the block changes; and the chain's proof in the tip's block, which it goes on
+  from as it was received, as another node's would be. The block is made of that copy
+  (`mining::Job`), so nothing of the chain is held while it's proven.
+- **The transactions** are [the pool's](#mining-from-the-pool), and the
+  [leaves](aux-leaves.md) are our own as they were when it was told of the tip, with the
+  transactions' stamps.
+- **If the state is after another block by then,** it makes nothing, and waits to be
+  told of the next tip. It always is: whatever moves the state, a block taken or undone,
+  has the network thread tell it again.
+- **If the chain can't be read,** the chain stops, as when any thread can't.
+
+Measured (a laptop, 2026-12-30), with a full pool of 16,500 payments: choosing takes 40
+to 60 ms, and telling the miner less than 0.05 ms. Until then the network thread chose,
+and was held 42 to 52 ms at each block.
 
 ### The dev network, for trying the node at scale
 
@@ -2723,9 +2744,9 @@ sends through its own copy of the socket.
   that changes, and to all every 30 seconds; and back to a peer whose `TIP`
   claims less work, at most once a second (`ANSWER_EVERY`). None of the
   first header, which has no block.
-- **What needs the store itself waits for it:** what's asked at the prompt, the miner's
-  next job, and taking a state. Each comes before the next block is applied, so a long
-  sync doesn't keep the prompt waiting.
+- **What needs the store itself waits for it:** what's asked at the prompt, and taking a
+  state. Each comes before the next block is applied, so a long sync doesn't keep the
+  prompt waiting. And the miner is told of the next tip once it's there.
 - **Its wait** is on the queue, for as long as nothing is due, at most
   250 ms.
 - A read or write of the chain's files that fails, on either thread, stops the chain,
@@ -2767,8 +2788,8 @@ transactions to the state as it was just before that block.
   the state again.
 - **If there's no way there,** as when the state was taken from peers, the pool begins
   anew.
-- **Mining waits for it:** the miner's next job is made once the pool has followed the
-  tip, so that it's of what the next block can have.
+- **Mining waits for it:** the miner is told of a tip once the pool has followed it
+  there, so that it chooses from what the next block can have.
 - **An error** reading the chain's files stops the network thread as one of its own does,
   and this one with it.
 
@@ -3559,7 +3580,7 @@ and correctness comes from always being able to recover from that.
 | `doing` and `part` modules: what such a list says, done to the state in a leaf of a block, which a tie (`node`) holds to the proof of the list | done: tested, and proven in a chain's proof of blocks known only after their transactions were proven |
 | `chained` module: a chain's proof, a leaf at a time, the first wrapped and each block's first after it a step, the rest wrapped, tied and joined, one after another or many at once; in one room for every leaf and node | done: proven and checked at the main network's level, at most 4.7 GB, or 5.3 GB for blocks of more than one leaf; the main network's names built in, so whoever only checks lays nothing out, and whoever proves lays out each step the first time a leaf of its kind is taken (mining starts in about 3 s, not 12 to 15); the proof's bytes (`proven`), 417 to 424 KB, at most 440,746 |
 | `genesis` module: the network's beginning, as the reference has it, all in one file: when it began, the first target (7 zero bits, where the difficulty starts) and, apart from it, the floor (6 zero bits, the easiest it may go), the first header's miner's bytes and nonce (to be a Bitcoin block's hash; zeros until then), the work, and the first header's mix, kept so no node does its work; the network's identity; the rules blocks are held to. `network::MAIN`'s nonce is its | done: tested |
-| mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the network thread gives it, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
+| mining unless `--no-mine`, and the `mining` module: a miner thread that makes a block after each tip the network thread tells it of, and hands it back to be taken as any block is; for trying the node out | done: tested, and run (a block every 18 to 20 s, 4.9 GB) with a second node following |
 | `wallet`, `console`, `phrase`, `address`, `scrypt` and `aead` modules: the wallet in the node, followed by the network thread, and the prompt on its own thread, which signs; 12 words, `tab1…` addresses, the file under a password | done: tested, and run on the dev network with two nodes, a payment sent, mined and taken (see [The wallet](transactions.md#the-wallet)) |
 | `mine` module: making a block after the tip, of transactions and the reward: its header without proving (the state after it from the paths of its changes), the proof (the block's leaves, each a step of the chain's), the nonce search, and its bytes; `StateTree::path` and `mine::Paths` give each change's path as the state is when it's made | done: tested, with two blocks mined, proven and taken in a slow test; the network's beginning and mining in the node to come |
 | `block_check` module: whether a block after the tip is one to take: its bytes, the header following the tip, its statement, its work, the chain's proof, and then the state, cheapest first and nothing changed until the last | done: tested; nothing allocated; every block taken goes through it |

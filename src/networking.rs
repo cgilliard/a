@@ -1,7 +1,7 @@
 //! The network thread: it runs the keeper ([`crate::keeper`]) on the packets
 //! the reader hands it, the peer table's connections, a clock, and its own
-//! copy of the socket; and, when the node mines, hands the miner its jobs and
-//! takes its blocks ([`crate::mining::Exchange`]).
+//! copy of the socket; and, when the node mines, tells the miner what to mine on
+//! and takes its blocks ([`crate::mining::Exchange`]).
 //!
 //! - **Packets** come by a queue of [`QUEUE`] slots, a packet each, made
 //!   once: the reader never waits on it, and drops what doesn't fit. What peers
@@ -12,7 +12,9 @@
 //!   starts too. It's handed one thing to do at a time, with the store, and gives
 //!   that back by the same queue; meanwhile all else goes on here. Only the prompt
 //!   waits for it, as what it asks may be in the store; and the miner, whose next
-//!   job is after the block.
+//!   block goes after that one.
+//! - **The miner** ([`crate::mining`]) is started here too. It chooses what its
+//!   blocks have by itself: all it's told is the tip.
 //! - **Peers** each have a slot while they're connected ([`Links`]).
 //! - **Its wait** is on the queue, for as long as the keeper has nothing
 //!   due, and no longer than [`links::LINKS_EVERY`].
@@ -21,6 +23,7 @@
 //! as it can't go on: it's logged, and the node goes on without a chain.
 
 use crate::aux_node::Aux;
+use crate::aux_own::STAMPS_MOST;
 use crate::block_bytes;
 use crate::block_check::Rules;
 use crate::chain::{self, Done, Order};
@@ -33,7 +36,7 @@ use crate::keeper::{self, Keeper, Sizes};
 use crate::links::{self, Change, Inbound, Links};
 use crate::logger::Logger;
 use crate::mempool;
-use crate::mining::{self, Exchange, Job};
+use crate::mining::{self, Exchange, Mining};
 use crate::packet::Type;
 use crate::panic_log::named_thread;
 use crate::peers::Peers;
@@ -136,9 +139,10 @@ impl Queue {
 		}
 	}
 
-	/// Says the miner handed a block in. If the queue is full, it's seen
-	/// within `LINKS_EVERY` anyway.
-	pub fn mined(&self) {
+	/// Says a block was handed in, as the miner does. If the queue is full, it's
+	/// seen within `LINKS_EVERY` anyway.
+	#[cfg(test)]
+	fn mined(&self) {
 		let _ = self.blocks.try_send(Message::Mined);
 	}
 
@@ -171,6 +175,7 @@ pub struct NetworkThread {
 	#[cfg(any(test, feature = "dev"))]
 	no_proofs: bool,
 	exchange: Option<Arc<Exchange>>,
+	mining: Option<(Mining, usize)>,
 	wallet: Option<Wallet>,
 	aux: Option<Aux>,
 	give_out: u32,
@@ -194,8 +199,12 @@ pub struct Parts {
 	/// builds only: see `dev`).
 	#[cfg(any(test, feature = "dev"))]
 	pub no_proofs: bool,
-	/// When the node mines: where the miner's jobs and blocks go.
+	/// When the node mines: where the miner is told what to mine on, and hands in
+	/// its blocks.
 	pub exchange: Option<Arc<Exchange>>,
+	/// The miner, to be started, and the most leaves a block's proof may take
+	/// (`--mine-leaves`). (None in tests that hand blocks in themselves.)
+	pub mining: Option<(Mining, usize)>,
 	/// The node's wallet, if it has one; and how many of its addresses are
 	/// given out (`--max-addresses`).
 	pub wallet: Option<Wallet>,
@@ -226,11 +235,18 @@ impl NetworkThread {
 			#[cfg(any(test, feature = "dev"))]
 			no_proofs: parts.no_proofs,
 			exchange: parts.exchange,
+			mining: parts.mining,
 			wallet: parts.wallet,
 			aux: parts.aux,
 			give_out: parts.give_out,
 		};
 		(thread, send)
+	}
+
+	/// Whether it starts a miner.
+	#[cfg(test)]
+	pub(crate) fn mines(&self) -> bool {
+		self.mining.is_some()
 	}
 
 	/// Starts it. It runs until every end of its queue is gone, or the
@@ -241,9 +257,13 @@ impl NetworkThread {
 
 	fn run(self) {
 		let mut logger = self.logger.try_clone().expect("a logger that's open");
-		let mut others = Vec::with_capacity(3);
+		let mut others = Vec::with_capacity(4);
+		let exchange = self.exchange.clone();
 		if let Err(error) = self.keep(&mut others) {
 			logger.log(format_args!("Chain stopped: {error}"));
+		}
+		if let Some(exchange) = exchange {
+			exchange.close();
 		}
 		// (If this stopped alone, what's there goes on being served.)
 		for other in others {
@@ -251,8 +271,8 @@ impl NetworkThread {
 		}
 	}
 
-	/// The thread's loop. The serving thread, the mempool thread and the chain
-	/// thread, which it starts, are left in `others`.
+	/// The thread's loop. The serving thread, the mempool thread, the chain thread
+	/// and the miner, which it starts, are left in `others`.
 	fn keep(self, others: &mut Vec<thread::JoinHandle<()>>) -> Result<(), Error> {
 		let nodes = main_nodes();
 		let mut checking = Checking::new(&nodes, &chained::MAIN);
@@ -313,6 +333,7 @@ impl NetworkThread {
 		};
 		// It ends with this thread, and doesn't keep it going.
 		let back = Arc::downgrade(&self.blocks);
+		let to_miner = Weak::clone(&back);
 		let (chain, failed) = (Arc::clone(&self.blocks), self.blocks);
 		// (If the queue's full, that's seen soon anyway.)
 		let followed = move || {
@@ -326,6 +347,23 @@ impl NetworkThread {
 			let network = back.upgrade();
 			network.is_some_and(|network| network.send(Message::Done(done)).is_ok())
 		}));
+		if let (Some((mining, leaves)), Some(exchange)) = (self.mining, &self.exchange) {
+			let of_failed = Weak::clone(&to_miner);
+			// (If the queue's full, that's seen soon anyway.)
+			let handed_in = move || {
+				if let Some(network) = to_miner.upgrade() {
+					let _ = network.try_send(Message::Mined);
+				}
+			};
+			let failed = move |error| {
+				if let Some(network) = of_failed.upgrade() {
+					let _ = network.send(Message::Failed(error));
+				}
+			};
+			let choosing = keeper.choosing(leaves)?;
+			let (handed_in, failed) = (Box::new(handed_in), Box::new(failed));
+			others.push(mining.spawn(Arc::clone(exchange), choosing, handed_in, failed));
+		}
 		let mempool = self.mempool;
 		let mut wire = Wire {
 			to: links::Wire::new(peers, self.socket, self.logger, self.verbose),
@@ -340,9 +378,9 @@ impl NetworkThread {
 		let mut links = Links::new(peers, self.peers.clone());
 		let started = Instant::now();
 		let clock = || started.elapsed().as_micros() as Micros;
-		let mut job = Job::new();
 		let mut mined = Vec::with_capacity(block_bytes::MOST);
 		touch::vec(&mut mined, 0);
+		let mut leaves = Vec::with_capacity(STAMPS_MOST);
 		let mut exchange = self.exchange;
 		let (mut moves, mut told) = (None, keeper.moves());
 		// What's asked at the prompt while the chain thread has the store. (It's
@@ -385,10 +423,10 @@ impl NetworkThread {
 				}
 			}
 			if let Some(on) = &exchange
-				&& let Some(made) = on.take_block(&mut mined)
+				&& let Some(made) = on.take_block(&mut mined, &mut leaves)
 			{
 				// Told of at once, if it's taken.
-				keeper.mined(&mined, made, at.1, &mut wire)?;
+				keeper.mined((&mined, &leaves), made, at.1, &mut wire)?;
 				soon = true;
 			}
 			while !asked.is_empty() && !keeper.is_applying() {
@@ -413,12 +451,12 @@ impl NetworkThread {
 			// Once the mempool has what's for the block after the tip.
 			if let Some(on) = &exchange
 				&& moves != Some(keeper.moves())
-				&& keeper.may_choose()
+				&& keeper.may_post()
 			{
 				moves = Some(keeper.moves());
-				match keeper.job(&mut job)? {
-					true => on.post(&job),
-					false => on.withdraw(),
+				match keeper.post()? {
+					Some(post) => on.post(post),
+					None => on.withdraw(),
 				}
 			}
 		}
@@ -607,7 +645,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_thread_hands_out_jobs_and_takes_what_s_mined_as_any_block() {
+	fn the_thread_says_what_to_mine_on_and_takes_what_s_mined_as_any_block() {
 		// The chain's proof is checked for real: one of the quick provers'
 		// isn't one, so mining stops.
 		let line = "A block this node made isn't one: Proof";
@@ -645,13 +683,13 @@ mod tests {
 
 	/// Has a chain thread, checking proofs or not, take a block that the
 	/// quick provers made, changed by `change`; and it's to have logged
-	/// `line`. A job of the tip comes as it starts, the block's made on it
-	/// and handed back, and another job comes if it's taken. A packet from
+	/// `line`. It says to mine on the tip as it starts, the block's made on that
+	/// and handed back, and it says the next tip if it's taken. A packet from
 	/// an address that isn't a peer's is let go. With its queue gone, the
 	/// thread ends.
 	fn mined(name: &str, no_proofs: bool, change: impl FnOnce(&mut Vec<u8>), line: &str) {
 		use crate::mine::Miner;
-		use crate::mining::tests::{Quick, begins};
+		use crate::mining::tests::{Quick, begins, job_on};
 		use crate::mining::{Proves, mine_on};
 		let dir = crate::test_support::temp_dir(name);
 		let begins = begins();
@@ -670,8 +708,11 @@ mod tests {
 			..crate::logger::LogConfig::default()
 		};
 		let exchange = Arc::new(Exchange::new());
+		let store = crate::store::open(&dir, &begins.first(), &rules).unwrap();
+		// What its miner would read, once it's told of the tip.
+		let job = job_on(&store);
 		let (thread, queue) = NetworkThread::new(Parts {
-			store: crate::store::open(&dir, &begins.first(), &rules).unwrap(),
+			store,
 			sync: crate::sync_file::open(&dir).unwrap(),
 			rules,
 			sizes: Sizes {
@@ -680,7 +721,6 @@ mod tests {
 				crew: 1,
 				pool: 1 << 20,
 				relay: crate::pool::Rules::DEFAULT,
-				mine_leaves: 4,
 			},
 			serving: SERVING,
 			key: [1; 32],
@@ -690,14 +730,14 @@ mod tests {
 			verbose: None,
 			no_proofs,
 			exchange: Some(Arc::clone(&exchange)),
+			mining: None,
 			wallet: None,
 			aux: None,
 			give_out: 20,
 		});
 		let running = thread.spawn();
-		let mut job = Job::new();
-		exchange.take(&mut job);
-		assert_eq!(job.header, begins.first());
+		let tip = || exchange.take().expect("a post").header;
+		assert_eq!(tip(), job.header);
 		let mut quick = Quick::new(false);
 		let mut chained = quick.chained();
 		let mut miner = Miner::new(crate::network::DEV, 1024);
@@ -714,7 +754,7 @@ mod tests {
 			|| false,
 		);
 		change(&mut bytes);
-		assert!(exchange.hand_in(&bytes, made.unwrap().unwrap()));
+		assert!(exchange.hand_in(&bytes, &[], made.unwrap().unwrap()));
 		queue
 			.packet(&[0; 22], SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
 			.unwrap();
@@ -730,15 +770,15 @@ mod tests {
 			assert_eq!(said.starts_with("Block 1 "), taken, "{said}");
 		}
 		if taken {
-			exchange.take(&mut job);
-			assert_eq!(job.header.before, begins.first().id());
+			assert_eq!(tip().before, begins.first().id());
 		}
 		// It goes through what's queued, and then ends.
 		drop(queue);
 		running.join().unwrap();
 		let log = std::fs::read_to_string(&log).unwrap();
 		assert!(log.contains(line), "not logged: {line}: {log}");
-		assert!(!exchange.fresh());
+		// Nor is there any more to mine on.
+		assert!(exchange.take().is_none());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -764,7 +804,6 @@ mod tests {
 				crew: 1,
 				pool: 1 << 20,
 				relay: crate::pool::Rules::DEFAULT,
-				mine_leaves: 4,
 			},
 			serving: SERVING,
 			key: [1; 32],
@@ -774,11 +813,12 @@ mod tests {
 			verbose: None,
 			no_proofs: true,
 			exchange: Some(Arc::clone(&exchange)),
+			mining: None,
 			wallet: None,
 			aux: None,
 			give_out: 20,
 		});
-		// It can't get past its first job for the miner, before it has taken
+		// It can't get past what it first has to say to the miner, before it has taken
 		// any packet at all.
 		let held = exchange.hold();
 		let running = thread.spawn();
@@ -812,6 +852,71 @@ mod tests {
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
+	/// The miner, on a thread of its own, is told each tip and hands in the block
+	/// after it, to the height it mines to: and ends with the thread that told it.
+	#[test]
+	fn the_miner_goes_from_block_to_block() {
+		use crate::serving::tests::Asker;
+		let dir = crate::test_support::temp_dir("chain-miner");
+		let begins = crate::mining::tests::begins();
+		let rules = begins.rules();
+		let asker = Asker::new();
+		let log = crate::logger::LogConfig {
+			path: Some(dir.join("main.log")),
+			..crate::logger::LogConfig::default()
+		};
+		let logger = Logger::without_stderr(log).unwrap();
+		let how = mining::How {
+			last: Some(5),
+			every: None,
+			unproven: true,
+		};
+		let (rng, to) = (crate::rand::Rng::new().unwrap(), [7; 32]);
+		let miner = Mining::new(to, (begins, how), logger.try_clone().unwrap(), rng);
+		let exchange = Arc::new(Exchange::new());
+		let (thread, queue) = NetworkThread::new(Parts {
+			store: crate::store::open(&dir, &begins.first(), &rules).unwrap(),
+			sync: crate::sync_file::open(&dir).unwrap(),
+			rules,
+			sizes: Sizes {
+				peers: 2,
+				rooms: 1,
+				crew: 1,
+				pool: 1 << 20,
+				relay: crate::pool::Rules::DEFAULT,
+			},
+			serving: SERVING,
+			key: [1; 32],
+			socket: asker.ours.try_clone().unwrap(),
+			peers: Arc::downgrade(&asker.table),
+			logger,
+			verbose: None,
+			no_proofs: true,
+			exchange: Some(Arc::clone(&exchange)),
+			mining: Some((miner, 1)),
+			wallet: None,
+			aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
+			give_out: 20,
+		});
+		assert!(thread.mines());
+		let running = thread.spawn();
+		let says = |line: &str, start: &str| {
+			let said = queue.ask(console::Request::Line(line.into()));
+			matches!(said, Some(console::Reply::Text(said)) if said.starts_with(start))
+		};
+		crate::test_support::wait_until("the last block", || says("status", "Block 5 "));
+		drop(queue);
+		running.join().unwrap();
+		assert!(exchange.take().is_none());
+		let log = std::fs::read_to_string(dir.join("main.log")).unwrap();
+		for height in 1..=5 {
+			assert!(log.contains(&format!("Mined block {height}")), "{log}");
+		}
+		assert!(!log.contains("stopped"), "{log}");
+		drop(asker);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
 	#[test]
 	fn whether_the_node_mines_is_said_as_a_file_s_published() {
 		for mines in [true, false] {
@@ -832,7 +937,6 @@ mod tests {
 					crew: 1,
 					pool: 1 << 20,
 					relay: crate::pool::Rules::DEFAULT,
-					mine_leaves: 4,
 				},
 				serving: SERVING,
 				key: [1; 32],
@@ -842,6 +946,7 @@ mod tests {
 				verbose: None,
 				no_proofs: false,
 				exchange: mines.then(|| Arc::new(Exchange::new())),
+				mining: None,
 				wallet: None,
 				aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
 				give_out: 20,
@@ -872,7 +977,6 @@ mod tests {
 			crew: 1,
 			pool: 1 << 20,
 			relay: crate::pool::Rules::DEFAULT,
-			mine_leaves: 4,
 		};
 		let any = |_: &[u8], _: &Hash, _: &Hash| true;
 		let mut keeper = Keeper::new((store, sync), (rules, any), sizes, [1; 32]).unwrap();

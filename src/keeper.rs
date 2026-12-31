@@ -24,15 +24,16 @@
 //!   another thread ([`crate::chain`]), a block at a time: the store is handed over
 //!   with what to do ([`Out::order`]), and comes back when it's done
 //!   ([`Keeper::done`]). Meanwhile all else goes on here, by what was known of the
-//!   chain before ([`Known`]). Only what needs the store itself waits: a job for the
-//!   miner, an answer at the prompt, and taking a state.
+//!   chain before ([`Known`]). Only what needs the store itself waits: an answer at
+//!   the prompt, and taking a state. And the miner waits for a block to go on from.
 //! - **A block is passed on before it's applied:** as soon as it's here and its
 //!   header's work and its chain's proof have been checked, if it's the last of our
 //!   chain and goes on from the store's tip ([`World::pass_on`]).
 //! - **A block mined here** is taken as any is, if it's after the tip and
-//!   nothing is being synced; and a job ([`Job`]) is to be had only then. Its
-//!   transactions are the mempool's, once that has followed the chain to our tip
-//!   ([`Keeper::may_choose`]).
+//!   nothing is being synced; and only then is the miner told to go on from the tip
+//!   ([`Keeper::post`]), once the mempool has followed the chain there
+//!   ([`Keeper::may_post`]). What its block has the miner chooses itself, by what
+//!   [`Keeper::choosing`] gives it.
 //! - **A `TIP`** of our tip goes to each peer as it connects, to all when
 //!   the tip moves, and to all every [`TIPS_EVERY`].
 
@@ -42,21 +43,21 @@ use crate::aux_get::{self, Get, Next};
 use crate::aux_kept::{Kept, Why};
 use crate::aux_node::{self, Aux};
 use crate::aux_own::Mine;
-use crate::aux_tree::{self, Position};
-use crate::block_body;
+use crate::aux_tree::{self, Leaf, Position};
 use crate::block_bytes;
 use crate::block_check::{self, Refused, Rules, Tip as After};
 use crate::chain::{Came, Done, Order, Task};
+use crate::choosing::Choosing;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::{self, Batch, FIRST_RTT, Fetch, Micros, SECOND};
 use crate::header::{Header, MEDIAN};
 use crate::header_sync::{self, Chain, HeaderSync, Told};
 use crate::mempool::{self, Mempool};
-use crate::mining::{Hex, Job, Made};
+use crate::mining::{Hex, Made, Post};
 use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
 use crate::peers::Link;
-use crate::pool::{self, Pool, Refusal, Texts, Worth};
+use crate::pool::{self, Pool, Refusal, Texts};
 use crate::serving::Reads;
 use crate::stamp::BRANCH;
 use crate::state::MAX_CHANGES;
@@ -64,7 +65,6 @@ use crate::store::{self, Ahead, Known, Store};
 use crate::sync_file::{Ours, SyncFile};
 use crate::target::Work;
 use crate::touch;
-use crate::transaction::Transaction;
 use crate::wallet::{Incoming, Kind, Stage, Wallet};
 
 /// What the pool's signatures are checked with, and the wallet's keys made
@@ -134,9 +134,6 @@ pub struct Sizes {
 	/// rules it holds them to.
 	pub pool: usize,
 	pub relay: pool::Rules,
-	/// The most leaves of a block's proof our miner takes on
-	/// (`--mine-leaves`).
-	pub mine_leaves: usize,
 }
 
 /// What came of asking to fetch a file (`file get`).
@@ -328,10 +325,6 @@ struct World<P> {
 	/// and the rules it holds them to.
 	texts: Texts,
 	relay: pool::Rules,
-	/// Their IDs, the best paying first, as a block is chosen; and how many
-	/// leaves a block's proof may take.
-	best: Vec<(Hash, Worth)>,
-	mine_leaves: usize,
 	/// The node's wallet, if it has one; and when its file was written
 	/// last, in seconds.
 	wallet: Option<Wallet>,
@@ -367,6 +360,13 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		let world = &self.world;
 		let pool = Pool::of(crate::network::MAIN, world.relay, world.texts.clone());
 		Mempool::new(pool, world.peers.len(), world.store().followed_by()?, key)
+	}
+
+	/// What the miner chooses by what its blocks have, each with a proof of at most
+	/// `leaves` leaves. Allocates.
+	pub fn choosing(&self, leaves: usize) -> Result<Choosing<File>, Error> {
+		let readers = self.world.store().followed_by()?;
+		Ok(Choosing::new(readers, self.world.texts.clone(), leaves))
 	}
 }
 
@@ -458,8 +458,6 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			spent,
 			texts: Texts::new(sizes.pool),
 			relay: sizes.relay,
-			best: Vec::new(),
-			mine_leaves: sizes.mine_leaves,
 			wallet: None,
 			wallet_saved: 0,
 			again: Vec::new(),
@@ -468,7 +466,6 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			block: vec![0; block_bytes::MOST],
 			packet: [0; MAX_PACKET_SIZE],
 		};
-		world.best.reserve_exact(world.texts.most());
 		world.read_tip()?;
 		world.look();
 		world.moves = 0;
@@ -531,8 +528,8 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		self.world.aux.as_mut()
 	}
 
-	/// `f`, on our miner's leaves: the miner's given a new job, as what its
-	/// blocks commit to may have changed. None if there are none.
+	/// `f`, on our miner's leaves: the miner is told anew what to mine on, as what
+	/// its blocks commit to may have changed. None if there are none.
 	pub fn aux_mine<R>(&mut self, f: impl FnOnce(&mut Mine) -> R) -> Option<R> {
 		let aux = self.world.aux.as_mut()?;
 		self.world.moves += 1;
@@ -648,15 +645,17 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		self.world.mines
 	}
 
-	/// How many times the tip has moved, or [`Keeper::mines`] changed: a job
-	/// for the miner is due when it changes.
+	/// How many times the tip has moved, or [`Keeper::mines`] or our own leaves
+	/// changed: the miner is due to be told what to mine on when it changes. Whenever
+	/// the state is after another block, it does: a miner that found it so, and made
+	/// nothing, waits to be told.
 	pub fn moves(&self) -> u64 {
 		self.world.moves
 	}
 
-	/// Whether it's time to choose what the next block has ([`Keeper::job`]): not
+	/// Whether it's time to tell the miner what to mine on ([`Keeper::post`]): not
 	/// until the mempool has done all that our tip asks, unless there's to be no block.
-	pub fn may_choose(&self) -> bool {
+	pub fn may_post(&self) -> bool {
 		!self.mines() || (!self.is_applying() && self.world.followed())
 	}
 
@@ -811,12 +810,12 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		Ok(wake)
 	}
 
-	/// The block `bytes`, mined here as `made` says, at `secs`: what came of it.
-	/// It's checked, all but what it does to the state, and then it goes the way of
-	/// any block told of.
+	/// The block `bytes`, whose header commits to `leaves`, mined here as `made`
+	/// says, at `secs`: what came of it. It's checked, all but what it does to the
+	/// state, and then it goes the way of any block told of.
 	pub fn mined(
 		&mut self,
-		bytes: &[u8],
+		(bytes, leaves): (&[u8], &[Leaf]),
 		made: Made,
 		secs: u64,
 		out: &mut impl Out,
@@ -839,6 +838,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 				return Ok(Mined::Refused(refused));
 			}
 		};
+		if let Some(aux) = &mut world.aux {
+			aux.mine.handed_in(&header.aux, leaves);
+		}
 		let took = world.take_after((&header, &header.id()), outputs, bytes, Some(made), out);
 		world.look();
 		world.after()?;
@@ -883,30 +885,23 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		world.after()
 	}
 
-	/// Into `into`, a job for the miner: of our tip, with the transactions
-	/// of the pool that pay best a byte, as many as a block may have and our
-	/// miner proves (`--mine-leaves`). False, and nothing in `into`, while there's
-	/// nothing to mine ([`Keeper::mines`]). Allocates nothing, but to build an error.
-	pub fn job(&mut self, into: &mut Job) -> Result<bool, Error> {
+	/// What the miner is to make a block after: our tip. None while there's nothing
+	/// to mine ([`Keeper::mines`]). Allocates only as our own leaves change.
+	pub fn post(&mut self) -> Result<Option<Post>, Error> {
 		let world = &mut self.world;
-		let Some(store) = world.store.as_deref_mut().filter(|_| world.mines) else {
-			return Ok(false);
+		let Some(store) = world.store.as_deref().filter(|_| world.mines) else {
+			return Ok(None);
 		};
-		into.of(store, &mut world.block, &mut world.spent)?;
-		world.fill(into)?;
-		into.aux = match &mut world.aux {
+		let leaves = match &mut world.aux {
 			Some(aux) => {
 				let known = &world.known;
 				let id_at = |height| known.header(height).ok().flatten().map(|h| h.id());
 				aux.mine.undone(id_at)?;
-				let stamps = into
-					.transactions()
-					.map(|tx| tx.transaction().stamp().copied());
-				aux.mine.with_stamps(stamps.flatten())
+				Some(aux.mine.laid())
 			}
-			None => [0; 32],
+			None => None,
 		};
-		Ok(true)
+		Post::of(store, leaves).map(Some)
 	}
 }
 
@@ -942,75 +937,6 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		result
 	}
 
-	/// Into `job`, the transactions of the pool for the block: the best
-	/// paying a byte first, each passed over that the block hasn't room
-	/// for: its bytes (`state::MAX_BODY`), its leaves (`mine_leaves`), with
-	/// the reward, and the job's room; or that isn't for the next block, as
-	/// one whose height was undone. Allocates nothing, but to build an error.
-	///
-	/// The block begins with what the root's leaf has room for: that's a leaf
-	/// with no other. The rest are in leaves ahead, each with another that does
-	/// what it lists. And policies are in leaves ahead of their own. One in the
-	/// middle of the rest would close a leaf that has room to spare, and so would
-	/// what comes after it: so they go last, and with them, where their leaves
-	/// have room left, what those before haven't room for.
-	fn fill(&mut self, job: &mut Job) -> Result<(), Error> {
-		use crate::block_proof::{Leaves, OUR_ROOMS};
-		use crate::mining::Goes;
-		use crate::state::MAX_BODY;
-		use crate::state_tree::OUTPUT;
-		let mut best = std::mem::take(&mut self.best);
-		self.texts.best(&mut best);
-		// The root's leaf, and those of what goes ahead, and last.
-		let after = Leaves::after_others(&OUR_ROOMS);
-		let mut leaves = [Leaves::new(&OUR_ROOMS), after, after];
-		let most = self.mine_leaves;
-		let with = |leaves: &[Leaves; 3], transaction: &Transaction, goes: Goes| {
-			let bound = transaction.has_policies();
-			// (Last, with none there yet, one that isn't bound takes as many leaves
-			// more as ahead: so it's never the first there.)
-			let may = match goes {
-				Goes::First => leaves[0].roots_holds(transaction),
-				Goes::Ahead => !bound,
-				Goes::Last => true,
-			};
-			let mut leaves = *leaves;
-			leaves[goes as usize].add(transaction);
-			let count: usize = leaves.iter().map(Leaves::count).sum();
-			(may && count <= most).then_some((leaves, goes))
-		};
-		// The reward is always there.
-		let mut body = OUTPUT;
-		for (id, _) in &best {
-			// (It may have gone since they were listed.)
-			let Some(len) = self.texts.read(id, &mut self.block) else {
-				continue;
-			};
-			let bytes = &self.block[..len];
-			let transaction = Transaction::read(bytes).expect("held");
-			let (spends, outputs) = (transaction.positions().len(), transaction.outputs().len());
-			let more = block_body::body_bytes(&transaction);
-			if body + more > MAX_BODY || !job.has_room(bytes.len(), spends, outputs) {
-				continue;
-			}
-			let mut places = [Goes::First, Goes::Ahead, Goes::Last].into_iter();
-			let room = places.find_map(|goes| with(&leaves, &transaction, goes));
-			let Some((counted, goes)) = room else {
-				continue;
-			};
-			match job.add_in(goes, bytes, self.store().state()) {
-				Ok(true) => (leaves, body) = (counted, body + more),
-				Ok(false) => {}
-				Err(e) => {
-					self.best = best;
-					return Err(e);
-				}
-			}
-		}
-		self.best = best;
-		Ok(())
-	}
-
 	/// The block `header`, ours, is the chain's: the leaves it commits to,
 	/// if they're known, are held, to serve. Allocates.
 	fn mined_aux(&mut self, header: &Header, out: &mut impl Out) {
@@ -1037,7 +963,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			}
 			Ok(None) => {
 				out.log(format_args!(
-					"The aux leaves of block {height} aren't known here: ours changed as it was made"
+					"The aux leaves of block {height} aren't known here"
 				));
 				Ok(())
 			}
@@ -2289,6 +2215,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	/// The tip's block has been undone.
 	fn undone(&mut self) -> Result<(), Error> {
 		self.undone += 1;
+		self.moves += 1;
 		// What of the wallet's was in it is given to the pool again, later.
 		if let Some(wallet) = &mut self.wallet {
 			let store = self.store.as_deref().expect("the store is here");
@@ -2923,7 +2850,7 @@ mod tests {
 	use crate::genesis::Genesis;
 	use crate::mine::Miner;
 	use crate::mining::tests::{Quick, begins, state_and_work};
-	use crate::mining::{Proves, mine_on, now};
+	use crate::mining::{Job, Proves, mine_on, now};
 	use crate::network::{DEV, MAIN};
 	use crate::policy::{Policy, Way};
 	use crate::pool::Refusal;
@@ -2935,7 +2862,7 @@ mod tests {
 	use crate::store;
 	use crate::sync_file;
 	use crate::test_support::{FuzzRng, allocations_during, temp_dir};
-	use crate::transaction::{Address, Draft, Input, Using, output};
+	use crate::transaction::{Address, Draft, Input, Transaction, Using, output};
 	use crate::wallet::{self, Amount, Keys, Kind, Stage};
 	use std::cell::Cell;
 	use std::fs::{self, File};
@@ -2957,7 +2884,6 @@ mod tests {
 		crew: 2,
 		pool: 1 << 20,
 		relay: pool::Rules::DEFAULT,
-		mine_leaves: 4,
 	};
 
 	/// The most packets a node sends between steps.
@@ -3056,6 +2982,8 @@ mod tests {
 		clock: Micros,
 		serving: Serving,
 		reads: AtOnce,
+		/// What its miner chooses by.
+		choosing: Choosing<File>,
 		sent: Sent,
 		dir: PathBuf,
 		wake: Micros,
@@ -3149,6 +3077,7 @@ mod tests {
 			Self {
 				reads: AtOnce::new(keeper.reads().unwrap()),
 				serving: Serving::new(SIZES.peers, &sizes),
+				choosing: keeper.choosing(4).unwrap(),
 				applier: Applier::new(rules),
 				slow: None,
 				applied: None,
@@ -3187,11 +3116,15 @@ mod tests {
 			self.pool()
 		}
 
-		/// The job the miner is given, into `job`: whether there's one.
+		/// What its miner makes a block of, into `job`: whether it's to make one.
 		fn job(&mut self, job: &mut Job) -> bool {
 			self.pool_at_tip();
-			assert!(self.keeper.may_choose());
-			self.keeper.job(job).unwrap()
+			assert!(self.keeper.may_post());
+			let Some(post) = self.keeper.post().unwrap() else {
+				return false;
+			};
+			assert!(self.choosing.job(&post, job, || false).unwrap());
+			true
 		}
 
 		/// What its prompt is answered: to `request`.
@@ -3247,8 +3180,12 @@ mod tests {
 				}
 				self.applied = None;
 				let order = self.sent.order.take().unwrap();
+				let was = (self.keeper.world.known.state().tip, self.keeper.moves());
 				let done = self.applier.carry_out(order);
 				self.keeper.done(done, at, &mut self.sent).unwrap();
+				// The miner is told of whatever moves the state.
+				let is = (self.keeper.world.known.state().tip, self.keeper.moves());
+				assert!(was.0 == is.0 || was.1 != is.1);
 				(self.wake, next) = (0, at.0);
 			}
 			next
@@ -3287,20 +3224,27 @@ mod tests {
 
 		/// The same, each paying `to`.
 		fn mine_to(&mut self, blocks: u32, to: crate::transaction::Address) -> Vec<Hash> {
+			self.mine_as(blocks, to, |_| {})
+		}
+
+		/// The same, with `meanwhile` done as each is made: once what it has is chosen.
+		fn mine_as(
+			&mut self,
+			blocks: u32,
+			to: crate::transaction::Address,
+			mut meanwhile: impl FnMut(&mut Self),
+		) -> Vec<Hash> {
 			let rules = self.rules;
 			let mut quick = Quick::new(false);
 			let mut chained = quick.chained();
 			let mut miner = Miner::new(DEV, 1024);
-			let (mut given, mut job) = (Job::new(), Job::new());
-			let exchange = crate::mining::Exchange::new();
+			let mut job = Job::new();
 			let mut bytes = Vec::with_capacity(block_bytes::MOST);
 			let mut rng = Rng::new().unwrap();
 			let mut ids = Vec::new();
 			for _ in 0..blocks {
-				// Handed over as the node hands it to its miner's thread.
-				assert!(self.job(&mut given));
-				exchange.post(&given);
-				exchange.take(&mut job);
+				assert!(self.job(&mut job));
+				meanwhile(self);
 				let to = (to, &mut rng);
 				let made = mine_on(
 					&job,
@@ -3314,13 +3258,13 @@ mod tests {
 				let made = made.unwrap().unwrap();
 				let mined = self
 					.keeper
-					.mined(&bytes, made, now(), &mut self.sent)
+					.mined((&bytes, &job.leaves), made, now(), &mut self.sent)
 					.unwrap();
 				assert_eq!(mined, Mined::Taken(job.header.height + 1));
 				self.apply((self.clock, now()));
-				// The next job waits till the mempool has followed. (There's none,
-				// and that's known, while a block's yet to be applied.)
-				assert_eq!(self.keeper.may_choose(), self.keeper.is_applying());
+				// The next waits till the mempool has followed. (There's none, and
+				// that's known, while a block's yet to be applied.)
+				assert_eq!(self.keeper.may_post(), self.keeper.is_applying());
 				let header = bytes[..crate::header::BYTES].try_into().unwrap();
 				ids.push(Header::from_bytes(header).id());
 			}
@@ -5669,10 +5613,38 @@ mod tests {
 		net.run(|net| net.nodes[1].logged("Fetched file "));
 	}
 
-	/// The leaves of a block of ours aren't known if they've changed twice
-	/// since it was begun: the block's taken all the same.
+	/// What a block of ours commits to is known, however often ours changed as it was
+	/// made: the miner hands its leaves in with it.
 	#[test]
-	fn a_block_of_leaves_since_changed_is_taken_without_them() {
+	fn a_block_s_leaves_are_known_though_ours_have_changed() {
+		let mut a = Node::new("keeper-leaves-since");
+		with_aux(&mut a);
+		let keep = |a: &mut Node, at: u8| {
+			let value = Hex(&[at + 1; 32]).to_string();
+			said_text(a, &format!("aux keep 4 {at} {value}"));
+		};
+		keep(&mut a, 0);
+		a.mine_as(1, [7; 32], |a| {
+			keep(a, 1);
+			keep(a, 2);
+		});
+		assert!(!a.logged("The aux leaves of block 1 aren't known here"));
+		let held = |a: &Node| a.keeper.aux().unwrap().kept.held().len();
+		assert_eq!(held(&a), 1);
+		let of = |a: &Node, height| {
+			let id = a.keeper.store().header(height).unwrap().unwrap().id();
+			let kept = &a.keeper.aux().unwrap().kept;
+			kept.leaves(&id).unwrap().len()
+		};
+		assert_eq!(of(&a, 1), 1);
+		// The next has all three.
+		a.mine(1);
+		assert_eq!((held(&a), of(&a, 2)), (2, 3));
+	}
+
+	/// A block of ours whose leaves aren't known here is taken all the same.
+	#[test]
+	fn a_block_of_leaves_not_known_is_taken_without_them() {
 		let mut a = Node::new("keeper-changed-leaves");
 		with_aux(&mut a);
 		let one = Hex(&[1; 32]).to_string();
@@ -5683,7 +5655,7 @@ mod tests {
 		b.mine(1);
 		let header = *b.keeper.tip();
 		a.keeper.world.mined_aux(&header, &mut a.sent);
-		assert!(a.logged("The aux leaves of block 1 aren't known here: "));
+		assert!(a.logged("The aux leaves of block 1 aren't known here"));
 		assert!(a.keeper.aux().unwrap().kept.held().is_empty());
 	}
 
@@ -7417,7 +7389,7 @@ mod tests {
 		assert_eq!(ids, [offered[1], offered[2], offered[0]]);
 		// Of one leaf: the root's room is of 16 heads and 15 signers, and
 		// the reward is a head.
-		node.keeper.world.mine_leaves = 1;
+		node.choosing.leaves = 1;
 		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 3);
 		node.mine(1);
@@ -7438,12 +7410,72 @@ mod tests {
 		node.offer(draft.as_bytes(), now()).unwrap();
 		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 0);
-		node.keeper.world.mine_leaves = 2;
+		node.choosing.leaves = 2;
 		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 0);
-		node.keeper.world.mine_leaves = 3;
+		node.choosing.leaves = 3;
 		assert!(node.job(&mut job));
 		assert_eq!(job.transactions().count(), 1);
+	}
+
+	/// What the miner's told is a tip, and it reads the rest when it comes to it: so
+	/// its block has what the pool took in since, and none is made after a tip that's
+	/// gone.
+	#[test]
+	fn what_a_block_has_is_chosen_as_it_s_begun() {
+		let key = SecretKey::<Signing>::generate(&mut Rng::new().unwrap());
+		let mut node = Node::new("keeper-chosen-late");
+		node.mine_to(2, key.public_key().to_bytes());
+		let post = node.keeper.post().unwrap().unwrap();
+		let mut job = Job::new();
+		for (at, held) in [(0, 1), (1, 2)] {
+			let paying = payment(&node, &key, at, [9; 32], 1_000_000);
+			node.offer(&paying, now()).unwrap();
+			assert!(node.choosing.job(&post, &mut job, || false).unwrap());
+			assert_eq!(job.transactions().count(), held);
+			assert_eq!(job.header, *node.keeper.tip());
+		}
+		// Told to stop, it looks at no more: here, after the first.
+		let asked = std::cell::Cell::new(0);
+		let over = || asked.replace(asked.get() + 1) == 1;
+		assert!(!node.choosing.job(&post, &mut job, over).unwrap());
+		assert_eq!((asked.get(), job.transactions().count()), (2, 1));
+		// The next block took them. After the one before there's none to make, but
+		// after that there is; and again after the one before, if that's undone.
+		node.mine(1);
+		assert!(!node.choosing.job(&post, &mut job, || false).unwrap());
+		let next = node.keeper.post().unwrap().unwrap();
+		assert_eq!(next.header.before, post.header.id());
+		assert!(node.choosing.job(&next, &mut job, || false).unwrap());
+		assert_eq!((job.header, job.transactions().count()), (next.header, 0));
+		let store = node.keeper.world.store.as_deref_mut();
+		store.expect("the store is here").undo().unwrap();
+		assert!(!node.choosing.job(&next, &mut job, || false).unwrap());
+		assert!(node.choosing.job(&post, &mut job, || false).unwrap());
+		assert_eq!(job.header, post.header);
+	}
+
+	/// The network thread says only what to mine on, whatever waits for a block.
+	#[test]
+	fn telling_the_miner_what_to_mine_on_allocates_nothing() {
+		let mut node = Node::new("keeper-posts");
+		with_aux(&mut node);
+		let one = Hex(&[1; 32]).to_string();
+		said_text(&mut node, &format!("aux keep 4 0 {one}"));
+		node.mine(2);
+		let exchange = crate::mining::Exchange::new();
+		let mut tell = || exchange.post(node.keeper.post().unwrap().unwrap());
+		tell();
+		assert_eq!(allocations_during(tell), 0);
+		let post = exchange.take().unwrap();
+		assert_eq!(post.header, *node.keeper.tip());
+		assert_eq!((post.known, post.times[2]), (3, post.header.time));
+		// What our leaves were then the post has, whatever they are since.
+		let mut job = Job::new();
+		said_text(&mut node, "aux remove 4 0");
+		assert!(node.choosing.job(&post, &mut job, || false).unwrap());
+		assert_eq!((job.aux, job.leaves.len()), (post.header.aux, 1));
+		assert_eq!(node.keeper.aux().unwrap().mine.root(), [0; 32]);
 	}
 
 	/// Spends `coin`, at `at`, by the first way of `policy`, which no key signs:
@@ -7501,7 +7533,7 @@ mod tests {
 		}
 		let mut job = Job::new();
 		let mut order = |node: &mut Node, leaves: usize| {
-			node.keeper.world.mine_leaves = leaves;
+			node.choosing.leaves = leaves;
 			assert!(node.job(&mut job));
 			let mut counted = crate::block_proof::Leaves::new(&crate::block_proof::OUR_ROOMS);
 			let policies: Vec<bool> = (job.transactions())
@@ -7634,7 +7666,9 @@ mod tests {
 		b.mine(1);
 		let moves = b.keeper.moves();
 		assert_eq!(
-			b.keeper.mined(&bytes, made, now(), &mut b.sent).unwrap(),
+			b.keeper
+				.mined((&bytes, &[]), made, now(), &mut b.sent)
+				.unwrap(),
 			Mined::Old
 		);
 		assert_eq!(b.keeper.tip().height, 1);
@@ -7647,7 +7681,9 @@ mod tests {
 		assert_ne!(b.keeper.moves(), moves);
 		assert!(!b.job(&mut job));
 		assert_eq!(
-			b.keeper.mined(&bytes, made, now(), &mut b.sent).unwrap(),
+			b.keeper
+				.mined((&bytes, &[]), made, now(), &mut b.sent)
+				.unwrap(),
 			Mined::Syncing
 		);
 		net.run(|net| net.synced(1, 0));
@@ -8091,8 +8127,8 @@ mod tests {
 		assert!(took < SECOND / 4, "{took}");
 		let miner = &mut net.nodes[1];
 		assert!(miner.keeper.is_applying() && !miner.logged("Mined block 3 "));
-		// There's no job till it's the tip.
-		assert!(miner.keeper.may_choose() && !miner.keeper.job(&mut Job::new()).unwrap());
+		// There's nothing to mine on till it's the tip.
+		assert!(miner.keeper.may_post() && miner.keeper.post().unwrap().is_none());
 		net.run(|net| net.synced(1, 0));
 		let miner = &mut net.nodes[1];
 		assert!(miner.logged("Mined block 3 ") && !miner.logged("Took block 3 "));
@@ -8114,7 +8150,7 @@ mod tests {
 			proven: Duration::ZERO,
 			worked: Duration::ZERO,
 		};
-		let mined = (b.keeper.mined(&bytes, made, now(), &mut b.sent)).unwrap();
+		let mined = (b.keeper.mined((&bytes, &[]), made, now(), &mut b.sent)).unwrap();
 		assert_eq!(mined, Mined::Taken(2));
 		assert!(!b.keeper.is_unmade());
 		b.apply((0, now()));
@@ -8755,7 +8791,7 @@ mod tests {
 		}
 		// A job there's none of yet isn't asked for, or it would be thought there is none.
 		let keeper = &node.keeper;
-		assert!(!keeper.may_choose() || !keeper.mines() || !keeper.is_applying());
+		assert!(!keeper.may_post() || !keeper.mines() || !keeper.is_applying());
 		// What's mined is after the last block here, and that's applied.
 		let world = &mut node.keeper.world;
 		if world.mines {
@@ -8934,11 +8970,11 @@ mod tests {
 		d.keeper.world.after().unwrap();
 		// (There's no job for the miner till it's done.)
 		d.keeper.world.look();
-		assert!(!d.keeper.mines() && d.keeper.may_choose());
+		assert!(!d.keeper.mines() && d.keeper.may_post());
 		d.apply((0, now()));
 		lets_go(d, &third, next + 1, 2);
 		d.pool_at_tip();
-		assert!(d.keeper.may_choose() && d.job(&mut Job::new()));
+		assert!(d.keeper.may_post() && d.job(&mut Job::new()));
 	}
 
 	#[test]

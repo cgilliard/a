@@ -86,7 +86,7 @@ UDP ─► reader ┼─ transactions ───► mempool thread
 | **Chain** [built] | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
 | **Wallet** | Follows blocks, reads the state when restoring, answers the prompt | |
 | **Files** | Syncs and names finished files and leaves, `sync.dat`, lets old ones go | |
-| Miner | As now, but reads the state itself to prepare its job | |
+| **Miner** [built] | Chooses what its next block has, proves it, does its work | Holds the network thread up |
 
 Most of them sleep nearly always. The point isn't to use more processors but
 that none waits for another.
@@ -98,11 +98,10 @@ came of it. So there's never a second writer, nor a lock. Meanwhile the network
 thread goes by what it knew of the chain before: the last headers and their work.
 
 **Until step 6 the network thread still does more than its row says.** It puts in the
-pieces of a state being taken, keeps the wallet, answers the prompt, syncs `sync.dat`
-and the files of leaves, and chooses what the miner's next block has. Three of those
-need the chain's files, so they wait while a block is applied, a second or two for a
-full one: an answer at the prompt, the miner's next job, and beginning to take a
-state. Nothing that peers ask for or send does.
+pieces of a state being taken, keeps the wallet, answers the prompt, and syncs
+`sync.dat` and the files of leaves. Two of those need the chain's files, so they wait
+while a block is applied, a second or two for a full one: an answer at the prompt, and
+beginning to take a state. Nothing that peers ask for or send does.
 
 **Its longest step** is checking a full block as the last of it comes: about 15 to
 25 ms, nearly all of it hashing the block and checking its chain's proof. That's once a
@@ -112,7 +111,7 @@ shorter.
 ### How the others read the chain while it's written
 
 **[built]** (`src/views.rs`, `page_file`, `space_map`. The serving thread, the disk
-readers and the mempool thread use it.)
+readers, the mempool thread and the miner use it.)
 
 A page of `state.dat` or `blocks.dat` is never changed in place: a commit writes
 new pages, and then a root record that says which are current. So whoever has a
@@ -372,8 +371,12 @@ last), then this, so that it's measured with all of them in.
    With it, a full pool makes room without moving what it holds: 0.035 ms for each
    payment put in a full 128 MiB, where it was 24 ms half the time and 61 ms at the
    most (a laptop, 2026-12-30).
-6. **The wallet and files threads,** and the miner reading its own job; and what
-   else the network thread [still does](#the-threads) that's another's.
+6. What the network thread [still does](#the-threads) that's another's, in four parts:
+   1. **[built] The miner chooses what its blocks have,** on its own thread: see
+      [Mining](protocol.md#choosing-what-a-block-has).
+   2. **The files thread.**
+   3. **The wallet thread.**
+   4. **The pieces of a state being taken** put in by the chain thread.
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**
 9. **The public test network.**
