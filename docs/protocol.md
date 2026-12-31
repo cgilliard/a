@@ -2173,19 +2173,23 @@ threads: a **network thread**, which owns the chain, and a **chain thread**, whi
 applies blocks to it ([Network and chain threads](#network-and-chain-threads)); a
 **mempool thread**, which owns the pool ([Mempool
 thread](#mempool-thread)); a **serving thread** and its four **disk readers**
-([Serving threads](#serving-threads)); and unless `--no-mine`, a **miner thread**, and the
-prover's threads it works on (see [Mining, for trying the node
-out](#mining-for-trying-the-node-out)). The workers and the state thread
-drawn above were the first plan; [threads](threads.md) has the one it's built by.
+([Serving threads](#serving-threads)); and unless `--no-mine`, a **miner thread** (see
+[Mining, for trying the node out](#mining-for-trying-the-node-out)). And there are
+**the prover's threads** (`src/par.rs`), one fewer than the machine has, which sleep but
+for the moments a thread divides its work among them: the miner's proving, the [leaves a
+block changes](#state-tree), and the pieces of a [state being taken](#state-download).
+One thread has them at a time; another that asks meanwhile does its work itself. The
+workers and the state thread drawn above were the first plan; [threads](threads.md) has
+the one it's built by.
 
 ### Mining, for trying the node out
 
 **Decided (2026-12-27):** a node mines unless `--no-mine`, paying its
 wallet's address 0 (so `--no-wallet` needs `--no-mine`). With `--no-mine`
-there's no miner thread, no prover's threads and none of their memory.
-Mining starts a miner thread as the node starts. It starts the prover's threads (one fewer
-than the machine has, beside its own), makes the provers once (some 8 s,
-and about 4.9 GB at the most), and then makes blocks one after another:
+there's no miner thread, and none of the memory proving takes.
+Mining starts a miner thread as the node starts. It makes the provers once, on the
+prover's threads (some 8 s, and about 4.9 GB at the most), and then makes blocks one
+after another:
 each with the reward to the address, proven, its nonce found, written, and
 then checked as any block is (`block_check`, the proof with it) before it's
 applied to the state. Each is logged to the main log. Measured on 12
@@ -2572,7 +2576,7 @@ ours, not with the state's size.
   (20 ms a sync), half within 0.2 ms, where it was 100 ms. The network
   thread's longest step is 3.7 ms.
 - **Pieces are checked a lot at a time, on the prover's threads**
-  (`par`, started as the state is taken if not for mining). As a piece
+  (`par`). As a piece
   comes it's only read (laid out as a piece is, in order, below the next
   position), and its room freed. As the lot is put in, every piece's hash is
   worked out at once, one piece a part; one that isn't its list's isn't
@@ -3484,6 +3488,17 @@ each use (`src/domain.rs`: 4 bytes little-endian, then zeros):
 A block's changes are made in one go over the tree, by position; each page is
 written once, and nothing is allocated.
 
+**The leaves are made ahead of that, on threads** (`src/state_tree/ahead.rs`). Nearly
+all of a block's time goes on them: each is read, held to its checksum, has its edits
+made, and gets a new page, checksum and hash. None waits on another; only the nodes above
+do. So the way to the edits is walked first, a level of nodes at a time, for the leaves
+that will change, and their pages are read ahead. Then those leaves are made, 512 at a
+time, on up to eight of the prover's threads. The update goes over the tree as it would
+without them, and takes each as it comes to it. So it's still one thread that writes, in
+the same order, and the file is the same, byte for byte (tested). A leaf that's split, or
+joined with another, or whose edits can't be made, the update does itself: so it's also
+where what's wrong is found.
+
 ### Applying and undoing blocks
 
 `src/state.rs`. Each is one transaction on `state.dat`, so a power cut
@@ -3498,7 +3513,8 @@ leaves the state before or after it.
   spent, the next position before it, and the hash of the state before it. The
   block after the 1,008th drops the oldest.
 - Both read the tree's pages ahead: the nodes a level at a time, then all the
-  leaves at once, each lot in the order it's in the file.
+  leaves at once, each lot in the order it's in the file. And both make the leaves
+  on threads: see [State tree](#state-tree).
 - Records are written and read a page of 4,096 outputs at a time, so memory
   doesn't depend on what a block spends.
 
@@ -3674,6 +3690,7 @@ and correctness comes from always being able to recover from that.
 | The header sync test (`tests/scale.rs`): a new node syncs a year of headers from another that made them as it started (`--debug-fill-blocks`), in CI and every night on every platform | done |
 | Payment channels between three nodes of the dev network, made of policies as other wallets would (`tests/channels.rs`), with blocks proven and not, in a CI job of their own: see [Policies](policies.md) | done |
 | Reading pages ahead (`read_ahead`) | done, used by `state` |
+| A block's leaves made ahead, on threads (`state_tree::ahead`): the same file, byte for byte, as without | done, used by `state` |
 | Transactions (`transaction`), what a block's do together (`block_body`), new coins (`coins`), and the networks' nonces (`network`): see [Transactions](transactions.md) | done, not used yet |
 | Page file (`page_file`, `space_map`): transactions on disk whole or not at all; tested with a power cut at every write and sync, failed writes and syncs, and damage; a fuzz test in the fuzz job | done, not used yet |
 | State tree (`state_tree`): the state's hash, and changing it; tested against the definition, and with a fuzz test in the fuzz job | done, not used yet |
@@ -3686,7 +3703,7 @@ and correctness comes from always being able to recover from that.
 | `count` limits: single-packet types must have `count = 1` | done |
 | `count` limits for block fragments: at most 1,463 (`packet::MAX_BLOCK_FRAGMENTS`, from `block_bytes::MOST`) | done |
 | `count` limits for transaction fragments | after the maximum size is decided |
-| `blake3` module: hash, keyed hash, key derivation and output of any length; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
+| `blake3` module: hash, keyed hash, key derivation and output of any length, four side by side where they don't wait on one another; portable, no allocation, no `unsafe`; passes all 35 official test vectors in all three modes | done |
 | `field` module: GF(2^128) for the proofs; the carry-less product by `PCLMULQDQ` or `PMULL` where the processor has it, tested bit for bit against the portable one | done, not used yet |
 | `multilinear` module: polynomials by their values on the cube; `eq` and its table, folding a variable, the value at a point; no allocation | done, not used yet |
 | `transcript` module: Fiat–Shamir challenges from BLAKE3 in hash domains 7 to 11, absorbing framed by length, grinding; no allocation | done, not used yet |
@@ -3695,7 +3712,7 @@ and correctness comes from always being able to recover from that.
 | `sumcheck` and `alg` modules: the sumcheck of sums of products, with and without weights, and of a sum of bits kept as words; its verifier written over any arithmetic; no allocation after setup | done, not used yet |
 | `product` module: grand products of several tables at once, on a tree of products checked by a sumcheck a level; no allocation | done, not used yet |
 | `circuit` module: circuits of 32-bit rows (AND constraints over XORs and rotations, field products, the bus), written once and run for the constraints or for the row; BLAKE3's compression as one; no allocation in making or checking rows | done, not used yet |
-| `par` module: the prover's threads, started once when mining begins; work divided among them with no allocation and no lock, the caller waiting for every part; all of the proof's long loops use it | done, not used yet |
+| `par` module: the prover's threads, started once as the node starts; work divided among them with no allocation and no lock, the caller waiting for every part; all of the proof's long loops use it | done, not used yet |
 | `commit` module: committing to a multilinear polynomial by the code and Merkle trees, and opening it at a point (BaseFold, as FRI-Binius has it), with a second, smaller polynomial joining where the first is folded to its size, and work for the challenges where the level needs it; no allocation after setup | done, not used yet |
 | `weights` module: a circuit's checks as sums over the bits of a row's words, for whoever proves, and at a point for whoever checks; no allocation after setup | done, not used yet |
 | `switch` module: ring switching (Diamond and Posen), from a claim about a polynomial's bits to one about its elements, which the commitment opens; no allocation | done, not used yet |

@@ -197,6 +197,12 @@ pub fn hash(domain: Domain, parts: &[&[u8]]) -> Hash {
 	blake3::keyed_hash_parts(&domain.key(), parts)
 }
 
+/// The hash of the first `len` bytes of each of `blocks`, whose rest are zeros, to
+/// `out`: as [`hash`] of each, but several side by side.
+pub fn hash_blocks(domain: Domain, len: usize, blocks: &[[u8; 64]], out: &mut [Hash]) {
+	blake3::keyed_hash_blocks(&domain.key(), len, blocks, out);
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

@@ -1664,21 +1664,20 @@ pub(crate) mod tests {
 	/// they can't be read.
 	#[test]
 	fn a_batch_read_as_the_chain_is_swapped_isn_t_there() {
-		use std::cell::Cell;
 		use std::io;
 		/// A disk that has the chain swapped as it's read, and then may fail.
 		struct Swapping {
 			disk: SimDisk,
 			last: Arc<Mutex<Last>>,
-			swaps: Cell<bool>,
-			fails: Cell<bool>,
+			swaps: bool,
+			fails: bool,
 		}
 		impl Disk for Swapping {
 			fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-				if self.swaps.get() {
+				if self.swaps {
 					self.last.lock().unwrap().swapping();
 				}
-				match self.fails.get() {
+				match self.fails {
 					true => Err(io::ErrorKind::UnexpectedEof.into()),
 					false => self.disk.read_at(buf, offset),
 				}
@@ -1702,8 +1701,8 @@ pub(crate) mod tests {
 			let disk = |disk: &SimDisk, headers: bool| Swapping {
 				disk: disk.clone(),
 				last: Arc::clone(&store.last),
-				swaps: Cell::new(headers && swaps),
-				fails: Cell::new(headers && fails),
+				swaps: headers && swaps,
+				fails: headers && fails,
 			};
 			let reader = store.reader((
 				disk(store.headers.disk(), true),

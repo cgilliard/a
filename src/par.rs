@@ -1,17 +1,17 @@
-//! Work divided among the prover's threads: for the prover, whose long
-//! loops are each over many things that don't wait on one another.
+//! Work divided among threads: for long loops that are each over many things
+//! that don't wait on one another.
 //!
 //! # The threads
 //!
-//! They're the prover's own, started once ([`start_all`]) when a node
-//! begins to mine, or to take a state (whose pieces are checked on them),
-//! and they never run otherwise: between pieces of work each waits,
-//! parked, for the next. A node that does neither never starts them, and
-//! does all its work on the thread it's on, as it does before they're
-//! started. Starting them allocates; handing them work doesn't,
-//! and takes no lock: a worker is given its part through an atomic slot of
-//! its own and woken, and the caller, which does a part itself, is woken
-//! when the last is done.
+//! They're called the prover's, which has the most for them to do. The chain
+//! thread also has the leaves a block changes made on them (see
+//! `state_tree::ahead`), and the pieces of a state being taken checked. They're
+//! started once, as a node opens its state ([`start_all`]), and never run
+//! otherwise: between pieces of work each waits, parked, for the next. Until
+//! they're started all work is done on the thread it's on. Starting them
+//! allocates; handing them work doesn't, and takes no lock: a worker is given
+//! its part through an atomic slot of its own and woken, and the caller, which
+//! does a part itself, is woken when the last is done.
 //!
 //! The functions here are as the reference's, whose threads were begun
 //! for each piece of work and done with it, and whose results were each
@@ -38,7 +38,9 @@
 //!
 //! One piece of work is had by the threads at a time. Work that's asked
 //! for while they're busy, by another thread or by a part of the work
-//! itself, is done where it's asked for, its parts one after another.
+//! itself, is done where it's asked for, its parts one after another. So
+//! nobody waits for them: while a node proves a block, another it applies
+//! may take as long as it would without them.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -76,7 +78,7 @@ pub static WORKER_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 /// Starts the prover's threads, `workers` of them beside whoever asks for
 /// work, if they're not started yet: and returns how many there are. Once
 /// started they're there for as long as the process. Allocates: done
-/// once, as mining begins.
+/// once, as a node starts.
 pub fn start(workers: usize) -> usize {
 	assert!(workers < MOST, "more threads than work is divided among");
 	let pool = POOL.get_or_init(|| {
@@ -98,9 +100,9 @@ pub fn start(workers: usize) -> usize {
 
 /// Starts the prover's threads, if they're not started yet, one for each
 /// of the machine's cores but the caller's (at least one, at most what
-/// work is divided among): as mining begins, and as a state is taken, whose
-/// pieces are checked on them. Returns how many there are. Allocates the
-/// first time only. (In tests, as many as the tests start.)
+/// work is divided among): as a state is opened, and as mining begins.
+/// Returns how many there are. Allocates the first time only. (In tests, as
+/// many as the tests start.)
 pub fn start_all() -> usize {
 	if let Some(pool) = POOL.get() {
 		return pool.workers.len();

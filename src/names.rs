@@ -30,13 +30,10 @@ impl Shape for Names {
 	type Value = Held;
 	const HEIGHT: u32 = name::HEIGHT;
 	const ZERO: Held = [0; RECORD];
+	const NODE: Domain = Domain::NamesNode;
 
 	fn leaf(value: &Held) -> Hash {
 		name::hash_of(value)
-	}
-
-	fn node(left: &Hash, right: &Hash) -> Hash {
-		domain::hash(Domain::NamesNode, &[left, right])
 	}
 
 	fn missing(_: u128) -> Error {

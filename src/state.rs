@@ -398,10 +398,10 @@ pub struct State<D: Disk> {
 	now: Now,
 	/// The last undo page of each block that can be undone, oldest first.
 	records: Vec<PageRef>,
-	/// `None` if nothing is read ahead.
-	ahead: Option<Ahead>,
 
 	// Room for what applying or undoing a block takes.
+	/// For what's done ahead of a change to the outputs.
+	ahead: Ahead,
 	edits: Vec<Edit>,
 	outputs: Vec<Output>,
 	/// The undo page being filled.
@@ -496,7 +496,7 @@ impl<D: Disk> State<D> {
 			every: SYNC_EVERY,
 			now,
 			records: room(window, nothing),
-			ahead: None,
+			ahead: Ahead::new(MAX_CHANGES),
 			edits: room(MAX_CHANGES, edit),
 			outputs: room(UNDO_OUTPUTS, [1; OUTPUT]),
 			undo: room(UNDO_PAGE, 1),
@@ -526,7 +526,6 @@ impl<D: Disk> State<D> {
 		if readers > 0 {
 			let reads = ReadAhead::start(path, readers)?;
 			self.file.set_read_ahead(reads);
-			self.ahead = Some(Ahead::new(MAX_CHANGES));
 		}
 		Ok(self)
 	}
@@ -782,13 +781,10 @@ impl<D: Disk> State<D> {
 			undo.extend_from_slice(output);
 			Ok(())
 		};
-		if let Some(ahead) = &mut self.ahead {
-			self.tree
-				.read_ahead(&txn, &before.tree, &self.edits, ahead)?;
-		}
 		let live = (&before.tree, take::beside(&self.aside));
 		let edits = (self.edits.as_slice(), outputs);
-		let tree = update_live(&self.tree, &mut txn, live, edits, &mut keep)?;
+		let ahead = &mut self.ahead;
+		let tree = (self.tree).update_ahead(&mut txn, live, edits, &mut keep, ahead)?;
 		let height = u32::try_from(before.blocks + 1).unwrap_or(u32::MAX);
 		let (names, slots) =
 			(self.naming).ops(&mut txn, (&before, &self.aside), (ops, secrets), height)?;
@@ -924,7 +920,8 @@ impl<D: Disk> State<D> {
 		let beside = take::beside(&self.aside);
 		let live = (&now.tree, beside);
 		let edits = (self.edits.as_slice(), &[][..]);
-		let mut tree = update_live(&self.tree, &mut txn, live, edits, &mut ignore)?;
+		let ahead = &mut self.ahead;
+		let mut tree = (self.tree).update_ahead(&mut txn, live, edits, &mut ignore, ahead)?;
 
 		// The past at this block goes; the latest before it, which has what
 		// it spent, loses that.
@@ -955,12 +952,9 @@ impl<D: Disk> State<D> {
 				});
 				self.outputs.push(output.try_into().unwrap());
 			}
-			if let Some(ahead) = &mut self.ahead {
-				self.tree.read_ahead(&txn, &tree, &self.edits, ahead)?;
-			}
 			let live = (&tree, beside);
 			let edits = (self.edits.as_slice(), self.outputs.as_slice());
-			tree = update_live(&self.tree, &mut txn, live, edits, &mut ignore)?;
+			tree = (self.tree).update_ahead(&mut txn, live, edits, &mut ignore, ahead)?;
 			txn.free(this)?;
 			for edit in &mut self.edits {
 				edit.change = Change::Remove;
@@ -1424,8 +1418,8 @@ fn write_named<D: Disk>(
 	Ok(())
 }
 
-/// Changes a live tree by `edits`, which put `values`, with what's beside it,
-/// if anything (see `take`).
+/// Changes a live tree of names or slots by `edits`, which put `values`, with
+/// what's beside it, if anything (see `take`). They're too few to be made ahead.
 fn update_live<D: Disk, S: Shape>(
 	tree: &TreeOf<S>,
 	txn: &mut Transaction<'_, D>,
@@ -2724,10 +2718,15 @@ pub(crate) mod tests {
 					} else {
 						state.apply(block.verified())
 					};
+					let missed = !state.file.disk().failed_a_read();
 					let mut state = load(state.file.into_disk().healed(), 3);
 					if result.is_ok() {
 						assert_is(&mut state, after, blocks);
-						break;
+						// (What couldn't be read ahead is read again.)
+						if missed {
+							break;
+						}
+						continue;
 					}
 					failed += 1;
 					let done = state.blocks() == blocks;

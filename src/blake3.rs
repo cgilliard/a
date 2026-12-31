@@ -2,10 +2,19 @@
 //! (<https://github.com/BLAKE3-team/BLAKE3-specs>) and following the
 //! structure of the official reference implementation.
 //!
-//! Portable code only: no SIMD, no multithreading, no allocation and no
-//! `unsafe`. Supports all three modes (hash, keyed hash and key derivation),
-//! input given in pieces, and output of any length (the "XOF"). Tested
-//! against the official test vectors in `blake3/test_vectors.json`.
+//! Portable code only: no allocation, no threads and no `unsafe`. Supports all
+//! three modes (hash, keyed hash and key derivation), input given in pieces, and
+//! output of any length (the "XOF"). Tested against the official test vectors in
+//! `blake3/test_vectors.json`.
+//!
+//! # Side by side
+//!
+//! Hashes that don't wait on one another are made `LANES` at a time: many of a
+//! block each ([`keyed_hash_blocks`]), as the nodes of a tree are, and the chunks
+//! of a long input. It's written as a loop over the lanes, each doing the same,
+//! which the compiler turns into the processor's instructions on several words
+//! at once: more than twice as quick as one after another. A kind of processor that
+//! may not have such instructions (RISC-V) has one lane.
 
 /// Default output length in bytes.
 pub const OUT_LEN: usize = 32;
@@ -34,7 +43,9 @@ pub(crate) const MSG_PERMUTATION: [usize; 16] =
 
 /// Hashes `input`.
 pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
-	Hasher::new().update(input).finalize()
+	let mut out = [0; OUT_LEN];
+	hash_whole(IV, 0, input, &mut out);
+	out
 }
 
 /// The keyed hash of one block of 64 bytes, as words, under a key as
@@ -45,9 +56,53 @@ pub fn keyed_hash_block(key: &[u32; 8], block: &[u32; 16]) -> [u32; 8] {
 	first_8_words(compress(key, block, 0, BLOCK_LEN as u32, flags))
 }
 
+/// The keyed hash of each of `blocks`, `LANES` side by side, to `out`: of the
+/// first `len` bytes of each, whose rest are zeros. What [`keyed_hash`] comes to
+/// for each.
+pub fn keyed_hash_blocks(
+	key: &[u8; KEY_LEN],
+	len: usize,
+	blocks: &[[u8; BLOCK_LEN]],
+	out: &mut [[u8; OUT_LEN]],
+) {
+	assert!(len <= BLOCK_LEN && blocks.len() == out.len());
+	debug_assert!(blocks.iter().all(|b| b[len..].iter().all(|b| *b == 0)));
+	let key: [u32; 8] = words(key);
+	let alike = Lane {
+		counter: 0,
+		block_len: len as u32,
+		flags: KEYED_HASH | CHUNK_START | CHUNK_END | ROOT,
+	};
+	for (blocks, out) in blocks.chunks(LANES).zip(out.chunks_mut(LANES)) {
+		if let ([block], [out]) = (blocks, &mut *out) {
+			let Lane {
+				counter,
+				block_len,
+				flags,
+			} = alike;
+			put_bytes(
+				&first_8_words(compress(&key, &words(block), counter, block_len, flags)),
+				out,
+			);
+			continue;
+		}
+		let mut cv = key.map(|word| [word; LANES]);
+		let mut m = [[0; LANES]; 16];
+		for (lane, block) in blocks.iter().enumerate() {
+			put_words(&mut m, lane, block);
+		}
+		compress_lanes(&mut cv, &m, &[alike; LANES]);
+		for (lane, out) in out.iter_mut().enumerate() {
+			put_bytes(&cv.map(|word| word[lane]), out);
+		}
+	}
+}
+
 /// Hashes `input` with a secret `key`: a MAC or PRF.
 pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> [u8; OUT_LEN] {
-	Hasher::new_keyed(key).update(input).finalize()
+	let mut out = [0; OUT_LEN];
+	hash_whole(words(key), KEYED_HASH, input, &mut out);
+	out
 }
 
 /// Derives a key from `key_material`. `context` should be a hard-coded,
@@ -72,25 +127,47 @@ pub fn keyed_hash_parts(key: &[u8; KEY_LEN], parts: &[&[u8]]) -> [u8; OUT_LEN] {
 	out
 }
 
-/// Fills `out` with the keyed hash of `input`, of any length. Quicker for up
-/// to 1,024 bytes (one chunk), which need none of `Hasher`'s stack of
-/// subtrees.
+/// Fills `out` with the keyed hash of `input`, of any length.
 pub fn keyed_hash_into(key: &[u8; KEY_LEN], input: &[u8], out: &mut [u8]) {
+	hash_whole(words(key), KEYED_HASH, input, out);
+}
+
+/// Fills `out` with the hash of `input`, all of it at once: quicker than
+/// `Hasher`, which doesn't know which chunk is the last. Up to 1,024 bytes (one
+/// chunk) need none of its stack of subtrees.
+fn hash_whole(key_words: [u32; 8], flags: u32, input: &[u8], out: &mut [u8]) {
 	if input.len() <= CHUNK_LEN {
-		let mut chunk = ChunkState::new(words(key), 0, KEYED_HASH);
+		let mut chunk = ChunkState::new(key_words, 0, flags);
 		chunk.update(input);
 		chunk.output().root_output_bytes(out);
 		return;
 	}
-	let mut hasher = Hasher::new_keyed(key);
-	hasher.update(input);
-	hasher.finalize_xof(out);
+	let mut hasher = Hasher::with_key_words(key_words, flags);
+	// All but the last chunks, up to as many as there are lanes.
+	let (before, last) = input.split_at((input.len() - 1) / IN_LANES * IN_LANES);
+	for chunks in before.chunks(IN_LANES) {
+		hasher.add_chunks(chunks);
+	}
+	if last.len() < WORTH_LANES {
+		hasher.update(last);
+		return hasher.finalize_xof(out);
+	}
+	let first = hasher.chunk_state.chunk_counter;
+	let count = last.len().div_ceil(CHUNK_LEN);
+	let values = chunk_values(&key_words, first, flags, last);
+	for (value, done) in values[..count - 1].iter().zip(first + 1..) {
+		hasher.add_chunk_chaining_value(*value, done);
+	}
+	hasher.root_over(values[count - 1]).root_output_bytes(out);
 }
 
 /// Fills `out` with the hash of `parts`, one after the other. The same as
 /// `Hasher`, but quicker for up to 1,024 bytes (one chunk), which need none of
-/// its stack of subtrees.
+/// its stack of subtrees, and for one part alone.
 pub fn hash_parts(parts: &[&[u8]], out: &mut [u8]) {
+	if let [input] = parts {
+		return hash_whole(IV, 0, input, out);
+	}
 	if parts.iter().map(|part| part.len()).sum::<usize>() <= CHUNK_LEN {
 		let mut chunk = ChunkState::new(IV, 0, 0);
 		for part in parts {
@@ -169,11 +246,28 @@ impl Hasher {
 				self.add_chunk_chaining_value(chunk_cv, total_chunks);
 				self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
 			}
+			if self.chunk_state.len() == 0 && input.len() > IN_LANES {
+				let (chunks, rest) = input.split_at(IN_LANES);
+				self.add_chunks(chunks);
+				input = rest;
+				continue;
+			}
 			let take = (CHUNK_LEN - self.chunk_state.len()).min(input.len());
 			self.chunk_state.update(&input[..take]);
 			input = &input[take..];
 		}
 		self
+	}
+
+	/// Adds `chunks`, whole and as many as there are lanes, where a chunk begins:
+	/// more input comes after them.
+	fn add_chunks(&mut self, chunks: &[u8]) {
+		let first = self.chunk_state.chunk_counter;
+		let values = chunk_values(&self.key_words, first, self.flags, chunks);
+		for (value, done) in values.iter().zip(first + 1..) {
+			self.add_chunk_chaining_value(*value, done);
+		}
+		self.chunk_state = ChunkState::new(self.key_words, first + LANES as u64, self.flags);
 	}
 
 	/// The default 32-byte output.
@@ -186,11 +280,24 @@ impl Hasher {
 	/// Fills `out` with output of any length. Shorter outputs are prefixes of
 	/// longer ones.
 	pub fn finalize_xof(&self, out: &mut [u8]) {
-		let mut output = self.chunk_state.output();
-		for cv in self.cv_stack[..self.cv_stack_len as usize].iter().rev() {
-			output = parent_output(*cv, output.chaining_value(), self.key_words, self.flags);
+		match self.cv_stack_len {
+			0 => self.chunk_state.output().root_output_bytes(out),
+			_ => {
+				let last = self.chunk_state.output().chaining_value();
+				self.root_over(last).root_output_bytes(out);
+			}
 		}
-		output.root_output_bytes(out);
+	}
+
+	/// The root, whose last chunk has the chaining value `last`: there's one or
+	/// more before it.
+	fn root_over(&self, last: [u32; 8]) -> Output {
+		let mut before = self.cv_stack[..self.cv_stack_len as usize].iter().rev();
+		let over = |left: &[u32; 8], right| parent_output(*left, right, self.key_words, self.flags);
+		let first = before.next().expect("a chunk before the last");
+		before.fold(over(first, last), |output, left| {
+			over(left, output.chaining_value())
+		})
 	}
 
 	/// Merges completed subtrees, like carrying in binary addition: the
@@ -361,6 +468,63 @@ fn parent_output(left: [u32; 8], right: [u32; 8], key_words: [u32; 8], flags: u3
 	}
 }
 
+/// The state's words before the rounds, in variables of these names; the rounds;
+/// and what they come to, the first eight words. The function it's in has a macro
+/// `word!`, which is a round's message word, and one for a word of the chaining
+/// value: so that one compression and several side by side are the same.
+macro_rules! rounds {
+	($cv:ident, [$low:expr, $high:expr], $len:expr, $flags:expr;
+		$v0:ident $v1:ident $v2:ident $v3:ident $v4:ident $v5:ident $v6:ident $v7:ident
+		$v8:ident $v9:ident $v10:ident $v11:ident $v12:ident $v13:ident $v14:ident $v15:ident
+	) => {
+		let (mut $v0, mut $v1, mut $v2, mut $v3) = ($cv!(0), $cv!(1), $cv!(2), $cv!(3));
+		let (mut $v4, mut $v5, mut $v6, mut $v7) = ($cv!(4), $cv!(5), $cv!(6), $cv!(7));
+		let (mut $v8, mut $v9, mut $v10, mut $v11) = (IV[0], IV[1], IV[2], IV[3]);
+		let (mut $v12, mut $v13) = ($low, $high);
+		let (mut $v14, mut $v15) = ($len, $flags);
+		round!(0; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+		round!(1; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+		round!(2; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+		round!(3; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+		round!(4; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+		round!(5; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+		round!(6; $v0 $v1 $v2 $v3 $v4 $v5 $v6 $v7 $v8 $v9 $v10 $v11 $v12 $v13 $v14 $v15);
+	};
+}
+
+/// A round, whose words are found when this is compiled.
+macro_rules! round {
+	($round:literal;
+		$v0:ident $v1:ident $v2:ident $v3:ident $v4:ident $v5:ident $v6:ident $v7:ident
+		$v8:ident $v9:ident $v10:ident $v11:ident $v12:ident $v13:ident $v14:ident $v15:ident
+	) => {
+		// Columns.
+		g!($v0, $v4, $v8, $v12, word!($round, 0), word!($round, 1));
+		g!($v1, $v5, $v9, $v13, word!($round, 2), word!($round, 3));
+		g!($v2, $v6, $v10, $v14, word!($round, 4), word!($round, 5));
+		g!($v3, $v7, $v11, $v15, word!($round, 6), word!($round, 7));
+		// Diagonals.
+		g!($v0, $v5, $v10, $v15, word!($round, 8), word!($round, 9));
+		g!($v1, $v6, $v11, $v12, word!($round, 10), word!($round, 11));
+		g!($v2, $v7, $v8, $v13, word!($round, 12), word!($round, 13));
+		g!($v3, $v4, $v9, $v14, word!($round, 14), word!($round, 15));
+	};
+}
+
+/// The mixing function.
+macro_rules! g {
+	($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+		$a = $a.wrapping_add($b).wrapping_add($x);
+		$d = ($d ^ $a).rotate_right(16);
+		$c = $c.wrapping_add($d);
+		$b = ($b ^ $c).rotate_right(12);
+		$a = $a.wrapping_add($b).wrapping_add($y);
+		$d = ($d ^ $a).rotate_right(8);
+		$c = $c.wrapping_add($d);
+		$b = ($b ^ $c).rotate_right(7);
+	};
+}
+
 /// The compression function: 7 rounds over a 16-word state.
 ///
 /// Written out, the state in variables and each round's message words those
@@ -376,45 +540,9 @@ pub(crate) fn compress(
 ) -> [u32; 16] {
 	let cv = chaining_value;
 	let m = block_words;
-	let [
-		mut v0,
-		mut v1,
-		mut v2,
-		mut v3,
-		mut v4,
-		mut v5,
-		mut v6,
-		mut v7,
-	] = *cv;
-	let [mut v8, mut v9, mut v10, mut v11] = [IV[0], IV[1], IV[2], IV[3]];
-	let (mut v12, mut v13) = (counter as u32, (counter >> 32) as u32);
-	let (mut v14, mut v15) = (block_len, flags);
-	// The mixing function.
-	macro_rules! g {
-		($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
-			$a = $a.wrapping_add($b).wrapping_add($x);
-			$d = ($d ^ $a).rotate_right(16);
-			$c = $c.wrapping_add($d);
-			$b = ($b ^ $c).rotate_right(12);
-			$a = $a.wrapping_add($b).wrapping_add($y);
-			$d = ($d ^ $a).rotate_right(8);
-			$c = $c.wrapping_add($d);
-			$b = ($b ^ $c).rotate_right(7);
-		};
-	}
-	// A round, whose words are found when this is compiled.
-	macro_rules! round {
-		($round:literal) => {
-			// Columns.
-			g!(v0, v4, v8, v12, word!($round, 0), word!($round, 1));
-			g!(v1, v5, v9, v13, word!($round, 2), word!($round, 3));
-			g!(v2, v6, v10, v14, word!($round, 4), word!($round, 5));
-			g!(v3, v7, v11, v15, word!($round, 6), word!($round, 7));
-			// Diagonals.
-			g!(v0, v5, v10, v15, word!($round, 8), word!($round, 9));
-			g!(v1, v6, v11, v12, word!($round, 10), word!($round, 11));
-			g!(v2, v7, v8, v13, word!($round, 12), word!($round, 13));
-			g!(v3, v4, v9, v14, word!($round, 14), word!($round, 15));
+	macro_rules! before {
+		($at:literal) => {
+			cv[$at]
 		};
 	}
 	macro_rules! word {
@@ -422,13 +550,9 @@ pub(crate) fn compress(
 			m[const { SCHEDULE[$round][$at] }]
 		};
 	}
-	round!(0);
-	round!(1);
-	round!(2);
-	round!(3);
-	round!(4);
-	round!(5);
-	round!(6);
+	let [low, high] = [counter as u32, (counter >> 32) as u32];
+	rounds!(before, [low, high], block_len, flags;
+		v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15);
 	[
 		v0 ^ v8,
 		v1 ^ v9,
@@ -447,6 +571,115 @@ pub(crate) fn compress(
 		v14 ^ cv[6],
 		v15 ^ cv[7],
 	]
+}
+
+/// How many compressions are made side by side: as many words as every processor of
+/// these kinds has in a register. Others may have none for several: there it's one
+/// after another.
+const LANES: usize = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+	4
+} else {
+	1
+};
+/// The most bytes whose chunks are hashed side by side: a chunk a lane.
+const IN_LANES: usize = LANES * CHUNK_LEN;
+/// How many bytes, up to that, are quicker so: a compression of every lane takes
+/// about as long as two of one, whether the lanes are used or not.
+const WORTH_LANES: usize = 2 * CHUNK_LEN;
+
+/// `N` words of each lane, a word's lanes together.
+type Lanes<const N: usize> = [[u32; LANES]; N];
+
+/// What sets a lane's compression apart, but for the words.
+#[derive(Clone, Copy, Default)]
+struct Lane {
+	counter: u64,
+	block_len: u32,
+	flags: u32,
+}
+
+/// [`compress`] of each lane, the first eight words: into the chaining values
+/// it's given.
+///
+/// All of it is in the one loop, as that's what the compiler makes lanes of: a
+/// loop for each step it takes apart again.
+fn compress_lanes(cv: &mut Lanes<8>, m: &Lanes<16>, lanes: &[Lane; LANES]) {
+	// (Halves, so that it's all of words.)
+	let lows = lanes.map(|lane| lane.counter as u32);
+	let highs = lanes.map(|lane| (lane.counter >> 32) as u32);
+	let lens = lanes.map(|lane| lane.block_len);
+	let flags = lanes.map(|lane| lane.flags);
+	for lane in 0..LANES {
+		macro_rules! before {
+			($at:literal) => {
+				cv[$at][lane]
+			};
+		}
+		macro_rules! word {
+			($round:literal, $at:literal) => {
+				m[const { SCHEDULE[$round][$at] }][lane]
+			};
+		}
+		rounds!(before, [lows[lane], highs[lane]], lens[lane], flags[lane];
+			v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15);
+		cv[0][lane] = v0 ^ v8;
+		cv[1][lane] = v1 ^ v9;
+		cv[2][lane] = v2 ^ v10;
+		cv[3][lane] = v3 ^ v11;
+		cv[4][lane] = v4 ^ v12;
+		cv[5][lane] = v5 ^ v13;
+		cv[6][lane] = v6 ^ v14;
+		cv[7][lane] = v7 ^ v15;
+	}
+}
+
+/// The chaining values of the chunks of `input`, side by side: at most `LANES`,
+/// the first of them the chunk at `first`, and the last maybe not whole. There
+/// are more chunks before or after them, or among them: none is the root.
+fn chunk_values(key: &[u32; 8], first: u64, flags: u32, input: &[u8]) -> [[u32; 8]; LANES] {
+	assert!(!input.is_empty() && input.len() <= IN_LANES);
+	let mut values = [[0; 8]; LANES];
+	let mut cv = key.map(|word| [word; LANES]);
+	for at in 0..CHUNK_LEN / BLOCK_LEN {
+		let mut m = [[0; LANES]; 16];
+		let mut lanes = [Lane::default(); LANES];
+		let begins = if at == 0 { CHUNK_START } else { 0 };
+		// Those whose last block this is.
+		let mut end = [false; LANES];
+		for (lane, chunk) in input.chunks(CHUNK_LEN).enumerate() {
+			let Some(block) = chunk.chunks(BLOCK_LEN).nth(at) else {
+				continue;
+			};
+			end[lane] = chunk.len() <= (at + 1) * BLOCK_LEN;
+			lanes[lane] = Lane {
+				counter: first + lane as u64,
+				block_len: block.len() as u32,
+				flags: flags | begins | if end[lane] { CHUNK_END } else { 0 },
+			};
+			match block.try_into() {
+				Ok(block) => put_words(&mut m, lane, block),
+				Err(_) => {
+					let mut whole = [0; BLOCK_LEN];
+					whole[..block.len()].copy_from_slice(block);
+					put_words(&mut m, lane, &whole);
+				}
+			}
+		}
+		compress_lanes(&mut cv, &m, &lanes);
+		for (lane, value) in values.iter_mut().enumerate() {
+			if end[lane] {
+				*value = cv.map(|word| word[lane]);
+			}
+		}
+	}
+	values
+}
+
+/// Puts the words of `block` in lane `lane` of `m`.
+fn put_words(m: &mut Lanes<16>, lane: usize, block: &[u8; BLOCK_LEN]) {
+	for (word, bytes) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+		word[lane] = u32::from_le_bytes(*bytes);
+	}
 }
 
 /// Which message word each round takes where: the words in order, then
@@ -469,6 +702,13 @@ const SCHEDULE: [[usize; 16]; 7] = {
 	}
 	schedule
 };
+
+/// The bytes of `words`, little-endian, to `out`.
+fn put_bytes(words: &[u32; 8], out: &mut [u8; OUT_LEN]) {
+	for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+		*bytes = word.to_le_bytes();
+	}
+}
 
 fn first_8_words(words: [u32; 16]) -> [u32; 8] {
 	let mut out = [0; 8];
@@ -828,6 +1068,78 @@ mod tests {
 		}
 	}
 
+	/// Many of a block each, side by side, are as each alone.
+	#[test]
+	fn keyed_blocks_side_by_side_are_the_same_as_each_alone() {
+		for len in [0, 1, 44, 63, 64] {
+			for count in 0..=3 * LANES {
+				let blocks: Vec<[u8; BLOCK_LEN]> = (0..count)
+					.map(|n| {
+						std::array::from_fn(|at| if at < len { (n * 7 + at) as u8 } else { 0 })
+					})
+					.collect();
+				let mut out = vec![[0xEE; OUT_LEN]; count];
+				keyed_hash_blocks(KEY, len, &blocks, &mut out);
+				for (block, out) in blocks.iter().zip(&out) {
+					assert_eq!(*out, keyed_hash(KEY, &block[..len]), "{len} of {count}");
+				}
+			}
+		}
+	}
+
+	/// An input hashed whole, its chunks side by side, is as one given a byte at a
+	/// time, which never has a whole chunk at once: whatever's in the last lanes.
+	#[test]
+	fn chunks_side_by_side_are_the_same_as_one_after_another() {
+		let whole = 2 * LANES + 1;
+		let near = |chunks: usize| {
+			let at = chunks * CHUNK_LEN;
+			[
+				at.saturating_sub(65),
+				at.saturating_sub(1),
+				at,
+				at + 1,
+				at + 65,
+			]
+		};
+		let lens = (0..=whole).flat_map(near);
+		for len in lens {
+			let input = input(len);
+			let (mut plain, mut keyed) = (Hasher::new(), Hasher::new_keyed(KEY));
+			for byte in input.chunks(1) {
+				plain.update(byte);
+				keyed.update(byte);
+			}
+			assert_eq!(hash(&input), plain.finalize(), "{len}");
+			assert_eq!(keyed_hash(KEY, &input), keyed.finalize(), "{len}");
+			let mut long = [[0; 100]; 2];
+			hash_parts(&[&input], &mut long[0]);
+			plain.finalize_xof(&mut long[1]);
+			assert_eq!(long[0], long[1], "{len}");
+			// Given in two, the lanes begin where the first ends.
+			for cut in [1, CHUNK_LEN - 1, CHUNK_LEN, CHUNK_LEN + 1, 5 * CHUNK_LEN] {
+				let (first, rest) = input.split_at(cut.min(len));
+				let parted = Hasher::new().update(first).update(rest).finalize();
+				assert_eq!(parted, plain.finalize(), "{len} at {cut}");
+			}
+		}
+	}
+
+	/// Each lane has its own chunk's number, though they go past 32 bits among them.
+	#[test]
+	fn chunks_side_by_side_have_numbers_of_64_bits() {
+		let input = input(IN_LANES);
+		let first = (1 << 32) - 2;
+		let values = chunk_values(&IV, first, 0, &input);
+		for ((chunk, value), at) in input.chunks(CHUNK_LEN).zip(&values).zip(first..) {
+			assert_eq!(chunk_value(chunk, at, false), {
+				let mut bytes = [0; OUT_LEN];
+				put_bytes(value, &mut bytes);
+				bytes
+			});
+		}
+	}
+
 	#[test]
 	fn splitting_the_input_never_changes_the_result() {
 		let input = input(102_400);
@@ -896,6 +1208,7 @@ mod tests {
 		let n = allocations_during(|| {
 			hash(&input);
 			keyed_hash(&key, &input);
+			keyed_hash_blocks(&key, 64, &[[1; 64]; 7], &mut [[0; 32]; 7]);
 			derive_key("tabminer test", &input);
 			let mut hasher = Hasher::new();
 			hasher.update(&input[..100]).update(&input[100..]);

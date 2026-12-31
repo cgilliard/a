@@ -216,13 +216,10 @@ impl Shape for Slots {
 	type Value = Kept;
 	const HEIGHT: u32 = SLOTS_HEIGHT;
 	const ZERO: Kept = [0; SLOT];
+	const NODE: Domain = Domain::SlotsNode;
 
 	fn leaf(value: &Kept) -> Hash {
 		Slot::from_bytes(value).leaf()
-	}
-
-	fn node(left: &Hash, right: &Hash) -> Hash {
-		domain::hash(Domain::SlotsNode, &[left, right])
 	}
 
 	// Only a bug could take out what isn't there, or add what is.

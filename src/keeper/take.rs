@@ -46,7 +46,6 @@ use crate::fetch::{Fetch, MILLI, Micros, Who};
 use crate::header::Header;
 use crate::lot::{LISTS, Lot, PIECES, Read, Trees};
 use crate::mining::Hex;
-use crate::par;
 use crate::state::Point;
 use crate::state_unit::{self, Form, LIST, MOST_HEIGHTS, Tree, Unit};
 use crate::touch;
@@ -435,8 +434,6 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			header.height,
 			Hex(&header.id())
 		));
-		// Its pieces are checked on the prover's threads.
-		par::start_all();
 		self.taking.point = Some((*header, None));
 	}
 

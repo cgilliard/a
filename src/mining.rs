@@ -9,8 +9,8 @@
 //! that the transactions chosen spend, with the paths of all the block changes,
 //! and the chain's proof in the tip's block. That's gone on from as it was
 //! received, as another node's would be. The block is made of the job alone, so
-//! nothing is held up while it's proven. The prover's threads are started as mining begins, and the provers
-//! are made then, once: some gigabytes, and a few seconds. The nodes'
+//! nothing is held up while it's proven. The provers are made as mining begins,
+//! once, on the prover's threads: some gigabytes, and a few seconds. The nodes'
 //! names are the main network's, built in ([`crate::chained::MAIN`]), and
 //! each node is laid out as a block first needs it (a wrap as a chain
 //! begins, a step by each kind of leaf the first time one is taken): so a

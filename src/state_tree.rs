@@ -44,13 +44,19 @@
 //! `StateTree::update` makes any number of changes in one go over the tree, by
 //! position, writing each page once. Pages are never changed in place: the old
 //! tree is there until the transaction commits. It allocates nothing.
+//!
+//! `StateTree::update_ahead` is the same, with most of the work done ahead of
+//! it, on threads (see `ahead`).
+
+mod ahead;
+
+pub use ahead::{Ahead, AheadOf};
 
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error, StoreFileProblem};
 use crate::page_file::{Check, Disk, PageFile, PageRef, Transaction, View};
-use crate::touch;
+use ahead::Work;
 use std::array;
-use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Add, Range, Shl, Shr, Sub};
 
@@ -77,6 +83,8 @@ pub trait Key:
 	+ Shl<u32, Output = Self>
 	+ Shr<u32, Output = Self>
 	+ From<u8>
+	+ Send
+	+ Sync
 {
 	/// The number in `bytes`, the lowest first: at most as many as it has.
 	fn from_le(bytes: &[u8]) -> Self;
@@ -111,18 +119,29 @@ key!(u128);
 /// What a tree holds, and how it's hashed: the outputs' ([`Outputs`]), or
 /// the names' (`crate::names`). Every part of how it lies on pages is the
 /// same for each.
-pub trait Shape: Copy + fmt::Debug + Default + PartialEq + Eq + 'static {
+pub trait Shape: Copy + fmt::Debug + Default + PartialEq + Eq + Send + Sync + 'static {
 	type Key: Key;
 	/// What's at a place: some bytes, at most `MOST_VALUE`.
-	type Value: Copy + fmt::Debug + Eq + AsRef<[u8]> + for<'v> TryFrom<&'v [u8]>;
+	type Value: Copy + fmt::Debug + Eq + AsRef<[u8]> + for<'v> TryFrom<&'v [u8]> + Send + Sync;
 	/// Levels of the tree: places are below `2^HEIGHT`.
 	const HEIGHT: u32;
 	/// A value of zeros, to fill room with.
 	const ZERO: Self::Value;
+	/// What the hash of a part is, of the two halves below it.
+	const NODE: Domain;
 	/// The hash at the place of `value`.
 	fn leaf(value: &Self::Value) -> Hash;
+	/// The hashes at the places of `records`, at most `LEAF`, to `hashes`, which
+	/// is as long.
+	fn leaves(records: &[RecordOf<Self>], hashes: &mut [Hash]) {
+		for ((_, value), hash) in records.iter().zip(hashes) {
+			*hash = Self::leaf(value);
+		}
+	}
 	/// The hash of a part, of the two halves below it.
-	fn node(left: &Hash, right: &Hash) -> Hash;
+	fn node(left: &Hash, right: &Hash) -> Hash {
+		domain::hash(Self::NODE, &[left, right])
+	}
 	/// The error of a change that takes out what isn't at `key`, or adds
 	/// what's there already.
 	fn missing(key: Self::Key) -> Error;
@@ -138,13 +157,18 @@ impl Shape for Outputs {
 	type Value = Output;
 	const HEIGHT: u32 = HEIGHT;
 	const ZERO: Output = [0; OUTPUT];
+	const NODE: Domain = Domain::StateNode;
 
 	fn leaf(value: &Output) -> Hash {
 		domain::hash(Domain::Output, &[value])
 	}
 
-	fn node(left: &Hash, right: &Hash) -> Hash {
-		domain::hash(Domain::StateNode, &[left, right])
+	fn leaves(records: &[Record], hashes: &mut [Hash]) {
+		let mut blocks = [[0; BLOCK]; LEAF];
+		for ((_, output), block) in records.iter().zip(&mut blocks) {
+			block[..OUTPUT].copy_from_slice(output);
+		}
+		domain::hash_blocks(Domain::Output, OUTPUT, &blocks[..records.len()], hashes);
 	}
 
 	fn missing(key: u64) -> Error {
@@ -182,6 +206,8 @@ const NODE_LEVELS: u32 = 4;
 const NOTHING: Hash = [0; 32];
 
 const HASH: usize = 32;
+/// Two hashes: what a node's is of. An output is shorter.
+const BLOCK: usize = 2 * HASH;
 const ENTRY: usize = 1 + HASH + PageRef::SIZE;
 const NODE_PAGE: usize = SLOTS * ENTRY;
 /// The fewest pages a batch of `StateTree::free_some` frees: more than a
@@ -314,6 +340,10 @@ impl<T: Copy, const N: usize> List<T, N> {
 	fn extend(&mut self, items: &[T]) {
 		items.iter().for_each(|item| self.push(*item));
 	}
+
+	fn clear(&mut self) {
+		self.len = 0;
+	}
 }
 
 type Records<S> = List<RecordOf<S>, LEAF>;
@@ -334,11 +364,11 @@ fn no_entries<K: Key>() -> Entries<K> {
 }
 
 /// How many bytes a position within a leaf of `height` takes.
-fn offset_size(height: u32) -> usize {
+const fn offset_size(height: u32) -> usize {
 	height.div_ceil(8) as usize
 }
 
-fn record_size<S: Shape>(height: u32) -> usize {
+const fn record_size<S: Shape>(height: u32) -> usize {
 	offset_size(height) + value_size::<S>()
 }
 
@@ -492,51 +522,130 @@ impl<S: Shape> Empty<S> {
 
 	/// The hash of the part at `base` with `records`.
 	fn hash_records(&self, base: S::Key, height: u32, records: &[RecordOf<S>]) -> Hash {
-		match records {
-			[] => self.at(height),
-			[(_, value)] if height == 0 => S::leaf(value),
-			_ => {
-				let middle = end(base, height - 1);
-				let (left, right) = split(records, middle, |r| r.0);
-				S::node(
-					&self.hash_records(base, height - 1, left),
-					&self.hash_records(middle, height - 1, right),
-				)
-			}
+		if records.len() > LEAF {
+			let middle = end(base, height - 1);
+			let (left, right) = split(records, middle, |r| r.0);
+			return S::node(
+				&self.hash_records(base, height - 1, left),
+				&self.hash_records(middle, height - 1, right),
+			);
 		}
+		let mut parts = Parts::<S, LEAF>::new();
+		for (position, _) in records {
+			parts.push(*position - base, 0);
+		}
+		S::leaves(records, parts.hashes(records.len()));
+		self.climb(parts, height)
 	}
 
 	/// The hash of the part of `height` whose parts of height `below` have
 	/// `hashes`, from its first.
 	fn hash_list(&self, below: u32, height: u32, hashes: &[Hash]) -> Hash {
-		match hashes {
-			[] => self.at(height),
-			[hash] if height == below => *hash,
-			_ => {
-				let half = 1usize.checked_shl(height - 1 - below).unwrap_or(usize::MAX);
-				let (left, right) = hashes.split_at(hashes.len().min(half));
-				S::node(
-					&self.hash_list(below, height - 1, left),
-					&self.hash_list(below, height - 1, right),
-				)
+		if hashes.len() > LEAF {
+			let half = 1usize.checked_shl(height - 1 - below).unwrap_or(usize::MAX);
+			let (left, right) = hashes.split_at(hashes.len().min(half));
+			return S::node(
+				&self.hash_list(below, height - 1, left),
+				&self.hash_list(below, height - 1, right),
+			);
+		}
+		let mut parts = Parts::<S, LEAF>::new();
+		for at in 0..hashes.len() as u8 {
+			parts.push(S::Key::from(at) << below, below);
+		}
+		parts.hashes(hashes.len()).copy_from_slice(hashes);
+		self.climb(parts, height)
+	}
+
+	/// The hash of the part at `base` with `entries`, of one node.
+	fn hash_entries(&self, base: S::Key, height: u32, entries: &[Entry<S::Key>]) -> Hash {
+		let mut parts = Parts::<S, SLOTS>::new();
+		for entry in entries {
+			parts.push(entry.base - base, entry.height);
+		}
+		for (hash, entry) in parts.hashes(entries.len()).iter_mut().zip(entries) {
+			*hash = entry.hash;
+		}
+		self.climb(parts, height)
+	}
+
+	/// The hash of the part of `height` that `parts` are all of what's in: a
+	/// level of the tree at a time, whose hashes don't wait on one another, so
+	/// they're made side by side.
+	fn climb<const N: usize>(&self, mut parts: Parts<S, N>, height: u32) -> Hash {
+		let Some(lowest) = parts.places().iter().map(|part| part.1).min() else {
+			return self.at(height);
+		};
+		let mut blocks = [[0; BLOCK]; N];
+		let mut made = [NOTHING; N];
+		for level in lowest..height {
+			let over = |place: S::Key| place >> level >> 1;
+			let (len, empty) = (parts.len, self.at(level));
+			// How many are left, and of which of them the hash is to be made.
+			let (mut left, mut count) = (0, 0);
+			let mut whose = [0; N];
+			let mut at = 0;
+			while at < len {
+				let (place, own) = parts.places[at];
+				let hash = parts.hashes[at];
+				at += 1;
+				parts.places[left] = (place, own);
+				if own > level {
+					// It's higher: it waits.
+					parts.hashes[left] = hash;
+				} else {
+					let mut halves = [empty; 2];
+					halves[usize::from((place >> level).low_byte() & 1)] = hash;
+					// (One that's higher has nothing else below what it's in.)
+					if at < len && over(parts.places[at].0) == over(place) {
+						halves[1] = parts.hashes[at];
+						at += 1;
+					}
+					blocks[count].copy_from_slice(halves.as_flattened());
+					whose[count] = left;
+					count += 1;
+				}
+				left += 1;
 			}
+			domain::hash_blocks(S::NODE, BLOCK, &blocks[..count], &mut made[..count]);
+			for (hash, left) in made[..count].iter().zip(whose) {
+				parts.hashes[left] = *hash;
+			}
+			parts.len = left;
+		}
+		parts.hashes[0]
+	}
+}
+
+/// Parts of a part of a tree, by position: where each begins, from where that does,
+/// and its height; and their hashes. As a level's are made, two of them become one.
+struct Parts<S: Shape, const N: usize> {
+	places: [(S::Key, u32); N],
+	hashes: [Hash; N],
+	len: usize,
+}
+
+impl<S: Shape, const N: usize> Parts<S, N> {
+	fn new() -> Self {
+		Self {
+			places: [(S::Key::default(), 0); N],
+			hashes: [NOTHING; N],
+			len: 0,
 		}
 	}
 
-	/// The hash of the part at `base` with `entries`.
-	fn hash_entries(&self, base: S::Key, height: u32, entries: &[Entry<S::Key>]) -> Hash {
-		match entries {
-			[] => self.at(height),
-			[entry] if entry.height == height => entry.hash,
-			_ => {
-				let middle = end(base, height - 1);
-				let (left, right) = split(entries, middle, |e| e.base);
-				S::node(
-					&self.hash_entries(base, height - 1, left),
-					&self.hash_entries(middle, height - 1, right),
-				)
-			}
-		}
+	fn push(&mut self, place: S::Key, height: u32) {
+		self.places[self.len] = (place, height);
+		self.len += 1;
+	}
+
+	fn places(&self) -> &[(S::Key, u32)] {
+		&self.places[..self.len]
+	}
+
+	/// The hashes of the first `len`, to be put there.
+	fn hashes(&mut self, len: usize) -> &mut [Hash] {
+		&mut self.hashes[..len]
 	}
 }
 
@@ -553,50 +662,6 @@ fn is_aligned<K: Key>(base: K, height: u32) -> bool {
 /// The hash of the state with no outputs: where a chain begins.
 pub fn empty_hash() -> Hash {
 	Empty::<Outputs>::new().at(HEIGHT)
-}
-
-/// Has the pages a change needs read ahead: all those on the way to its edits.
-/// The nodes go first, a level of the tree at a time, since each level says
-/// where the next one's pages are. Then the leaves, all at once. Each lot is
-/// read in the order it's in the file.
-pub struct AheadOf<K> {
-	/// Nodes to go through, each with its first position.
-	nodes: VecDeque<(PageRef, K)>,
-	/// Leaves found, and after them the nodes of a level while they're put in
-	/// order. (Each has edits of its own, so that's never more than the edits.)
-	pages: Vec<PageRef>,
-	/// All that was read ahead.
-	#[cfg(test)]
-	all: Vec<PageRef>,
-}
-
-pub type Ahead = AheadOf<u64>;
-
-impl<K: Key> AheadOf<K> {
-	/// For at most `edits` edits.
-	pub fn new(edits: usize) -> Self {
-		let nothing = PageRef::from_bytes(&[0; PageRef::SIZE]);
-		let mut nodes = Vec::with_capacity(edits);
-		touch::vec(&mut nodes, (nothing, K::from(1)));
-		let mut pages = Vec::with_capacity(edits);
-		touch::vec(&mut pages, nothing);
-		Self {
-			nodes: nodes.into(),
-			pages,
-			#[cfg(test)]
-			all: Vec::with_capacity(1000),
-		}
-	}
-
-	/// Has the pages from the `from`th on read, and forgets them.
-	fn read<D: Disk>(&mut self, txn: &Transaction<'_, D>, from: usize) {
-		let pages = &mut self.pages[from..];
-		pages.sort_unstable_by_key(PageRef::offset);
-		txn.read_ahead(pages);
-		#[cfg(test)]
-		self.all.extend_from_slice(pages);
-		self.pages.truncate(from);
-	}
 }
 
 /// Called with each output removed from the tree, and its position.
@@ -946,7 +1011,28 @@ impl<S: Shape> TreeOf<S> {
 		outputs: &[S::Value],
 		removed: &mut RemovedOf<'_, D, S>,
 	) -> Result<RootOf<S>, Error> {
-		self.update_in(Kind::HASHED, txn, root, edits, outputs, removed)
+		let edits = (edits, outputs);
+		self.update_in(Kind::HASHED, txn, root, edits, removed, None)
+	}
+
+	/// The same for a change of many leaves: what can be is done ahead, on
+	/// threads (see `ahead`), in the room of `ahead`, and the pages it needs are
+	/// read ahead. The tree may share pages with `beside` (see `BesideOf`). What
+	/// comes of it is the same, and so is what's written.
+	pub(crate) fn update_ahead<D: Disk>(
+		&self,
+		txn: &mut Transaction<'_, D>,
+		(root, beside): (&RootOf<S>, Option<BesideOf<S>>),
+		(edits, outputs): (&[EditOf<S::Key>], &[S::Value]),
+		removed: &mut RemovedOf<'_, D, S>,
+		ahead: &mut AheadOf<S>,
+	) -> Result<RootOf<S>, Error> {
+		ahead.walk(txn, root.0.as_ref(), edits)?;
+		let kind = Kind {
+			beside,
+			..Kind::HASHED
+		};
+		self.update_in(kind, txn, root, (edits, outputs), removed, Some(ahead))
 	}
 
 	/// The same for a tree that may share pages with another (see `Beside`):
@@ -963,7 +1049,7 @@ impl<S: Shape> TreeOf<S> {
 			beside: Some(beside),
 			..Kind::HASHED
 		};
-		self.update_in(kind, txn, root, edits, outputs, removed)
+		self.update_in(kind, txn, root, (edits, outputs), removed, None)
 	}
 
 	/// The same for a tree whose hashes aren't used: they're all zeros, and
@@ -981,7 +1067,7 @@ impl<S: Shape> TreeOf<S> {
 			hashed: false,
 			beside: None,
 		};
-		self.update_in(kind, txn, root, edits, outputs, &mut ignore)
+		self.update_in(kind, txn, root, (edits, outputs), &mut ignore, None)
 	}
 
 	fn update_in<D: Disk>(
@@ -989,9 +1075,9 @@ impl<S: Shape> TreeOf<S> {
 		Kind { hashed, beside }: Kind<S>,
 		txn: &mut Transaction<'_, D>,
 		root: &RootOf<S>,
-		edits: &[EditOf<S::Key>],
-		outputs: &[S::Value],
+		(edits, outputs): (&[EditOf<S::Key>], &[S::Value]),
 		removed: &mut RemovedOf<'_, D, S>,
+		ahead: Option<&mut AheadOf<S>>,
 	) -> Result<RootOf<S>, Error> {
 		assert!(edits.is_sorted_by(|a, b| a.position < b.position));
 		let last = end(S::Key::default(), S::HEIGHT);
@@ -1000,9 +1086,11 @@ impl<S: Shape> TreeOf<S> {
 			empty: &self.empty,
 			hashed,
 			txn,
+			edits,
 			outputs,
 			removed,
 			beside,
+			ahead,
 		};
 		// As if it was the one slot of a node above.
 		let mut above = no_entries();
@@ -1014,58 +1102,6 @@ impl<S: Shape> TreeOf<S> {
 		};
 		update.part(&mut above, S::HEIGHT, all)?;
 		Ok(RootOf(above.as_slice().first().copied()))
-	}
-
-	/// Has the pages that `update` will read for `edits` read ahead.
-	pub fn read_ahead<D: Disk>(
-		&self,
-		txn: &Transaction<'_, D>,
-		root: &RootOf<S>,
-		edits: &[EditOf<S::Key>],
-		ahead: &mut AheadOf<S::Key>,
-	) -> Result<(), Error> {
-		ahead.nodes.clear();
-		ahead.pages.clear();
-		match &root.0 {
-			Some(top) if top.is_node => ahead.nodes.push_back((top.page, top.base)),
-			// One page, or none.
-			_ => return Ok(()),
-		}
-		// All the nodes of a level are of the same height.
-		let mut height = S::HEIGHT;
-		while !ahead.nodes.is_empty() {
-			let leaves = ahead.pages.len();
-			ahead.pages.extend(ahead.nodes.iter().map(|node| node.0));
-			ahead.read(txn, leaves);
-			let mut edits = edits;
-			for _ in 0..ahead.nodes.len() {
-				let Some((page, base)) = ahead.nodes.pop_front() else {
-					break;
-				};
-				let node = Entry {
-					base,
-					height,
-					is_node: true,
-					hash: NOTHING,
-					page,
-				};
-				for entry in txn.node(&node)?.as_slice() {
-					edits = split(edits, entry.base, |e| e.position).1;
-					let last = end(entry.base, entry.height);
-					if edits.first().is_none_or(|e| e.position >= last) {
-						continue;
-					}
-					if entry.is_node {
-						ahead.nodes.push_back((entry.page, entry.base));
-					} else {
-						ahead.pages.push(entry.page);
-					}
-				}
-			}
-			height = slot_height(height);
-		}
-		ahead.read(txn, 0);
-		Ok(())
 	}
 
 	/// Marks the state's pages for a check of the page file, and checks that
@@ -1465,6 +1501,17 @@ impl<S: Shape> Part<'_, S> {
 			.count();
 		Some((had + self.edits.len() - removed - set).saturating_sub(removed))
 	}
+
+	/// It, made a leaf.
+	fn leaf(&self, hash: Hash, page: PageRef) -> Entry<S::Key> {
+		Entry {
+			base: self.base,
+			height: self.height,
+			is_node: false,
+			hash,
+			page,
+		}
+	}
 }
 
 struct Update<'a, 'f, D: Disk, S: Shape> {
@@ -1472,10 +1519,14 @@ struct Update<'a, 'f, D: Disk, S: Shape> {
 	/// Whether the tree has hashes, or zeros in their place.
 	hashed: bool,
 	txn: &'a mut Transaction<'f, D>,
+	/// All there are.
+	edits: &'a [EditOf<S::Key>],
 	outputs: &'a [S::Value],
 	removed: &'a mut RemovedOf<'a, D, S>,
 	/// A tree that may share pages with this one.
 	beside: Option<BesideOf<'a, S>>,
+	/// Leaves made ahead for `edits`.
+	ahead: Option<&'a mut AheadOf<S>>,
 }
 
 impl<D: Disk, S: Shape> Update<'_, '_, D, S> {
@@ -1627,6 +1678,9 @@ impl<D: Disk, S: Shape> Update<'_, '_, D, S> {
 	/// outputs left.
 	#[inline(never)]
 	fn make_leaf(&mut self, out: &mut Entries<S::Key>, part: &Part<S>) -> Result<(), Error> {
+		if self.take_made(out, part)? {
+			return Ok(());
+		}
 		let mut left = no_records::<S>();
 		let mut edits = part.edits;
 		match part.had {
@@ -1644,77 +1698,140 @@ impl<D: Disk, S: Shape> Update<'_, '_, D, S> {
 			Had::Records(records) => self.edit(records, edits, &mut left)?,
 		}
 		let records = left.as_slice();
-		if records.is_empty() {
-			return Ok(());
-		}
 		let mut page = [0; LEAF_PAGE];
-		let size = record_size::<S>(part.height);
-		for (place, (position, value)) in page.chunks_mut(size).zip(records) {
-			let (offset, rest) = place.split_at_mut(offset_size(part.height));
-			(*position - part.base).to_le(offset);
-			rest.copy_from_slice(value.as_ref());
-		}
-		out.push(Entry {
-			base: part.base,
-			height: part.height,
-			is_node: false,
-			hash: match self.hashed {
+		let len = put_page::<S>(part.base, part.height, records, &mut page);
+		if len > 0 {
+			let hash = match self.hashed {
 				true => self.empty.hash_records(part.base, part.height, records),
 				false => NOTHING,
-			},
-			page: self.txn.write(&page[..records.len() * size])?,
-		});
+			};
+			let page = self.txn.write(&page[..len])?;
+			out.push(part.leaf(hash, page));
+		}
 		Ok(())
 	}
 
-	/// Adds `records` with `edits` made to `out`. There's room for them all if
-	/// every edit can be made; if not, that's an error here or in what's left
-	/// of the part.
+	/// Makes `part` the leaf that was made of it ahead, if one was: whether it
+	/// is. That's only if it's one leaf, and stays that.
+	fn take_made(&mut self, out: &mut Entries<S::Key>, part: &Part<S>) -> Result<bool, Error> {
+		let Had::Entries([leaf]) = part.had else {
+			return Ok(false);
+		};
+		if (leaf.base, leaf.height) != (part.base, part.height) {
+			return Ok(false);
+		}
+		let Some(ahead) = self.ahead.take() else {
+			return Ok(false);
+		};
+		let work = Work {
+			empty: self.empty,
+			txn: self.txn,
+			edits: self.edits,
+			values: self.outputs,
+		};
+		let made = ahead.take(leaf, &work);
+		if let Some(made) = made {
+			self.let_go(leaf)?;
+			let mut gone = made.gone().iter();
+			for edit in part.edits {
+				if !matches!(edit.change, Change::Add(_))
+					&& let Some(value) = gone.next()
+				{
+					(self.removed)(self.txn, edit.position, value)?;
+				}
+			}
+			if !made.page().is_empty() {
+				let page = self.txn.write_summed(made.page(), made.sum())?;
+				out.push(part.leaf(made.hash(), page));
+			}
+		}
+		let is_made = made.is_some();
+		self.ahead = Some(ahead);
+		Ok(is_made)
+	}
+
+	/// Adds `records` with `edits` made to `out`, as [`edited`] does.
 	fn edit(
 		&mut self,
 		records: &[RecordOf<S>],
 		edits: &[EditOf<S::Key>],
 		out: &mut Records<S>,
 	) -> Result<(), Error> {
-		let mut records = records.iter().peekable();
-		for edit in edits {
-			let position = edit.position;
-			while let Some(record) = records.next_if(|r| r.0 < position) {
-				out.push(*record);
-			}
-			let there = records.next_if(|r| r.0 == position);
-			match (edit.change, there) {
-				(Change::Remove, Some((_, output))) => {
-					(self.removed)(self.txn, position, output)?;
-				}
-				(Change::Add(number), None) => {
-					out.push((position, self.outputs[number as usize]));
-				}
-				(Change::Set(number), Some((_, value))) => {
-					(self.removed)(self.txn, position, value)?;
-					out.push((position, self.outputs[number as usize]));
-				}
-				(Change::Remove | Change::Set(_), None) => return Err(S::missing(position)),
-				(Change::Add(_), Some(_)) => return Err(S::exists(position)),
-			}
-		}
-		for record in records {
+		edited::<S>(
+			records,
+			(edits, self.outputs),
+			out,
+			&mut |position, value| (self.removed)(self.txn, position, value),
+		)
+	}
+}
+
+/// Adds `records` with `edits` made, which put `values`, to `out`. Each value
+/// taken out or replaced goes to `gone`. There's room for them all if every
+/// edit can be made; if not, that's an error here or in what's left of the
+/// part.
+fn edited<S: Shape>(
+	records: &[RecordOf<S>],
+	(edits, values): (&[EditOf<S::Key>], &[S::Value]),
+	out: &mut Records<S>,
+	gone: &mut impl FnMut(S::Key, &S::Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+	let mut records = records.iter().peekable();
+	for edit in edits {
+		let position = edit.position;
+		while let Some(record) = records.next_if(|r| r.0 < position) {
 			out.push(*record);
 		}
-		Ok(())
+		let there = records.next_if(|r| r.0 == position);
+		match (edit.change, there) {
+			(Change::Remove, Some((_, value))) => gone(position, value)?,
+			(Change::Add(number), None) => {
+				out.push((position, values[number as usize]));
+			}
+			(Change::Set(number), Some((_, value))) => {
+				gone(position, value)?;
+				out.push((position, values[number as usize]));
+			}
+			(Change::Remove | Change::Set(_), None) => return Err(S::missing(position)),
+			(Change::Add(_), Some(_)) => return Err(S::exists(position)),
+		}
 	}
+	for record in records {
+		out.push(*record);
+	}
+	Ok(())
+}
+
+/// Puts the page of the leaf at `base` with `records` in `page`; returns how
+/// long it is.
+fn put_page<S: Shape>(
+	base: S::Key,
+	height: u32,
+	records: &[RecordOf<S>],
+	page: &mut [u8],
+) -> usize {
+	let size = record_size::<S>(height);
+	for (place, (position, value)) in page.chunks_mut(size).zip(records) {
+		let (offset, rest) = place.split_at_mut(offset_size(height));
+		(*position - base).to_le(offset);
+		rest.copy_from_slice(value.as_ref());
+	}
+	records.len() * size
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+	use super::ahead::WINDOW;
 	use super::*;
 	use crate::error::StoreFileProblem;
 	use crate::page_file::{create, open};
+	use crate::par;
 	use crate::read_ahead::ReadAhead;
-	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir};
+	use crate::test_support::{FuzzRng, allocations_during, fuzz, temp_dir, wait_until};
 	use std::collections::BTreeMap;
 	use std::fs::{self, File};
 	use std::path::PathBuf;
+	use std::sync::atomic::Ordering::Relaxed;
 
 	pub(crate) type Model = BTreeMap<u64, Output>;
 
@@ -2350,6 +2467,37 @@ pub(crate) mod tests {
 		assert_eq!(tree.empty(10), empty[10]);
 	}
 
+	/// So do more than are hashed at once, and as many as are; and so does a part with
+	/// one output in it, at any height.
+	#[test]
+	fn long_lists_and_lone_outputs_come_to_their_hashes() {
+		let tree = StateTree::new();
+		let empty = empty_hashes();
+		let mut rng = FuzzRng::new(6);
+		for count in [LEAF - 1, LEAF, LEAF + 1, 300] {
+			let mut model = Model::new();
+			while model.len() < count {
+				model.insert(rng.below(1 << 9) as u64, output(rng.next()));
+			}
+			let records: Vec<Record> = model.iter().map(|(p, o)| (*p, *o)).collect();
+			let hash = simple_hash(0, 12, &model, &empty);
+			assert_eq!(tree.records_hash(0, 12, &records), hash, "{count}");
+			let hashes: Vec<Hash> = (0..count as u64)
+				.map(|at| simple_hash(at, 0, &model, &empty))
+				.collect();
+			model.retain(|position, _| *position < count as u64);
+			let hash = simple_hash(0, 12, &model, &empty);
+			assert_eq!(tree.list_hash(0, 12, &hashes), hash, "{count}");
+		}
+		for height in 0..=HEIGHT {
+			let position = rng.next() % (1 << height);
+			let model = Model::from([(position, output(1))]);
+			let hash = simple_hash(0, height, &model, &empty);
+			let lone = tree.records_hash(0, height, &[(position, output(1))]);
+			assert_eq!(lone, hash, "{height}");
+		}
+	}
+
 	/// Random edits to `model`, which it's changed by: some spent, some
 	/// added. The edits and the outputs they add.
 	fn some_edits(model: &mut Model, rng: &mut FuzzRng) -> (Vec<Edit>, Vec<Output>) {
@@ -2723,7 +2871,24 @@ pub(crate) mod tests {
 		fuzz("state tree", |seed| round(seed, 12, "fuzz_state_tree"));
 	}
 
-	/// What's read ahead is what's replaced, each page once.
+	/// The leaves of the tree at `root`, by position; and its nodes.
+	fn entries_of(store: &Store) -> [Vec<Entry<u64>>; 2] {
+		let (mut leaves, mut nodes) = (Vec::new(), Vec::new());
+		let mut entries = vec![store.root.0.unwrap()];
+		while let Some(entry) = entries.pop() {
+			if entry.is_node {
+				entries.extend(store.file.node(&entry).unwrap().as_slice());
+				nodes.push(entry);
+			} else {
+				leaves.push(entry);
+			}
+		}
+		leaves.sort_by_key(|leaf| leaf.base);
+		[leaves, nodes]
+	}
+
+	/// What's read ahead is what's replaced, each page once: and the leaves
+	/// last, in the order they're in the file.
 	#[test]
 	fn the_pages_a_change_needs_are_read_ahead() {
 		let mut store = Store::new("state_ahead");
@@ -2731,44 +2896,241 @@ pub(crate) mod tests {
 		let mut outputs = run(0..4000);
 		outputs.extend(run(far..far + 300));
 		store.change(&[], &outputs);
-		let pages = |store: &Store| {
-			let mut pages = Vec::new();
-			let mut entries = vec![store.root.0.unwrap()];
-			while let Some(entry) = entries.pop() {
-				pages.push(entry.page.to_bytes());
-				if entry.is_node {
-					entries.extend(store.file.node(&entry).unwrap().as_slice());
-				}
-			}
-			pages
+		// So that they aren't there by position.
+		store.change(&[1, 800, 3000], &[]);
+		let pages = |entries: &[Entry<u64>]| -> Vec<_> {
+			entries.iter().map(|entry| entry.page.to_bytes()).collect()
 		};
-		let before = pages(&store);
-		let removes = [3, 5, 700, 2000, 2001, 3999, far + 9];
+		let [leaves, nodes] = entries_of(&store);
+		let (leaves, nodes) = (pages(&leaves), pages(&nodes));
+		let removes = [3, 5, 700, 2000, 2001, 2500, 3999, far + 9];
 		let edits = removes.map(|position| Edit {
 			position,
 			change: Change::Remove,
 		});
-		let reads = ReadAhead::start(&store.dir.join("state.dat"), 2).unwrap();
-		store.file.set_read_ahead(reads);
+		store.file.set_read_ahead(ReadAhead::without_threads());
 		let mut ahead = Ahead::new(edits.len());
 		let txn = store.file.begin().unwrap();
 		let allocations = allocations_during(|| {
-			let root = &store.root;
-			store
-				.tree
-				.read_ahead(&txn, root, &edits, &mut ahead)
-				.unwrap();
+			ahead.walk(&txn, store.root.0.as_ref(), &edits).unwrap();
 		});
 		assert_eq!(allocations, 0);
 		drop(txn);
+		let read = store.file.to_read_ahead();
 		store.change(&removes, &[]);
-		let after = pages(&store);
-		let mut replaced = before;
-		replaced.retain(|page| !after.contains(page));
-		replaced.sort();
-		let mut read: Vec<_> = ahead.all.iter().map(PageRef::to_bytes).collect();
-		read.sort();
-		assert!(read == replaced && read.len() > 10);
+		let after = entries_of(&store).map(|entries| pages(&entries)).concat();
+		let replaced = |pages: Vec<_>| -> Vec<_> {
+			let gone = pages.into_iter().filter(|page| !after.contains(page));
+			gone.collect()
+		};
+		let (leaves, nodes) = (replaced(leaves), replaced(nodes));
+		assert!(leaves.len() == 6 && nodes.len() > 4);
+		let (first, last) = read.split_at(nodes.len());
+		let same = |read: &[PageRef], mut pages: Vec<[u8; PageRef::SIZE]>| {
+			let mut read: Vec<_> = read.iter().map(PageRef::to_bytes).collect();
+			read.sort();
+			pages.sort();
+			read == pages
+		};
+		assert!(same(first, nodes) && same(last, leaves.clone()));
+		assert!(last.is_sorted_by_key(PageRef::offset));
+		let by_position: Vec<_> = last.iter().map(PageRef::to_bytes).collect();
+		assert!(by_position != leaves, "in the file by position too");
+	}
+
+	/// A leaf made ahead is only for the page it was made from.
+	#[test]
+	fn what_was_made_is_only_for_its_page() {
+		let mut store = Store::new("state_ahead_page");
+		store.change(&[], &run(0..2000));
+		let [leaves, _] = entries_of(&store);
+		let edits = [3, 700, 1990].map(|position| Edit {
+			position,
+			change: Change::Remove,
+		});
+		let mut ahead = Ahead::new(edits.len());
+		let txn = store.file.begin().unwrap();
+		ahead.walk(&txn, store.root.0.as_ref(), &edits).unwrap();
+		let work = Work {
+			empty: &store.tree.empty,
+			txn: &txn,
+			edits: &edits,
+			values: &[],
+		};
+		let other = Entry {
+			page: leaves[1].page,
+			..leaves[0]
+		};
+		for (leaf, is_made) in [
+			(other, false),
+			(leaves[0], true),
+			(leaves[1], false),
+			(leaves[700 / LEAF], true),
+			(leaves[1990 / LEAF], true),
+		] {
+			let made = ahead.take(&leaf, &work);
+			assert_eq!(made.is_some(), is_made, "{leaf:?}");
+			assert!(made.is_none_or(|made| made.gone().len() == 1));
+		}
+	}
+
+	/// With what can be done ahead, on threads, a change is the same: what's
+	/// removed, the root, and every byte of the file.
+	#[test]
+	fn a_change_made_ahead_is_the_same_change() {
+		let mut taken = 0;
+		for seed in 0..12 {
+			let mut rng = FuzzRng::new(seed);
+			let mut plain = Store::new("state_made_plain");
+			let mut other = Store::new("state_made_ahead");
+			let mut ahead = Ahead::new(4000);
+			// Leaves of every height, some with few outputs and some full.
+			let gap = [1, 3, 40, 1 << 20][seed as usize % 4];
+			let mut next = 0;
+			let mut adds = Vec::new();
+			for _ in 0..2000 {
+				adds.push((next, output(rng.next())));
+				next += 1 + rng.below(gap) as u64;
+			}
+			plain.change(&[], &adds);
+			other.change(&[], &adds);
+			for _ in 0..3 {
+				let odds = [2, 20, 200][rng.below(3)];
+				let mut outputs = Vec::new();
+				let mut edits = Vec::new();
+				let there: Vec<u64> = plain.model.keys().copied().collect();
+				let mut edit = |position, change| edits.push(Edit { position, change });
+				for at in &there {
+					if !rng.one_in(odds) {
+						continue;
+					}
+					match rng.below(4) {
+						0 => {
+							edit(*at, Change::Set(outputs.len() as u32));
+							outputs.push(output(rng.next()));
+						}
+						1 if !plain.model.contains_key(&(at + 1)) => {
+							edit(at + 1, Change::Add(outputs.len() as u32));
+							outputs.push(output(rng.next()));
+						}
+						_ => edit(*at, Change::Remove),
+					}
+				}
+				// Many in one leaf, which is split.
+				for _ in 0..100 {
+					next += 1;
+					edit(next, Change::Add(outputs.len() as u32));
+					outputs.push(output(rng.next()));
+				}
+				edits.sort_by_key(|e| e.position);
+				edits.dedup_by_key(|e| e.position);
+				let [before, _] = entries_of(&plain);
+				let changed = edits.clone();
+
+				let mut gone = [Vec::new(), Vec::new()];
+				let [first, second] = &mut gone;
+				let mut txn = plain.file.begin().unwrap();
+				let mut keep = |txn: &mut Transaction<File>, at, output: &Output| {
+					first.push((at, *output));
+					// What's removed may be written meanwhile, as undo pages are.
+					txn.write(output).map(|_| ())
+				};
+				let (tree, root) = (&plain.tree, &plain.root);
+				let root = tree.update(&mut txn, root, &edits, &outputs, &mut keep);
+				plain.root = root.unwrap();
+				txn.commit(&plain.root.to_bytes()).unwrap();
+
+				let mut txn = other.file.begin().unwrap();
+				let mut keep = |txn: &mut Transaction<File>, at, output: &Output| {
+					second.push((at, *output));
+					txn.write(output).map(|_| ())
+				};
+				let (tree, live) = (&other.tree, (&other.root, None));
+				let edits = (edits.as_slice(), outputs.as_slice());
+				let root = tree.update_ahead(&mut txn, live, edits, &mut keep, &mut ahead);
+				other.root = root.unwrap();
+				txn.commit(&other.root.to_bytes()).unwrap();
+
+				assert!(gone[0] == gone[1] && plain.root == other.root);
+				let bytes = |store: &Store| fs::read(store.dir.join("state.dat")).unwrap();
+				assert!(bytes(&plain) == bytes(&other));
+				plain.model = records(&plain.file, &plain.root);
+				// Every one that's changed and is still the same part was made
+				// ahead, a window at a time.
+				let [after, _] = entries_of(&plain);
+				let is_changed = |leaf: &&Entry<u64>| {
+					let its = leaf.base..end(leaf.base, leaf.height);
+					changed.iter().any(|e| its.contains(&e.position))
+				};
+				let is_there = |leaf: &&Entry<u64>| {
+					let place = (leaf.base, leaf.height);
+					after.iter().any(|leaf| (leaf.base, leaf.height) == place)
+				};
+				let changed: Vec<_> = before.iter().filter(is_changed).collect();
+				let kept = changed.iter().copied().filter(is_there).count();
+				let made = ahead.taken - taken;
+				assert!(made >= kept, "{made} of {kept}");
+				let windows = changed.len().div_ceil(WINDOW);
+				assert!(ahead.windows <= windows, "{} windows", ahead.windows);
+				ahead.windows = 0;
+				taken = ahead.taken;
+			}
+			other.model = plain.model.clone();
+			other.check_hash();
+			assert!(taken > 20, "{taken}");
+			taken = 0;
+		}
+	}
+
+	/// What can't be done ahead is found by the update, as it is without.
+	#[test]
+	fn what_is_wrong_is_found_with_leaves_made_ahead() {
+		let mut store = Store::new("state_ahead_wrong");
+		store.change(&[], &run(0..3000));
+		let mut ahead = Ahead::new(4000);
+		let remove = |position| Edit {
+			position,
+			change: Change::Remove,
+		};
+		let add = |position| Edit {
+			position,
+			change: Change::Add(0),
+		};
+		let fails = |store: &mut Store, edits: &[Edit], ahead: &mut Ahead| {
+			let mut txn = store.file.begin().unwrap();
+			let mut ignore = |_: &mut Transaction<File>, _, _: &Output| Ok(());
+			let live = (&store.root, None);
+			let edits = (edits, &[output(1)][..]);
+			let made = (store.tree).update_ahead(&mut txn, live, edits, &mut ignore, ahead);
+			made.unwrap_err()
+		};
+		let all = |change: &dyn Fn(u64) -> Edit, to: u64| (0..to).map(change).collect::<Vec<_>>();
+		for (edits, code) in [
+			// The first that's wrong, of those that are.
+			(
+				vec![remove(9), remove(700), add(1500), add(2999)],
+				Code::OutputExists(1500),
+			),
+			(vec![remove(9), remove(3000)], Code::OutputMissing(3000)),
+			(all(&add, 3000), Code::OutputExists(0)),
+			(all(&remove, 3500), Code::OutputMissing(3000)),
+		] {
+			assert_eq!(*fails(&mut store, &edits, &mut ahead).code(), code);
+			store.check();
+		}
+		// And a leaf whose page isn't what was written.
+		let edits: Vec<Edit> = (0..3000).step_by(50).map(remove).collect();
+		let mut entry = store.root.0.unwrap();
+		while entry.is_node {
+			let below = store.file.node(&entry).unwrap();
+			entry = below.as_slice()[below.len / 2];
+		}
+		let path = store.dir.join("state.dat");
+		let mut bytes = fs::read(&path).unwrap();
+		bytes[entry.page.offset() as usize + 7] ^= 1;
+		fs::write(&path, &bytes).unwrap();
+		let bad = store.file.bad_page(entry.page);
+		assert_eq!(fails(&mut store, &edits, &mut ahead).code(), bad.code());
 	}
 
 	#[test]
@@ -2794,8 +3156,34 @@ pub(crate) mod tests {
 					Ok(())
 				},
 			);
-			txn.commit(&root.unwrap().to_bytes()).unwrap();
+			store.root = root.unwrap();
+			txn.commit(&store.root.to_bytes()).unwrap();
 		});
 		assert_eq!((allocations, removed), (0, 1000));
+		// Nor with leaves made ahead, here or on the threads: as other tests
+		// have work done there meanwhile, once it's seen that none does.
+		let edits: Vec<Edit> = (1..3000)
+			.step_by(3)
+			.map(|position| Edit {
+				position,
+				change: Change::Remove,
+			})
+			.collect();
+		let mut ahead = Ahead::new(edits.len());
+		par::tests::started();
+		wait_until("no thread allocates", || {
+			let before = par::WORKER_ALLOCATIONS.load(Relaxed);
+			let allocations = allocations_during(|| {
+				let mut txn = store.file.begin().unwrap();
+				let mut ignore = |_: &mut Transaction<File>, _, _: &Output| Ok(());
+				let (live, edits) = ((&store.root, None), (edits.as_slice(), &[][..]));
+				(store.tree)
+					.update_ahead(&mut txn, live, edits, &mut ignore, &mut ahead)
+					.unwrap();
+			});
+			assert_eq!(allocations, 0);
+			par::WORKER_ALLOCATIONS.load(Relaxed) == before
+		});
+		assert!(ahead.taken > 0);
 	}
 }

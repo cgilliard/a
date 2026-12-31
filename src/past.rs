@@ -50,7 +50,7 @@
 //!   97..146  the root of the hashes
 //! ```
 
-use crate::domain::{self, Domain, Hash};
+use crate::domain::{Domain, Hash};
 use crate::error::{Code, Error};
 use crate::name::{self, RECORD};
 use crate::names::{Held, NamesRoot};
@@ -149,13 +149,10 @@ impl Shape for NameHashes {
 	type Value = Hash;
 	const HEIGHT: u32 = name::HEIGHT;
 	const ZERO: Hash = [0; 32];
+	const NODE: Domain = Domain::NamesNode;
 
 	fn leaf(value: &Hash) -> Hash {
 		*value
-	}
-
-	fn node(left: &Hash, right: &Hash) -> Hash {
-		domain::hash(Domain::NamesNode, &[left, right])
 	}
 
 	// Only a bug could take out what isn't there, or add what is.

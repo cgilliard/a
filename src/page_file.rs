@@ -143,9 +143,9 @@ const WRITE_BUFFER: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
 
 /// What a page file is stored on: a file, or in tests a simulated disk whose
 /// power can be cut.
-pub trait Disk {
+pub trait Disk: Sync {
 	/// Fills `buf` from `offset`. `ErrorKind::UnexpectedEof` if the file ends
-	/// first.
+	/// first. Several threads may at once.
 	fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
 	/// Writes all of `data` at `offset`, making the file longer if needed.
 	fn write_at(&mut self, data: &[u8], offset: u64) -> io::Result<()>;
@@ -262,7 +262,8 @@ fn units(len: usize) -> u64 {
 	len.div_ceil(UNIT) as u64
 }
 
-fn page_checksum(contents: &[u8]) -> [u8; 8] {
+/// The checksum of a page of `contents`, as its reference has it.
+pub fn page_checksum(contents: &[u8]) -> [u8; 8] {
 	let mut sum = [0; 8];
 	blake3::hash_parts(&[contents], &mut sum);
 	sum
@@ -950,6 +951,11 @@ impl<D: Disk> PageFile<D> {
 	pub fn set_read_ahead(&mut self, ahead: ReadAhead) {
 		self.ahead = Some(ahead);
 	}
+	/// All that's waiting to be read ahead, with nobody to read it.
+	#[cfg(test)]
+	pub(crate) fn to_read_ahead(&self) -> Vec<PageRef> {
+		self.ahead.as_ref().map_or(Vec::new(), ReadAhead::queued)
+	}
 }
 
 /// A comparison of the free-space map with the pages in use; see
@@ -1032,23 +1038,34 @@ impl<D: Disk> Transaction<'_, D> {
 
 	/// Writes a new page, of 1 to `MAX_PAGE` bytes.
 	pub fn write(&mut self, contents: &[u8]) -> Result<PageRef, Error> {
-		self.write_in(Area::Main, contents)
+		self.write_summed(contents, page_checksum(contents))
+	}
+
+	/// The same for one whose checksum, `sum`, was worked out before. (If it
+	/// wasn't, no one can read it.)
+	pub fn write_summed(&mut self, contents: &[u8], sum: [u8; 8]) -> Result<PageRef, Error> {
+		self.write_in(Area::Main, contents, sum)
 	}
 
 	/// The same for a small page that says where others are. They're kept
 	/// together, so a hard disk can read many without going over the file.
 	pub fn write_index(&mut self, contents: &[u8]) -> Result<PageRef, Error> {
-		self.write_in(Area::Index, contents)
+		self.write_in(Area::Index, contents, page_checksum(contents))
 	}
 
-	fn write_in(&mut self, area: Area, contents: &[u8]) -> Result<PageRef, Error> {
+	fn write_in(&mut self, area: Area, contents: &[u8], sum: [u8; 8]) -> Result<PageRef, Error> {
 		assert!(!contents.is_empty() && contents.len() <= MAX_PAGE);
-		let result = self.write_page(area, contents);
+		let result = self.write_page(area, contents, sum);
 		self.failed |= result.is_err();
 		result
 	}
 
-	fn write_page(&mut self, area: Area, contents: &[u8]) -> Result<PageRef, Error> {
+	fn write_page(
+		&mut self,
+		area: Area,
+		contents: &[u8],
+		checksum: [u8; 8],
+	) -> Result<PageRef, Error> {
 		let file = &mut *self.file;
 		let units = units(contents.len());
 		let start = file.space.take(area, units);
@@ -1058,7 +1075,7 @@ impl<D: Disk> Transaction<'_, D> {
 		let page = PageRef {
 			start,
 			len: contents.len() as u32,
-			checksum: page_checksum(contents),
+			checksum,
 		};
 		let size = units as usize * UNIT;
 		if size > WRITE_BUFFER {
@@ -1241,8 +1258,8 @@ pub(crate) mod tests {
 		fault: Option<Fault>,
 		/// Writes and syncs so far.
 		operations: usize,
-		/// Reads so far.
-		reads: std::cell::Cell<usize>,
+		/// Reads so far, which several threads may do at once.
+		reads: Arc<AtomicUsize>,
 		/// The size of each write.
 		writes: Vec<usize>,
 		/// Where, and how much.
@@ -1266,8 +1283,13 @@ pub(crate) mod tests {
 		pub(crate) fn with(mut self, fault: Fault) -> Self {
 			self.fault = Some(fault);
 			self.operations = 0;
-			self.reads.set(0);
+			self.reads = Arc::default();
 			self
+		}
+
+		/// Whether the read that was to fail did.
+		pub(crate) fn failed_a_read(&self) -> bool {
+			matches!(self.fault, Some(Fault::ReadFails(at)) if self.reads.load(SeqCst) > at)
 		}
 
 		/// The same disk, that does nothing wrong from now on.
@@ -1330,7 +1352,7 @@ pub(crate) mod tests {
 
 	impl Disk for SimDisk {
 		fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-			let n = self.reads.replace(self.reads.get() + 1);
+			let n = self.reads.fetch_add(1, SeqCst);
 			if self.fault == Some(Fault::ReadFails(n)) {
 				return Err(io::ErrorKind::Other.into());
 			}
@@ -2518,7 +2540,7 @@ pub(crate) mod tests {
 				} else {
 					txn.file.flush().unwrap();
 				}
-				let queued = txn.file.ahead.as_ref().unwrap().queued();
+				let queued = txn.file.to_read_ahead();
 				asked.extend(queued.iter().map(PageRef::offset));
 				// Only the last ones are written as soon as they're asked for.
 				let asked = if i < 60 { &before } else { &asked };

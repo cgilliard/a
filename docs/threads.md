@@ -1,7 +1,7 @@
 # Threads, and the node under load: design
 
-Status, 2026-12-30: being built, in the [order below](#order-of-work); steps 1 to
-6 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
+Status, 2026-12-31: being built, in the [order below](#order-of-work); steps 1 to
+7 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
 forward here and still needs a decision, **[built]** what's in the node. Once agreed,
 it replaces "Threads" in [the protocol](protocol.md#threads).
 
@@ -111,8 +111,11 @@ as it's read again, so what a power cut takes is only fetched again.
 
 **Its longest step** is checking a full block as the last of it comes: about 15 to
 25 ms, nearly all of it hashing the block and checking its chain's proof. That's once a
-block, and nobody who asks for anything waits for it. [Step 7](#order-of-work) makes it
-shorter.
+block, and nobody who asks for anything waits for it. The largest part is the hash of
+what the block spends and makes, which takes in one thing after another, as the proof
+reads it: so it can't be divided, nor made side by side. In a block with nothing but
+spends, the most there can be, that hash takes 2.9 times as long as in one of ordinary
+payments.
 
 ### How the others read the chain while it's written
 
@@ -235,10 +238,45 @@ its own.
 
 ### Making the worst block faster
 
-**[proposed]** With the threads apart, a slow block no longer stops the server, but
-it still delays the node's own tip. Of the 17 s for the worst block, 14 are one
-processor hashing. Parts of the tree can be hashed separately, so this can be
-divided among threads. The same helps every reorg.
+With the threads apart, a slow block no longer stops the server, but it still delays
+the node's own tip. Of the 17 s the worst block took, 14 were one processor hashing. The
+same went for every block of a reorg.
+
+**[built] Side by side.** Four hashes that don't wait on one another take about as long
+as two (`src/blake3.rs`), on x86-64 and ARM: a level of a leaf's tree at a time, and the
+chunks of a page or a file. So hashing in the tree is 2.5 times as quick as it was, and a
+page's checksum 1.7 times (x86-64, 2026-12-31). It's all on the thread it was on, and
+there's no `unsafe` in it. RISC-V has no such instructions for certain, so there it's as
+before.
+
+**[built] Divided among threads.** Each changed leaf is read, changed, laid out and
+hashed by itself, and only then do the nodes above need it: so that's done [ahead of the
+update](protocol.md#state-tree), 512 leaves at a time, on up to eight threads. The chain
+thread alone still writes, in the same order. The threads are the prover's
+(`src/par.rs`), which every node now starts, and which sleep otherwise. If the miner or
+another has them, the chain thread makes the leaves itself, as it did.
+
+What it takes the chain thread to apply a full block, but for waiting on the disk (60
+million outputs, a laptop with 6 cores, 2026-12-31):
+
+| Block | Before both | Side by side | And divided |
+|---|---|---|---|
+| Payments of any age | 1.1 s | 0.9 s | 0.6 s |
+| The worst, only spends | 10.1 s | 6.5 s | 3.5 s |
+| Undoing the worst | 10.2 s | 6.5 s | 3.5 s |
+
+On 4 hardware threads the worst takes 4.8 s. The node has 9 MB more memory, and nothing
+asked of it waits longer. At 180 million outputs, CI measures it.
+
+**What's left is mostly the disk.** The worst block writes 0.8 to 1.6 GB, however many
+threads make it. While the disk keeps up, it's applied in 3.7 to 4.4 s in all. But when
+such blocks follow at once, that laptop's SSD (95% full) at times fell from over 1 GB a
+second to 150 MB or less. Then a block took 8 to 17 s, and undoing one 10 to 15 s, once
+72 s. One thread asks the same of it over a longer time, and it fell less: a block took
+7 to 8 s, undoing one 7 to 10 s. A program that only writes slowed it too. With the SSD
+76% full, three such runs with eight threads had no slow block of these, and undoing was
+slow once, in the third run. Blocks are 10 minutes apart, so this is for a reorg, or
+catching up, over blocks that are nothing but spends.
 
 A hard disk is another matter: worked out from the reads and writes, a full block
 takes 44 to 89 s on one, and the worst 138 s. That's within the 10 minutes between
@@ -389,7 +427,9 @@ last), then this, so that it's measured with all of them in.
       [State download](protocol.md#state-download). While one is taken on a slow disk
       (20 ms a sync), half of what's asked at the prompt is answered within 0.2 ms,
       where it was 100 ms (a laptop, 2026-12-30).
-7. **Hashing in parallel.**
+7. **Hashing in parallel,** in two parts, as [above](#making-the-worst-block-faster):
+   1. **[built] Side by side** on one processor.
+   2. **[built] Divided among threads,** the leaves a block changes.
 8. **The nightly runs at 180 million outputs, and the three real nodes.**
 9. **The public test network.**
 

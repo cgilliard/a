@@ -29,6 +29,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,7 +53,9 @@ struct Log {
 	writes: Vec<(u64, usize)>,
 }
 
-/// What the time of some blocks went on.
+/// What the time of some blocks went on, on the thread that applies them. (Most of
+/// the leaves are read and made on others, which it waits for: see
+/// `state_tree::ahead`.)
 #[derive(Clone, Copy, Default)]
 struct Spending {
 	/// In the disk's calls, on this thread.
@@ -66,12 +69,19 @@ struct Spending {
 
 thread_local! {
 	static SPENDING: RefCell<Spending> = RefCell::default();
-	/// Kept only while there's one here.
-	static LOG: RefCell<Option<Log>> = const { RefCell::new(None) };
 }
 
+/// What's read and written, by any thread: kept only while `LOGGED`.
+static LOG: Mutex<Log> = Mutex::new(Log {
+	reads: Vec::new(),
+	writes: Vec::new(),
+});
+static LOGGED: AtomicBool = AtomicBool::new(false);
+
 fn log(add: impl FnOnce(&mut Log)) {
-	LOG.with_borrow_mut(|log| log.as_mut().map(add));
+	if LOGGED.load(Relaxed) {
+		add(&mut LOG.lock().unwrap());
+	}
 }
 
 /// Runs `f` and adds how long it took to one of `SPENDING`.
@@ -619,10 +629,11 @@ fn store_at_scale() {
 		("payments", payments),
 		("one output", spends),
 	] {
-		LOG.set(Some(Log::default()));
+		LOGGED.store(true, Relaxed);
 		let end = state.space().1;
 		chain.apply(&mut state, size);
-		let log = LOG.take().unwrap();
+		LOGGED.store(false, Relaxed);
+		let log = std::mem::take(&mut *LOG.lock().unwrap());
 		let [read, in_part, write] = hard_disk(&log, end);
 		let total = read + in_part + write;
 		report(
