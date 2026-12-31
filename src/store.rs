@@ -123,7 +123,7 @@ fn open_with(
 	let made = !state_exists || state.blocks() == 0 || blocks.get(height, &state.tip())?.is_some();
 	let sync = match made {
 		true => None,
-		false => Some(crate::sync_file::open(dir)?),
+		false => crate::sync_file::open(dir)?.reader()?,
 	};
 	let along = sync.as_ref().map(|sync| sync as &dyn Along);
 	Store::new((headers, blocks, state), (first, rules), reorg, dir, along)
@@ -152,9 +152,9 @@ pub trait Along {
 	fn settle(&self) -> Result<(), Error>;
 }
 
-impl Along for crate::sync_file::SyncFile {
+impl Along for crate::sync_file::Reader {
 	fn lowest(&self) -> u32 {
-		self.from().unwrap_or(u32::MAX)
+		self.from()
 	}
 
 	fn along(&self, height: u32) -> Result<Option<Header>, Error> {
@@ -162,7 +162,7 @@ impl Along for crate::sync_file::SyncFile {
 	}
 
 	fn settle(&self) -> Result<(), Error> {
-		crate::sync_file::SyncFile::settle(self)
+		crate::sync_file::Reader::settle(self)
 	}
 }
 

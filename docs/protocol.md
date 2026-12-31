@@ -1278,8 +1278,9 @@ node that heard of it, for good.
   blocks after an old tip, cheap to make, don't displace one that's slow to come.
 - **While its blocks come,** nothing beside it is fetched or taken. A node far behind
   would be sent cheap blocks after its old tip otherwise.
-- A block counts as having come once: when it's the first that far along the chain. So
-  the same one sent again doesn't stop the miner for another minute.
+- A block counts as having come once: when it brings more work than any chain has had
+  here since our tip last moved. So the same one sent again doesn't stop the miner for
+  another minute, nor does going from one chain that's withheld to another and back.
 
 (A node with only the first block, starting out, mines block 1 till the chain's blocks
 come. At a main network's difficulty it won't find one. Mining takes little from the
@@ -2307,9 +2308,9 @@ between wallets that are peers of them: see
 
 ### State download
 
-**Implemented** (the network thread's part: `src/keeper/take.rs`, with the
-units fetched by `src/fetch.rs`). It
-follows (`tmp/z`) closely: the
+**Implemented** (the network thread fetches it: `src/keeper/take.rs`, by
+`src/fetch.rs`; the [chain thread](#network-and-chain-threads) puts it in:
+`src/lot.rs`). It follows (`tmp/z`) closely: the
 state goes in fixed pieces of the tree, each checked on its own; any synced
 peer serves it, from its live state and a record of what's changed since;
 and what's taken goes to a file of its own, put in place when it's whole.
@@ -2511,11 +2512,11 @@ lists that as open.)
   if what's yet to fetch has room for its 64 parts and those of every other
   asked that may be a list (room for 16 lists' parts), and alone if not. So
   what's yet to fetch stays bounded: 1,376 parts, made at startup.
-- A part empty at the point is emptied in what's taken, a batch a commit, a
-  few each time the network thread is polled. So is one where what's taken
-  has more than 2,048 outputs, before its piece is put (it's asked again,
-  as its bytes aren't kept meanwhile): so putting a piece never reads more
-  than a piece's worth of what's there.
+- A part empty at the point is emptied in what's taken, a batch a commit, up
+  to 4 each time the chain thread is given a lot (below). So is one where
+  what's taken has more than 2,048 outputs, before its piece is put: so
+  putting a piece never reads more than a piece's worth of what's there. A
+  lot with more than that to empty comes back as it is, and is given again.
 - **Many small units at once, bounded by bytes.** A piece is about 19 KB
   as the scale test's are (410 outputs), 100 KB at the most; a list 2 KB.
   So a unit's room holds no bytes of its own: they're in a pool of 8 MiB
@@ -2531,7 +2532,7 @@ lists that as open.)
   100 ms away, 34.7 s and 2.7 s; from eight, 3.5 s and 0.58 s, and 6.6 s
   and 1.3 s. (The first second or so is the rate rising, as for a block.)
   At 256 rooms and a 100 ms way, that's up to about 2,500 pieces a
-  second, more than the network thread puts.
+  second, more than the chain thread puts in.
 - Rooms and the pool are made at startup: 8 MiB, and under 1 KB a room.
   Nothing allocates while a state is taken (tested from the top to the
   blocks after).
@@ -2552,23 +2553,32 @@ ours, not with the state's size.
   being taken at the point (its height, block id and next position). It
   begins as the live tree: the same root, every page shared. The page file
   never changes a page in place, so nothing is copied.
-- **A batch of pieces a commit.** Pieces wait, and are put in the taken
-  tree together in one commit, which writes only the pages they change: up
-  to 32, or what's come once nothing more is asked, or after the first has
-  waited 100 ms. So the disk syncs a batch's, not a piece's: at 180M
+- **A lot of pieces a commit.** Units that have come wait in a **lot**
+  (`src/lot.rs`), and the chain thread puts them in the taken tree together
+  in one commit, which writes only the pages they change: up to 32 pieces,
+  or what's come once nothing more is asked, or after the first has waited
+  100 ms. A lot with a list in it goes at once, as what's to be fetched next
+  depends on that. So the disk syncs a lot's, not a piece's: at 180M
   outputs there are 88,000 pieces or more, and a commit is two syncs. A power cut
-  loses at most that batch, which is fetched again. One that comes while
-  the batch is full waits in its room, and is taken once the batch is put.
-- **Pieces are checked a batch at a time, on the prover's threads**
+  loses at most two lots, which are fetched again.
+- **Two lots:** one is filled as the other is put in, so units are asked for
+  and read meanwhile, and the network thread does all else it does. What
+  comes while both are full waits in its room, and is taken once one is put
+  in.
+- **Measured** (a laptop, 10M outputs, 2026-12-30), beside the network thread
+  putting them in itself, as it did: taking the state 9.6 to 9.8 s, where it
+  was 10.0 to 10.6 s. What's asked at the prompt meanwhile, half within 0.07
+  ms and all within 12 ms, where it was 8 ms and 37 ms. On a disk made slow
+  (20 ms a sync), half within 0.2 ms, where it was 100 ms. The network
+  thread's longest step is 3.7 ms.
+- **Pieces are checked a lot at a time, on the prover's threads**
   (`par`, started as the state is taken if not for mining). As a piece
   comes it's only read (laid out as a piece is, in order, below the next
-  position), and its room freed. As the batch is put, every piece's hash is
+  position), and its room freed. As the lot is put in, every piece's hash is
   worked out at once, one piece a part; one that isn't its list's isn't
   put, but fetched again, and the connection that sent it all, if one did,
-  is banned. Measured (`tests/scale.rs`, 20M outputs): checking was about
-  38% of the network thread's work in taking a state, and putting the pieces
-  the rest; that thread was the limit, at about 1,500 pieces a
-  second.
+  is banned. A list is held to its hash as it comes, and to what's taken by
+  the chain thread, which says what parts of it differ.
 - **One rule for both trees:** a change to either never frees a page the
   other still has. A tree's layout depends only on its outputs, so a shared
   page is the one at the same place in both, and that's one look down a
@@ -2598,7 +2608,7 @@ ours, not with the state's size.
    records and the pasts go on a list to free. This is the moment it's
    swapped.
 2. The rest of the store is made from `sync.dat`, which is synced to the disk
-   before any of this (`SyncFile::settle`), by steps that can each be done
+   before any of this (`sync_file::Reader`), by steps that can each be done
    again: the final headers (to 1,008 below the point) are appended to
    `headers.dat`, a run at a time with one sync each; the heights below them
    go from `blocks.dat`; and the point's last 1,008 headers go to
@@ -2612,10 +2622,16 @@ ours, not with the state's size.
    header we have is on both. Those below where `sync.dat` begins are ours.
 4. What's on the list to free goes a batch at a time (`State::tidy`), with
    commits of their own: never all at once. (Of the old tree, only the
-   pages the new one doesn't share.) A new state can't be taken until it's
-   all gone.
+   pages the new one doesn't share.) If there are blocks to apply, one goes
+   between each batch and the next. Mining goes on meanwhile. A new state
+   can't be taken until it's all gone.
 5. `sync.dat` stays: the blocks after the point are fetched along it, as
    block sync does now, and it goes once they reach its tip.
+6. The chain thread does the swap, and reads `sync.dat` by itself. **Nothing
+   is written to that file meanwhile:** a `TIP` that comes isn't heard (peers
+   tell of theirs again, every 30 seconds and as they hear of ours), a batch
+   of headers waits in its room, and header sync goes on after. All else goes
+   on.
 
 **Giving up.** If the chain the point is of isn't the one of most work any
 more and none is to be taken, the taken tree goes on the list to free. The
@@ -2707,7 +2723,8 @@ About 16 minutes from one server at the reference's pace, less from more.
 **Decided, implemented** (`src/networking.rs`, with its logic in `src/keeper.rs`; and
 `src/chain.rs`). The network thread owns the chain: the store, `sync.dat`, header sync
 and fetching. The chain thread applies blocks to the store and undoes them, which
-takes seconds for a full one, and does nothing else. (Until 2026-12-30 they were one.)
+takes seconds for a full one, and puts in the pieces of a [state being
+taken](#state-download). It does nothing else. (Until 2026-12-30 they were one.)
 
 The reader hands the network thread the messages of these (`TIP`, `BLOCK_FRAGMENT`,
 `HEADERS`, `NO_BLOCK` and the like) from connected peers, by a queue of 2,048 packets
@@ -2715,7 +2732,8 @@ The reader hands the network thread the messages of these (`TIP`, `BLOCK_FRAGMEN
 sends through its own copy of the socket.
 
 - **The store is handed over** to the chain thread with one thing to do: apply the
-  next block, or undo the last. It comes back, by the same queue as packets do, with
+  next block, or undo the last; put in a lot of a state being taken, or swap that in, or
+  free some of what went. It comes back, by the same queue as packets do, with
   what came of it. So there's never more than one thread that could write it, nor a
   lock. Meanwhile the network thread goes by what it knew of the chain before (`Known`:
   the last headers, their work, and how far the state comes).
@@ -2746,8 +2764,11 @@ sends through its own copy of the socket.
   that changes, and to all every 30 seconds; and back to a peer whose `TIP`
   claims less work, at most once a second (`ANSWER_EVERY`). None of the
   first header, which has no block.
-- **What needs the store itself waits for it:** taking a state, which comes before the
-  next block is applied. And the miner is told of the next tip once it's there.
+- **What needs the store itself waits for it:** beginning to take a state, which comes
+  before the next block is applied. And the miner is told of the next tip once that's
+  applied.
+- **It never waits for the disk.** What it writes itself (`sync.dat`, leaves, parts of a
+  file) it doesn't sync.
 - **What's asked at the prompt** of the chain, the peers and aux leaves is answered here,
   by what was known of the chain before: so it doesn't wait for a block to be applied.
   What's asked of the wallet, the state or the pool is the [wallet
@@ -3705,7 +3726,7 @@ and correctness comes from always being able to recover from that.
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a network thread and a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the threads (`networking` with `keeper`, and `chain`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
 | The mempool on a thread of its own, whatever block is being applied: `mempool`, with `pool` and `relay`; see [Mempool thread](#mempool-thread) | done: it follows the chain by itself, and a full pool is as quick as an empty one |
-| What waits for the disk, on a thread of its own: `filing`; see [Files thread](#files-thread) | done: our leaves, follow rules, stamps and fetched files; the wallet thread writes its own; the network thread syncs nothing but a state it's taking, which is the chain thread's to do later |
+| What waits for the disk, on a thread of its own: `filing`; see [Files thread](#files-thread) | done: our leaves, follow rules, stamps and fetched files; the wallet thread writes its own; the network thread syncs nothing |
 | Serving on threads of its own, whatever block is being applied: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the network thread |
 | Workers, routing | later |

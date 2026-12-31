@@ -61,6 +61,7 @@ pub mod list;
 pub mod locks;
 pub mod logger;
 pub mod logic;
+pub mod lot;
 pub mod machine;
 pub mod mempool;
 pub mod merkle;

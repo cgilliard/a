@@ -1374,13 +1374,17 @@ pub(crate) mod tests {
 			unreachable!("no batch comes whole");
 		}
 
+		fn has_room(&self, _: crate::state_unit::Unit, _: &[u8]) -> bool {
+			unreachable!()
+		}
+
 		fn unit(
 			&mut self,
 			_: &Hash,
 			_: crate::state_unit::Unit,
 			_: &[u8],
 			_: Option<crate::fetch::Who>,
-		) -> Batch {
+		) -> bool {
 			unreachable!("no unit is asked for");
 		}
 

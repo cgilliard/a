@@ -203,19 +203,22 @@ pub trait Net {
 	/// The batch of the headers from `first` of the chain to the tip `tip`
 	/// is whole: `headers`, the lowest first. Whether they're the chain's.
 	fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch;
-	/// The unit `unit` of the state at the sync point `point` is whole:
-	/// `bytes`, all from `from` if from one connection. `Held` if it's taken
-	/// (it's no longer wanted: the caller may still find it false, and ban
-	/// `from` with [`Fetch::ban_sender`]), `Wait` to be told again later,
-	/// `False` if it isn't the one.
-	fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8], from: Option<Who>) -> Batch;
+	/// Whether there's room for the unit `unit` of the state, which is whole and begins with
+	/// `head` (all of it that's in one chunk). If not, it's kept, and this is asked again
+	/// each time it's polled: so before the unit is put together, which is a copy of it.
+	fn has_room(&self, unit: Unit, head: &[u8]) -> bool;
+	/// The unit `unit` of the state at the sync point `point` is whole, and there's room
+	/// for it: `bytes`, all from `from` if from one connection. Whether it's taken: it's no
+	/// longer wanted then (the caller may still find it false, and ban `from` with
+	/// [`Fetch::ban_sender`]).
+	fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8], from: Option<Who>) -> bool;
 	/// The piece `asked` ([`Asked::Leaves`] or [`Asked::File`]) of `id` is
 	/// whole: `bytes`. Whether it holds; if not, its sender is banned, and
 	/// it's asked for again.
 	fn piece(&mut self, id: &Hash, asked: Asked, bytes: &[u8]) -> bool;
 }
 
-/// What a batch of headers, or a unit of the state, that came whole is.
+/// What a batch of headers that came whole is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Batch {
 	/// The chain's, and the caller's to keep: it's no longer wanted.
@@ -223,7 +226,7 @@ pub enum Batch {
 	/// Not to be told yet: it's kept, and asked again later.
 	Wait,
 	/// Its header `at` (from the lowest) isn't the chain's: whoever sent it
-	/// is banned, and it's asked for again. (A unit's `at` is 0.)
+	/// is banned, and it's asked for again.
 	False(usize),
 }
 
@@ -237,6 +240,12 @@ impl Who {
 
 	fn new(peer: usize, epoch: u16) -> Self {
 		Self(u32::from(epoch) << 16 | peer as u32)
+	}
+
+	/// The peer `peer`, on its first connection.
+	#[cfg(test)]
+	pub(crate) fn of_test(peer: usize) -> Self {
+		Self::new(peer, 0)
 	}
 
 	fn peer(self) -> usize {
@@ -2177,12 +2186,12 @@ impl Fetch {
 				let one = parts.into_iter().all(|part| room.from[part] == first);
 				let from = one.then_some(first);
 				let len = room.len;
-				self.put_together(r, len);
-				match net.unit(&id, unit, &self.whole[..len], from) {
-					Batch::Held => true,
-					Batch::Wait => return false,
-					Batch::False(_) => false,
+				let head = usize::from(room.chunks[0]) * CHUNK;
+				if !net.has_room(unit, &self.pool[head..head + len.min(CHUNK)]) {
+					return false;
 				}
+				self.put_together(r, len);
+				net.unit(&id, unit, &self.whole[..len], from)
 			}
 			Asked::Leaves(_) | Asked::File(_) => {
 				let len = room.len;
@@ -3018,6 +3027,8 @@ mod tests {
 		true_batches: Vec<(Hash, u32, Vec<u8>)>,
 		batches_held: Vec<(Hash, u32, Micros)>,
 		wait_until: Micros,
+		/// Every unit that comes is a true one.
+		heads_true: bool,
 		/// Header sync, when it's what's fetched for, and its chain.
 		sync: Option<(HeaderSync, TestChain)>,
 		/// The true units of the state, and those that held.
@@ -3045,6 +3056,7 @@ mod tests {
 				true_batches: Vec::new(),
 				batches_held: Vec::with_capacity(8),
 				wait_until: 0,
+				heads_true: false,
 				sync: None,
 				true_units: Vec::new(),
 				units_held: Vec::with_capacity(64),
@@ -3121,22 +3133,27 @@ mod tests {
 			Batch::Held
 		}
 
-		fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8], from: Option<Who>) -> Batch {
+		fn has_room(&self, unit: Unit, head: &[u8]) -> bool {
+			let head_of = |bytes: &[u8]| bytes.starts_with(head) && head.len() <= CHUNK;
+			let its = (self.true_units.iter()).any(|(_, u, truth)| {
+				*u == unit && head_of(truth) && head.len() == truth.len().min(CHUNK)
+			});
+			assert!(its || !self.heads_true, "another's head");
+			self.now >= self.wait_until
+		}
+
+		fn unit(&mut self, point: &Hash, unit: Unit, bytes: &[u8], from: Option<Who>) -> bool {
+			assert!(self.now >= self.wait_until, "it's to wait");
 			if self.froms.len() < self.froms.capacity() {
 				self.froms.push(from);
 			}
 			let held = (self.true_units.iter())
 				.any(|(at, u, truth)| at == point && *u == unit && truth == bytes);
 			match held {
-				true => {
-					self.units_held.push((*point, unit));
-					Batch::Held
-				}
-				false => {
-					self.failed += 1;
-					Batch::False(0)
-				}
+				true => self.units_held.push((*point, unit)),
+				false => self.failed += 1,
 			}
+			held
 		}
 
 		fn piece(&mut self, id: &Hash, asked: Asked, bytes: &[u8]) -> bool {
@@ -4291,6 +4308,26 @@ mod tests {
 
 	/// A unit that isn't the one, all of one peer, bans that peer: and it's
 	/// asked of another.
+	/// Units that there's no room for are kept, whole, and taken once there is. What's
+	/// shown for that is how each begins.
+	#[test]
+	fn units_with_no_room_wait_and_are_taken_later() {
+		let way = Way::new(mbit(100), 10 * MILLI, 0);
+		let most = crate::state_unit::MOST;
+		let truth = units(&[1, 3_000, CHUNK, CHUNK + 1, most]);
+		let mut sim = units_from(1, &way, &truth);
+		sim.world.heads_true = true;
+		sim.world.wait_until = 5 * SECOND;
+		assert_eq!(units_held(&mut sim, 1, 5 * SECOND - 1), None);
+		assert!(sim.world.froms.is_empty());
+		let sent = sim.nodes[0].parts_sent;
+		let at = units_held(&mut sim, truth.len(), 6 * SECOND).unwrap();
+		assert!(at < 5 * SECOND + SECOND / 2, "{at}");
+		assert_eq!(sim.nodes[0].parts_sent, sent, "nothing is asked again");
+		assert_eq!(sim.allocations, 0, "fetching allocated");
+		assert_eq!(sim.fetch.free_chunks.len(), POOL_CHUNKS);
+	}
+
 	/// A unit all of one connection says so; one whose parts came from two
 	/// (the first went quiet partway), says it's of nobody in particular.
 	#[test]

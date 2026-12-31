@@ -49,7 +49,7 @@ use crate::par;
 use crate::rand::Rng;
 use crate::slots::{self, Slot};
 use crate::state_tree::Output;
-use crate::store::Store;
+use crate::store::Known;
 use crate::touch;
 use crate::transaction::{Address, Signed, Transaction};
 use std::fmt;
@@ -87,12 +87,12 @@ pub struct Post {
 }
 
 impl Post {
-	/// After the tip of `store`, with `leaves`.
-	pub fn of<D: Disk>(store: &Store<D>, leaves: Option<Arc<Laid>>) -> Result<Self, Error> {
+	/// After the tip of `chain`, with `leaves`.
+	pub fn of<D: Disk>(chain: &Known<D>, leaves: Option<Arc<Laid>>) -> Result<Self, Error> {
 		let mut times = [0; MEDIAN];
-		let known = store.times(&mut times)?;
+		let known = chain.times(&mut times)?;
 		Ok(Self {
-			header: *store.tip(),
+			header: *chain.tip(),
 			times,
 			known,
 			leaves,
@@ -1024,6 +1024,7 @@ pub(crate) mod tests {
 	use crate::node::Nodes;
 	use crate::state::MAX_CHANGES;
 	use crate::store;
+	use crate::store::Store;
 	use crate::target::{Schedule, Target};
 	use crate::test_support::{HUNG, temp_dir, wait_until};
 	use std::fs;
@@ -1118,10 +1119,23 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// What a miner is told of the tip of `store`. Allocates nothing, unlike what the
+	/// network thread goes by as it's made ([`Store::known`]).
+	fn post_of(store: &Store<File>) -> Post {
+		let mut times = [0; MEDIAN];
+		let known = store.times(&mut times).unwrap();
+		Post {
+			header: *store.tip(),
+			times,
+			known,
+			leaves: None,
+		}
+	}
+
 	/// Begins `job` after the tip of `store`, with nothing of a pool's. `buf` and
 	/// `spent` are room for a block.
 	fn begin(job: &mut Job, store: &mut Store<File>, (buf, spent): (&mut [u8], &mut Vec<u64>)) {
-		let post = Post::of(store, None).unwrap();
+		let post = post_of(store);
 		let block = store.block(post.header.height, buf).unwrap();
 		let block = block.and_then(|block| block_bytes::read(block, spent));
 		let proof = block.map_or(&[][..], |block| block.proof);
@@ -1134,7 +1148,7 @@ pub(crate) mod tests {
 		let texts = crate::pool::Texts::new(1 << 10);
 		let mut choosing = Choosing::new(store.followed_by().unwrap(), texts, 1);
 		let mut job = Job::new();
-		let post = Post::of(store, None).unwrap();
+		let post = post_of(store);
 		assert!(choosing.job(&post, &mut job, || false).unwrap());
 		job
 	}
@@ -1694,7 +1708,7 @@ pub(crate) mod tests {
 		let at = crate::aux_tree::Position::new(4, 3).unwrap();
 		let own = crate::aux_own::Own::standing(at, [6; 32]);
 		mine.add(own).unwrap();
-		let post = Post::of(&store, Some(mine.laid())).unwrap();
+		let post = Post::of(&store.known().unwrap(), Some(mine.laid())).unwrap();
 		let posted = Instant::now();
 		exchange.post(post);
 		let at = handed_in.recv_timeout(HUNG).unwrap();
@@ -1742,7 +1756,7 @@ pub(crate) mod tests {
 		let failed = Box::new(|error| panic!("{error}"));
 		let miner = mining.spawn(Arc::clone(&exchange), choosing, handed_in, failed);
 		wait_until("the miner", || exchange.waits() == 1);
-		let post = Post::of(&store, None).unwrap();
+		let post = post_of(&store);
 		let mut elsewhere = post.clone();
 		(elsewhere.header.height, elsewhere.header.before) = (1, post.header.id());
 		exchange.post(elsewhere);
@@ -1772,7 +1786,7 @@ pub(crate) mod tests {
 			..crate::logger::LogConfig::default()
 		};
 		let store = store::open(&dir, &begins.first(), &begins.rules()).unwrap();
-		let post = Post::of(&store, None).unwrap();
+		let post = post_of(&store);
 		let texts = crate::pool::Texts::new(1 << 10);
 		let choosing = Choosing::new(store.followed_by().unwrap(), texts, 1);
 		let state = dir.join(store::STATE_FILE);

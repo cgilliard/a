@@ -1,10 +1,9 @@
 # Threads, and the node under load: design
 
 Status, 2026-12-30: being built, in the [order below](#order-of-work); steps 1 to
-5 are done, and three of the four parts of step 6. **[agreed]** marks what has been
-settled, **[proposed]** what is put forward here and still needs a decision, **[built]**
-what's in the node. Once agreed, it replaces "Threads" in [the
-protocol](protocol.md#threads).
+6 are done. **[agreed]** marks what has been settled, **[proposed]** what is put
+forward here and still needs a decision, **[built]** what's in the node. Once agreed,
+it replaces "Threads" in [the protocol](protocol.md#threads).
 
 ## The goal
 
@@ -16,8 +15,8 @@ not taken as given.
 
 ## What was wrong
 
-This is as it was on 2026-12-28. (Serving, the mempool and applying blocks are each on
-threads of their own since.)
+This is as it was on 2026-12-28. (All that's below is on [threads of its
+own](#the-threads) since.)
 
 One thread, the chain thread, applies blocks and also does nearly all the
 networking. While it does one thing it does nothing else. Only `HELLO`, `PING` and
@@ -84,7 +83,7 @@ UDP ─► reader ┼─ transactions ───► mempool thread
 | **Serving** [built] | Sends what peers ask for | Reads what it sends from the disk |
 | **Disk readers** (4) [built] | Read what serving asks for | |
 | **Mempool** [built] | Checks, keeps and relays transactions | Waits for the chain thread |
-| **Chain** [built] | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
+| **Chain** [built] | Applies and undoes blocks; puts in the pieces of a state being taken, swaps it in, and frees what went | Talks to peers |
 | **Wallet** [built] | Follows blocks, reads the state when restoring, writes the wallet's file, answers the prompt of the wallet, the state and the pool | Holds one version of the state for long |
 | **Files** [built] | Writes our leaves, our follow rules, the index of held files and stamps; syncs and names fetched files; removes old ones | |
 | **Miner** [built] | Chooses what its next block has, proves it, does its work | Holds the network thread up |
@@ -94,14 +93,16 @@ that none waits for another.
 
 **[built] How the network and chain threads share the chain.** They don't: it's handed
 over. The network thread has the chain's files, and gives them to the chain thread
-with one thing to do, to apply a block or to undo one. It gets them back with what
-came of it. So there's never a second writer, nor a lock. Meanwhile the network
-thread goes by what it knew of the chain before: the last headers and their work.
+with one thing to do: to apply a block or undo one, or its part in [taking a
+state](protocol.md#state-download). It gets them back with what came of it. So there's
+never a second writer, nor a lock. Meanwhile the network thread goes by what it knew of
+the chain before: the last headers and their work.
 
-**Until step 6 is done the network thread still does more than its row says.** It puts
-in the pieces of a state being taken. That needs the chain's files, so beginning to take
-a state waits while a block is applied, a second or two for a full one. Nothing that
-peers ask for or send does, nor what's asked at the prompt.
+**Two things wait, by design.** Beginning to take a state needs the chain's files, so it
+waits for a block that's being applied. And while a state taken is swapped in, nothing may
+be written to `sync.dat`, which the rest of the store is made from: so headers that come
+then wait until it's done. Nothing else that peers ask for or send does, nor what's asked
+at the prompt.
 
 It writes three things itself, as it needn't wait for them to reach the disk: the
 headers of a chain being synced ([`sync.dat`](protocol.md#chain-storage)), the leaves it
@@ -383,10 +384,11 @@ last), then this, so that it's measured with all of them in.
       [what it does](protocol.md#files-thread).
    3. **[built] The wallet thread:** see
       [what it does](protocol.md#wallet-thread).
-   4. **The pieces of a state being taken** put in by the chain thread. It swaps the
-      state in too, and the rest of the store is made from `sync.dat` then: so headers
-      that come meanwhile have to wait, as nothing may be written to that file until
-      it's done.
+   4. **[built] The pieces of a state being taken** put in by the chain thread, which
+      swaps the state in too, and frees what went: see
+      [State download](protocol.md#state-download). While one is taken on a slow disk
+      (20 ms a sync), half of what's asked at the prompt is answered within 0.2 ms,
+      where it was 100 ms (a laptop, 2026-12-30).
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**
 9. **The public test network.**

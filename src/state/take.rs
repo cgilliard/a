@@ -565,6 +565,22 @@ impl<D: Disk> State<D> {
 		}
 	}
 
+	/// How many outputs the state taken has in the part of `unit`, of their tree.
+	#[cfg(test)]
+	pub(crate) fn taken_in(&self, unit: Unit) -> usize {
+		let taken = self.aside.taking.expect("a state being taken");
+		let mut count = 0;
+		let mut add = |_: &Record| {
+			count += 1;
+			true
+		};
+		let span = unit.span_of::<crate::state_tree::Outputs>();
+		(self.tree)
+			.range_with(&self.file, &taken.outputs, span, &mut add)
+			.unwrap();
+		count
+	}
+
 	/// Puts the piece `unit`, with `records` (as `state_unit::take_piece`
 	/// checked them), in the state taken, in place of what it has there. In a
 	/// commit of its own. Allocates nothing.

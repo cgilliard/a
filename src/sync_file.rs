@@ -24,8 +24,9 @@
 //! another chain parts from it higher up, the fewer are copied: the headers that are only
 //! the new one's into this file, or those that both have into the new one's.
 //!
-//! Nothing here waits for the disk, but for [`SyncFile::settle`], before a state is
-//! swapped in along the chain. So if the power goes, what was written last may not be
+//! Nothing here waits for the disk, but for [`Reader::settle`], before a state is
+//! swapped in along the chain. (The chain thread does that, which reads the file then by
+//! a reader of its own.) So if the power goes, what was written last may not be
 //! there, whatever the head says. As the file's opened, each header is held to the one
 //! above it, whose `before` is its id, and the tip to the head. The chain is as far as
 //! that's so, and what's above is synced again. (A read of the file: for a node that was
@@ -57,7 +58,7 @@ use crate::target::Work;
 use crate::touch;
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub const SYNC_FILE: &str = "sync.dat";
@@ -200,7 +201,7 @@ struct Keeping {
 pub struct SyncFile {
 	/// `sync.dat`, `sync.new`, `sync.tmp` and `sync.old`; and the directory they're in.
 	paths: [Arc<Path>; 4],
-	dir: PathBuf,
+	dir: Arc<Path>,
 	chain: Option<Synced>,
 	/// The chain's headers, if they aren't in the file: the lowest first.
 	few: Vec<Header>,
@@ -399,17 +400,30 @@ impl SyncFile {
 		if height < c.from || height > c.tip {
 			return Ok(None);
 		}
-		let Some((file, places)) = &c.file else {
-			return Ok(Some(self.few[(height - c.from) as usize]));
-		};
-		let mut bytes = [0; header::BYTES];
-		let at = places.of(height);
-		(file.read_at(&mut bytes, at)).map_err(|e| io_error(&self.paths[DAT], &e))?;
-		let header = Header::from_bytes(&bytes);
-		if header.height != height {
-			return Err(problem(&self.paths[DAT], StoreFileProblem::BadPage(at)));
+		match &c.file {
+			Some((file, places)) => header_in(file, *places, &self.paths[DAT], height).map(Some),
+			None => Ok(Some(self.few[(height - c.from) as usize])),
 		}
-		Ok(Some(header))
+	}
+
+	/// What another thread reads the chain by, if it's in the file ([`SyncFile::write`]):
+	/// for as long as nothing's written there. Allocates nothing.
+	pub fn reader(&self) -> Result<Option<Reader>, Error> {
+		let Some(c) = &self.chain else {
+			return Ok(None);
+		};
+		let Some((file, places)) = &c.file else {
+			return Ok(None);
+		};
+		let path = &self.paths[DAT];
+		Ok(Some(Reader {
+			file: file.try_clone().map_err(|e| io_error(path, &e))?,
+			places: *places,
+			from: c.from,
+			tip: c.tip,
+			path: Arc::clone(path),
+			dir: Arc::clone(&self.dir),
+		}))
 	}
 
 	fn writable(&self) -> Result<(), Error> {
@@ -524,19 +538,6 @@ impl SyncFile {
 		let file = self.written(TMP, made)?;
 		self.chain.as_mut().expect("a chain").file = Some((file, places));
 		Ok(())
-	}
-
-	/// What's in the file is there for good when this returns, though the power goes: for
-	/// before a state is swapped in along it, as the store is made from it then. It waits
-	/// for the disk. Nothing's to be written between this and the end of the swap: headers
-	/// that came last might be all that shows those below to be the chain's.
-	pub fn settle(&self) -> Result<(), Error> {
-		let Some((file, _)) = self.chain.as_ref().and_then(|c| c.file.as_ref()) else {
-			return Ok(());
-		};
-		(platform::sync(file))
-			.and_then(|()| platform::sync_dir(&self.dir))
-			.map_err(|e| io_error(&self.paths[DAT], &e))
 	}
 
 	/// Headers of the chain to `tip` that link down to it: `headers`, from
@@ -712,6 +713,53 @@ impl SyncFile {
 		let c = self.chain.as_mut().expect("a chain");
 		(c.work, c.short) = (work, false);
 		Ok(())
+	}
+}
+
+/// The chain that's in `sync.dat`, for another thread ([`SyncFile::reader`]).
+pub struct Reader {
+	file: File,
+	places: Places,
+	from: u32,
+	tip: u32,
+	path: Arc<Path>,
+	dir: Arc<Path>,
+}
+
+impl Reader {
+	/// The lowest height of the chain.
+	pub fn from(&self) -> u32 {
+		self.from
+	}
+
+	/// The chain's header at `height`, if it has it.
+	pub fn header(&self, height: u32) -> Result<Option<Header>, Error> {
+		if height < self.from || height > self.tip {
+			return Ok(None);
+		}
+		header_in(&self.file, self.places, &self.path, height).map(Some)
+	}
+
+	/// What's in the file is there for good when this returns, though the power goes: for
+	/// before a state is swapped in along it, as the store is made from it then. It waits
+	/// for the disk. Nothing's to be written between this and the end of the swap: headers
+	/// that came last might be all that shows those below to be the chain's.
+	pub fn settle(&self) -> Result<(), Error> {
+		(platform::sync(&self.file))
+			.and_then(|()| platform::sync_dir(&self.dir))
+			.map_err(|e| io_error(&self.path, &e))
+	}
+}
+
+/// The header at `height` in `file`, at `path`, which has it where `places` says.
+fn header_in(file: &File, places: Places, path: &Path, height: u32) -> Result<Header, Error> {
+	let mut bytes = [0; header::BYTES];
+	let at = places.of(height);
+	(file.read_at(&mut bytes, at)).map_err(|e| io_error(path, &e))?;
+	let header = Header::from_bytes(&bytes);
+	match header.height == height {
+		true => Ok(header),
+		false => Err(problem(path, StoreFileProblem::BadPage(at))),
 	}
 }
 
@@ -908,6 +956,7 @@ mod tests {
 	use crate::store::{self, Store, tests as stored};
 	use crate::test_support::{allocations_during, temp_dir};
 	use std::fs;
+	use std::path::PathBuf;
 
 	/// A store with only the first header of header sync's tests' chains,
 	/// and what's by it.
@@ -986,6 +1035,50 @@ mod tests {
 			let header = file.header(height).unwrap();
 			assert_eq!(header, Some(theirs[height as usize]), "{height}");
 		}
+	}
+
+	/// Another thread reads the chain by itself, once it's in the file: allocating
+	/// nothing.
+	#[test]
+	fn another_thread_reads_the_chain_thats_in_the_file() {
+		let rules = easy();
+		let (dir, store, mut file) = fresh("sync-reader");
+		assert!(file.reader().unwrap().is_none());
+		// A few after the store's tip, not written yet.
+		let theirs = chain_of(3_000, 1, &rules);
+		let known = store.known().unwrap();
+		let work = |height| work_of(&theirs, height, &rules);
+		let mut ours = Ours::new(&known, &mut file, |_: &[u8], _: &_, _: &_| true);
+		ours.extend(&theirs[1], work(1));
+		assert_eq!(file.tip(), Some(1));
+		assert!(file.reader().unwrap().is_none());
+		file.write().unwrap();
+		assert_eq!(file.reader().unwrap().unwrap().from(), 1);
+		// And one synced.
+		assert_eq!(sync_to(&store, &mut file, &theirs), 0);
+		let mut reader = None;
+		let allocated = allocations_during(|| reader = file.reader().unwrap());
+		assert_eq!(allocated, 0);
+		let reader = reader.unwrap();
+		std::thread::spawn(move || {
+			let allocated = allocations_during(|| {
+				reader.settle().unwrap();
+				assert_eq!(reader.from(), 1);
+				for height in [0, 3_001, u32::MAX] {
+					assert_eq!(reader.header(height).unwrap(), None);
+				}
+				for height in 1..=3_000 {
+					let header = reader.header(height).unwrap().unwrap();
+					assert_eq!(header, theirs[height as usize]);
+				}
+			});
+			assert_eq!(allocated, 0);
+		})
+		.join()
+		.unwrap();
+		drop(file);
+		drop(store);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
