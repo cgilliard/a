@@ -332,7 +332,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				held.live = false;
 			}
 			self.ahead.clear();
-			// If the power goes as it's swapped in, the rest is made from there.
+			// If the node stops as it's taken, it goes on with it from there.
 			let written = self.sync.write();
 			self.kept(written, ());
 			out.log(format_args!(
@@ -419,6 +419,12 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	/// the point's, else the top is asked for again.
 	fn swap(&mut self, header: &Header, next: u64, fetch: &mut Fetch, out: &mut impl Out) {
 		let pieces = self.taking.pieces;
+		// If the power goes as it's swapped in, the rest is made from there: it's in
+		// its file, which is made to stay as it's swapped.
+		if let Err(error) = self.sync.write() {
+			self.failed.get_or_insert(error);
+			return;
+		}
 		let store = here(&mut self.store);
 		let swapped = store.swap(&self.sync);
 		store.tell_known(&mut self.known);

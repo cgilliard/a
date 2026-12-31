@@ -14,11 +14,11 @@
 
 use crate::aux_tree::Position;
 use crate::error::{Code, Error};
+use crate::filing::{Page, Small, io_error};
 use crate::platform;
 use crate::units::parse_size;
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The file's name, in the data dir.
 pub const FILE: &str = "follow_rules.dat";
@@ -147,8 +147,7 @@ impl Rule {
 
 /// The node's rules.
 pub struct Rules {
-	path: PathBuf,
-	tmp: PathBuf,
+	page: Page,
 	/// Set at the prompt, and kept.
 	set: Vec<Rule>,
 	/// Given at startup: for the run.
@@ -157,26 +156,19 @@ pub struct Rules {
 	stamps: bool,
 }
 
-fn io_error(e: &io::Error) -> Error {
-	Error::new(Code::UnknownIOError {
-		kind: e.kind(),
-		errno: e.raw_os_error(),
-	})
-}
-
 impl Rules {
 	/// The rules kept in `dir`, with those `given` at startup over any
 	/// they overlap. Allocates: made once.
 	pub fn open(dir: &Path, given: &[Rule]) -> Result<Self, Error> {
 		let mut rules = Self {
-			path: dir.join(FILE),
-			tmp: dir.join(format!("{FILE}.tmp")),
+			page: Page::new(&dir.join(FILE)),
 			set: Vec::with_capacity(MOST),
 			given: Vec::with_capacity(MOST),
 			stamps: true,
 		};
-		if platform::exists(&rules.path) {
-			let bytes = fs::read(&rules.path).map_err(|e| io_error(&e))?;
+		let path = dir.join(FILE);
+		if platform::exists(&path) {
+			let bytes = fs::read(&path).map_err(|e| io_error(&e))?;
 			(rules.set, rules.stamps) =
 				decode(&bytes).ok_or(Error::new(Code::FollowRulesCorrupt))?;
 		}
@@ -226,31 +218,25 @@ impl Rules {
 		follows
 	}
 
-	/// The rules changed by `f`, and kept; or as they were, if it refuses or
-	/// they can't be.
-	fn change(
-		&mut self,
-		f: impl FnOnce(&mut Self) -> Result<(), Refusal>,
-	) -> Result<Result<(), Refusal>, Error> {
+	/// The rules changed by `f`, and kept; or as they were, if it refuses.
+	fn change(&mut self, f: impl FnOnce(&mut Self) -> Result<(), Refusal>) -> Result<(), Refusal> {
 		let before = (self.set.clone(), self.given.clone(), self.stamps);
 		let done = f(self);
-		let kept = match done {
-			Ok(()) if (&self.set, self.stamps) != (&before.0, before.2) => self.save(),
-			_ => Ok(()),
-		};
-		if done.is_err() || kept.is_err() {
+		if done.is_err() {
 			(self.set, self.given, self.stamps) = before;
+		} else if (&self.set, self.stamps) != (&before.0, before.2) {
+			self.page.change();
 		}
-		kept.map(|()| done)
+		done
 	}
 
 	/// Follows `rule`, kept: in place of one at its position. Allocates.
-	pub fn follow(&mut self, rule: Rule) -> Result<Result<(), Refusal>, Error> {
+	pub fn follow(&mut self, rule: Rule) -> Result<(), Refusal> {
 		if let Some(other) = self
 			.all()
 			.find(|other| other.at.overlaps(rule.at) && other.at != rule.at)
 		{
-			return Ok(Err(Refusal::Overlaps(other.at)));
+			return Err(Refusal::Overlaps(other.at));
 		}
 		self.change(|rules| {
 			rules.given.retain(|other| other.at != rule.at);
@@ -271,7 +257,7 @@ impl Rules {
 
 	/// Follows the subtree at `at` no more: kept, or for the run if it was
 	/// given at startup.
-	pub fn unfollow(&mut self, at: Position) -> Result<Result<(), Refusal>, Error> {
+	pub fn unfollow(&mut self, at: Position) -> Result<(), Refusal> {
 		self.change(|rules| {
 			let before = rules.set.len() + rules.given.len();
 			rules.set.retain(|rule| rule.at != at);
@@ -283,21 +269,24 @@ impl Rules {
 			}
 		})
 	}
+}
 
-	fn save(&self) -> Result<(), Error> {
-		let bytes = encode(&self.set, self.stamps);
-		let written = platform::create(&self.tmp)
-			.and_then(|mut file| file.write_all(&bytes).and_then(|()| platform::sync(&file)))
-			.and_then(|()| platform::rename(&self.tmp, &self.path));
-		written.map_err(|e| {
-			let _ = fs::remove_file(&self.tmp);
-			io_error(&e)
-		})
+impl Small for Rules {
+	fn page(&self) -> &Page {
+		&self.page
+	}
+
+	fn page_mut(&mut self) -> &mut Page {
+		&mut self.page
+	}
+
+	fn write_out(&mut self, out: &mut Vec<u8>) {
+		encode(&self.set, self.stamps, out);
 	}
 }
 
-fn encode(rules: &[Rule], stamps: bool) -> Vec<u8> {
-	let mut out = vec![VERSION, u8::from(stamps), rules.len() as u8];
+fn encode(rules: &[Rule], stamps: bool, out: &mut Vec<u8>) {
+	out.extend([VERSION, u8::from(stamps), rules.len() as u8]);
 	for rule in rules {
 		out.push(rule.at.depth);
 		out.extend(rule.at.index.to_le_bytes());
@@ -305,7 +294,6 @@ fn encode(rules: &[Rule], stamps: bool) -> Vec<u8> {
 		out.extend(rule.max.to_le_bytes());
 		out.extend(rule.keep.to_le_bytes());
 	}
-	out
 }
 
 /// The rules kept, and whether stamps are followed besides.
@@ -393,6 +381,13 @@ pub fn read_follows(body: &[u8]) -> Option<Follows> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::path::PathBuf;
+
+	fn encoded(rules: &[Rule], stamps: bool) -> Vec<u8> {
+		let mut out = Vec::new();
+		encode(rules, stamps, &mut out);
+		out
+	}
 
 	fn dir(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("tabminer-{name}-{}", std::process::id()));
@@ -440,37 +435,34 @@ mod tests {
 	fn rules_are_kept_and_given_ones_hold_for_the_run() {
 		let dir = dir("aux-follow");
 		let mut rules = Rules::open(&dir, &[]).unwrap();
-		rules.follow(rule("4 0").unwrap()).unwrap().unwrap();
-		rules
-			.follow(rule("4 15 keep=10").unwrap())
-			.unwrap()
-			.unwrap();
+		rules.follow(rule("4 0").unwrap()).unwrap();
+		rules.follow(rule("4 15 keep=10").unwrap()).unwrap();
 		// The same position: in its place.
-		rules
-			.follow(rule("4 15 keep=20").unwrap())
-			.unwrap()
-			.unwrap();
+		rules.follow(rule("4 15 keep=20").unwrap()).unwrap();
 		assert_eq!(rules.all().count(), 2);
 		assert_eq!(
-			rules.follow(rule("8 1").unwrap()).unwrap(),
+			rules.follow(rule("8 1").unwrap()),
 			Err(Refusal::Overlaps(at(4, 0)))
 		);
 		// Four, besides the stamps'.
 		for k in 1..4 {
-			(rules.follow(rule(&format!("4 {k}")).unwrap()).unwrap()).unwrap();
+			(rules.follow(rule(&format!("4 {k}")).unwrap())).unwrap();
 		}
-		assert_eq!(
-			rules.follow(rule("4 4").unwrap()).unwrap(),
-			Err(Refusal::Full)
-		);
-		(rules.follow(rule("4 3 keep=9").unwrap()).unwrap()).unwrap();
-		(rules.follow(rule("4 15 keep=20").unwrap()).unwrap()).unwrap();
+		assert_eq!(rules.follow(rule("4 4").unwrap()), Err(Refusal::Full));
+		(rules.follow(rule("4 3 keep=9").unwrap())).unwrap();
+		(rules.follow(rule("4 15 keep=20").unwrap())).unwrap();
 		assert_eq!(rules.all().count(), MOST);
-		assert_eq!(rules.unfollow(at(4, 4)).unwrap(), Err(Refusal::Unknown));
+		assert_eq!(rules.unfollow(at(4, 4)), Err(Refusal::Unknown));
 		for k in 2..4 {
-			rules.unfollow(at(4, k)).unwrap().unwrap();
+			rules.unfollow(at(4, k)).unwrap();
 		}
 		// Kept; one given at startup over the one it overlaps, for the run.
+		assert!(rules.page().is_changed());
+		rules.save().unwrap();
+		// (What's refused, or was so already, is nothing to write.)
+		assert_eq!(rules.unfollow(at(4, 4)), Err(Refusal::Unknown));
+		rules.follow(rule("4 15 keep=20").unwrap()).unwrap();
+		assert!(!rules.page().is_changed());
 		drop(rules);
 		let given = rule("8 0 keep=5").unwrap();
 		let mut rules = Rules::open(&dir, &[given]).unwrap();
@@ -485,7 +477,7 @@ mod tests {
 		assert_eq!(follows[0], Some(given.follow()));
 		assert_eq!(follows[3], None);
 		// Unfollowing the given one: for the run, and the kept one is back.
-		rules.unfollow(at(8, 0)).unwrap().unwrap();
+		rules.unfollow(at(8, 0)).unwrap();
 		assert_eq!(rules.all().count(), 3);
 		assert!(rules.all().any(|rule| rule.at == at(4, 0)));
 		// A damaged file is said to be.
@@ -503,13 +495,14 @@ mod tests {
 		assert_eq!((STAMPS.at, STAMPS.keep), (at(4, 15), 1008));
 		// One of the operator's in its place, then neither: and kept so.
 		let own = rule("4 15 keep=20").unwrap();
-		rules.follow(own).unwrap().unwrap();
+		rules.follow(own).unwrap();
 		assert_eq!(rules.all().collect::<Vec<_>>(), [&own]);
-		rules.unfollow(STAMPS.at).unwrap().unwrap();
+		rules.unfollow(STAMPS.at).unwrap();
 		assert_eq!(ats(&rules), []);
 		let unknown = Err(Refusal::Unknown);
-		assert_eq!(rules.unfollow(STAMPS.at).unwrap(), unknown);
-		rules.follow(rule("4 0").unwrap()).unwrap().unwrap();
+		assert_eq!(rules.unfollow(STAMPS.at), unknown);
+		rules.follow(rule("4 0").unwrap()).unwrap();
+		rules.save().unwrap();
 		let mut rules = Rules::open(&dir, &[]).unwrap();
 		assert_eq!(ats(&rules), [at(4, 0)]);
 		// Given for a run, it's no more than that; followed again, kept.
@@ -522,7 +515,8 @@ mod tests {
 				.copied()
 				.collect::<Vec<_>>()
 		);
-		rules.follow(STAMPS).unwrap().unwrap();
+		rules.follow(STAMPS).unwrap();
+		rules.save().unwrap();
 		let rules = Rules::open(&dir, &[]).unwrap();
 		assert_eq!(ats(&rules), [at(4, 0), at(4, 15)]);
 		// One over or under it, in its place.
@@ -531,7 +525,7 @@ mod tests {
 			assert!(!ats(&given).contains(&STAMPS.at));
 		}
 		// Rules kept by a node before stamps were: followed besides.
-		let mut before = encode(&[rule("4 0").unwrap()], true);
+		let mut before = encoded(&[rule("4 0").unwrap()], true);
 		before.remove(1);
 		before[0] = BEFORE_STAMPS;
 		fs::write(dir.join(FILE), &before).unwrap();
@@ -544,7 +538,8 @@ mod tests {
 	fn stamps_unfollowed_are_so_after_a_restart() {
 		let dir = dir("aux-follow-no-stamps");
 		let mut rules = Rules::open(&dir, &[]).unwrap();
-		rules.unfollow(STAMPS.at).unwrap().unwrap();
+		rules.unfollow(STAMPS.at).unwrap();
+		rules.save().unwrap();
 		assert_eq!(Rules::open(&dir, &[]).unwrap().all().count(), 0);
 		fs::remove_dir_all(&dir).unwrap();
 	}
@@ -554,7 +549,7 @@ mod tests {
 	#[test]
 	fn a_file_that_isnt_our_rules_is_refused() {
 		let rules = ["4 0 files keep=3", "8 32"].map(|text| rule(text).unwrap());
-		let good = encode(&rules, false);
+		let good = encoded(&rules, false);
 		assert_eq!(decode(&good), Some((rules.to_vec(), false)));
 		for len in 0..good.len() {
 			assert!(decode(&good[..len]).is_none(), "{len}");

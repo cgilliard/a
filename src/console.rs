@@ -96,6 +96,16 @@ pub enum Reply {
 	VerifyProof(String),
 }
 
+impl Reply {
+	/// With `more` after what's said.
+	pub fn and(self, more: &str) -> Self {
+		match self {
+			Self::Text(said) => Self::Text(said + more),
+			other => other,
+		}
+	}
+}
+
 pub const HELP: &str = "\
 status                          The chain's tip, the pool, and the wallet's balance
 pool                            What the pool holds
@@ -210,10 +220,7 @@ pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		Request::Record(record) => match keeper.wallet_mut() {
 			Some(wallet) => {
 				wallet.set_record(record);
-				Reply::Text(match wallet.save() {
-					Ok(()) => String::from("The wallet's password is set."),
-					Err(e) => format!("The wallet's file couldn't be written: {e}"),
-				})
+				Reply::Text(String::from("The wallet's password is set."))
 			}
 			None => Reply::Text(String::from(NO_WALLET)),
 		},
@@ -1104,13 +1111,9 @@ fn signed<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		Some(Ok(id)) => {
 			let wallet = keeper.wallet_mut().expect("a wallet");
 			let row = wallet.sent(plan, bytes, secs);
-			let saved = match wallet.save() {
-				Ok(()) => String::new(),
-				Err(e) => format!(" (The wallet's file couldn't be written: {e})"),
-			};
 			let stamp = plan.stamp.filter(|_| plan.amount == 0);
 			let then = stamp.map_or_else(String::new, |hash| crate::share::sent(keeper, &hash));
-			format!("Sent, as row {row}: {}{saved}{then}", Hex(&id))
+			format!("Sent, as row {row}: {}{then}", Hex(&id))
 		}
 		Some(Err(refusal)) => format!("The pool refused it: {refusal:?}"),
 		None => String::from(NO_POOL),

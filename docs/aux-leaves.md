@@ -289,7 +289,8 @@ As built:
   crash leaves half done is let go of as the node starts.
 - **Fetched** in pieces, each checked as it comes and written
   in place (`HASH.part`), with the values it gave and made into the tree, so a
-  file fetched whole needs no second pass. It's renamed when whole.
+  file fetched whole needs no second pass. Once whole it's synced and renamed, by the
+  [files thread](protocol.md#files-thread), and held from then.
 - **`file add PATH`** copies the file into `files/`, hashing it and making its
   tree as it goes, on the prompt's thread, so the network thread never waits on
   it. `file get HASH [max=SIZE]` fetches one by its hash, at most 1 GiB unless

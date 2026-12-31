@@ -32,6 +32,7 @@ use crate::console;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
+use crate::filing::{self, Filed, Job};
 use crate::keeper::{self, Keeper, Sizes};
 use crate::links::{self, Change, Inbound, Links};
 use crate::logger::Logger;
@@ -48,6 +49,7 @@ use crate::store::Store;
 use crate::sync_file::SyncFile;
 use crate::touch;
 use crate::wallet::Wallet;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::net::{SocketAddrV4, UdpSocket};
 use std::sync::mpsc::{
@@ -70,6 +72,8 @@ pub enum Message {
 	Mined,
 	/// The chain thread has done what it was ordered to.
 	Done(Done),
+	/// And the files thread.
+	Filed(Filed),
 	/// The mempool has what's for the block after the tip.
 	Followed,
 	/// Another thread can't read the chain: its files fail.
@@ -257,7 +261,7 @@ impl NetworkThread {
 
 	fn run(self) {
 		let mut logger = self.logger.try_clone().expect("a logger that's open");
-		let mut others = Vec::with_capacity(4);
+		let mut others = Vec::with_capacity(5);
 		let exchange = self.exchange.clone();
 		if let Err(error) = self.keep(&mut others) {
 			logger.log(format_args!("Chain stopped: {error}"));
@@ -271,8 +275,8 @@ impl NetworkThread {
 		}
 	}
 
-	/// The thread's loop. The serving thread, the mempool thread, the chain thread
-	/// and the miner, which it starts, are left in `others`.
+	/// The thread's loop. The serving thread, the mempool thread, the chain thread, the
+	/// files thread and the miner, which it starts, are left in `others`.
 	fn keep(self, others: &mut Vec<thread::JoinHandle<()>>) -> Result<(), Error> {
 		let nodes = main_nodes();
 		let mut checking = Checking::new(&nodes, &chained::MAIN);
@@ -333,7 +337,7 @@ impl NetworkThread {
 		};
 		// It ends with this thread, and doesn't keep it going.
 		let back = Arc::downgrade(&self.blocks);
-		let to_miner = Weak::clone(&back);
+		let (to_miner, from_files) = (Weak::clone(&back), Weak::clone(&back));
 		let (chain, failed) = (Arc::clone(&self.blocks), self.blocks);
 		// (If the queue's full, that's seen soon anyway.)
 		let followed = move || {
@@ -346,6 +350,12 @@ impl NetworkThread {
 		others.push(chain::spawn(rules, from_orders, move |done| {
 			let network = back.upgrade();
 			network.is_some_and(|network| network.send(Message::Done(done)).is_ok())
+		}));
+		let (jobs, from_jobs) = sync_channel(filing::QUEUE);
+		others.push(filing::spawn(from_jobs, move |filed| {
+			if let Some(network) = from_files.upgrade() {
+				let _ = network.send(Message::Filed(filed));
+			}
 		}));
 		if let (Some((mining, leaves)), Some(exchange)) = (self.mining, &self.exchange) {
 			let of_failed = Weak::clone(&to_miner);
@@ -370,6 +380,7 @@ impl NetworkThread {
 			peers: self.peers.clone(),
 			mempool: mempool.clone(),
 			orders,
+			jobs,
 		};
 		if let Some(wallet) = self.wallet {
 			keeper.with_wallet(wallet, mining::now(), &mut wire)?;
@@ -383,9 +394,7 @@ impl NetworkThread {
 		let mut leaves = Vec::with_capacity(STAMPS_MOST);
 		let mut exchange = self.exchange;
 		let (mut moves, mut told) = (None, keeper.moves());
-		// What's asked at the prompt while the chain thread has the store. (It's
-		// answered as it's back, before it's handed over again.)
-		let mut asked = Vec::new();
+		let mut prompt = Prompt::default();
 		let mut wake: Micros = 0;
 		loop {
 			let until = wake.min(links.next()).saturating_sub(clock());
@@ -409,9 +418,13 @@ impl NetworkThread {
 			while let Some(message) = next.take() {
 				match message {
 					Message::Packet(packet) => soon |= give(&packet, &mut keeper, &mut wire)?,
-					Message::Ask(request, reply) => asked.push((request, reply)),
+					Message::Ask(request, reply) => prompt.asked.push_back((request, reply)),
 					Message::Done(done) => {
 						keeper.done(done, at, &mut wire)?;
+						soon = true;
+					}
+					Message::Filed(filed) => {
+						keeper.filed(filed, at, &mut wire);
 						soon = true;
 					}
 					Message::Mined | Message::Followed => {}
@@ -429,20 +442,16 @@ impl NetworkThread {
 				keeper.mined((&mined, &leaves), made, at.1, &mut wire)?;
 				soon = true;
 			}
-			while !asked.is_empty() && !keeper.is_applying() {
-				let (request, reply) = asked.remove(0);
-				let peers = self.peers.upgrade();
-				let to = (&mut keeper, &mut wire);
-				let answer = console::answer(to, request, at.1, give_out, peers.as_deref());
-				let _ = reply.send(answer);
-				soon = true;
-			}
+			soon |= prompt.answer((&mut keeper, &mut wire), at.1, give_out, &self.peers);
 			if let Some(on) = exchange.take_if(|_| keeper.is_unmade()) {
 				// Mining stops: a block it made isn't one.
 				on.withdraw();
 			}
 			if soon || now >= wake {
 				wake = keeper.poll(at, &mut wire)?;
+			}
+			if prompt.tell(&keeper) {
+				wake = 0;
 			}
 			if told != keeper.moves() {
 				told = keeper.moves();
@@ -463,6 +472,61 @@ impl NetworkThread {
 	}
 }
 
+/// What's asked at the prompt, one thing after another.
+#[derive(Default)]
+struct Prompt {
+	/// What isn't answered yet: while the chain thread has the store (it's answered as
+	/// that's back, before it's handed over again), or the answer before this waits.
+	asked: VecDeque<(console::Request, Sender<console::Reply>)>,
+	/// An answer that waits till what it says is on the disk.
+	said: Option<(console::Reply, Sender<console::Reply>)>,
+}
+
+impl Prompt {
+	/// Answers what's asked, if it can be now, at `secs`: whether it did. What it changed
+	/// is yet to be written, so then the keeper is to be polled, and [`Prompt::tell`]
+	/// called.
+	fn answer<P>(
+		&mut self,
+		(keeper, wire): (&mut Keeper<P>, &mut Wire),
+		secs: u64,
+		give_out: u32,
+		peers: &Weak<Mutex<Peers>>,
+	) -> bool
+	where
+		P: FnMut(&[u8], &Hash, &Hash) -> bool,
+	{
+		let mut any = false;
+		while self.said.is_none()
+			&& !keeper.is_applying()
+			&& let Some((request, reply)) = self.asked.pop_front()
+		{
+			let changes = keeper.changes();
+			let (to, peers) = ((&mut *keeper, &mut *wire), peers.upgrade());
+			let answer = console::answer(to, request, secs, give_out, peers.as_deref());
+			match keeper.changes() == changes {
+				true => drop(reply.send(answer)),
+				false => self.said = Some((answer, reply)),
+			}
+			any = true;
+		}
+		any
+	}
+
+	/// The answer that waits goes, if what it says is on the disk; or can't be, as it then
+	/// says. Whether there's more to answer after it.
+	fn tell<P>(&mut self, keeper: &Keeper<P>) -> bool
+	where
+		P: FnMut(&[u8], &Hash, &Hash) -> bool,
+	{
+		let Some((answer, reply)) = self.said.take_if(|_| keeper.is_filed()) else {
+			return false;
+		};
+		let _ = reply.send(answer.and(&keeper.unfiled()));
+		!self.asked.is_empty()
+	}
+}
+
 /// `change`, told to `keeper`, and where `wire` sends to each slot.
 fn apply<P>(change: Change, keeper: &mut Keeper<P>, wire: &mut Wire)
 where
@@ -476,12 +540,13 @@ where
 }
 
 /// Where the keeper sends and logs; the peer table, where bans are kept; the
-/// mempool, for the wallet's own transactions; and the chain thread.
+/// mempool, for the wallet's own transactions; and the chain thread, and the files thread.
 struct Wire {
 	to: links::Wire,
 	peers: Weak<Mutex<Peers>>,
 	mempool: mempool::Handle,
 	orders: SyncSender<Order>,
+	jobs: SyncSender<Job>,
 }
 
 impl serve::Out for Wire {
@@ -510,6 +575,11 @@ impl keeper::Out for Wire {
 	fn order(&mut self, order: Order) {
 		// (There's room, as there's one at a time. And it's there as long as this is.)
 		let _ = self.orders.try_send(order);
+	}
+
+	fn file(&mut self, job: Job) {
+		// (There's room for as many as there can be. And it's there as long as this is.)
+		let _ = self.jobs.try_send(job);
 	}
 
 	fn log(&mut self, line: std::fmt::Arguments) {
@@ -964,6 +1034,98 @@ mod tests {
 		}
 	}
 
+	/// What changes a file is answered once that's on the disk, or can't be; and what's
+	/// asked after it, after it.
+	#[test]
+	fn an_answer_waits_till_what_it_says_is_on_the_disk() {
+		let dir = crate::test_support::temp_dir("chain-answers");
+		let begins = crate::mining::tests::begins();
+		let rules = begins.rules();
+		let store = crate::store::open(&dir, &begins.first(), &rules).unwrap();
+		let sync = crate::sync_file::open(&dir).unwrap();
+		let sizes = Sizes {
+			peers: 2,
+			rooms: 1,
+			crew: 1,
+			pool: 1 << 20,
+			relay: crate::pool::Rules::DEFAULT,
+		};
+		let proof = |_: &[u8], _: &Hash, _: &Hash| true;
+		let mut keeper = Keeper::new((store, sync), (rules, proof), sizes, [1; 32]).unwrap();
+		keeper.with_aux(Aux::open(&dir, 2, &[]).unwrap());
+		let config = crate::logger::LogConfig {
+			path: Some(dir.join("main.log")),
+			..crate::logger::LogConfig::default()
+		};
+		let (jobs, given) = sync_channel(filing::QUEUE);
+		let mut wire = Wire {
+			to: links::Wire::new(
+				2,
+				UdpSocket::bind("127.0.0.1:0").unwrap(),
+				Logger::without_stderr(config).unwrap(),
+				None,
+			),
+			peers: Weak::new(),
+			mempool: mempool::queue().0.handle(),
+			orders: sync_channel(1).0,
+			jobs,
+		};
+		let mut prompt = Prompt::default();
+		let ask = |prompt: &mut Prompt, line: String| {
+			let (reply, answer) = channel();
+			let request = console::Request::Line(line);
+			prompt.asked.push_back((request, reply));
+			answer
+		};
+		let said = |answer: &Receiver<console::Reply>| match answer.try_recv() {
+			Ok(console::Reply::Text(said)) => Some(said),
+			Ok(_) => panic!("not text"),
+			Err(_) => None,
+		};
+		let hex = |byte: u8| mining::Hex(&[byte; 32]).to_string();
+		let file = dir.join(crate::aux_own::FILE);
+		// Nothing's changed by what only asks: it's answered at once.
+		let first = ask(&mut prompt, "aux".into());
+		assert!(prompt.answer((&mut keeper, &mut wire), 1, 3, &Weak::new()));
+		assert!(said(&first).is_some() && prompt.said.is_none());
+		assert!(!prompt.answer((&mut keeper, &mut wire), 1, 3, &Weak::new()));
+		assert!(!prompt.tell(&keeper));
+		for blocked in [false, true] {
+			let before = std::fs::read(&file).ok();
+			if blocked {
+				std::fs::create_dir(filing::beside(&file)).unwrap();
+			}
+			let byte = 1 + u8::from(blocked);
+			let keep = format!("aux keep 4 {byte} {}", hex(byte));
+			let kept = ask(&mut prompt, keep);
+			let after = ask(&mut prompt, "aux".into());
+			assert!(prompt.answer((&mut keeper, &mut wire), 1, 3, &Weak::new()));
+			// It's done, and isn't said to be: before it's given to the files thread, while
+			// that has it, and once it's done but not told of.
+			assert!(!prompt.tell(&keeper));
+			keeper.poll((1, 1), &mut wire).unwrap();
+			assert!(!prompt.tell(&keeper));
+			let filed = given.try_recv().unwrap().carry_out();
+			assert!(given.try_recv().is_err());
+			keeper.poll((2, 1), &mut wire).unwrap();
+			assert!(!prompt.tell(&keeper));
+			assert!(!prompt.answer((&mut keeper, &mut wire), 1, 3, &Weak::new()));
+			assert!(said(&kept).is_none() && said(&after).is_none());
+			keeper.filed(filed, (3, 1), &mut wire);
+			// There's more to answer then.
+			assert!(prompt.tell(&keeper));
+			let text = said(&kept).unwrap();
+			assert!(text.starts_with("Our blocks have the leaf "), "{text}");
+			assert_eq!(text.contains("couldn't be written"), blocked, "{text}");
+			assert_eq!(std::fs::read(&file).ok() == before, blocked);
+			assert!(prompt.answer((&mut keeper, &mut wire), 1, 3, &Weak::new()));
+			assert!(said(&after).unwrap().contains(&hex(byte)));
+			assert!(!prompt.tell(&keeper));
+		}
+		drop((keeper, wire));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
 	#[test]
 	fn changes_are_the_keeper_s_and_the_wire_s() {
 		let dir = crate::test_support::temp_dir("chain-apply");
@@ -1010,6 +1172,7 @@ mod tests {
 			peers: Arc::downgrade(&table),
 			mempool: mempool::queue().0.handle(),
 			orders: sync_channel(1).0,
+			jobs: sync_channel(1).0,
 		};
 		let peer = link(1, 1);
 		apply(Change::New(1, peer), &mut keeper, &mut wire);

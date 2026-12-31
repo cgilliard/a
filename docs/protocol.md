@@ -1840,7 +1840,7 @@ state download the store is made anew: the headers below the horizon to
 `headers.dat`, the rest to `blocks.dat` (with no blocks below the sync
 point, so no reorg goes below it until 1,008 blocks are taken), the state
 last. `sync.dat` stays until the blocks after the sync point reach its tip.
-A sync that's cut short begins again: the headers are cheap.
+A sync that's cut short before the chain is linked begins again: the headers are cheap.
 
 **Open: fetching blocks.** A block is split over the crew now, with each
 section checked against hashes the `TIP` lists. Whether that stays, or the
@@ -1917,7 +1917,8 @@ tip's, and the height the batch's first, a multiple of 2,048. Its parts are
 each can be checked by itself; 410 parts at most. A peer not on the chain
 to that tip answers `NO_BLOCK`.
 
-**Kept:** in `sync.dat` (see [Sync](#sync)), each batch at its place.
+**Kept:** in `sync.dat` (see [Sync](#sync)), in the order they're linked, the highest
+first.
 
 **Measured** in the simulator (`fetch::tests`), 10,000 headers (2.4 MB),
 from genesis, at 10 Mbit/s and 50 ms to each peer:
@@ -2596,13 +2597,14 @@ ours, not with the state's size.
    (so the node serves the point it took). The old tree, the old undo
    records and the pasts go on a list to free. This is the moment it's
    swapped.
-2. The rest of the store is made from `sync.dat`, by steps that can each
-   be done again: the final headers (to 1,008 below the point) are
-   appended to `headers.dat`, a run at a time with one sync each; the
-   heights below them go from `blocks.dat`; and the point's last 1,008
-   headers go to `blocks.dat`, headers only, no blocks (`GET_BLOCK` for one
-   gets `NO_BLOCK`). After a power cut, opening the store finds the state's
-   tip isn't in `blocks.dat`, and makes the rest again, mending the end of
+2. The rest of the store is made from `sync.dat`, which is synced to the disk
+   before any of this (`SyncFile::settle`), by steps that can each be done
+   again: the final headers (to 1,008 below the point) are appended to
+   `headers.dat`, a run at a time with one sync each; the heights below them
+   go from `blocks.dat`; and the point's last 1,008 headers go to
+   `blocks.dat`, headers only, no blocks (`GET_BLOCK` for one gets
+   `NO_BLOCK`). After a power cut, opening the store finds the state's tip
+   isn't in `blocks.dat`, and makes the rest again, mending the end of
    `headers.dat` first: from the first header that isn't whole or isn't the
    chain's.
 3. `headers.dat` is never cut back: a chain we go over to parts from ours
@@ -2759,6 +2761,45 @@ chain allocates nothing, from the headers synced to the blocks taken
 (tested). Logged to the main log: each block taken, each mined, blocks
 undone. With `--debug`, the parts of blocks and of batches aren't logged as
 they come, as other packets are: a block is up to 1,463 of them.
+
+### Files thread
+
+**Decided, implemented** (`src/filing.rs`). It does what waits for the disk, so that the
+network thread doesn't: a sync takes a millisecond on a good disk, and 10 ms or more
+beside the chain thread's, or on a slow one.
+
+- **It writes the node's small files,** each whole: the wallet, the index of held files,
+  our own leaves and our follow rules. The network thread writes one out in memory. The
+  files thread puts that in a file beside it, syncs it, and renames it over the old one.
+  So after a power cut there's what was there before, or what's there now.
+- **One write of each at a time.** What changes meanwhile goes with the next, so however
+  often a file changes, and however slow the disk is, there's one to write. With the rest
+  held to one at a time too, its queue (8) has room for all there can be, and the network
+  thread never waits to put something there.
+- **An answer at the prompt that says something was changed** comes once that's on the
+  disk. The network thread does other things meanwhile, and what's asked after it is
+  answered after it.
+- **A write that fails** is told of, in the main log and with the answer, and what was
+  changed stands for as long as the node runs. It's tried again each minute, and as soon
+  as something else changes.
+- **It writes stamps,** all that a block brings at once. One that can't be written is
+  made again at the next tip.
+- **A file that's been fetched** is synced and then named as one held, up to 1 GiB. It's
+  held, and said to be, only then.
+- **It removes files:** what nothing holds any more, a fetch that came to nothing, and an
+  old `sync.dat`. Each has another name from the moment it's to go, so what comes in its
+  place isn't taken for it. What a stop of the node leaves goes as it starts again.
+
+As the node stops, the thread does what it was given before it ends.
+
+**Measured,** the network thread's longest step before this and after, beside a program
+that writes as the chain thread does (a laptop, 2026-12-30):
+
+| | Before | After |
+|---|---|---|
+| Blocks that pay the wallet, 200 of them | 3.8 to 4.6 ms | 0.2 to 0.4 ms |
+| A file of 64 MB fetched | 44 to 47 ms | 2.0 to 2.2 ms |
+| And let go of | 5 ms | 0.1 ms |
 
 ### Mempool thread
 
@@ -3228,22 +3269,30 @@ files in `<data dir>/state/`, and a fourth while syncing:
   the tree at once and kept whole in the undo log, with what else it takes
   to serve the state as of any block in the window.
 
-- **`sync.dat`** (`src/sync_file.rs`; **implemented**): while a node syncs, the headers of the chain it's syncing to,
-  above where it parts from ours (see [Sync](#sync)). A 64-byte head (magic
-  `TABSYNCH`, format version 1, the lowest height `from`, the tip's height,
-  the chain's work to the tip, the first 8 bytes of the BLAKE3 hash of
-  those, zeros), then header N at 64 + (N − `from`) × 236. As they come,
-  from the tip down, the headers are kept in `sync.new`, the highest first.
-  When they're the chain's, `sync.tmp` is written with them in order, the
-  head, and below them those of the `sync.dat` before that are ours; synced;
-  and renamed over `sync.dat`. So `sync.dat` is always a whole chain, and a
-  reorg near its tip writes only the headers above where it parts. A header
-  after its tip is appended and synced, then the head written and synced:
-  a head half written isn't its hash, and the file is let go, as a sync
-  cut short is (`sync.new` and `sync.tmp` go when it's opened). The headers
-  are cheap to sync again. It goes once the store's tip is its tip, or
-  isn't on it. A file of that name that isn't one isn't let go: it's an
-  error, as for the others. **Up to 16 headers after our tip are kept in memory
+- **`sync.dat`** (`src/sync_file.rs`; **implemented**): while a node syncs, the headers
+  of the chain it's syncing to, above where it parts from ours (see [Sync](#sync)). A
+  96-byte head (magic `TABSYNCH`, format version 1, the lowest height `from`, the height
+  `turn`, the tip's height, the chain's work to the tip, the tip's id, and the first 8
+  bytes of the BLAKE3 hash of those), then the headers, 236 bytes each: from `turn` down
+  to `from`, and after them from `turn` + 1 up.
+  - **In the order they come.** The headers come from the tip down, and are kept so in
+    `sync.new`. When they're the chain's, the head is written and the file is named
+    `sync.dat`. A header after its tip goes at the end. So nothing is put in order
+    again, however long the chain is. If another chain parts from it higher up, the
+    fewer headers are copied: those that are only the new one's, or those both have.
+  - **Nothing is synced to the disk as it goes.** After a power cut, some of what was
+    written last may not be there. So as the file is opened each header is held to the
+    one above it, whose `before` is its id, and the tip to the head: the chain is as far
+    as that's so, and what's above is synced again. (A year of headers is read and
+    hashed in about 40 ms.) A head that isn't whole lets the file go, as a sync cut short
+    is.
+  - **It's synced once,** before a state is swapped in along the chain, as the store is
+    then made from it.
+  - It goes once the store's tip is its tip, or isn't on it: it's named `sync.old`, and
+    the [files thread](#files-thread) removes it. A file of its name that isn't one isn't
+    let go: it's an error, as for the others.
+
+  **Up to 16 headers after our tip are kept in memory
   alone:** for a node that has caught up that's all there ever is, so it waits for no
   disk as a block is told of. With more, they go to the file. (If the node stops
   before it has their blocks, it's told of them again.)
@@ -3599,6 +3648,7 @@ and correctness comes from always being able to recover from that.
 | `rand` module: OS entropy seeding a Blake3 CSPRNG with fast key erasure | done |
 | Blocks between nodes: `TIP`, `GET_BLOCK`, `BLOCK_FRAGMENT`, `NO_BLOCK`; fetching by measured rate and round trip, never giving up; serving paced; a network thread and a chain thread; see [Blocks between nodes](#blocks-between-nodes) | done: the messages (`packet`), fetching (`fetch`, with a simulator), serving (`serve`), and the threads (`networking` with `keeper`, and `chain`); two nodes on one machine, one mining and one following; how blocks are fetched in block sync still open |
 | The mempool on a thread of its own, whatever block is being applied: `mempool`, with `pool` and `relay`; see [Mempool thread](#mempool-thread) | done: it follows the chain by itself, and a full pool is as quick as an empty one |
+| What waits for the disk, on a thread of its own: `filing`; see [Files thread](#files-thread) | done: the wallet, our leaves, follow rules, stamps and fetched files; the network thread syncs nothing but a state it's taking, which is the chain thread's to do later |
 | Serving on threads of its own, whatever block is being applied: `serving`, `links`, and readers of the store, the pool, leaves and files; see [Serving threads](#serving-threads) | done, by a queue of its own and four disk readers |
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the network thread |
 | Workers, routing | later |

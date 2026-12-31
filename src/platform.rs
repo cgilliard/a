@@ -284,8 +284,12 @@ pub fn sync_data(file: &File) -> io::Result<()> {
 
 /// Makes the names in directory `dir` durable, so a file just created or
 /// renamed there is still there after a power cut. Windows has no such call
-/// for directories, so there it does nothing.
+/// for directories, so there it does nothing. Nor does it in the crate's own
+/// tests, as [`sync`] doesn't.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
+	if cfg!(test) {
+		return Ok(());
+	}
 	#[cfg(unix)]
 	{
 		File::open(dir)?.sync_all()
@@ -295,6 +299,13 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 		let _ = dir;
 		Ok(())
 	}
+}
+
+/// The same for the directory that `path` is in: a file just given that name has it
+/// for good.
+pub fn sync_name(path: &Path) -> io::Result<()> {
+	let dir = path.parent().filter(|dir| *dir != Path::new(""));
+	sync_dir(dir.unwrap_or(Path::new(".")))
 }
 
 /// Unix reports opening a directory for writing as `IsADirectory`; Windows

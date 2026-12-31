@@ -124,8 +124,8 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   then ChaCha20-Poly1305), the addresses, what's held and spent, the
   rows of what was paid and sent, and what's in the pool. A check at the end
   finds a damaged one. Written to `wallet.dat.tmp`, synced, then renamed
-  over it: at once when the wallet changed, else (only the last block
-  followed) a minute at most later.
+  over it, by the [files thread](protocol.md#files-thread): at once when the
+  wallet changed, else (only the last block followed) a minute at most later.
 - **Keys are slow to make:** about 70 ms each in release (20 in 1.4 s), and
   800 ms in a debug build. So the file keeps the addresses, and keys are made only to
   sign, for the addresses signing, or when the wallet or `--max-addresses`

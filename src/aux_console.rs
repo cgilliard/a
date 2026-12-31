@@ -96,10 +96,7 @@ pub fn file_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			let mut was = false;
 			// Ours too, if it's only held for a while yet.
 			for why in [FileWhy::Added, FileWhy::Fetched, FileWhy::Ours] {
-				was |= (why != FileWhy::Ours || !named)
-					&& files
-						.release(&hash, why)
-						.map_err(|e| format!("The index of held files couldn't be written: {e}"))?;
+				was |= (why != FileWhy::Ours || !named) && files.release(&hash, why);
 			}
 			match (was, files.get(&hash)) {
 				(_, Some(held)) if named && held.is(FileWhy::Ours) => Ok(format!(
@@ -195,17 +192,16 @@ fn file_get<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	max: u64,
 ) -> Result<String, String> {
 	match keeper.file_get(hash, max) {
-		Ok(FileFetching::Begun) => Ok(format!(
+		FileFetching::Begun => Ok(format!(
 			"Fetching file {}: the log says when it's here",
 			Hex(hash)
 		)),
-		Ok(FileFetching::Held) => Ok(format!("File {} is held already", Hex(hash))),
-		Ok(FileFetching::Busy(other)) => Err(format!(
+		FileFetching::Held => Ok(format!("File {} is held already", Hex(hash))),
+		FileFetching::Busy(other) => Err(format!(
 			"File {} is being fetched: one at a time",
 			Hex(&other)
 		)),
-		Ok(FileFetching::NoAux) => Err(String::from("This node keeps no aux leaves, nor files")),
-		Err(e) => Err(format!("The index of held files couldn't be written: {e}")),
+		FileFetching::NoAux => Err(String::from("This node keeps no aux leaves, nor files")),
 	}
 }
 
@@ -411,7 +407,7 @@ pub(crate) fn follow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	rule: Rule,
 ) -> Result<String, String> {
 	match keeper.aux_rules(|rules| rules.follow(rule)).expect("kept") {
-		Ok(Ok(())) => Ok(format!(
+		Ok(()) => Ok(format!(
 			"Following {}: each block's leaves under it are fetched, from the last {} on{}",
 			rule_text(&rule),
 			crate::aux_node::BACK,
@@ -421,16 +417,15 @@ pub(crate) fn follow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				""
 			}
 		)),
-		Ok(Err(aux_follow::Refusal::Overlaps(at))) => Err(format!(
+		Err(aux_follow::Refusal::Overlaps(at)) => Err(format!(
 			"That overlaps the rule following ({}, {}): unfollow it first",
 			at.depth, at.index
 		)),
-		Ok(Err(aux_follow::Refusal::Full)) => Err(format!(
+		Err(aux_follow::Refusal::Full) => Err(format!(
 			"There are {} rules already, the most",
 			aux_follow::RULES
 		)),
-		Ok(Err(aux_follow::Refusal::Unknown)) => Err(String::from("No such rule")),
-		Err(e) => Err(format!("The file of our rules couldn't be written: {e}")),
+		Err(aux_follow::Refusal::Unknown) => Err(String::from("No such rule")),
 	}
 }
 
@@ -439,12 +434,11 @@ pub(crate) fn unfollow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	at: Position,
 ) -> Result<String, String> {
 	match keeper.aux_rules(|rules| rules.unfollow(at)).expect("kept") {
-		Ok(Ok(())) => Ok(format!(
+		Ok(()) => Ok(format!(
 			"No longer following ({}, {}): what was fetched goes as its keep says",
 			at.depth, at.index
 		)),
-		Ok(Err(_)) => Err(format!("No rule follows ({}, {})", at.depth, at.index)),
-		Err(e) => Err(format!("The file of our rules couldn't be written: {e}")),
+		Err(_) => Err(format!("No rule follows ({}, {})", at.depth, at.index)),
 	}
 }
 
@@ -521,13 +515,12 @@ fn add<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		went: None,
 	};
 	match keeper.aux_mine(|mine| mine.add(own)).expect("kept") {
-		Ok(Ok(())) => Ok(format!(
+		Ok(()) => Ok(format!(
 			"Our blocks have the leaf {} from the next one made. The root they commit to: {}",
 			Hex(&value),
 			Hex(&keeper.aux().expect("kept").mine.root())
 		)),
-		Ok(Err(refusal)) => Err(refusal_text(refusal)),
-		Err(e) => Err(format!("The file of our leaves couldn't be written: {e}")),
+		Err(refusal) => Err(refusal_text(refusal)),
 	}
 }
 
@@ -538,12 +531,12 @@ fn change<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 ) -> Result<String, String> {
 	let done = keeper
 		.aux_mine(|mine| match verb {
-			"remove" => mine.remove(which).map(|r| r.map(|_| ())),
+			"remove" => mine.remove(which).map(|_| ()),
 			_ => mine.switch(which, verb == "on"),
 		})
 		.expect("kept");
 	match done {
-		Ok(Ok(())) => {
+		Ok(()) => {
 			let root = keeper.aux().expect("kept").mine.root();
 			Ok(match root == [0; 32] {
 				true => String::from("Our blocks commit to no leaves from the next one made"),
@@ -553,8 +546,7 @@ fn change<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				),
 			})
 		}
-		Ok(Err(refusal)) => Err(refusal_text(refusal)),
-		Err(e) => Err(format!("The file of our leaves couldn't be written: {e}")),
+		Err(refusal) => Err(refusal_text(refusal)),
 	}
 }
 

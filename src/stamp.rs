@@ -17,12 +17,13 @@
 
 use crate::aux_tree::{self, Position};
 use crate::domain::Hash;
-use crate::error::{Code, Error};
+use crate::error::Error;
+use crate::filing::{self, io_error};
 use crate::mining::Hex;
 use crate::platform;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Where stamps go, by convention.
@@ -160,26 +161,7 @@ pub fn save_proof(path: &Path, proof: &str) -> Result<(), String> {
 }
 
 fn save(path: &Path, text: &str) -> io::Result<()> {
-	let mut tmp = path.as_os_str().to_owned();
-	tmp.push(".tmp");
-	let tmp = PathBuf::from(tmp);
-	let saved = platform::create(&tmp)
-		.and_then(|mut file| {
-			file.write_all(text.as_bytes())
-				.and_then(|()| platform::sync(&file))
-		})
-		.and_then(|()| platform::rename(&tmp, path));
-	if saved.is_err() {
-		let _ = fs::remove_file(&tmp);
-	}
-	saved
-}
-
-fn io_error(e: &io::Error) -> Error {
-	Error::new(Code::UnknownIOError {
-		kind: e.kind(),
-		errno: e.raw_os_error(),
-	})
+	filing::write_whole(path, &filing::beside(path), text.as_bytes())
 }
 
 /// The stamps made here, each kept for good in the data dir's `stamps/`
@@ -188,6 +170,37 @@ pub struct Stamps {
 	dir: PathBuf,
 	/// Those seen to be written: each document, and its block.
 	written: Vec<(Hash, Hash)>,
+	/// Those to be written; and those the files thread has, to write.
+	new: Vec<Stamp>,
+	writing: Vec<(Hash, Hash)>,
+}
+
+/// Stamps to be written, and where.
+pub struct Batch {
+	dir: PathBuf,
+	stamps: Vec<Stamp>,
+}
+
+impl Batch {
+	/// Writes each, in place of the one of its document before: whether it is. Waits for
+	/// the disk.
+	pub fn write(self) -> Vec<(Stamp, Result<(), Error>)> {
+		let written = |stamp: &Stamp| {
+			let path = path_of(&self.dir, &stamp.hash);
+			save(&path, &stamp.text()).map_err(|e| io_error(&e))
+		};
+		(self.stamps.into_iter())
+			.map(|stamp| {
+				let wrote = written(&stamp);
+				(stamp, wrote)
+			})
+			.collect()
+	}
+}
+
+/// Where in `dir` the stamp of the document `hash` is.
+fn path_of(dir: &Path, hash: &Hash) -> PathBuf {
+	dir.join(format!("{}.stamp", Hex(hash)))
 }
 
 impl Stamps {
@@ -197,6 +210,8 @@ impl Stamps {
 		Ok(Self {
 			dir,
 			written: Vec::new(),
+			new: Vec::new(),
+			writing: Vec::new(),
 		})
 	}
 
@@ -204,13 +219,9 @@ impl Stamps {
 		&self.dir
 	}
 
-	fn path(&self, hash: &Hash) -> PathBuf {
-		self.dir.join(format!("{}.stamp", Hex(hash)))
-	}
-
 	/// The stamp made here of the document `hash`, if there's one.
 	pub fn get(&self, hash: &Hash) -> Option<Stamp> {
-		let stamp = read_file(&self.path(hash)).ok()?.ok()?;
+		let stamp = read_file(&path_of(&self.dir, hash)).ok()?.ok()?;
 		(stamp.hash == *hash).then_some(stamp)
 	}
 
@@ -233,12 +244,39 @@ impl Stamps {
 		self.written.retain(|(written, _)| written != hash);
 	}
 
-	/// Keeps `stamp`, in place of the document's one before.
-	pub fn write(&mut self, stamp: &Stamp) -> Result<(), Error> {
-		save(&self.path(&stamp.hash), &stamp.text()).map_err(|e| io_error(&e))?;
-		self.written.retain(|(hash, _)| *hash != stamp.hash);
-		self.written.push((stamp.hash, stamp.block.0));
-		Ok(())
+	/// Whether that one's written, or about to be.
+	pub fn is_kept(&mut self, hash: &Hash, id: &Hash) -> bool {
+		let new = |stamp: &Stamp| (stamp.hash, stamp.block.0) == (*hash, *id);
+		self.writing.contains(&(*hash, *id)) || self.new.iter().any(new) || self.has(hash, id)
+	}
+
+	/// `stamp` is to be written, in place of the document's one before.
+	pub fn keep(&mut self, stamp: Stamp) {
+		self.new.push(stamp);
+	}
+
+	/// Those to be written now: none while others are ([`Stamps::wrote`]).
+	pub fn batch(&mut self) -> Option<Batch> {
+		if self.new.is_empty() || !self.writing.is_empty() {
+			return None;
+		}
+		let stamps = std::mem::take(&mut self.new);
+		(self.writing).extend(stamps.iter().map(|stamp| (stamp.hash, stamp.block.0)));
+		Some(Batch {
+			dir: self.dir.clone(),
+			stamps,
+		})
+	}
+
+	/// What was being written is, but for what couldn't be.
+	pub fn wrote(&mut self, stamps: &[(Stamp, Result<(), Error>)]) {
+		self.writing.clear();
+		for (stamp, wrote) in stamps {
+			if wrote.is_ok() {
+				self.written.retain(|(hash, _)| *hash != stamp.hash);
+				self.written.push((stamp.hash, stamp.block.0));
+			}
+		}
 	}
 }
 
@@ -387,14 +425,40 @@ mod tests {
 		let dir = temp_dir("stamps");
 		let (stamp, _) = stamp();
 		let mut stamps = Stamps::open(&dir).unwrap();
+		assert!(!stamps.is_kept(&stamp.hash, &stamp.block.0));
+		assert!(stamps.batch().is_none());
+		// Known to be on its way from when it's to be kept, and to be written once it is.
+		stamps.keep(stamp.clone());
+		assert!(stamps.is_kept(&stamp.hash, &stamp.block.0));
+		let batch = stamps.batch().unwrap();
+		assert!(stamps.is_kept(&stamp.hash, &stamp.block.0));
 		assert!(!stamps.has(&stamp.hash, &stamp.block.0));
-		stamps.write(&stamp).unwrap();
+		let wrote = batch.write();
+		assert_eq!((wrote.len(), &wrote[0].0), (1, &stamp));
+		stamps.wrote(&wrote);
+		assert!(stamps.has(&stamp.hash, &stamp.block.0));
 		assert_eq!(stamps.get(&stamp.hash), Some(stamp.clone()));
 		let again = Stamp {
 			block: ([8; 32], 78),
 			..stamp.clone()
 		};
-		stamps.write(&again).unwrap();
+		stamps.keep(again.clone());
+		let batch = stamps.batch().unwrap();
+		// One batch at a time: what comes meanwhile goes with the next. One that can't be
+		// written isn't kept.
+		let other = Stamp {
+			hash: [5; 32],
+			..stamp.clone()
+		};
+		stamps.keep(other.clone());
+		assert!(stamps.batch().is_none());
+		stamps.wrote(&batch.write());
+		let batch = stamps.batch().unwrap();
+		fs::create_dir(filing::beside(&path_of(stamps.dir(), &other.hash))).unwrap();
+		let wrote = batch.write();
+		assert!(wrote[0].1.is_err());
+		stamps.wrote(&wrote);
+		assert!(!stamps.is_kept(&other.hash, &other.block.0) && stamps.batch().is_none());
 		assert_eq!(stamps.get(&stamp.hash), Some(again.clone()));
 		assert!(!stamps.has(&stamp.hash, &stamp.block.0));
 		// Known to be written as it's opened again.
@@ -404,7 +468,8 @@ mod tests {
 		stamps.settled(&stamp.hash);
 		assert!(stamps.has(&stamp.hash, &again.block.0));
 		// Another's in its place is none of its own.
-		fs::copy(stamps.path(&stamp.hash), stamps.path(&[4; 32])).unwrap();
+		let [from, to] = [&stamp.hash, &[4; 32]].map(|hash| path_of(stamps.dir(), hash));
+		fs::copy(from, to).unwrap();
 		assert_eq!(stamps.get(&[4; 32]), None);
 		// A proof saved: over a proof, whole or not, and nothing else.
 		let path = dir.join("a.proof");

@@ -51,6 +51,7 @@ use crate::choosing::Choosing;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::{self, Batch, FIRST_RTT, Fetch, Micros, SECOND};
+use crate::filing::{Filed, Job, Small, Which};
 use crate::header::{Header, MEDIAN};
 use crate::header_sync::{self, Chain, HeaderSync, Told};
 use crate::mempool::{self, Mempool};
@@ -59,7 +60,7 @@ use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type}
 use crate::peers::Link;
 use crate::pool::{self, Pool, Refusal, Texts};
 use crate::serving::Reads;
-use crate::stamp::BRANCH;
+use crate::stamp::{BRANCH, Stamp};
 use crate::state::MAX_CHANGES;
 use crate::store::{self, Ahead, Known, Store};
 use crate::sync_file::{Ours, SyncFile};
@@ -73,9 +74,10 @@ use crate::wallet::{Incoming, Kind, Stage, Wallet};
 pub(crate) type Signing = crate::sphincs::Blake3;
 #[cfg(test)]
 pub(crate) type Signing = crate::sphincs::tests::Quick;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::net::SocketAddrV4;
+use std::path::Path;
 use std::sync::Arc;
 
 mod take;
@@ -117,6 +119,9 @@ pub trait Out: mempool::Out {
 	/// Has the chain thread carry out `order`: then [`Keeper::done`] is told. There's
 	/// no other till then.
 	fn order(&mut self, order: Order);
+	/// Has the files thread do `job`: then [`Keeper::filed`] is told. There are never
+	/// more at once than it has room for ([`crate::filing::QUEUE`]).
+	fn file(&mut self, job: Job);
 	fn log(&mut self, line: fmt::Arguments);
 }
 
@@ -329,6 +334,10 @@ struct World<P> {
 	/// last, in seconds.
 	wallet: Option<Wallet>,
 	wallet_saved: u64,
+	/// Files that are to be removed; and the list the files thread has them by, empty
+	/// while it's here.
+	gone: Vec<Arc<Path>>,
+	removing: Option<Vec<Arc<Path>>>,
 	/// Its transactions that were in blocks undone, to be given to the mempool
 	/// again.
 	again: Vec<Vec<u8>>,
@@ -460,6 +469,8 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			relay: sizes.relay,
 			wallet: None,
 			wallet_saved: 0,
+			gone: Vec::with_capacity(8),
+			removing: Some(Vec::with_capacity(8)),
 			again: Vec::new(),
 			aux: None,
 			told_wallet: 0,
@@ -507,7 +518,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			// (One that isn't taken is let go, as the pool's dropped are.)
 			out.offer(bytes);
 		}
-		world.save_wallet(true, out);
+		world.file(out);
 		Ok(())
 	}
 
@@ -551,11 +562,39 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 
 	/// Begins fetching the file `hash`, of at most `max` bytes, as the
 	/// operator asked: what came of it. Allocates.
-	pub fn file_get(&mut self, hash: &Hash, max: u64) -> Result<FileFetching, Error> {
+	pub fn file_get(&mut self, hash: &Hash, max: u64) -> FileFetching {
 		match &mut self.world.aux {
 			Some(aux) => begin_file(aux, hash, max),
-			None => Ok(FileFetching::NoAux),
+			None => FileFetching::NoAux,
 		}
+	}
+
+	/// How many times what's kept in the node's small files has changed: what's said at
+	/// the prompt is said once it's on the disk, if this moved as it was made
+	/// ([`Keeper::is_filed`]).
+	pub fn changes(&self) -> u64 {
+		let small = self.world.small();
+		small.map(|(_, small)| small.page().changes()).sum()
+	}
+
+	/// Whether they have all there is, or can't ([`Keeper::unfiled`]).
+	pub fn is_filed(&self) -> bool {
+		let mut small = self.world.small();
+		small.all(|(_, small)| small.page().is_settled())
+	}
+
+	/// Which of them can't be written, and why: to be said after what was. Allocates.
+	pub fn unfiled(&self) -> String {
+		let mut said = String::new();
+		for (which, small) in self.world.small() {
+			if let Some(error) = small.page().trouble() {
+				let _ = write!(
+					said,
+					"\n{which} couldn't be written: {error}. It's tried again each minute: till then, what's changed goes if the node stops"
+				);
+			}
+		}
+		said
 	}
 
 	/// Begins fetching the subtree `target` of the leaves of our chain's
@@ -804,7 +843,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			wake = wake.min(at);
 		}
 		world.tell_wallet();
-		world.save_wallet(false, out);
+		world.file(out);
 		world.look();
 		world.after()?;
 		Ok(wake)
@@ -885,6 +924,13 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		world.after()
 	}
 
+	/// The files thread has done what it was given, at `now` (and `secs`): what comes of
+	/// it. It's to be polled soon.
+	pub fn filed(&mut self, filed: Filed, (now, secs): (Micros, u64), out: &mut impl Out) {
+		(self.world.now, self.world.secs) = (now, secs);
+		self.world.filed(filed, out);
+	}
+
 	/// What the miner is to make a block after: our tip. None while there's nothing
 	/// to mine ([`Keeper::mines`]). Allocates only as our own leaves change.
 	pub fn post(&mut self) -> Result<Option<Post>, Error> {
@@ -896,7 +942,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			Some(aux) => {
 				let known = &world.known;
 				let id_at = |height| known.header(height).ok().flatten().map(|h| h.id());
-				aux.mine.undone(id_at)?;
+				aux.mine.undone(id_at);
 				Some(aux.mine.laid())
 			}
 			None => None,
@@ -948,7 +994,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		}
 		let (id, height) = (header.id(), header.height);
 		let held = match aux.mine.mined((height, &id), &header.aux) {
-			Ok(Some(leaves)) => {
+			Some(leaves) => {
 				let held = aux.kept.put_tree((&id, height), &leaves);
 				if held.is_ok() {
 					have_leaves(
@@ -961,13 +1007,12 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				}
 				held
 			}
-			Ok(None) => {
+			None => {
 				out.log(format_args!(
 					"The aux leaves of block {height} aren't known here"
 				));
 				Ok(())
 			}
-			Err(e) => Err(e),
 		};
 		if let Err(e) = held {
 			out.log(format_args!("Aux leaves: {e}"));
@@ -1013,8 +1058,11 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 					Ok(holds) => holds.unwrap_or(true),
 					Err(e) => {
 						out.log(format_args!("Aux files: {e}"));
-						file_get.take_if(|get| is(get));
-						file_follow.take_if(|(get, _)| is(get));
+						let get = file_get.take_if(|get| is(get));
+						let follow = file_follow.take_if(|(get, _)| is(get));
+						for get in get.into_iter().chain(follow.map(|(get, _)| get)) {
+							aux.let_go(get);
+						}
 						true
 					}
 				}
@@ -1322,14 +1370,10 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			if let Err(e) = aux.kept.expire(horizon, tip) {
 				out.log(format_args!("Aux leaves: {e}"));
 			}
-			if let Err(e) = aux.files.expire(tip) {
-				out.log(format_args!("Aux files: {e}"));
-			}
+			aux.files.expire(tip);
 			// Our leaves' files, as long as their blocks' leaves.
 			let (mine, more) = (&aux.mine, crate::state::MAX_REORG as u32);
-			if let Err(e) = (aux.files).keep_ours(tip, more, |hash| mine.names(hash)) {
-				out.log(format_args!("Aux files: {e}"));
-			}
+			(aux.files).keep_ours(tip, more, |hash| mine.names(hash));
 		}
 		match (wake, files) {
 			(Some(a), Some(b)) => Some(a.min(b)),
@@ -1441,21 +1485,99 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		}
 	}
 
-	/// Writes the wallet's file if it's changed, or if `now`, or a while after it
-	/// followed another block. A write that fails is told of, and tried again.
-	fn save_wallet(&mut self, now: bool, out: &mut impl Out) {
-		let Some(wallet) = &mut self.wallet else {
-			return;
-		};
-		let moved = now || self.secs >= self.wallet_saved + WALLET_SAVE_EVERY;
-		if !wallet.changed() && !(moved && wallet.moved()) {
-			return;
+	/// What's kept in each of the node's small files.
+	fn small(&self) -> impl Iterator<Item = (Which, &dyn Small)> {
+		let wallet = (self.wallet.iter()).map(|wallet| (Which::Wallet, wallet as &dyn Small));
+		wallet.chain(self.aux.iter().flat_map(|aux| {
+			let small: [(_, &dyn Small); 3] = [
+				(Which::Index, &aux.files),
+				(Which::Leaves, &aux.mine),
+				(Which::Rules, &aux.rules),
+			];
+			small
+		}))
+	}
+
+	/// Has the files thread write what's changed, or the wallet a while after it followed
+	/// another block; name the files fetched; and remove those that are to go. One of each
+	/// at a time: what there is meanwhile is for when that's done ([`World::filed`]).
+	fn file(&mut self, out: &mut impl Out) {
+		let secs = self.secs;
+		if let Some(wallet) = &mut self.wallet {
+			let due = secs >= self.wallet_saved + WALLET_SAVE_EVERY;
+			let moved = due && wallet.moved();
+			wallet.page_mut().change_if(moved);
+			if let Some(sheet) = wallet.sheet(secs) {
+				self.wallet_saved = secs;
+				out.file(Job::Write(Which::Wallet, sheet));
+			}
 		}
-		match wallet.save() {
-			Ok(()) => self.wallet_saved = self.secs,
-			Err(error) => out.log(format_args!(
-				"The wallet's file couldn't be written: {error}"
-			)),
+		if let Some(aux) = &mut self.aux {
+			let small: [(_, &mut dyn Small); 3] = [
+				(Which::Index, &mut aux.files),
+				(Which::Leaves, &mut aux.mine),
+				(Which::Rules, &mut aux.rules),
+			];
+			for (which, small) in small {
+				if let Some(sheet) = small.sheet(secs) {
+					out.file(Job::Write(which, sheet));
+				}
+			}
+			if let Some(batch) = aux.stamps.batch() {
+				out.file(Job::Stamps(batch));
+			}
+			for whole in aux.whole.drain(..) {
+				out.file(Job::Name(whole));
+			}
+			aux.files.gone(&mut self.gone);
+		}
+		if let Some(path) = self.sync.gone() {
+			self.gone.push(path);
+		}
+		if !self.gone.is_empty()
+			&& let Some(empty) = self.removing.take()
+		{
+			let gone = std::mem::replace(&mut self.gone, empty);
+			out.file(Job::Remove(gone));
+		}
+	}
+
+	/// The files thread has done what it was given: what came of it.
+	fn filed(&mut self, filed: Filed, out: &mut impl Out) {
+		match filed {
+			Filed::Wrote(which, sheet, wrote) => {
+				if let Err(error) = &wrote {
+					out.log(format_args!("{which} couldn't be written: {error}"));
+				}
+				let small: Option<&mut dyn Small> = match (which, &mut self.wallet, &mut self.aux) {
+					(Which::Wallet, Some(wallet), _) => Some(wallet),
+					(Which::Index, _, Some(aux)) => Some(&mut aux.files),
+					(Which::Leaves, _, Some(aux)) => Some(&mut aux.mine),
+					(Which::Rules, _, Some(aux)) => Some(&mut aux.rules),
+					_ => None,
+				};
+				if let Some(small) = small {
+					small.page_mut().back(sheet, wrote, self.secs);
+				}
+			}
+			Filed::Stamped(stamps) => {
+				for (stamp, wrote) in &stamps {
+					let (hash, height) = (Hex(&stamp.hash), stamp.block.1);
+					match wrote {
+						Ok(()) => out.log(format_args!("Stamped {hash} in block {height}")),
+						Err(e) => out.log(format_args!("The stamp of {hash}: {e}")),
+					}
+				}
+				if let Some(aux) = &mut self.aux {
+					aux.stamps.wrote(&stamps);
+				}
+			}
+			Filed::Named(hash, named) => {
+				if let Some(aux) = &mut self.aux {
+					file_named(aux, &hash, named, out);
+				}
+			}
+			Filed::Removed(empty) => self.removing = Some(empty),
 		}
 	}
 
@@ -2458,9 +2580,7 @@ fn queue_files(
 	for leaf in named.take(aux_node::FILES_A_BLOCK) {
 		match aux.files.get(&leaf.value).map(|held| held.len) {
 			Some(len) => {
-				if let Err(e) = aux.files.hold(&leaf.value, aux_file::Why::Followed, until) {
-					out.log(format_args!("Aux files: {e}"));
-				}
+				(aux.files).hold(&leaf.value, aux_file::Why::Followed, until);
 				max = max.saturating_sub(len);
 				aux.spent_on(id, len);
 			}
@@ -2474,9 +2594,9 @@ fn queue_files(
 	}
 }
 
-/// Writes the stamp of each once leaf that's in a block and has none, and
+/// Has the stamp of each once leaf written that's in a block and has none, and
 /// lets go of those no reorg undoes: at each tip, so one a crash kept from
-/// being written is made then. Allocates only if there are any.
+/// being written, or that couldn't be, is made then. Allocates only if there are any.
 fn write_stamps(aux: &mut Aux, tip: u32, out: &mut impl Out) {
 	let went: Vec<(Hash, crate::aux_own::Went)> = (aux.mine.leaves().iter())
 		.filter_map(|own| Some((own.value, own.went?)))
@@ -2485,33 +2605,23 @@ fn write_stamps(aux: &mut Aux, tip: u32, out: &mut impl Out) {
 		return;
 	}
 	for (hash, went) in &went {
-		if aux.stamps.has(hash, &went.id) {
+		if aux.stamps.is_kept(hash, &went.id) {
 			continue;
 		}
-		let made = match aux.kept.proof(&went.id, went.at) {
-			Ok(Some((value, beside))) if value == *hash => aux.stamps.write(&crate::stamp::Stamp {
+		match aux.kept.proof(&went.id, went.at) {
+			Ok(Some((value, beside))) if value == *hash => aux.stamps.keep(Stamp {
 				hash: *hash,
 				block: (went.id, went.height),
 				paths: vec![(went.at, beside)],
 			}),
-			Ok(_) => continue,
-			Err(e) => Err(e),
-		};
-		match made {
-			Ok(()) => out.log(format_args!(
-				"Stamped {} in block {}",
-				Hex(hash),
-				went.height
-			)),
+			Ok(_) => {}
 			Err(e) => out.log(format_args!("The stamp of {}: {e}", Hex(hash))),
 		}
 	}
 	let horizon = tip.saturating_sub(crate::state::MAX_REORG as u32);
 	let stamps = &aux.stamps;
-	match aux.mine.settle(horizon, |hash| stamps.get(hash).is_some()) {
-		Ok(gone) => gone.iter().for_each(|hash| aux.stamps.settled(hash)),
-		Err(e) => out.log(format_args!("Aux leaves: {e}")),
-	}
+	let gone = (aux.mine).settle(horizon, |hash| stamps.get(hash).is_some());
+	gone.iter().for_each(|hash| aux.stamps.settled(hash));
 }
 
 /// The next block, down from the last few, whose stamps aren't held and
@@ -2543,7 +2653,7 @@ fn stamps_before(
 	None
 }
 
-/// Writes the stamps sent with the wallet's payments, that are in a block
+/// Has the stamps written that were sent with the wallet's payments, that are in a block
 /// that could be undone still, whose leaves are here; and has those looked
 /// for that aren't. Undone, a payment waits for a block again, and its
 /// stamp with it. Allocates only for those not written yet.
@@ -2567,19 +2677,11 @@ fn sent_stamps(
 			continue;
 		};
 		let (id, hash) = (header.id(), row.to);
-		if aux.stamps.has(&hash, &id) || aux.left_out.contains(&(id, hash)) {
+		if aux.stamps.is_kept(&hash, &id) || aux.left_out.contains(&(id, hash)) {
 			continue;
 		}
-		let made = match aux.kept.leaf_of(&id, &hash) {
-			Ok(Some(at)) => match aux.kept.proof(&id, at) {
-				Ok(Some((_, beside))) => aux.stamps.write(&crate::stamp::Stamp {
-					hash,
-					block: (id, height),
-					paths: vec![(at, beside)],
-				}),
-				Ok(None) => continue,
-				Err(e) => Err(e),
-			},
+		let proof = match aux.kept.leaf_of(&id, &hash) {
+			Ok(Some(at)) => aux.kept.proof(&id, at).map(|proof| (at, proof)),
 			Ok(None) if header.aux == [0; 32] || aux.kept.has_stamps(&id, 1) => {
 				out.log(format_args!(
 					"Block {height} took the payment for the stamp of {} without it",
@@ -2597,8 +2699,13 @@ fn sent_stamps(
 			}
 			Err(e) => Err(e),
 		};
-		match made {
-			Ok(()) => out.log(format_args!("Stamped {} in block {height}", Hex(&hash))),
+		match proof {
+			Ok((at, Some((_, beside)))) => aux.stamps.keep(Stamp {
+				hash,
+				block: (id, height),
+				paths: vec![(at, beside)],
+			}),
+			Ok(_) => {}
 			Err(e) => out.log(format_args!("The stamp of {}: {e}", Hex(&hash))),
 		}
 	}
@@ -2654,20 +2761,20 @@ fn find_followers(
 
 /// Begins fetching the file `hash`, of at most `max` bytes, as the operator
 /// asked: what came of it. Allocates.
-fn begin_file(aux: &mut Aux, hash: &Hash, max: u64) -> Result<FileFetching, Error> {
+fn begin_file(aux: &mut Aux, hash: &Hash, max: u64) -> FileFetching {
 	if let Some(get) = &aux.file_get {
-		return Ok(FileFetching::Busy(get.hash));
+		return FileFetching::Busy(get.hash);
 	}
-	if aux.files.hold(hash, aux_file::Why::Fetched, 0)? {
-		return Ok(FileFetching::Held);
+	if aux.files.hold(hash, aux_file::Why::Fetched, 0) {
+		return FileFetching::Held;
 	}
 	let followed = aux.file_follow.as_ref().map(|(get, _)| get.hash);
 	if followed == Some(*hash) {
-		return Ok(FileFetching::Busy(*hash));
+		return FileFetching::Busy(*hash);
 	}
 	let get = FileGet::new(aux.files.dir(), hash, max, aux_node::FILE_ROUNDS);
 	aux.file_get = Some(get);
-	Ok(FileFetching::Begun)
+	FileFetching::Begun
 }
 
 /// The leaves under `at` of the block `id` at `height` are held, fetched
@@ -2700,19 +2807,42 @@ fn get_named(
 	};
 	let hex = Hex(&leaf.value);
 	match begin_file(aux, &leaf.value, max) {
-		Ok(FileFetching::Begun) => out.log(format_args!("{place} names file {hex}: fetching it")),
-		Ok(FileFetching::Held) => {
+		FileFetching::Begun => out.log(format_args!("{place} names file {hex}: fetching it")),
+		FileFetching::Held => {
 			out.log(format_args!("{place} names file {hex}: held already"));
 		}
-		Ok(_) => out.log(format_args!(
+		_ => out.log(format_args!(
 			"{place} names file {hex}: a file's being fetched, so 'file get' it after"
 		)),
-		Err(e) => out.log(format_args!("Aux files: {e}")),
+	}
+}
+
+/// The file `hash` that was fetched is named as one held, or can't be: it's held for who
+/// asked for it.
+fn file_named(aux: &mut Aux, hash: &Hash, named: Result<(), Error>, out: &mut impl Out) {
+	let is = |get: &FileGet| get.is_naming() && get.hash == *hash;
+	if let Some(get) = aux.file_get.take_if(|get| is(get)) {
+		let len = get.len.unwrap_or(0);
+		match named.and_then(|()| aux.files.adopt(hash, aux_file::Why::Fetched, 0)) {
+			Ok(()) => out.log(format_args!("Fetched file {}: {len} bytes", Hex(hash))),
+			Err(e) => out.log(format_args!("Aux files: {e}")),
+		}
+	} else if let Some((get, wanted)) = aux.file_follow.take_if(|(get, _)| is(get)) {
+		let (len, height) = (get.len.unwrap_or(0), wanted.block.1);
+		let (why, until) = (aux_file::Why::Followed, wanted.until);
+		match named.and_then(|()| aux.files.adopt(hash, why, until)) {
+			Ok(()) => out.log(format_args!(
+				"Fetched file {}, named in block {height}'s aux leaves, followed: {len} bytes",
+				Hex(hash)
+			)),
+			Err(e) => out.log(format_args!("Aux files: {e}")),
+		}
+		aux.spent_on(&wanted.block.0, len);
 	}
 }
 
 /// The file fetches taken on, the operator's and the rules', and those
-/// done held: when they're next to be looked at.
+/// done given to be named as held: when they're next to be looked at.
 fn drive_files(
 	aux: &mut Aux,
 	now: Micros,
@@ -2724,30 +2854,22 @@ fn drive_files(
 		let (hash, max) = (get.hash, get.max);
 		match get.next(now, fetch) {
 			aux_file::Next::Wait(at) => wake = Some(at),
-			aux_file::Next::Done => {
-				let get = aux.file_get.take().expect("one");
-				let len = get.len.unwrap_or(0);
-				let held = get
-					.finish()
-					.and_then(|hash| aux.files.adopt(&hash, aux_file::Why::Fetched, 0));
-				match held {
-					Ok(()) => out.log(format_args!("Fetched file {}: {len} bytes", Hex(&hash))),
-					Err(e) => out.log(format_args!("Aux files: {e}")),
-				}
-			}
+			aux_file::Next::Done => aux.whole.push(get.whole()),
 			aux_file::Next::TooBig(len) => {
 				out.log(format_args!(
 					"Skipped file {}: {len} bytes, more than the most asked for, {max}",
 					Hex(&hash)
 				));
-				aux.file_get = None;
+				let get = aux.file_get.take().expect("one");
+				aux.let_go(get);
 			}
 			aux_file::Next::GivenUp => {
 				out.log(format_args!(
 					"Gave up fetching file {}: no peer has it",
 					Hex(&hash)
 				));
-				aux.file_get = None;
+				let get = aux.file_get.take().expect("one");
+				aux.let_go(get);
 			}
 		}
 	}
@@ -2766,12 +2888,7 @@ fn drive_files(
 				break;
 			}
 			if aux.files.get(&wanted.hash).is_some() {
-				if let Err(e) = aux
-					.files
-					.hold(&wanted.hash, aux_file::Why::Followed, wanted.until)
-				{
-					out.log(format_args!("Aux files: {e}"));
-				}
+				(aux.files).hold(&wanted.hash, aux_file::Why::Followed, wanted.until);
 				continue;
 			}
 			let get = FileGet::new(
@@ -2790,21 +2907,10 @@ fn drive_files(
 				wake = Some(wake.map_or(at, |wake: Micros| wake.min(at)));
 				break;
 			}
+			// (The next is begun once it's held, as what's left for that depends on it.)
 			aux_file::Next::Done => {
-				let (get, _) = aux.file_follow.take().expect("one");
-				let len = get.len.unwrap_or(0);
-				let held = get.finish().and_then(|hash| {
-					aux.files
-						.adopt(&hash, aux_file::Why::Followed, wanted.until)
-				});
-				match held {
-					Ok(()) => out.log(format_args!(
-						"Fetched file {}, named in block {height}'s aux leaves, followed: {len} bytes",
-						Hex(&hash)
-					)),
-					Err(e) => out.log(format_args!("Aux files: {e}")),
-				}
-				aux.spent_on(&wanted.block.0, len);
+				aux.whole.push(get.whole());
+				break;
 			}
 			aux_file::Next::TooBig(len) => {
 				out.log(format_args!(
@@ -2812,10 +2918,14 @@ fn drive_files(
 					Hex(&hash),
 					wanted.max
 				));
-				aux.file_follow = None;
+				let (get, _) = aux.file_follow.take().expect("one");
+				aux.let_go(get);
 			}
 			// Many leaves name no file: given up on quietly.
-			aux_file::Next::GivenUp => aux.file_follow = None,
+			aux_file::Next::GivenUp => {
+				let (get, _) = aux.file_follow.take().expect("one");
+				aux.let_go(get);
+			}
 		}
 	}
 	wake
@@ -2841,6 +2951,7 @@ fn have_leaves(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::collections::VecDeque;
 
 	/// The outputs' unit of `height` at `index`.
 	fn out_unit(height: u32, index: u64) -> Option<Unit> {
@@ -2895,8 +3006,11 @@ mod tests {
 	struct Sent {
 		/// The node's mempool: none while it's at work itself.
 		mempool: Option<Box<Mempool<File>>>,
-		/// What the chain thread is to do, and hasn't yet.
+		/// What the chain thread is to do, and hasn't yet; and the files thread; and
+		/// whether that's to wait.
 		order: Option<Order>,
+		jobs: VecDeque<crate::filing::Job>,
+		stuck: bool,
 		packets: Vec<(usize, usize, [u8; MAX_PACKET_SIZE])>,
 		bans: Vec<usize>,
 		dials: Vec<SocketAddrV4>,
@@ -2912,6 +3026,8 @@ mod tests {
 			Self {
 				mempool: None,
 				order: None,
+				jobs: VecDeque::with_capacity(crate::filing::QUEUE),
+				stuck: false,
 				packets,
 				bans: Vec::with_capacity(16),
 				dials: Vec::with_capacity(64),
@@ -2948,6 +3064,11 @@ mod tests {
 	}
 
 	impl Out for Sent {
+		fn file(&mut self, job: crate::filing::Job) {
+			assert!(self.jobs.len() < crate::filing::QUEUE, "no room for a job");
+			self.jobs.push_back(job);
+		}
+
 		fn offer(&mut self, bytes: &[u8]) -> Option<Result<Hash, Refusal>> {
 			Some(self.mempool.as_mut()?.offer(bytes, now()).unwrap())
 		}
@@ -3129,8 +3250,28 @@ mod tests {
 
 		/// What its prompt is answered: to `request`.
 		fn asked(&mut self, request: crate::console::Request) -> crate::console::Reply {
+			let changes = self.keeper.changes();
 			let to = (&mut self.keeper, &mut self.sent);
-			crate::console::answer(to, request, now(), 3, None)
+			let answer = crate::console::answer(to, request, now(), 3, None);
+			if self.keeper.changes() == changes {
+				return answer;
+			}
+			// Said once it's on the disk, as the network thread does.
+			while !self.keeper.is_filed() {
+				self.keeper.world.file(&mut self.sent);
+				self.file((self.keeper.world.now, now()));
+			}
+			answer.and(&self.keeper.unfiled())
+		}
+
+		/// The files thread does what it's been given.
+		fn file(&mut self, at: (Micros, u64)) {
+			while !self.sent.stuck
+				&& let Some(job) = self.sent.jobs.pop_front()
+			{
+				self.keeper.filed(job.carry_out(), at, &mut self.sent);
+				self.wake = 0;
+			}
 		}
 
 		/// The transaction `bytes`, made here, to the mempool.
@@ -3193,8 +3334,12 @@ mod tests {
 
 		/// What's due: when more is.
 		fn poll(&mut self, at: (Micros, u64)) -> Micros {
+			self.file(at);
 			let applied = self.apply(at);
 			let wake = self.keeper.poll(at, &mut self.sent).unwrap().min(applied);
+			let filing = !self.sent.stuck && !self.sent.jobs.is_empty();
+			self.file(at);
+			let wake = if filing { at.0 } else { wake };
 			let wake = wake.min(self.apply(at));
 			// (It looks at the tip each time it's woken.)
 			let wake = wake.min(self.mempool(|mempool, sent| mempool.poll(at, sent).unwrap()));
@@ -4936,10 +5081,10 @@ mod tests {
 		// To its height, and no further; unless it's added as well.
 		assert_eq!(file_add(&mut a, &path), crate::blake3::hash(b"one"));
 		let files = &mut a.keeper.aux_mut().unwrap().files;
-		files.keep_ours(4 + 1008, 1008, |_| false).unwrap();
+		files.keep_ours(4 + 1008, 1008, |_| false);
 		assert!(holds(&a, b"two!").is_some());
 		let files = &mut a.keeper.aux_mut().unwrap().files;
-		files.keep_ours(5 + 1008, 1008, |_| false).unwrap();
+		files.keep_ours(5 + 1008, 1008, |_| false);
 		assert!(holds(&a, b"two!").is_none() && holds(&a, b"one").is_some());
 		// Not where stamps go, on another's path, nor what isn't a place or
 		// a file: and nothing's held for it.
@@ -5294,7 +5439,7 @@ mod tests {
 		let hold = |a: &mut Node, until| {
 			let files = &mut a.keeper.aux_mut().unwrap().files;
 			let held = files.hold(&hash, aux_file::Why::Followed, until);
-			assert!(held.unwrap());
+			assert!(held);
 		};
 		hold(&mut a, 9);
 		let whys = |a: &mut Node| {
@@ -5358,71 +5503,292 @@ mod tests {
 		];
 		let bytes = kept.map(|file| fs::read(a.dir.join(file)).unwrap());
 		let made = kept.map(|file| unwritable(&a, file));
-		let leaves = "The file of our leaves couldn't be written: ..";
-		let rules = "The file of our rules couldn't be written: ..";
-		let index = "The index of held files couldn't be written: ..";
-		let publish = format!("publish 4 1 {}", path.display());
-		answers(
-			&mut a,
-			&[
-				(&format!("aux keep 5 2 {one}"), leaves),
-				("aux off 5 0", leaves),
-				(&format!("stamp {one} mine"), leaves),
-				("aux follow 5 2", rules),
-				("aux unfollow 5 0", rules),
-				(&format!("file get {held}"), index),
-				(&format!("file remove {held}"), index),
-			],
-		);
-		// The file's here, and the index can't say so; then its leaf can't be.
+		// Each is done, and stands: what's said says so, and that it isn't on the disk.
+		let couldnt = |which: &str| format!("\n{which} couldn't be written: ");
+		let leaves = couldnt("The file of our leaves");
+		let rules = couldnt("The file of our rules");
+		let index = couldnt("The index of held files");
+		let secs = now();
+		for (line, says, which) in [
+			(
+				format!("aux keep 5 2 {one}"),
+				"Our blocks have the leaf ",
+				&leaves,
+			),
+			("aux off 5 0".into(), "Our blocks commit to ", &leaves),
+			(format!("stamp {one} mine"), "Stamping ", &leaves),
+			("aux follow 5 2".into(), "Following ", &rules),
+			("aux unfollow 5 0".into(), "No longer following ", &rules),
+			(format!("file get {held}"), "File ", &index),
+			(format!("file remove {held}"), "Let go of file ", &index),
+		] {
+			let said = said_text(&mut a, &line);
+			assert!(
+				said.starts_with(says) && said.contains(which),
+				"{line}: {said}"
+			);
+			assert!(said.contains("It's tried again each minute"), "{said}");
+		}
+		// (What only asks has nothing to say of it, and isn't kept waiting.)
+		assert!(!said_text(&mut a, "aux").contains("couldn't"));
+		// The file's here, and its leaf, and neither file can say so.
 		let other = a.dir.join("another");
 		fs::write(&other, b"other").unwrap();
-		let add = format!("file add {}", other.display());
-		for line in [add, publish.replace("the file", "another")] {
-			let said = prompted(&mut a, line).remove(0);
-			assert!(said.starts_with("The file couldn't be held: "), "{said}");
-		}
+		let publish = format!("publish 4 3 {}", other.display());
+		let said = prompted(&mut a, publish).join("\n");
+		assert!(said.starts_with("Publishing "), "{said}");
+		assert!(said.contains(&leaves) && said.contains(&index), "{said}");
 		// Blocks are mined all the same: the log says what wasn't kept.
 		a.mine_to(3, keys.addresses()[0]);
 		polled(&mut a);
 		assert!(a.logged("The wallet's file couldn't be written: "));
-		assert!(a.logged("Aux leaves: "), "{:?}", a.sent.lines);
 		let to = crate::address::encode(&[9; 32]);
 		let said = said_signed(&mut a, &keys, &format!("send 1 {to}"));
+		let wallet_s = couldnt("The wallet's file");
 		assert!(
-			said.contains("\nSent, as row ")
-				&& said.contains(" (The wallet's file couldn't be written: "),
+			said.contains("\nSent, as row ") && said.contains(&wallet_s),
 			"{said}"
 		);
 		let record = wallet::seal(&[1; 16], "new", &mut Rng::new().unwrap());
-		let request = crate::console::Request::Record(record);
+		let request = crate::console::Request::Record(record.clone());
 		match a.asked(request) {
 			crate::console::Reply::Text(said) => {
-				assert!(said.starts_with("The wallet's file couldn't be written: "));
+				assert!(said.starts_with("The wallet's password is set."), "{said}");
+				assert!(said.contains(&wallet_s), "{said}");
 			}
 			_ => panic!("not text"),
 		}
-		// What was there before is whole, and what it was told not to be had
-		// isn't.
-		let said = said_text(&mut a, "aux");
-		assert_eq!(said.matches("\nstanding").count(), 1, "{said}");
-		assert!(said.contains("(5, 0)") && !said.contains("off"), "{said}");
-		assert!(!said.contains("(5, 2)"), "{said}");
-		let files = said_text(&mut a, "file");
-		assert!(files.contains(&format!("{held} 4            added\n")));
-		assert_eq!(files.lines().count(), 3, "{files}");
-		for (file, bytes) in kept.iter().zip(bytes) {
-			assert_eq!(fs::read(a.dir.join(file)).unwrap(), bytes, "{file}");
+		// What was in each file before is whole.
+		for (file, bytes) in kept.iter().zip(&bytes) {
+			assert_eq!(fs::read(a.dir.join(file)).unwrap(), *bytes, "{file}");
 		}
+		// It's tried again once a minute is up, and not till then.
+		let tries = |a: &Node| {
+			let lines = a.sent.lines.iter();
+			lines
+				.filter(|line| line.contains("couldn't be written"))
+				.count()
+		};
+		let before = tries(&a);
+		a.poll((SECOND, secs + 30));
+		assert_eq!(tries(&a), before);
 		for path in made {
 			fs::remove_dir(path).unwrap();
 		}
-		assert!(said_text(&mut a, "aux on 5 0").starts_with("Our blocks commit to"));
-		let said = prompted(&mut a, publish).remove(0);
-		assert!(said.starts_with("Publishing "), "{said}");
-		let unpublish = unwritable(&a, aux_own::FILE);
-		answers(&mut a, &[("unpublish 4 1", leaves)]);
-		fs::remove_dir(unpublish).unwrap();
+		a.poll((SECOND, now() + 61));
+		assert_eq!(tries(&a), before);
+		assert!(a.keeper.is_filed() && a.keeper.unfiled().is_empty());
+		let aux = Aux::open(&a.dir, 8, &[]).unwrap();
+		let node = a.keeper.aux().unwrap();
+		assert_eq!(aux.mine.leaves(), node.mine.leaves());
+		assert!(aux.mine.leaves().len() >= 4, "{:?}", aux.mine.leaves());
+		assert!(aux.rules.all().eq(node.rules.all()));
+		assert_eq!(aux.files.held(), node.files.held());
+		assert_eq!(aux.files.held().len(), 1);
+		let kept = Wallet::read(&a.dir.join(wallet::FILE), &MAIN).unwrap();
+		let kept = kept.unwrap();
+		assert_eq!(kept.record(), record);
+		assert_eq!(kept.rows(), a.keeper.wallet().unwrap().rows());
+		// One that's changed meanwhile is tried at once.
+		let made = unwritable(&a, aux_own::FILE);
+		assert!(said_text(&mut a, "unpublish 4 3").contains(&leaves));
+		fs::remove_dir(made).unwrap();
+		let said = said_text(&mut a, "aux on 5 0");
+		assert!(said.starts_with("Our blocks commit to") && !said.contains("couldn't"));
+	}
+
+	/// While the disk is slow, what's to be written waits, and nothing else does: the
+	/// chain is followed, files are fetched, and whatever changes goes with the next
+	/// write.
+	#[test]
+	fn a_slow_disk_holds_up_nothing_but_what_is_written() {
+		let mut a = Node::new("keeper-slow-disk-a");
+		with_aux(&mut a);
+		let mut hashes = Vec::new();
+		for byte in [1, 2] {
+			let source = a.dir.join(format!("source-{byte}"));
+			fs::write(&source, [byte; 100]).unwrap();
+			hashes.push(file_add(&mut a, &source));
+		}
+		let hexes: Vec<_> = hashes.iter().map(|hash| Hex(hash).to_string()).collect();
+		for (k, hex) in hexes.iter().enumerate() {
+			said_text(&mut a, &format!("aux keep 4 {k} {hex}"));
+		}
+		let mut b = Node::new("keeper-slow-disk-b");
+		let keys = with_wallet(&mut b, 1);
+		with_aux(&mut b);
+		for k in 0..2 {
+			let said = said_text(&mut b, &format!("aux follow 4 {k} files keep=0"));
+			assert!(said.starts_with("Following "), "{said}");
+		}
+		let dir = b.dir.clone();
+		let written = |of: &dyn Fn(&Aux) -> usize| {
+			// (A copy, as opening it lets go of what isn't held.)
+			let copy = temp_dir("keeper-slow-disk-copy");
+			for file in [crate::aux_own::FILE, crate::aux_follow::FILE] {
+				let _ = fs::copy(dir.join(file), copy.join(file));
+			}
+			let count = of(&Aux::open(&copy, 8, &[]).unwrap());
+			fs::remove_dir_all(&copy).unwrap();
+			count
+		};
+		let rules = |aux: &Aux| aux.rules.all().count();
+		assert_eq!(written(&rules), 3);
+		b.poll((0, now()));
+		b.sent.stuck = true;
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.now >= SECOND);
+		// It follows the chain, and fetches the first of the files the leaves name: that's
+		// here, and isn't held till it's on the disk. The next isn't begun till then.
+		net.nodes[0].mine_to(3, keys.addresses()[0]);
+		net.run(|net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			let naming = aux
+				.file_follow
+				.as_ref()
+				.is_some_and(|(get, _)| get.is_naming());
+			net.synced(1, 0) && naming
+		});
+		let then = net.now + 2 * SECOND;
+		net.run(|net| net.now >= then);
+		let b = &mut net.nodes[1];
+		let reward = b.keeper.wallet().unwrap().balance().0;
+		assert!(reward > 0);
+		let aux = b.keeper.aux().unwrap();
+		assert!(aux.files.held().is_empty() && !b.logged("Fetched file"));
+		let first = aux.file_follow.as_ref().unwrap().0.hash;
+		assert!(hashes.contains(&first));
+		// Asked for by hash as well, it's being fetched: and another is taken on beside it.
+		let hex = Hex(&first).to_string();
+		let ask = |b: &mut Node, line: String| {
+			let to = (&mut b.keeper, &mut b.sent);
+			match crate::console::answer(to, crate::console::Request::Line(line), now(), 3, None) {
+				crate::console::Reply::Text(said) => said,
+				_ => panic!("not text"),
+			}
+		};
+		let said = ask(b, format!("file get {hex}"));
+		assert!(said.contains("is being fetched"), "{said}");
+		// What changes over and over is one write, once the one before is done.
+		for line in ["follow 4 5", "follow 4 6", "unfollow 4 5", "follow 4 7"] {
+			let said = ask(b, format!("aux {line}"));
+			assert!(!said.contains("Already"), "{said}");
+			b.poll((then, now()));
+		}
+		assert!(!b.keeper.is_filed());
+		assert!(b.keeper.unfiled().is_empty());
+		assert_eq!(written(&rules), 3);
+		let writes = |b: &Node| {
+			let is = |job: &&crate::filing::Job| {
+				matches!(job, crate::filing::Job::Write(Which::Rules, _))
+			};
+			b.sent.jobs.iter().filter(is).count()
+		};
+		assert_eq!(writes(b), 1);
+		// (The first has only what there was then.)
+		for job in std::mem::take(&mut b.sent.jobs) {
+			b.keeper.filed(job.carry_out(), (then, now()), &mut b.sent);
+		}
+		assert_eq!(written(&rules), 4);
+		b.poll((then, now()));
+		assert_eq!(writes(b), 1);
+		b.sent.stuck = false;
+		b.poll((then, now()));
+		assert_eq!(written(&rules), 5);
+		// Now that's held, and the other's fetched after it.
+		let fetched = |net: &Net| {
+			let files = &net.nodes[1].keeper.aux().unwrap().files;
+			hashes.iter().all(|hash| files.get(hash).is_some())
+		};
+		net.run(fetched);
+		let b = &mut net.nodes[1];
+		b.poll((then, now()));
+		assert!(b.keeper.is_filed());
+		let named = b
+			.sent
+			.lines
+			.iter()
+			.filter(|line| line.starts_with("Fetched file"));
+		assert_eq!(named.count(), 2);
+		let held = aux_file::Files::open(&b.dir).unwrap();
+		assert!(hashes.iter().all(|hash| held.get(hash).is_some()));
+	}
+
+	/// A file fetched that can't be named as held is told of, and isn't held: what there
+	/// was of it is gone, and it can be asked for again.
+	#[test]
+	fn a_file_that_cant_be_named_as_held_is_told_of() {
+		let mut a = Node::new("keeper-unnamed-a");
+		with_aux(&mut a);
+		let source = a.dir.join("the file");
+		fs::write(&source, [7; 5000]).unwrap();
+		let hash = file_add(&mut a, &source);
+		let hex = Hex(&hash).to_string();
+		let mut b = Node::new("keeper-unnamed-b");
+		with_aux(&mut b);
+		// Something's where it's to be.
+		let inside = b.dir.join(aux_file::DIR).join(&hex).join("inside");
+		fs::create_dir_all(&inside).unwrap();
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.now >= SECOND);
+		let get = format!("file get {hex}");
+		assert!(said_text(&mut net.nodes[1], &get).starts_with("Fetching file "));
+		net.run(|net| net.nodes[1].logged("Aux files: "));
+		let b = &mut net.nodes[1];
+		let aux = b.keeper.aux().unwrap();
+		assert!(aux.file_get.is_none() && aux.files.held().is_empty());
+		fs::remove_dir_all(b.dir.join(aux_file::DIR).join(&hex)).unwrap();
+		let there = fs::read_dir(b.dir.join(aux_file::DIR)).unwrap();
+		assert_eq!(there.count(), 0);
+		// Let go of as often as it's fetched, it leaves nothing.
+		for _ in 0..3 {
+			net.nodes[1].sent.lines.clear();
+			assert!(said_text(&mut net.nodes[1], &get).starts_with("Fetching file "));
+			net.run(|net| net.nodes[1].logged("Fetched file "));
+			let b = &mut net.nodes[1];
+			assert_eq!(b.keeper.aux().unwrap().files.held().len(), 1);
+			let there = |b: &Node| fs::read_dir(b.dir.join(aux_file::DIR)).unwrap().count();
+			assert_eq!(there(b), 2);
+			said_text(b, &format!("file remove {hex}"));
+			b.poll((SECOND, now()));
+			assert_eq!(there(b), 0);
+		}
+	}
+
+	/// A fetch that's given up on, with some of the file here, leaves none of it.
+	#[test]
+	fn a_file_given_up_on_leaves_nothing() {
+		let mut a = Node::new("keeper-given-up-a");
+		with_aux(&mut a);
+		let source = a.dir.join("the file");
+		let bytes: Vec<u8> = (0..3_000_000).map(|k| (k % 251) as u8).collect();
+		fs::write(&source, bytes).unwrap();
+		let hash = file_add(&mut a, &source);
+		let mut b = Node::new("keeper-given-up-b");
+		with_aux(&mut b);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.now >= SECOND);
+		let there = |net: &Net| {
+			let dir = net.nodes[1].dir.join(aux_file::DIR);
+			fs::read_dir(dir).unwrap().count()
+		};
+		said_text(&mut net.nodes[1], &format!("file get {}", Hex(&hash)));
+		let got = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			aux.file_get.as_ref().map(|get| get.got)
+		};
+		net.run(|net| got(net).unwrap() > 100_000);
+		assert_eq!(there(&net), 2);
+		net.nodes[1].disconnect(0);
+		net.run(|net| net.nodes[1].logged("Gave up fetching file "));
+		assert_eq!(got(&net), None);
+		let b = &mut net.nodes[1];
+		let at = (net.now, now());
+		b.poll(at);
+		assert_eq!(there(&net), 0);
 	}
 
 	#[test]
@@ -8725,6 +9091,10 @@ mod tests {
 			if rng.one_in(4) {
 				net.nodes[n].slow = slow(&mut rng);
 			}
+			if rng.one_in(4) {
+				let sent = &mut net.nodes[n].sent;
+				sent.stuck = !sent.stuck;
+			}
 			let steps = [3, 30, 300, 2_000][rng.below(4)];
 			for _ in 0..steps {
 				net.step();
@@ -9074,9 +9444,15 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		net.nodes[0].mine(1);
 		net.run(|net| net.synced(1, 0));
-		// (And the headers synced, and the wallet's reading the state, as it was
+		// A few at once: their headers are synced to a file again, and it goes again.
+		net.nodes[0].mine(3);
+		net.run(|net| net.synced(1, 0));
+		// (And the headers synced, twice, and the wallet's reading the state, as it was
 		// given.)
-		assert_eq!(net.nodes[1].sent.logged, 8);
+		assert_eq!(net.nodes[1].sent.logged, 12);
+		for file in [sync_file::SYNC_FILE, "sync.new", "sync.old"] {
+			assert!(!net.nodes[1].dir.join(file).exists(), "{file}");
+		}
 		// And payments passed on: told of, asked for, sent and taken.
 		for at in 0..3 {
 			let paying = payment(&net.nodes[0], &key, at, [9; 32], 1_000_000);

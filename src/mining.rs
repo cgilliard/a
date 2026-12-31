@@ -1693,7 +1693,7 @@ pub(crate) mod tests {
 		let mut mine = crate::aux_own::Mine::open(&dir).unwrap();
 		let at = crate::aux_tree::Position::new(4, 3).unwrap();
 		let own = crate::aux_own::Own::standing(at, [6; 32]);
-		mine.add(own).unwrap().unwrap();
+		mine.add(own).unwrap();
 		let post = Post::of(&store, Some(mine.laid())).unwrap();
 		let posted = Instant::now();
 		exchange.post(post);
@@ -1872,7 +1872,7 @@ pub(crate) mod tests {
 		let mut ours = crate::aux_own::Mine::open(&dir).unwrap();
 		let at = Position::new(4, 3).unwrap();
 		let own = crate::aux_own::Own::standing(at, [6; 32]);
-		ours.add(own).unwrap().unwrap();
+		ours.add(own).unwrap();
 		let mut job = Job::new();
 		let mut begin = |job: &mut Job| {
 			let mut buf = vec![0; block_bytes::MOST];

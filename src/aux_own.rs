@@ -27,10 +27,11 @@
 use crate::aux_tree::{self, Leaf, MAX_DEPTH, Position};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
+use crate::filing::{Page, Small, io_error};
 use crate::{mining, platform, stamp};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::Path;
 use std::sync::Arc;
 
 /// The file's name, in the data dir.
@@ -122,8 +123,7 @@ pub enum Refusal {
 
 /// Our miner's leaves, and their layout.
 pub struct Mine {
-	path: PathBuf,
-	tmp: PathBuf,
+	page: Page,
 	leaves: Vec<Own>,
 	/// What the blocks made now have of them.
 	laid: Arc<Laid>,
@@ -188,13 +188,6 @@ impl Laid {
 	}
 }
 
-fn io_error(e: &io::Error) -> Error {
-	Error::new(Code::UnknownIOError {
-		kind: e.kind(),
-		errno: e.raw_os_error(),
-	})
-}
-
 /// The BLAKE3 hash of the file at `path`, plain, as `b3sum` gives it: read
 /// a piece at a time. Allocates.
 pub fn file_hash(path: &Path) -> io::Result<Hash> {
@@ -220,14 +213,14 @@ impl Mine {
 	/// The leaves kept in `dir`: none if nothing's kept. Allocates.
 	pub fn open(dir: &Path) -> Result<Self, Error> {
 		let mut mine = Self {
-			path: dir.join(FILE),
-			tmp: dir.join(format!("{FILE}.tmp")),
+			page: Page::new(&dir.join(FILE)),
 			leaves: Vec::new(),
 			laid: Arc::default(),
 			made: ([0; 32], Vec::with_capacity(STAMPS_MOST)),
 		};
-		if platform::exists(&mine.path) {
-			let bytes = fs::read(&mine.path).map_err(|e| io_error(&e))?;
+		let path = dir.join(FILE);
+		if platform::exists(&path) {
+			let bytes = fs::read(&path).map_err(|e| io_error(&e))?;
 			mine.leaves = decode(&bytes).ok_or(Error::new(Code::OwnLeavesCorrupt))?;
 		}
 		mine.lay_out();
@@ -270,12 +263,10 @@ impl Mine {
 	}
 
 	/// Adds `own`, kept, if it can be had. Allocates.
-	pub fn add(&mut self, own: Own) -> Result<Result<(), Refusal>, Error> {
-		if let Err(refusal) = self.fits(&own) {
-			return Ok(Err(refusal));
-		}
-		self.change(|leaves| leaves.push(own))?;
-		Ok(Ok(()))
+	pub fn add(&mut self, own: Own) -> Result<(), Refusal> {
+		self.fits(&own)?;
+		self.change(|leaves| leaves.push(own));
+		Ok(())
 	}
 
 	fn fits(&self, own: &Own) -> Result<(), Refusal> {
@@ -315,29 +306,20 @@ impl Mine {
 
 	/// The standing leaf at `at` is `value`, on, kept: in place of the one
 	/// there, which is given back, if there's one. Allocates.
-	pub fn publish(
-		&mut self,
-		at: Position,
-		value: Hash,
-	) -> Result<Result<Option<Hash>, Refusal>, Error> {
+	pub fn publish(&mut self, at: Position, value: Hash) -> Result<Option<Hash>, Refusal> {
 		let Some(k) = self.standing(at) else {
-			return Ok(self.add(Own::standing(at, value))?.map(|()| None));
+			return self.add(Own::standing(at, value)).map(|()| None);
 		};
-		let was = self.change(|leaves| {
+		Ok(Some(self.change(|leaves| {
 			leaves[k].on = true;
 			std::mem::replace(&mut leaves[k].value, value)
-		})?;
-		Ok(Ok(Some(was)))
+		})))
 	}
 
 	/// Lets go of the once leaves in blocks below `horizon`, which no reorg
 	/// undoes, that `done` says there's no more to do for. Allocates only
 	/// if there are any.
-	pub fn settle(
-		&mut self,
-		horizon: u32,
-		done: impl Fn(&Hash) -> bool,
-	) -> Result<Vec<Hash>, Error> {
+	pub fn settle(&mut self, horizon: u32, done: impl Fn(&Hash) -> bool) -> Vec<Hash> {
 		let over = |own: &Own| own.went.is_some_and(|w| w.height < horizon) && done(&own.value);
 		let gone: Vec<Hash> = (self.leaves.iter())
 			.filter(|own| over(own))
@@ -345,9 +327,9 @@ impl Mine {
 			.collect();
 		if !gone.is_empty() {
 			self.leaves.retain(|own| !over(own));
-			self.changed()?;
+			self.changed();
 		}
-		Ok(gone)
+		gone
 	}
 
 	/// The index of the leaf `which` is.
@@ -359,43 +341,34 @@ impl Mine {
 	}
 
 	/// Switches the leaf `which` on or off, kept. Allocates.
-	pub fn switch(&mut self, which: Which, on: bool) -> Result<Result<(), Refusal>, Error> {
-		let Some(k) = self.find(which) else {
-			return Ok(Err(Refusal::Unknown));
-		};
-		self.change(|leaves| leaves[k].on = on)?;
-		Ok(Ok(()))
+	pub fn switch(&mut self, which: Which, on: bool) -> Result<(), Refusal> {
+		let k = self.find(which).ok_or(Refusal::Unknown)?;
+		self.change(|leaves| leaves[k].on = on);
+		Ok(())
 	}
 
 	/// Takes the leaf `which` out, kept: a once leaf's cancelled. Allocates.
-	pub fn remove(&mut self, which: Which) -> Result<Result<Own, Refusal>, Error> {
-		let Some(k) = self.find(which) else {
-			return Ok(Err(Refusal::Unknown));
-		};
-		Ok(Ok(self.change(|leaves| leaves.remove(k))?))
+	pub fn remove(&mut self, which: Which) -> Result<Own, Refusal> {
+		let k = self.find(which).ok_or(Refusal::Unknown)?;
+		Ok(self.change(|leaves| leaves.remove(k)))
 	}
 
 	/// The stamp of `value` waits for a block of ours no more, if it did,
 	/// kept: it goes another way. Allocates only if it did.
-	pub fn unstamp(&mut self, value: &Hash) -> Result<(), Error> {
+	pub fn unstamp(&mut self, value: &Hash) {
 		let place = Place::Under(crate::stamp::BRANCH);
 		let waits = |own: &Own| {
 			(own.value, own.place, own.kind) == (*value, place, Kind::Once) && own.went.is_none()
 		};
-		match self.leaves.iter().any(waits) {
-			true => self.change(|leaves| leaves.retain(|own| !waits(own))),
-			false => Ok(()),
+		if self.leaves.iter().any(waits) {
+			self.change(|leaves| leaves.retain(|own| !waits(own)));
 		}
 	}
 
 	/// The block `id` at `height`, ours, committing to `aux`, is the
 	/// chain's: its leaves, if they're known; and its once leaves are in a
 	/// block now, kept. Allocates.
-	pub fn mined(
-		&mut self,
-		(height, id): (u32, &Hash),
-		aux: &Hash,
-	) -> Result<Option<Vec<Leaf>>, Error> {
+	pub fn mined(&mut self, (height, id): (u32, &Hash), aux: &Hash) -> Option<Vec<Leaf>> {
 		let (root, made) = &self.made;
 		let layout: Vec<(Leaf, usize)> = if *aux == self.laid.root {
 			self.laid.leaves.clone()
@@ -403,7 +376,7 @@ impl Mine {
 			// (Which are ours is found by what they are.)
 			made.iter().map(|leaf| (*leaf, usize::MAX)).collect()
 		} else {
-			return Ok(None);
+			return None;
 		};
 		let mut went = false;
 		for (leaf, k) in &layout {
@@ -430,15 +403,15 @@ impl Mine {
 			}
 		}
 		if went {
-			self.changed()?;
+			self.changed();
 		}
-		Ok(Some(layout.into_iter().map(|(leaf, _)| leaf).collect()))
+		Some(layout.into_iter().map(|(leaf, _)| leaf).collect())
 	}
 
 	/// The once leaves whose blocks aren't the chain's now, by `id_at` (the
 	/// id of the chain's block at a height), are in the blocks made again,
 	/// kept. Allocates only if any are.
-	pub fn undone(&mut self, id_at: impl Fn(u32) -> Option<Hash>) -> Result<(), Error> {
+	pub fn undone(&mut self, id_at: impl Fn(u32) -> Option<Hash>) {
 		let mut any = false;
 		for own in &mut self.leaves {
 			if let Some(went) = own.went
@@ -449,27 +422,21 @@ impl Mine {
 			}
 		}
 		if any {
-			self.changed()?;
+			self.changed();
 		}
-		Ok(())
 	}
 
-	/// Our leaves changed by `f`, as we're asked to, and kept; or as they
-	/// were, if they can't be.
-	fn change<R>(&mut self, f: impl FnOnce(&mut Vec<Own>) -> R) -> Result<R, Error> {
-		let before = self.leaves.clone();
+	/// Our leaves changed by `f`, as we're asked to, and kept.
+	fn change<R>(&mut self, f: impl FnOnce(&mut Vec<Own>) -> R) -> R {
 		let done = f(&mut self.leaves);
-		if let Err(e) = self.changed() {
-			self.leaves = before;
-			self.lay_out();
-			return Err(e);
-		}
-		Ok(done)
+		self.changed();
+		done
 	}
 
-	fn changed(&mut self) -> Result<(), Error> {
+	/// They're laid out anew, and to be written.
+	fn changed(&mut self) {
 		self.lay_out();
-		self.save()
+		self.page.change();
 	}
 
 	fn lay_out(&mut self) {
@@ -523,16 +490,19 @@ impl Mine {
 			branch: (!on().any(in_the_way)).then(|| there.map(|own| own.value).collect()),
 		});
 	}
+}
 
-	fn save(&self) -> Result<(), Error> {
-		let bytes = encode(&self.leaves);
-		let written = platform::create(&self.tmp)
-			.and_then(|mut file| file.write_all(&bytes).and_then(|()| platform::sync(&file)))
-			.and_then(|()| platform::rename(&self.tmp, &self.path));
-		written.map_err(|e| {
-			let _ = fs::remove_file(&self.tmp);
-			io_error(&e)
-		})
+impl Small for Mine {
+	fn page(&self) -> &Page {
+		&self.page
+	}
+
+	fn page_mut(&mut self) -> &mut Page {
+		&mut self.page
+	}
+
+	fn write_out(&mut self, out: &mut Vec<u8>) {
+		encode(&self.leaves, out);
 	}
 }
 
@@ -540,11 +510,18 @@ impl Mine {
 /// would be written.
 #[cfg(test)]
 pub(crate) fn keep(dir: &Path, leaves: &[Own]) {
-	fs::write(dir.join(FILE), encode(leaves)).unwrap();
+	fs::write(dir.join(FILE), encoded(leaves)).unwrap();
 }
 
-fn encode(leaves: &[Own]) -> Vec<u8> {
-	let mut out = vec![VERSION];
+#[cfg(test)]
+fn encoded(leaves: &[Own]) -> Vec<u8> {
+	let mut out = Vec::new();
+	encode(leaves, &mut out);
+	out
+}
+
+fn encode(leaves: &[Own], out: &mut Vec<u8>) {
+	out.push(VERSION);
 	out.extend((leaves.len() as u32).to_le_bytes());
 	for own in leaves {
 		out.extend(own.value);
@@ -565,7 +542,6 @@ fn encode(leaves: &[Own]) -> Vec<u8> {
 		out.push(went.at.depth);
 		out.extend(went.at.index.to_le_bytes());
 	}
-	out
 }
 
 fn decode(bytes: &[u8]) -> Option<Vec<Own>> {
@@ -623,6 +599,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<Own>> {
 mod tests {
 	use super::*;
 	use crate::test_support::allocations_during;
+	use std::path::PathBuf;
 
 	fn dir(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("tabminer-{name}-{}", std::process::id()));
@@ -651,7 +628,7 @@ mod tests {
 		let mut mine = Mine::open(&dir).unwrap();
 		assert_eq!(mine.root(), [0; 32]);
 		let standing = own(1, Place::At(at(4, 0)), Kind::Standing);
-		assert_eq!(mine.add(standing).unwrap(), Ok(()));
+		assert_eq!(mine.add(standing), Ok(()));
 		let root = mine.root();
 		assert_eq!(
 			root,
@@ -662,14 +639,14 @@ mod tests {
 		);
 		// On its path, either way, or under the same subtree: refused.
 		let deeper = own(2, Place::At(at(8, 3)), Kind::Standing);
-		assert_eq!(mine.add(deeper).unwrap(), Err(Refusal::Overlaps(at(4, 0))));
+		assert_eq!(mine.add(deeper), Err(Refusal::Overlaps(at(4, 0))));
 		let above = own(2, Place::Under(at(2, 0)), Kind::Once);
-		assert_eq!(mine.add(above).unwrap(), Err(Refusal::Overlaps(at(4, 0))));
-		assert_eq!(mine.add(standing).unwrap(), Err(Refusal::Known));
+		assert_eq!(mine.add(above), Err(Refusal::Overlaps(at(4, 0))));
+		assert_eq!(mine.add(standing), Err(Refusal::Known));
 		// Once leaves under a subtree: laid out together, deeper as more.
 		for value in 10..13 {
 			let once = own(value, Place::Under(at(4, 15)), Kind::Once);
-			assert_eq!(mine.add(once).unwrap(), Ok(()));
+			assert_eq!(mine.add(once), Ok(()));
 		}
 		let layout: Vec<Leaf> = mine.layout().copied().collect();
 		assert_eq!(layout.len(), 4);
@@ -677,20 +654,18 @@ mod tests {
 		assert_eq!(places, [at(4, 0), at(6, 60), at(6, 61), at(6, 62)]);
 		assert_eq!(mine.root(), aux_tree::root(&layout));
 		// Off: out of the layout, kept; on again, back.
-		assert_eq!(mine.switch(Which::At(at(4, 0)), false).unwrap(), Ok(()));
+		assert_eq!(mine.switch(Which::At(at(4, 0)), false), Ok(()));
 		assert_eq!(mine.layout().count(), 3);
 		let off = mine.root();
 		assert_eq!(
-			mine.switch(Which::Value([9; 32]), false).unwrap(),
+			mine.switch(Which::Value([9; 32]), false),
 			Err(Refusal::Unknown)
 		);
 		// Kept as it's opened again.
+		mine.save().unwrap();
 		let again = Mine::open(&dir).unwrap();
 		assert_eq!((again.leaves(), again.root()), (mine.leaves(), off));
-		assert_eq!(
-			mine.remove(Which::Value([11; 32])).unwrap().unwrap().value,
-			[11; 32]
-		);
+		assert_eq!(mine.remove(Which::Value([11; 32])).unwrap().value, [11; 32]);
 		let places: Vec<Position> = mine.layout().map(|leaf| leaf.at).collect();
 		assert_eq!(places, [at(5, 30), at(5, 31)]);
 		fs::remove_dir_all(&dir).unwrap();
@@ -702,10 +677,10 @@ mod tests {
 		let mut mine = Mine::open(&dir).unwrap();
 		let standing = own(1, Place::At(at(4, 0)), Kind::Standing);
 		let once = own(2, Place::Under(at(4, 15)), Kind::Once);
-		mine.add(standing).unwrap().unwrap();
-		mine.add(once).unwrap().unwrap();
+		mine.add(standing).unwrap();
+		mine.add(once).unwrap();
 		let with = mine.root();
-		let leaves = mine.mined((7, &[7; 32]), &with).unwrap().unwrap();
+		let leaves = mine.mined((7, &[7; 32]), &with).unwrap();
 		assert_eq!(leaves.len(), 2);
 		// It's in block 7: out of the blocks made now.
 		let went = mine.leaves()[1].went.unwrap();
@@ -713,16 +688,15 @@ mod tests {
 		assert_eq!(mine.layout().count(), 1);
 		let without = mine.root();
 		// A block with what isn't laid out now is known only if it was handed in.
-		assert_eq!(mine.mined((8, &[8; 32]), &with).unwrap(), None);
+		assert_eq!(mine.mined((8, &[8; 32]), &with), None);
 		mine.handed_in(&with, &leaves);
-		let mined = mine.mined((8, &[8; 32]), &with).unwrap();
+		let mined = mine.mined((8, &[8; 32]), &with);
 		assert_eq!(mined, Some(leaves));
-		assert_eq!(mine.mined((8, &[8; 32]), &[5; 32]).unwrap(), None);
+		assert_eq!(mine.mined((8, &[8; 32]), &[5; 32]), None);
 		// Block 7 still the chain's: nothing changes. Undone: back in.
-		mine.undone(|height| (height == 7).then_some([7; 32]))
-			.unwrap();
+		mine.undone(|height| (height == 7).then_some([7; 32]));
 		assert_eq!(mine.root(), without);
-		mine.undone(|_| None).unwrap();
+		mine.undone(|_| None);
 		assert_eq!(mine.root(), with);
 		assert!(mine.leaves()[1].went.is_none());
 		fs::remove_dir_all(&dir).unwrap();
@@ -751,17 +725,17 @@ mod tests {
 		let (root, leaves) = with(&mine, &stamps(&[9]));
 		assert_eq!(leaves, one);
 		mine.handed_in(&root, &leaves);
-		assert_eq!(mine.mined((1, &[1; 32]), &root).unwrap().unwrap(), one);
+		assert_eq!(mine.mined((1, &[1; 32]), &root).unwrap(), one);
 		// Beside ours, elsewhere and there: ours first, each value once, at
 		// the depth all of them need. One of ours that's off isn't there.
 		let standing = own(1, Place::At(at(4, 0)), Kind::Standing);
 		let once = own(2, Place::Under(at(4, 15)), Kind::Once);
 		let off = own(8, Place::Under(at(4, 15)), Kind::Once);
 		for own in [standing, once, off] {
-			mine.add(own).unwrap().unwrap();
+			mine.add(own).unwrap();
 		}
 		let which = Which::Value([8; 32]);
-		mine.switch(which, false).unwrap().unwrap();
+		mine.switch(which, false).unwrap();
 		let ours: Vec<Leaf> = mine.layout().copied().collect();
 		assert_eq!(ours.len(), 2);
 		assert_eq!(with(&mine, &stamps(&[2, 2])), (mine.root(), ours));
@@ -774,30 +748,30 @@ mod tests {
 		// Mined as ours has changed: ours is in it. Those of the block handed in
 		// last are known, and no others.
 		let begun = mine.laid();
-		mine.remove(Which::At(at(4, 0))).unwrap().unwrap();
+		mine.remove(Which::At(at(4, 0))).unwrap();
 		assert_eq!(
 			begun.with_stamps([].into_iter(), &mut Vec::new()),
 			begun.root
 		);
 		assert_ne!(begun.root, mine.root());
-		assert_eq!(mine.mined((7, &[7; 32]), &root).unwrap(), None);
+		assert_eq!(mine.mined((7, &[7; 32]), &root), None);
 		mine.handed_in(&root, &leaves);
-		let mined = mine.mined((7, &[7; 32]), &root).unwrap().unwrap();
+		let mined = mine.mined((7, &[7; 32]), &root).unwrap();
 		assert_eq!(mined, expected);
 		let went = mine.leaves()[0].went.unwrap();
 		assert_eq!((went.height, went.at), (7, at(6, 60)));
 		let (last, leaves) = with(&mine, &stamps(&[30]));
 		mine.handed_in(&last, &leaves);
-		assert_eq!(mine.mined((8, &[8; 32]), &root).unwrap(), None);
-		assert_eq!(mine.mined((8, &[8; 32]), &last).unwrap(), Some(leaves));
+		assert_eq!(mine.mined((8, &[8; 32]), &root), None);
+		assert_eq!(mine.mined((8, &[8; 32]), &last), Some(leaves));
 		// Our own leaf in the way: ours alone. Switched off, it isn't.
-		mine.remove(Which::Value([2; 32])).unwrap().unwrap();
-		mine.remove(which).unwrap().unwrap();
+		mine.remove(Which::Value([2; 32])).unwrap();
+		mine.remove(which).unwrap();
 		let in_the_way = own(5, Place::At(at(5, 31)), Kind::Standing);
-		mine.add(in_the_way).unwrap().unwrap();
+		mine.add(in_the_way).unwrap();
 		let ours: Vec<Leaf> = mine.layout().copied().collect();
 		assert_eq!(with(&mine, &stamps(&[9])), (mine.root(), ours));
-		mine.switch(Which::At(at(5, 31)), false).unwrap().unwrap();
+		mine.switch(Which::At(at(5, 31)), false).unwrap();
 		assert_eq!(with(&mine, &stamps(&[9])).1, one);
 		// As many as a block may bring, and no more.
 		let many = (0..STAMPS_MOST as u32 + 1).map(|n| {
@@ -822,29 +796,29 @@ mod tests {
 			on: true,
 			went: None,
 		};
-		assert_eq!(mine.publish(at(4, 0), [1; 32]).unwrap(), Ok(None));
-		mine.add(once(2)).unwrap().unwrap();
-		mine.add(once(3)).unwrap().unwrap();
+		assert_eq!(mine.publish(at(4, 0), [1; 32]), Ok(None));
+		mine.add(once(2)).unwrap();
+		mine.add(once(3)).unwrap();
 		// A block is being made of these, as the first goes: the last's
 		// index is past the end now, and it's still seen to have gone in.
 		let (aux, begun) = (mine.root(), mine.layout().copied().collect::<Vec<_>>());
-		mine.remove(Which::At(at(4, 0))).unwrap().unwrap();
+		mine.remove(Which::At(at(4, 0))).unwrap();
 		mine.handed_in(&aux, &begun);
-		let leaves = mine.mined((5, &[9; 32]), &aux).unwrap().unwrap();
+		let leaves = mine.mined((5, &[9; 32]), &aux).unwrap();
 		assert_eq!(leaves.len(), 3);
 		assert!(mine.leaves().iter().all(|own| own.went.is_some()));
 		// Settled below the horizon, once there's no more to do.
-		assert_eq!(mine.settle(5, |_| true).unwrap(), Vec::<Hash>::new());
-		assert_eq!(mine.settle(6, |v| v[0] == 2).unwrap(), [[2; 32]]);
+		assert_eq!(mine.settle(5, |_| true), Vec::<Hash>::new());
+		assert_eq!(mine.settle(6, |v| v[0] == 2), [[2; 32]]);
 		assert_eq!(mine.leaves().len(), 1);
 		// Published in place of another; not on another's path.
-		assert_eq!(mine.publish(at(4, 0), [1; 32]).unwrap(), Ok(None));
-		mine.switch(Which::At(at(4, 0)), false).unwrap().unwrap();
-		assert_eq!(mine.publish(at(4, 0), [4; 32]).unwrap(), Ok(Some([1; 32])));
+		assert_eq!(mine.publish(at(4, 0), [1; 32]), Ok(None));
+		mine.switch(Which::At(at(4, 0)), false).unwrap();
+		assert_eq!(mine.publish(at(4, 0), [4; 32]), Ok(Some([1; 32])));
 		assert_eq!(mine.layout().count(), 1);
 		let over = Refusal::Overlaps(at(4, 0));
 		assert_eq!(mine.may_publish(at(3, 0)), Err(over));
-		assert_eq!(mine.publish(at(5, 1), [5; 32]).unwrap(), Err(over));
+		assert_eq!(mine.publish(at(5, 1), [5; 32]), Err(over));
 		assert_eq!(mine.may_publish(at(4, 0)), Ok(()));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
@@ -859,7 +833,7 @@ mod tests {
 			id: [9; 32],
 			at: at(5, 30),
 		});
-		let good = encode(&[own(2, Place::At(at(4, 0)), Kind::Standing), leaf]);
+		let good = encoded(&[own(2, Place::At(at(4, 0)), Kind::Standing), leaf]);
 		assert_eq!(decode(&good).unwrap().len(), 2);
 		for len in 0..good.len() {
 			assert!(decode(&good[..len]).is_none(), "{len}");

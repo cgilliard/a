@@ -365,11 +365,7 @@ pub fn create(path: &Path, magic: &[u8; 8]) -> Result<(), Error> {
 		init(&mut file, magic)?;
 		drop(file);
 		platform::rename(&tmp, path)?;
-		platform::sync_dir(
-			path.parent()
-				.filter(|p| *p != Path::new(""))
-				.unwrap_or(Path::new(".")),
-		)
+		platform::sync_name(path)
 	});
 	if result.is_err() {
 		let _ = fs::remove_file(&tmp);

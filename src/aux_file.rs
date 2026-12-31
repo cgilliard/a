@@ -39,11 +39,12 @@ use crate::blake3::{chunk_value, parent_value};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::fetch::{Fetch, Micros};
+use crate::filing::{Page, Small, io_error};
 use crate::mining::Hex;
 use crate::packet::Asked;
 use crate::platform;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -86,13 +87,6 @@ pub enum Why {
 	Ours = 8,
 }
 const WHYS: u8 = 15;
-
-fn io_error(e: &io::Error) -> Error {
-	Error::new(Code::UnknownIOError {
-		kind: e.kind(),
-		errno: e.raw_os_error(),
-	})
-}
 
 /// A node of a file's tree: its first chunk, and how many.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -415,11 +409,14 @@ impl Held {
 /// The files held. Allocates as files come and go.
 pub struct Files {
 	dir: PathBuf,
-	index: PathBuf,
-	tmp: PathBuf,
+	page: Page,
 	held: Vec<Held>,
 	/// Those there are to serve.
 	served: Served,
+	/// Those that are to be removed, each by a name of its own; and how many there have
+	/// been.
+	gone: Vec<Arc<Path>>,
+	went: u64,
 }
 
 /// Each file held, in order, and how long it is: for who serves them.
@@ -473,20 +470,22 @@ fn paths(dir: &Path, hash: &Hash) -> (PathBuf, PathBuf) {
 
 impl Files {
 	/// The files held in `data_dir`'s `files/`, made if there's none. What
-	/// a crash left half done (fetches, imports) is let go of, and files
+	/// a crash left half done (fetches, imports, removals) is let go of, and files
 	/// nothing holds. Allocates: made once.
 	pub fn open(data_dir: &Path) -> Result<Self, Error> {
 		let dir = data_dir.join(DIR);
 		fs::create_dir_all(&dir).map_err(|e| io_error(&e))?;
 		let mut files = Self {
-			index: data_dir.join(INDEX),
-			tmp: data_dir.join(format!("{INDEX}.tmp")),
+			page: Page::new(&data_dir.join(INDEX)),
 			dir,
 			held: Vec::new(),
 			served: Arc::default(),
+			gone: Vec::new(),
+			went: 0,
 		};
-		if platform::exists(&files.index) {
-			let bytes = fs::read(&files.index).map_err(|e| io_error(&e))?;
+		let index = data_dir.join(INDEX);
+		if platform::exists(&index) {
+			let bytes = fs::read(&index).map_err(|e| io_error(&e))?;
 			files.held = decode(&bytes).ok_or(Error::new(Code::FilesIndexCorrupt))?;
 		}
 		let whole = |held: &Held| {
@@ -557,9 +556,9 @@ impl Files {
 
 	/// Holds the file `hash`, if it's held, for `why` too (to `until`, if
 	/// followed): whether it is.
-	pub fn hold(&mut self, hash: &Hash, why: Why, until: u32) -> Result<bool, Error> {
+	pub fn hold(&mut self, hash: &Hash, why: Why, until: u32) -> bool {
 		let Ok(k) = self.find(hash) else {
-			return Ok(false);
+			return false;
 		};
 		let was = self.held[k];
 		let until = match why {
@@ -570,15 +569,15 @@ impl Files {
 		let held = Held { whys, until, ..was };
 		if held != was {
 			self.held[k] = held;
-			self.save().inspect_err(|_| self.held[k] = was)?;
+			self.page.change();
 		}
-		Ok(true)
+		true
 	}
 
 	/// The file `hash`, now whole in `files/` with its tree, held for
 	/// `why`. Allocates.
 	pub fn adopt(&mut self, hash: &Hash, why: Why, until: u32) -> Result<(), Error> {
-		if self.hold(hash, why, until)? {
+		if self.hold(hash, why, until) {
 			return Ok(());
 		}
 		let (data, tree) = self.paths(hash);
@@ -599,37 +598,29 @@ impl Files {
 				ours_until: 0,
 			},
 		);
-		self.save().inspect_err(|_| {
-			self.held.remove(k);
-		})?;
+		self.page.change();
 		self.tell();
 		Ok(())
 	}
 
 	/// Holds the file `hash` no longer for `why`: whether it was. If
 	/// nothing else holds it, it's let go of.
-	pub fn release(&mut self, hash: &Hash, why: Why) -> Result<bool, Error> {
-		self.clear_where(why, |held| held.hash == *hash)
-			.map(|n| n > 0)
+	pub fn release(&mut self, hash: &Hash, why: Why) -> bool {
+		self.clear_where(why, |held| held.hash == *hash) > 0
 	}
 
 	/// Holds no longer the files followed to below `tip`: how many are let
 	/// go of.
-	pub fn expire(&mut self, tip: u32) -> Result<usize, Error> {
+	pub fn expire(&mut self, tip: u32) -> usize {
 		let before = self.held.len();
-		self.clear_where(Why::Followed, |held| held.until < tip)?;
-		Ok(before - self.held.len())
+		self.clear_where(Why::Followed, |held| held.until < tip);
+		before - self.held.len()
 	}
 
 	/// At the tip `tip`: those of our leaves' files that none of them names
 	/// (`named`) are held for `more` blocks from when that's first seen,
 	/// then no longer. Allocates only if something changes.
-	pub fn keep_ours(
-		&mut self,
-		tip: u32,
-		more: u32,
-		named: impl Fn(&Hash) -> bool,
-	) -> Result<(), Error> {
+	pub fn keep_ours(&mut self, tip: u32, more: u32, named: impl Fn(&Hash) -> bool) {
 		let mut changed = false;
 		for held in self.held.iter_mut().filter(|held| held.is(Why::Ours)) {
 			let until = match (named(&held.hash), held.ours_until) {
@@ -641,18 +632,15 @@ impl Files {
 			held.ours_until = until;
 		}
 		let over = |held: &Held| held.ours_until != 0 && held.ours_until < tip;
-		if self.clear_where(Why::Ours, over)? == 0 && changed {
-			self.save()?;
-		}
-		Ok(())
+		self.page.change_if(changed);
+		self.clear_where(Why::Ours, over);
 	}
 
-	fn clear_where(&mut self, why: Why, gone: impl Fn(&Held) -> bool) -> Result<usize, Error> {
+	fn clear_where(&mut self, why: Why, gone: impl Fn(&Held) -> bool) -> usize {
 		let is = |held: &Held| held.is(why) && gone(held);
 		if !self.held.iter().any(is) {
-			return Ok(0);
+			return 0;
 		}
-		let before = self.held.clone();
 		let mut cleared = 0;
 		for held in self.held.iter_mut().filter(|held| is(held)) {
 			cleared += 1;
@@ -663,33 +651,48 @@ impl Files {
 				Why::Added | Why::Fetched => {}
 			}
 		}
+		let over: Vec<Hash> = (self.held.iter().filter(|held| held.whys == 0))
+			.map(|held| held.hash)
+			.collect();
 		self.held.retain(|held| held.whys != 0);
-		if let Err(e) = self.save() {
-			self.held = before;
-			return Err(e);
-		}
+		self.page.change();
 		self.tell();
-		// (Those a crash leaves here go as they're opened again. So do any
-		// that couldn't be removed as they were being read.)
-		for held in before {
-			if self.find(&held.hash).is_err() {
-				let (data, tree) = self.paths(&held.hash);
-				let _ = fs::remove_file(data);
-				let _ = fs::remove_file(tree);
-			}
+		for hash in over {
+			let (data, tree) = self.paths(&hash);
+			self.go(&data);
+			self.go(&tree);
 		}
-		Ok(cleared)
+		cleared
 	}
 
-	fn save(&self) -> Result<(), Error> {
-		let bytes = encode(&self.held);
-		let written = platform::create(&self.tmp)
-			.and_then(|mut file| file.write_all(&bytes).and_then(|()| platform::sync(&file)))
-			.and_then(|()| platform::rename(&self.tmp, &self.index));
-		written.map_err(|e| {
-			let _ = fs::remove_file(&self.tmp);
-			io_error(&e)
-		})
+	/// The file at `path`, in `files/`, is to be removed ([`Files::gone`]). At once it
+	/// has another name, so its own is free for one that comes. (One that can't be named
+	/// so goes as the node starts again.)
+	pub fn go(&mut self, path: &Path) {
+		self.went += 1;
+		let gone = self.dir.join(format!("gone.{}", self.went));
+		if platform::rename(path, &gone).is_ok() {
+			self.gone.push(gone.into());
+		}
+	}
+
+	/// What's to be removed that wasn't given out yet, onto `out`.
+	pub fn gone(&mut self, out: &mut Vec<Arc<Path>>) {
+		out.append(&mut self.gone);
+	}
+}
+
+impl Small for Files {
+	fn page(&self) -> &Page {
+		&self.page
+	}
+
+	fn page_mut(&mut self) -> &mut Page {
+		&mut self.page
+	}
+
+	fn write_out(&mut self, out: &mut Vec<u8>) {
+		encode(&self.held, out);
 	}
 }
 
@@ -755,8 +758,8 @@ fn value_of((data, tree, len): (&File, &File, u64), part: Part) -> io::Result<Ha
 	}
 }
 
-fn encode(held: &[Held]) -> Vec<u8> {
-	let mut out = vec![VERSION];
+fn encode(held: &[Held], out: &mut Vec<u8>) {
+	out.push(VERSION);
 	out.extend((held.len() as u32).to_le_bytes());
 	for held in held {
 		out.extend(held.hash);
@@ -765,7 +768,6 @@ fn encode(held: &[Held]) -> Vec<u8> {
 		out.extend(held.until.to_le_bytes());
 		out.extend(held.ours_until.to_le_bytes());
 	}
-	out
 }
 
 fn decode(bytes: &[u8]) -> Option<Vec<Held>> {
@@ -808,7 +810,8 @@ fn decode(bytes: &[u8]) -> Option<Vec<Held>> {
 pub enum Next {
 	/// Nothing until then, or a piece comes.
 	Wait(Micros),
-	/// It's all here: to be taken ([`Files::adopt`]).
+	/// It's all here: to be named as held ([`FileGet::whole`]), and then taken
+	/// ([`Files::adopt`]).
 	Done,
 	/// No peer has it.
 	GivenUp,
@@ -827,8 +830,50 @@ pub struct FileGet {
 	too_big: Option<u64>,
 	dir: PathBuf,
 	files: Option<(File, File)>,
+	/// It's all here, and being named.
+	naming: bool,
 	/// The bytes taken.
 	pub got: u64,
+}
+
+/// A file that was fetched, and its tree, to be on the disk for good and then named as
+/// held.
+pub struct Whole {
+	pub hash: Hash,
+	files: (File, File),
+	dir: PathBuf,
+}
+
+impl Whole {
+	/// Does it. If that fails, nothing's left of them. Waits for the disk: a long file's
+	/// bytes may take a while to get there.
+	pub fn name_it(self) -> Result<(), Error> {
+		let (data_path, tree_path) = part_paths(&self.dir, &self.hash);
+		let (data, tree) = self.files;
+		let (named, its_tree) = paths(&self.dir, &self.hash);
+		let done = (|| {
+			platform::sync(&data)?;
+			platform::sync(&tree)?;
+			drop((data, tree));
+			platform::rename(&data_path, &named)?;
+			platform::rename(&tree_path, &its_tree)?;
+			platform::sync_dir(&self.dir)
+		})();
+		done.map_err(|e| {
+			let _ = fs::remove_file(data_path);
+			let _ = fs::remove_file(tree_path);
+			io_error(&e)
+		})
+	}
+}
+
+/// Where the file `hash` is in `dir`, and its tree, while it's fetched.
+fn part_paths(dir: &Path, hash: &Hash) -> (PathBuf, PathBuf) {
+	let named = name(hash);
+	(
+		dir.join(format!("{named}.part")),
+		dir.join(format!("{named}.tree.part")),
+	)
 }
 
 impl FileGet {
@@ -845,6 +890,7 @@ impl FileGet {
 			too_big: None,
 			dir: dir.to_path_buf(),
 			files: None,
+			naming: false,
 			got: 0,
 		}
 	}
@@ -859,16 +905,33 @@ impl FileGet {
 		self.pieces.out().iter().map(part).collect()
 	}
 
-	fn part_paths(&self) -> (PathBuf, PathBuf) {
-		let named = name(&self.hash);
-		(
-			self.dir.join(format!("{named}.part")),
-			self.dir.join(format!("{named}.tree.part")),
-		)
+	/// Whether it's all here, and being named: until that's done, or can't be.
+	pub fn is_naming(&self) -> bool {
+		self.naming
+	}
+
+	/// It's done: its files, to be named as held. It stays, so that no other's begun
+	/// in its place, till that's done.
+	pub fn whole(&mut self) -> Whole {
+		self.naming = true;
+		Whole {
+			hash: self.hash,
+			files: self.files.take().expect("begun"),
+			dir: self.dir.clone(),
+		}
+	}
+
+	/// It's over, with nothing to be had of it: where what came of it is, to be removed.
+	pub fn over(mut self) -> Option<(PathBuf, PathBuf)> {
+		self.files.take()?;
+		Some(part_paths(&self.dir, &self.hash))
 	}
 
 	/// What to do at `now`.
 	pub fn next(&mut self, now: Micros, fetch: &mut Fetch) -> Next {
+		if self.naming {
+			return Next::Wait(Micros::MAX);
+		}
 		if let Some(len) = self.too_big.take() {
 			return Next::TooBig(len);
 		}
@@ -950,7 +1013,7 @@ impl FileGet {
 	}
 
 	fn begin(&mut self, len: u64) -> Result<(), Error> {
-		let (data_path, tree_path) = self.part_paths();
+		let (data_path, tree_path) = part_paths(&self.dir, &self.hash);
 		let made = (|| {
 			let data = platform::create(&data_path)?;
 			data.set_len(len)?;
@@ -961,22 +1024,6 @@ impl FileGet {
 		self.files = Some(made.map_err(|e: io::Error| io_error(&e))?);
 		Ok(())
 	}
-
-	/// It's done: its files synced and named as held, to be adopted.
-	pub fn finish(mut self) -> Result<Hash, Error> {
-		let (data_path, tree_path) = self.part_paths();
-		let (data, tree) = self.files.take().expect("begun");
-		let named = name(&self.hash);
-		let done = (|| {
-			platform::sync(&data)?;
-			platform::sync(&tree)?;
-			drop((data, tree));
-			platform::rename(&data_path, &self.dir.join(&named))?;
-			platform::rename(&tree_path, &self.dir.join(format!("{named}.tree")))
-		})();
-		done.map_err(|e| io_error(&e))?;
-		Ok(self.hash)
-	}
 }
 
 impl Drop for FileGet {
@@ -984,7 +1031,7 @@ impl Drop for FileGet {
 	fn drop(&mut self) {
 		if let Some(files) = self.files.take() {
 			drop(files);
-			let (data, tree) = self.part_paths();
+			let (data, tree) = part_paths(&self.dir, &self.hash);
 			let _ = fs::remove_file(data);
 			let _ = fs::remove_file(tree);
 		}
@@ -994,6 +1041,12 @@ impl Drop for FileGet {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn encoded(held: &[Held]) -> Vec<u8> {
+		let mut out = Vec::new();
+		encode(held, &mut out);
+		out
+	}
 
 	fn dir(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("tabminer-{name}-{}", std::process::id()));
@@ -1074,7 +1127,7 @@ mod tests {
 					reads.load(Ordering::Relaxed) > before || reading.is_finished()
 				});
 				going.store(round, Ordering::Release);
-				assert!(files.release(&hash, Why::Added).unwrap());
+				assert!(files.release(&hash, Why::Added));
 				gone.store(round, Ordering::Release);
 				crate::test_support::wait_until("it to be seen gone", || {
 					seen.load(Ordering::Relaxed) == round || reading.is_finished()
@@ -1104,6 +1157,7 @@ mod tests {
 			(crate::blake3::hash(bytes), bytes.len() as u64)
 		);
 		files.adopt(&hash, Why::Added, 0).unwrap();
+		files.save().unwrap();
 		(files, hash)
 	}
 
@@ -1207,7 +1261,14 @@ mod tests {
 			let sections = (len as u64).div_ceil(SECTION_BYTES as u64);
 			assert!(asked <= sections + 4, "{len}: {asked}");
 			assert_eq!(get.got, len as u64);
-			get.finish().unwrap();
+			let whole = get.whole();
+			assert!(get.is_naming());
+			assert_eq!(get.next(rounds, &mut fetch), Next::Wait(Micros::MAX));
+			// (What comes again meanwhile is no more taken than before.)
+			let again = answer(&mut files, &hash, Part::ROOT);
+			assert_eq!(get.came(Part::ROOT, &again).unwrap(), None);
+			whole.name_it().unwrap();
+			assert_eq!(get.over(), None);
 			theirs.adopt(&hash, Why::Fetched, 0).unwrap();
 			// The same bytes, and the same tree; and served as well.
 			let (_, tree) = files.paths(&hash);
@@ -1329,7 +1390,15 @@ mod tests {
 		}
 		assert_eq!(seen, [true; 3]);
 		assert!(fs::read_dir(&other).unwrap().count() > 0);
-		// Let go of, it leaves nothing.
+		// Over, it says what's to be removed; and let go of, it leaves nothing.
+		let (data, tree) = get.over().unwrap();
+		assert!(data.exists() && tree.exists());
+		(fs::remove_file(data).and_then(|()| fs::remove_file(tree))).unwrap();
+		let mut get = FileGet::new(&other, &hash, len as u64, 3);
+		assert!(matches!(get.next(0, &mut fetch), Next::Wait(_)));
+		let first = answer(&mut files, &hash, Part::ROOT);
+		assert_eq!(get.came(Part::ROOT, &first).unwrap(), Some(true));
+		assert_eq!(fs::read_dir(&other).unwrap().count(), 2);
 		drop(get);
 		assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
 		// Nobody there has it: given up.
@@ -1388,21 +1457,58 @@ mod tests {
 		files.adopt(&a, Why::Added, 0).unwrap();
 		files.adopt(&a, Why::Followed, 10).unwrap();
 		files.adopt(&b, Why::Followed, 5).unwrap();
-		assert!(files.hold(&b, Why::Followed, 8).unwrap());
-		assert!(!files.hold(&[9; 32], Why::Fetched, 0).unwrap());
+		assert!(files.hold(&b, Why::Followed, 8));
+		assert!(!files.hold(&[9; 32], Why::Fetched, 0));
 		fs::write(files.dir().join("stray.part"), b"x").unwrap();
+		files.save().unwrap();
 		drop(files);
 		let mut files = Files::open(&dir).unwrap();
 		assert!(!files.dir().join("stray.part").exists());
 		assert_eq!(files.get(&b).unwrap().until, 8);
-		assert_eq!(files.expire(8).unwrap(), 0);
-		assert_eq!(files.expire(9).unwrap(), 1);
+		assert_eq!(files.expire(8), 0);
+		assert_eq!(files.expire(9), 1);
 		assert!(files.get(&b).is_none() && !files.dir().join(name(&b)).exists());
+		// What's to be removed has other names: with its own, one that comes again isn't
+		// taken for it.
+		let mut gone = Vec::new();
+		files.gone(&mut gone);
+		assert_eq!(gone.len(), 2);
+		let (again, _) = import(files.dir(), &dir.join("source-20")).unwrap();
+		files.adopt(&again, Why::Followed, 9).unwrap();
+		assert_eq!(files.expire(10), 1);
+		files.gone(&mut gone);
+		assert_eq!(gone.len(), 4);
+		for (k, path) in gone.iter().enumerate() {
+			assert!(path.exists() && !gone[..k].contains(path));
+		}
+		let there = || fs::read_dir(dir.join(DIR)).unwrap().count();
+		assert_eq!(there(), 2 + 4);
+		// The node stopped before they were, they go as it starts.
+		files.save().unwrap();
+		drop(files);
+		let mut files = Files::open(&dir).unwrap();
+		assert_eq!(there(), 2);
+		// Ours, it's held for a while once no leaf names it, and the index says till when:
+		// as that's first seen, and not again.
+		files.adopt(&a, Why::Ours, 0).unwrap();
+		files.save().unwrap();
+		files.keep_ours(9, 100, |_| true);
+		assert!(!files.page().is_changed());
+		for tip in [9, 10] {
+			files.keep_ours(tip, 100, |_| false);
+			assert_eq!(files.page().is_changed(), tip == 9);
+			files.save().unwrap();
+			let index = fs::read(dir.join(INDEX)).unwrap();
+			assert_eq!(decode(&index).unwrap()[0].ours_until, 109);
+		}
+		files.keep_ours(110, 100, |_| false);
+		assert!(files.page().is_changed());
+		files.save().unwrap();
 		// Followed no more, but added: kept.
-		assert_eq!(files.expire(11).unwrap(), 0);
+		assert_eq!(files.expire(11), 0);
 		assert_eq!(files.get(&a).unwrap().whys, Why::Added as u8);
-		assert!(files.release(&a, Why::Added).unwrap());
-		assert!(!files.release(&a, Why::Added).unwrap());
+		assert!(files.release(&a, Why::Added));
+		assert!(!files.release(&a, Why::Added));
 		assert!(files.held().is_empty());
 		// Version 1's index is read: it's as this one, but for the last 4
 		// bytes of each entry.
@@ -1413,7 +1519,7 @@ mod tests {
 			until: 0,
 			ours_until: 0,
 		};
-		let mut old = encode(&[one]);
+		let mut old = encoded(&[one]);
 		old[0] = 1;
 		old.truncate(old.len() - 4);
 		assert_eq!(decode(&old), Some(vec![one]));
@@ -1422,15 +1528,15 @@ mod tests {
 			ours_until: 77,
 			..one
 		};
-		assert_eq!(decode(&encode(&[ours])), Some(vec![ours]));
+		assert_eq!(decode(&encoded(&[ours])), Some(vec![ours]));
 		// A damaged index is said to be: another version, or cut short; or an
 		// entry held for nothing, or for what there isn't, or twice.
-		let bad = |whys| encode(&[Held { whys, ..one }]);
+		let bad = |whys| encoded(&[Held { whys, ..one }]);
 		let good = bad(1);
 		let mut other = good.clone();
 		other[0] = 9;
 		assert!(decode(&good).is_some());
-		for bad in [other, bad(0), bad(16), encode(&[one, one])] {
+		for bad in [other, bad(0), bad(16), encoded(&[one, one])] {
 			assert_eq!(decode(&bad), None);
 		}
 		for len in 0..good.len() {

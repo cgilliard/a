@@ -55,8 +55,8 @@
 //!
 //! # The file
 //!
-//! `wallet.dat` in the data directory, written whole to `wallet.dat.tmp`,
-//! synced, and renamed over it ([`Wallet::save`]). In it are the secret,
+//! `wallet.dat` in the data directory, written whole by the files thread
+//! ([`crate::filing`]) to `wallet.dat.tmp`, synced, and renamed over it. In it are the secret,
 //! plain or locked under a password ([`seal`]), and what the wallet holds:
 //! its outputs, what blocks that can be undone spent, the history, the
 //! transactions not yet beyond undoing, and its names key, the records it's
@@ -73,6 +73,7 @@ use crate::blake3;
 use crate::coins;
 use crate::domain::{self, Domain, Hash};
 use crate::error::{Code, Error};
+use crate::filing::{self, Page, Small, io_error};
 use crate::name::{self, Name, Op};
 use crate::network::Network;
 use crate::phrase::{self, ENTROPY_BYTES};
@@ -86,9 +87,9 @@ use crate::transaction::{
 	self, Address, COUNTS, Draft, INPUT, Input, Memo, SIGNER, STAMP, Transaction,
 };
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The wallet's file, in the data directory.
 pub const FILE: &str = "wallet.dat";
@@ -468,9 +469,9 @@ pub const fn bytes(signers: usize, inputs: usize, outputs: usize) -> usize {
 
 /// The wallet, as the network thread holds it.
 pub struct Wallet {
-	/// Its file, and the one it's written to first.
-	path: PathBuf,
-	tmp: PathBuf,
+	/// Where its file stands: but for the block followed last, if that's all it doesn't
+	/// have.
+	page: Page,
 	network: Network,
 	/// The secret, as kept: never opened here.
 	record: Vec<u8>,
@@ -493,13 +494,10 @@ pub struct Wallet {
 	committed: Vec<Committed>,
 	/// The names its addresses have owned, in order.
 	names: Vec<Name>,
-	/// Whether there's what the file doesn't have, but for the block
-	/// followed last; and that block, as the file has it.
-	changed: bool,
+	/// The block followed last as the file was written.
 	saved_followed: (u64, Hash),
 	/// Made just now, from new entropy: nothing's been paid to it.
 	fresh: bool,
-	buf: Vec<u8>,
 }
 
 /// What the file begins with.
@@ -516,8 +514,7 @@ impl Wallet {
 	/// not written yet.
 	pub fn new(path: &Path, network: &Network, record: Vec<u8>, addresses: Vec<Address>) -> Self {
 		let mut wallet = Self {
-			path: path.into(),
-			tmp: tmp(path),
+			page: Page::new(path),
 			network: *network,
 			record,
 			addresses,
@@ -531,11 +528,10 @@ impl Wallet {
 			names_key: None,
 			committed: Vec::new(),
 			names: Vec::new(),
-			changed: true,
 			saved_followed: (0, [0; 32]),
 			fresh: false,
-			buf: Vec::new(),
 		};
+		wallet.page.change();
 		wallet.reindex();
 		wallet
 	}
@@ -543,7 +539,7 @@ impl Wallet {
 	/// The wallet in `path`, if there's one. A file left from a write cut
 	/// short is removed first.
 	pub fn read(path: &Path, network: &Network) -> Result<Option<Self>, Error> {
-		let _ = fs::remove_file(tmp(path));
+		let _ = fs::remove_file(filing::beside(path));
 		let bytes = match fs::read(path) {
 			Ok(bytes) => bytes,
 			Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -551,7 +547,8 @@ impl Wallet {
 		};
 		let mut wallet = Self::new(path, network, Vec::new(), Vec::new());
 		wallet.decode(&bytes)?;
-		wallet.changed = false;
+		// (It has all there is.)
+		wallet.page = Page::new(path);
 		wallet.saved_followed = wallet.followed;
 		Ok(Some(wallet))
 	}
@@ -564,7 +561,7 @@ impl Wallet {
 	/// Its secret, locked again: as it is when its password is set.
 	pub fn set_record(&mut self, record: Vec<u8>) {
 		self.record = record;
-		self.changed = true;
+		self.page.change();
 	}
 
 	/// Whether it has its names key.
@@ -575,7 +572,7 @@ impl Wallet {
 	/// Its names key, of its seed ([`names_key`]).
 	pub fn set_names_key(&mut self, key: Hash) {
 		self.names_key = Some(key);
-		self.changed = true;
+		self.page.change();
 	}
 
 	/// The salt of its commitment to `name`, if it has its names key.
@@ -599,7 +596,7 @@ impl Wallet {
 	fn owns(&mut self, name: Name) {
 		if let Err(at) = self.names.binary_search(&name) {
 			self.names.insert(at, name);
-			self.changed = true;
+			self.page.change();
 		}
 	}
 
@@ -612,7 +609,7 @@ impl Wallet {
 				Op::Reveal { record, .. } => {
 					let len = self.committed.len();
 					self.committed.retain(|c| c.record.name != record.name);
-					self.changed |= self.committed.len() != len;
+					self.page.change_if(self.committed.len() != len);
 					record
 				}
 				Op::Update { record } => record,
@@ -628,7 +625,7 @@ impl Wallet {
 		let len = self.committed.len();
 		self.committed
 			.retain(|c| height <= c.since.saturating_add(most));
-		self.changed |= self.committed.len() != len;
+		self.page.change_if(self.committed.len() != len);
 	}
 
 	/// Reads all of the state's names, `read`, for those its addresses own.
@@ -808,7 +805,7 @@ impl Wallet {
 					self.set_stage(number, Stage::Replaced(row));
 				}
 			}
-			self.changed = true;
+			self.page.change();
 		}
 		for &position in spent {
 			if let Ok(at) = self
@@ -817,7 +814,7 @@ impl Wallet {
 			{
 				let owned = self.outputs.remove(at);
 				self.spent.push(Spent { height, owned });
-				self.changed = true;
+				self.page.change();
 			}
 		}
 		for (k, output) in outputs.iter().enumerate() {
@@ -847,7 +844,7 @@ impl Wallet {
 					secs,
 				});
 			}
-			self.changed = true;
+			self.page.change();
 		}
 		self.forget(height, undoable);
 	}
@@ -873,7 +870,7 @@ impl Wallet {
 		for at in gone.into_iter().rev() {
 			self.sending.remove(at);
 		}
-		self.changed |= sending != self.sending.len();
+		self.page.change_if(sending != self.sending.len());
 	}
 
 	/// What replaced row `number`'s transaction last, if it's kept.
@@ -935,7 +932,7 @@ impl Wallet {
 			self.set_stage(row, Stage::Pending);
 			again.push(self.sending[at].bytes.clone());
 		}
-		self.changed = true;
+		self.page.change();
 		Ok(again)
 	}
 
@@ -980,7 +977,7 @@ impl Wallet {
 			self.set_stage(row, Stage::Dropped);
 		}
 		self.sending.clear();
-		self.changed = true;
+		self.page.change();
 		Ok(())
 	}
 
@@ -1000,7 +997,7 @@ impl Wallet {
 
 	fn set_stage(&mut self, number: u32, stage: Stage) {
 		if let Some(row) = self.rows.iter_mut().find(|row| row.number == number) {
-			self.changed |= row.stage != stage;
+			self.page.change_if(row.stage != stage);
 			row.stage = stage;
 		}
 	}
@@ -1009,7 +1006,7 @@ impl Wallet {
 		row.number = self.next_row;
 		self.next_row += 1;
 		self.rows.push(row);
-		self.changed = true;
+		self.page.change();
 		row.number
 	}
 
@@ -1468,7 +1465,7 @@ impl Wallet {
 	/// Whether there's what the file doesn't have, but for the block
 	/// followed last.
 	pub fn changed(&self) -> bool {
-		self.changed
+		self.page.is_changed()
 	}
 
 	/// Whether it's followed another block since its file was written.
@@ -1482,25 +1479,7 @@ impl Wallet {
 		self.fresh
 	}
 
-	/// Writes it to its file: whole, to the file beside it, synced, then
-	/// renamed over it.
-	pub fn save(&mut self) -> Result<(), Error> {
-		let mut buf = std::mem::take(&mut self.buf);
-		self.encode(&mut buf);
-		let written =
-			write_synced(&self.tmp, &buf).and_then(|()| platform::rename(&self.tmp, &self.path));
-		self.buf = buf;
-		if let Err(e) = written {
-			let _ = fs::remove_file(&self.tmp);
-			return Err(io_error(&e));
-		}
-		self.changed = false;
-		self.saved_followed = self.followed;
-		Ok(())
-	}
-
 	fn encode(&self, out: &mut Vec<u8>) {
-		out.clear();
 		out.extend(MAGIC);
 		out.extend(VERSION.to_le_bytes());
 		out.extend(self.network.nonce);
@@ -1798,23 +1777,19 @@ fn number_in(index: &[(Address, u32)], address: &Address) -> Option<u32> {
 	Some(index[at].1)
 }
 
-fn tmp(path: &Path) -> PathBuf {
-	let mut tmp = path.as_os_str().to_owned();
-	tmp.push(".tmp");
-	tmp.into()
-}
+impl Small for Wallet {
+	fn page(&self) -> &Page {
+		&self.page
+	}
 
-fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
-	let mut file = platform::create(path)?;
-	file.write_all(contents)?;
-	platform::sync(&file)
-}
+	fn page_mut(&mut self) -> &mut Page {
+		&mut self.page
+	}
 
-fn io_error(e: &io::Error) -> Error {
-	Error::new(Code::UnknownIOError {
-		kind: e.kind(),
-		errno: e.raw_os_error(),
-	})
+	fn write_out(&mut self, out: &mut Vec<u8>) {
+		self.encode(out);
+		self.saved_followed = self.followed;
+	}
 }
 
 /// The wallet at `path` on `network`, with at least `count` addresses; or a
@@ -1891,6 +1866,7 @@ mod tests {
 	use crate::sphincs::tests::Quick;
 	use crate::test_support::{FuzzRng, allocations_during, temp_dir};
 	use std::collections::BTreeMap;
+	use std::path::PathBuf;
 
 	const TO: Address = [9; 32];
 	const RULES: Rules = Rules::DEFAULT;
@@ -2224,9 +2200,14 @@ mod tests {
 		assert_eq!(world.offer(&again[0]), Err(Refusal::Known));
 		world.mine();
 		assert_eq!(world.wallet.row(row).unwrap().stage, Stage::Confirmed(2));
-		// Kept until it can't be undone.
+		// Kept until it can't be undone. The file's to have it no longer then: any other
+		// block that isn't the wallet's changes nothing in it.
 		for _ in 0..5 {
+			world.wallet.save().unwrap();
+			let kept = world.wallet.sending.len();
 			world.block(&[], &[]);
+			assert!(world.wallet.moved());
+			assert_eq!(world.wallet.changed(), world.wallet.sending.len() != kept);
 		}
 		assert!(world.wallet.sending.is_empty());
 	}
@@ -2245,10 +2226,10 @@ mod tests {
 		world.block(&[0], &[transaction::output(&a, 2 * COIN, &[0; 4])]);
 		let plan = world.pay(COIN / 2).unwrap();
 		let row = world.send(&plan).unwrap();
-		assert!(world.wallet.changed());
+		assert!(world.wallet.changed() && world.wallet.moved());
 		world.wallet.save().unwrap();
-		assert!(!world.wallet.changed());
-		let path = world.wallet.path.clone();
+		assert!(!world.wallet.changed() && !world.wallet.moved());
+		let path = world.wallet.page.path();
 		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
 		let wallet = &world.wallet;
 		assert_eq!(read.addresses(), &world.keys.addresses()[..]);
@@ -2325,9 +2306,9 @@ mod tests {
 		let mut named = Wallet::read(&path, &DEV).unwrap().unwrap();
 		named.names = ["bob", "alice"].map(|name| Name::new(name).unwrap()).into();
 		assert_eq!(refused(&named), Code::WalletCorrupt);
-		fs::write(tmp(&path), b"half").unwrap();
+		fs::write(filing::beside(&path), b"half").unwrap();
 		assert!(Wallet::read(&path, &DEV).unwrap().is_some());
-		assert!(!tmp(&path).exists());
+		assert!(!filing::beside(&path).exists());
 		fs::remove_file(&path).unwrap();
 		assert!(Wallet::read(&path, &DEV).unwrap().is_none());
 		// A body whose hash holds and that's no wallet's.
@@ -2757,7 +2738,7 @@ mod tests {
 		);
 		// The file has it all.
 		world.wallet.save().unwrap();
-		let path = world.wallet.path.clone();
+		let path = world.wallet.page.path();
 		let read = Wallet::read(&path, &DEV).unwrap().unwrap();
 		assert_eq!(
 			(read.names(), read.committed()),
@@ -2774,7 +2755,7 @@ mod tests {
 		// key made as it's opened.
 		let mut fresh = World::new("wallet-names-old");
 		fresh.wallet.save().unwrap();
-		let path = fresh.wallet.path.clone();
+		let path = fresh.wallet.page.path();
 		let bytes = fs::read(&path).unwrap();
 		let body = &bytes[..bytes.len() - 32 - (1 + 4 + 4)];
 		let mut old = body.to_vec();
@@ -2815,7 +2796,7 @@ mod tests {
 		assert_eq!((row.kind, row.to), (Kind::Stamped, stamp));
 		// Its bytes are kept with it, and its row, in the file.
 		world.wallet.save().unwrap();
-		let read = Wallet::read(&world.wallet.path.clone(), &DEV);
+		let read = Wallet::read(&world.wallet.page.path(), &DEV);
 		let read = read.unwrap().unwrap();
 		assert_eq!(read.row(first), Some(&row));
 		let sent = Transaction::read(read.bytes_of(first).unwrap()).unwrap();

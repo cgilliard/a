@@ -148,6 +148,8 @@ pub trait Along {
 	fn lowest(&self) -> u32;
 	/// Its header at `height`, if it has one.
 	fn along(&self, height: u32) -> Result<Option<Header>, Error>;
+	/// Returns once what it has is on the disk for good.
+	fn settle(&self) -> Result<(), Error>;
 }
 
 impl Along for crate::sync_file::SyncFile {
@@ -157,6 +159,10 @@ impl Along for crate::sync_file::SyncFile {
 
 	fn along(&self, height: u32) -> Result<Option<Header>, Error> {
 		self.header(height)
+	}
+
+	fn settle(&self) -> Result<(), Error> {
+		crate::sync_file::SyncFile::settle(self)
 	}
 }
 
@@ -493,6 +499,7 @@ impl<D: Disk> Store<D> {
 		let Some(header) = header.filter(|header| header.id() == point.tip) else {
 			return Err(self.problem(STATE_FILE, StoreFileProblem::NotInStep));
 		};
+		along.settle()?;
 		if !self.state.swap(&header.state)? {
 			return Ok(false);
 		}
@@ -1535,6 +1542,10 @@ pub(crate) mod tests {
 			let header = self.chain.headers.get(height as usize);
 			Ok(header.copied().filter(|_| height >= self.from))
 		}
+
+		fn settle(&self) -> Result<(), Error> {
+			Ok(())
+		}
 	}
 
 	fn on_along(disks: Disks, along: &dyn Along) -> Result<Store<SimDisk>, Error> {
@@ -1721,6 +1732,7 @@ pub(crate) mod tests {
 			tips: [Hash; 2],
 			/// The first is before anything changes.
 			looks: std::cell::Cell<usize>,
+			settled: std::cell::Cell<bool>,
 		}
 
 		impl Watched<'_> {
@@ -1742,8 +1754,16 @@ pub(crate) mod tests {
 			fn along(&self, height: u32) -> Result<Option<Header>, Error> {
 				let expected = [self.looks.get() == 0, false];
 				assert_eq!(self.has(), expected);
+				assert_eq!(self.settled.get(), self.looks.get() > 0);
 				self.looks.set(self.looks.get() + 1);
 				self.synced.along(height)
+			}
+
+			fn settle(&self) -> Result<(), Error> {
+				// Before anything changes, and once what it has is known to be right.
+				assert_eq!((self.looks.get(), self.has()), (1, [true, false]));
+				assert!(!self.settled.replace(true));
+				Ok(())
 			}
 		}
 
@@ -1767,6 +1787,7 @@ pub(crate) mod tests {
 			reader: store.file_reader().unwrap(),
 			tips: [8, 16].map(|at| [&chain, &other][at / 16].headers[at].id()),
 			looks: Default::default(),
+			settled: Default::default(),
 		};
 		assert!(store.swap(&along).unwrap());
 		assert!(along.looks.get() > 10);

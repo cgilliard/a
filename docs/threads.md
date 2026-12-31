@@ -85,7 +85,7 @@ UDP ─► reader ┼─ transactions ───► mempool thread
 | **Mempool** [built] | Checks, keeps and relays transactions | Waits for the chain thread |
 | **Chain** [built] | Applies and undoes blocks, puts in pieces of the state being taken | Talks to peers |
 | **Wallet** | Follows blocks, reads the state when restoring, answers the prompt | |
-| **Files** | Syncs and names finished files and leaves, `sync.dat`, lets old ones go | |
+| **Files** [built] | Writes the wallet, our leaves, our follow rules, the index of held files and stamps; syncs and names fetched files; removes old ones | |
 | **Miner** [built] | Chooses what its next block has, proves it, does its work | Holds the network thread up |
 
 Most of them sleep nearly always. The point isn't to use more processors but
@@ -97,11 +97,16 @@ with one thing to do, to apply a block or to undo one. It gets them back with wh
 came of it. So there's never a second writer, nor a lock. Meanwhile the network
 thread goes by what it knew of the chain before: the last headers and their work.
 
-**Until step 6 the network thread still does more than its row says.** It puts in the
-pieces of a state being taken, keeps the wallet, answers the prompt, and syncs
-`sync.dat` and the files of leaves. Two of those need the chain's files, so they wait
-while a block is applied, a second or two for a full one: an answer at the prompt, and
-beginning to take a state. Nothing that peers ask for or send does.
+**Until step 6 is done the network thread still does more than its row says.** It puts
+in the pieces of a state being taken, keeps the wallet, and answers the prompt. Two of
+those need the chain's files, so they wait while a block is applied, a second or two for
+a full one: an answer at the prompt, and beginning to take a state. Nothing that peers
+ask for or send does.
+
+It writes three things itself, as it needn't wait for them to reach the disk: the
+headers of a chain being synced ([`sync.dat`](protocol.md#chain-storage)), the leaves it
+keeps, and the pieces of a file being fetched. Each is held to its hash, or its header,
+as it's read again, so what a power cut takes is only fetched again.
 
 **Its longest step** is checking a full block as the last of it comes: about 15 to
 25 ms, nearly all of it hashing the block and checking its chain's proof. That's once a
@@ -374,9 +379,13 @@ last), then this, so that it's measured with all of them in.
 6. What the network thread [still does](#the-threads) that's another's, in four parts:
    1. **[built] The miner chooses what its blocks have,** on its own thread: see
       [Mining](protocol.md#choosing-what-a-block-has).
-   2. **The files thread.**
+   2. **[built] The files thread:** see
+      [what it does](protocol.md#files-thread).
    3. **The wallet thread.**
-   4. **The pieces of a state being taken** put in by the chain thread.
+   4. **The pieces of a state being taken** put in by the chain thread. It swaps the
+      state in too, and the rest of the store is made from `sync.dat` then: so headers
+      that come meanwhile have to wait, as nothing may be written to that file until
+      it's done.
 7. **Hashing in parallel.**
 8. **The nightly runs at 180 million outputs, and the three real nodes.**
 9. **The public test network.**

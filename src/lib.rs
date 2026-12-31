@@ -46,6 +46,7 @@ pub mod domain;
 pub mod error;
 pub mod fetch;
 pub mod field;
+pub mod filing;
 pub mod genesis;
 pub mod hashes;
 pub mod header;

@@ -220,7 +220,6 @@ fn publish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	let was = (keeper
 		.aux_mine(|mine| mine.publish(at, *hash))
 		.expect("kept"))
-	.map_err(|e| format!("The file of our leaves couldn't be written: {e}"))?
 	.map_err(aux_console::refusal_text)?;
 	let mut said = format!(
 		"Publishing {} ({len} bytes) at {}: our blocks name it from the next one made",
@@ -250,7 +249,6 @@ fn unpublish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	(keeper
 		.aux_mine(|mine| mine.remove(Which::At(at)))
 		.expect("kept"))
-	.map_err(|e| format!("The file of our leaves couldn't be written: {e}"))?
 	.map_err(aux_console::refusal_text)?;
 	Ok(format!(
 		"No longer publishing at {}: the file is served for {} blocks yet",
@@ -609,10 +607,10 @@ pub(crate) fn sent<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 ) -> String {
 	let then = "\nThe stamp is made once a block has it: 'stamp' says how far it is";
 	// (Not by `aux_mine`: the miner would begin its block again.)
-	match keeper.aux_mut().map(|aux| aux.mine.unstamp(hash)) {
-		Some(Err(e)) => format!("{then}\n(The file of our leaves couldn't be written: {e})"),
-		_ => String::from(then),
+	if let Some(aux) = keeper.aux_mut() {
+		aux.mine.unstamp(hash);
 	}
+	String::from(then)
 }
 
 /// How far the stamp of `hash` last sent with a payment is, if there's one
@@ -709,9 +707,7 @@ fn stamp<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		on: true,
 		went: None,
 	};
-	let added = (keeper.aux_mine(|mine| mine.add(own)).expect("kept"))
-		.map_err(|e| format!("The file of our leaves couldn't be written: {e}"))?;
-	match added {
+	match keeper.aux_mine(|mine| mine.add(own)).expect("kept") {
 		Ok(()) | Err(aux_own::Refusal::Known) => Ok(format!(
 			"Stamping {} in the next block of ours. Once it's there, {proof} gives its proof",
 			Hex(hash)

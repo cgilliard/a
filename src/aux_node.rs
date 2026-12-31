@@ -5,7 +5,7 @@
 //! peer follows. Leaves and files are fetched as the blocks are, by
 //! [`crate::fetch`], and served as they are, by [`crate::serve`].
 
-use crate::aux_file::{FileGet, Files};
+use crate::aux_file::{FileGet, Files, Whole};
 use crate::aux_follow::{Follows, MOST, Rule, Rules};
 use crate::aux_get::Get;
 use crate::aux_kept::Kept;
@@ -103,6 +103,8 @@ pub struct Aux {
 	pub file_follow: Option<(FileGet, FileWanted)>,
 	/// Files to be fetched under rules next, the oldest first.
 	pub file_queue: VecDeque<FileWanted>,
+	/// Those that are all here, one of each fetch at most, to be named as held.
+	pub whole: Vec<Whole>,
 	pub mine: Mine,
 	/// Whether the node mines: if not, no block will have our leaves.
 	pub mines: bool,
@@ -159,6 +161,7 @@ impl Aux {
 			file_get: None,
 			file_follow: None,
 			file_queue: VecDeque::with_capacity(QUEUE),
+			whole: Vec::with_capacity(2),
 			mine: Mine::open(dir)?,
 			mines: true,
 			stamps: Stamps::open(dir)?,
@@ -180,6 +183,14 @@ impl Aux {
 			expired: 0,
 			files_expired: 0,
 		})
+	}
+
+	/// The fetch `get` came to nothing: what there is of it is to be removed.
+	pub fn let_go(&mut self, get: FileGet) {
+		if let Some((data, tree)) = get.over() {
+			self.files.go(&data);
+			self.files.go(&tree);
+		}
 	}
 
 	/// Queues the subtree `at` of the block `id` at `height` to be fetched
