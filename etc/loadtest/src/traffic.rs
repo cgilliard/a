@@ -22,9 +22,12 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::time::Duration;
 use tabminer::blake3;
+use tabminer::block_bytes;
 use tabminer::domain::Hash;
 use tabminer::header::{self, Header as BlockHeader};
 use tabminer::packet::{self, Asked, GetBlock, HEADER_SIZE, Header, NO_ECHO, Type};
+use tabminer::state::MAX_CHANGES;
+use tabminer::transaction::Transaction;
 
 /// A connection's number, or a request's ID.
 pub type Id = [u8; 16];
@@ -97,6 +100,9 @@ pub struct Pool {
 	/// The host, which connected after the last transaction was told of.
 	pub host: usize,
 	pub ids: HashSet<Hash>,
+	/// Those the tip's block takes, which aren't in `ids`: a node that's still
+	/// applying it has them too, and is right to tell of them.
+	pub going: HashSet<Hash>,
 }
 
 /// A tip a node told of.
@@ -247,6 +253,10 @@ impl Traffic {
 		for (ask, parts) in parts {
 			self.store.add(&ask, parts);
 		}
+		if let (Some(pool), Some(tip)) = (&mut self.pool, &self.tip) {
+			pool.going = self.store.taken(tip);
+			pool.going.retain(|id| !pool.ids.contains(id));
+		}
 		// The node began with the blocks up to the first tip it told of, or
 		// with those before it, if that came from a host.
 		let begins = first.map_or(0, |tip| {
@@ -362,7 +372,7 @@ impl Reading<'_> {
 				host.connected = true;
 				self.pool = Some(Pool {
 					host: host.n,
-					ids: HashSet::new(),
+					..Pool::default()
 				});
 				self.traffic.push(host, at, Do::Connect(header.id));
 				return;
@@ -536,16 +546,42 @@ impl Store {
 		let whole = self.things.iter();
 		let whole = whole.filter(|(name, _)| name[0] == Type::GetTx as u8);
 		let id = |bytes: &[u8]| {
-			let tx = tabminer::transaction::Transaction::read(bytes).unwrap();
+			let tx = Transaction::read(bytes).unwrap();
 			tx.commitment(&tabminer::network::MAIN)
 		};
 		whole.map(|(_, bytes)| id(bytes)).collect()
 	}
 
-	fn has_block(&self, id: &Hash, height: u32) -> bool {
+	fn block(&self, id: &Hash, height: u32) -> Option<&[u8]> {
 		let kind = [Type::GetBlock as u8];
 		let name = [&kind[..], id, &height.to_be_bytes()].concat();
-		self.things.contains_key(&name)
+		self.things.get(&name).map(|bytes| &bytes[..])
+	}
+
+	fn has_block(&self, id: &Hash, height: u32) -> bool {
+		self.block(id, height).is_some()
+	}
+
+	/// The transactions that the block of `tip` takes out of those that wait: all
+	/// that spend an output it spends.
+	fn taken(&self, tip: &Tip) -> HashSet<Hash> {
+		let mut spent = Vec::with_capacity(MAX_CHANGES);
+		let block = self.block(&tip.id, tip.height);
+		if block
+			.and_then(|bytes| block_bytes::read(bytes, &mut spent))
+			.is_none()
+		{
+			return HashSet::new();
+		}
+		let spends = |bytes: &[u8]| {
+			let tx = Transaction::read(bytes);
+			tx.is_ok_and(|tx| tx.positions().any(|at| spent.binary_search(&at).is_ok()))
+		};
+		let things = self.things.iter();
+		let taken = things.filter(|(name, bytes)| name[0] == Type::GetTx as u8 && spends(bytes));
+		taken
+			.filter_map(|(name, _)| name[1..].first_chunk().copied())
+			.collect()
 	}
 
 	/// Whether a host can give all the blocks of the chain to `tip` that a node
@@ -852,7 +888,15 @@ mod tests {
 			..Log::default()
 		}));
 		let ids = [[1; 32], [3; 32]].into();
-		assert_eq!(whole.pool, Some(Pool { host: 2, ids }));
+		let going = HashSet::new();
+		assert_eq!(
+			whole.pool,
+			Some(Pool {
+				host: 2,
+				ids,
+				going
+			})
+		);
 		assert_eq!(whole.measured.transactions().0, 3);
 		// Beside another log with transactions it says nothing.
 		traffic.add(&log.0);

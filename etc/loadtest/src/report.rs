@@ -165,10 +165,14 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 	let logged = &traffic.measured;
 	line(format!("Transactions: {}.", transactions(&played.measured)));
 	line(format!("  in the log: {}.", transactions(logged)));
-	if let Some((missing, extra)) = pool(traffic, played) {
+	if let Some((missing, going, extra)) = pool(traffic, played) {
+		let going = match going {
+			0 => String::new(),
+			_ => format!(" (And {going} of the last block's, which it was still applying.)"),
+		};
 		line(format!(
 			"What the node had at the end, by what it told the last to connect: {} \
-			 transactions. Of the log's {}, {missing} missing; and {extra} others.",
+			 transactions. Of the log's {}, {missing} missing; and {extra} others.{going}",
 			played.pool.len(),
 			traffic.pool.as_ref().map_or(0, |pool| pool.ids.len()),
 		));
@@ -226,12 +230,15 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 	out
 }
 
-/// How many transactions the node hadn't at the end that the log's had, and how
-/// many it had that the log's hadn't: if the log has a host that shows it.
-fn pool(traffic: &Traffic, played: &Played) -> Option<(usize, usize)> {
-	let ids = &traffic.pool.as_ref()?.ids;
-	let missing = ids.difference(&played.pool).count();
-	Some((missing, played.pool.difference(ids).count()))
+/// How many transactions the node hadn't at the end that the log's had; how many
+/// it had that the last block takes, as it was still applying that; and how many
+/// others the log's hadn't: if the log has a host that shows it.
+fn pool(traffic: &Traffic, played: &Played) -> Option<(usize, usize, usize)> {
+	let pool = traffic.pool.as_ref()?;
+	let missing = pool.ids.difference(&played.pool).count();
+	let going = pool.going.intersection(&played.pool).count();
+	let extra = played.pool.difference(&pool.ids).count() - going;
+	Some((missing, going, extra))
 }
 
 /// What's wrong with how it went: what's never right, and what's over
@@ -252,7 +259,9 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 			limits.lost
 		));
 	}
-	if let Some((missing, extra)) = pool(traffic, played).filter(|differs| *differs != (0, 0)) {
+	if let Some((missing, _, extra)) = pool(traffic, played)
+		&& (missing, extra) != (0, 0)
+	{
 		faults.push(format!(
 			"the node's transactions at the end weren't the log's: {missing} missing, {extra} others"
 		));
@@ -348,8 +357,10 @@ mod tests {
 		traffic.pool = Some(Pool {
 			host: 0,
 			ids: [[1; 32], [2; 32]].into(),
+			going: [[5; 32], [6; 32]].into(),
 		});
-		played.pool = [[1; 32], [3; 32], [4; 32]].into();
+		// (One the last block takes is no fault: it's still applying that.)
+		played.pool = [[1; 32], [3; 32], [4; 32], [5; 32]].into();
 		played.wrong.insert("HEADERS".to_string(), 3);
 		assert_eq!(
 			faults(&traffic, &played, &limits),
@@ -369,6 +380,9 @@ mod tests {
 		let few = faults(&traffic, &played, &limits);
 		assert!(!few.iter().any(|fault| fault.contains("passed on")));
 		assert!(!report(&traffic, &played).contains("memory"));
+		let at_the_end = "Of the log's 2, 1 missing; and 2 others. (And 1 of the last block's, \
+		                  which it was still applying.)";
+		assert!(report(&traffic, &played).contains(at_the_end));
 		played.memory = Some(Memory {
 			peak: 511_400_000,
 			before: 90_000_000,

@@ -40,29 +40,42 @@ Each decision is marked:
 | Address family | IPv4 only. `NodeConfig::listener` is a `SocketAddrV4`; IPv6 addresses are rejected when parsing arguments (`ListenerIsIpv6`), and an IPv4 socket can't receive IPv6 traffic. | **Decided**, implemented |
 | Packet size | At most 1,400 bytes of UDP payload. Larger packets are dropped (and logged with `--debug`). | **Decided**, implemented |
 | Delivery | Not guaranteed. The receiver asks for what it wants, in parts, and asks again for what didn't come; see [Blocks between nodes](#blocks-between-nodes). | **Decided** |
-| Socket receive buffer | OS defaults; no `setsockopt`. Revisit only if load tests show drops. | **Decided** |
+| Socket receive buffer | 1 MB asked of the OS (`SO_RCVBUF`); a warning in the log if it gives less. It was the OS's default until load tests showed drops. | **Decided** 2026-12-30, implemented |
 
-### Why OS default buffers, for now
+### Why the receive buffer is 1 MB
 
-Measured on the dev machine (Linux x86-64, loopback):
+The OS keeps the packets that came till the reader comes to them. When the reader is
+held up (the processor is busy with something else, say) and more come than there's
+room for, the rest are lost. They're asked for again, but that takes time.
 
-- The default receive buffer (212,992 bytes) holds **92** packets of 1,400
-  bytes, or **221** small ones. The kernel charges about 1 KB per packet in
-  bookkeeping.
+Measured on the dev machine (Linux x86-64, loopback, 2026-12-30), with a miner on 8 of
+its 12 cores: a new node syncs a year of headers and then 144 blocks of 419 KB, about
+75 MB in all.
+
+| Asked of the OS | Syncs that lost packets | The most lost in one | The slowest sync |
+|---|---|---|---|
+| Nothing: it keeps 212,992 bytes | 15 of 16 | 40,674 | 13.1 s |
+| 256 KB | 2 of 6 | 303 | 3.0 s |
+| 512 KB | 0 of 6 | 0 | 2.7 s |
+| **1 MB** | 0 of 16 | 0 | 5.4 s |
+| 4 MB | 0 of 6 | 0 | 4.2 s |
+
+(Most took 2.5 s. The slower ones that lost nothing were most likely short of the
+processor.) Asking a peer for shorter bursts, of 64, 32 or 16 packets rather than the
+128 there may be, didn't help: packets were lost in 28 of 30 syncs.
+
+- Linux keeps 212,992 bytes if not asked: **92** packets of 1,400 bytes, or **221** small
+  ones, as it counts about 1 KB for each packet besides. It doubles what it's asked
+  for, to make up for that.
+- **There's a limit.** Linux's is `net.core.rmem_max`: 4 MB in new kernels (it's so in the
+  documentation of 6.18), 212,992 bytes in older ones. If the OS keeps fewer than it
+  was asked to, the node says so in its log as it starts, and what to raise. It works
+  as before then, but loses more.
 - A reader that never pauses keeps up with about **330,000 packets/s**.
-  Drops happen only when the reader stops reading while packets keep arriving.
-- Expected load: transactions average 125–250 KB/s (under about 7,000
-  packets/s even if every transaction arrives from 8 peers). Blocks are at
-  most 1,463 fragments each. If sent unpaced at 1 Gbps, a block arrives in about
-  16 ms and the buffer covers only about 1 ms of reader stall. **Paced** with
-  a window of, say, 64 fragments, at most about 64 packets wait per transfer,
-  well within the default buffer.
+- On Linux, what a socket lost is in `/proc/net/udp`.
 
-So the protocol's window, not the socket buffer, keeps bursts small. On
-Linux, per-socket drops show up in `/proc/net/udp`. If the buffer ever does
-need raising: `setsockopt(SO_RCVBUF)` is about 25 lines of per-platform code,
-and on Linux it is capped by `net.core.rmem_max`, which the stock kernel sets
-to the same 212,992 bytes, so operators would also need to raise that sysctl.
+It's `platform::keep_unread`: std has no call for it, so it's one of the few places with
+`unsafe`.
 
 ## Packet format
 
@@ -1719,9 +1732,13 @@ new to it. **Proposed:**
 
 - **Telling:** what the pool takes is told to every connected peer that
   doesn't have it, in a `HAVE` every 250 ms; a peer that connects is told
-  of the whole pool, eight `HAVE`s (304 ids) every 250 ms, in the pool's
-  own order (not the best paying first: that would take a list of the
-  pool for each peer). For each peer, the last 4,096 ids it was told of or
+  of the whole pool, eight `HAVE`s (304 ids) every 250 ms, by their places
+  in it (not the best paying first: that would take a list of the
+  pool for each peer). One keeps its place while it's held, so all that
+  stays is told, whatever a block takes out between two turns. (Until
+  2026-12-30 it was in the order of the heap, in which one that goes
+  moves another: a peer that connected as a block came wasn't told of some.)
+  For each peer, the last 4,096 ids it was told of or
   told us of are kept, as 8 bytes of a keyed hash, with an index, so
   nothing is told twice (about 12 MB for 256 peers).
 - **Asks' IDs** are the ask's room (1 byte) and 15 bytes of a keyed hash of how many

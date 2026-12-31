@@ -711,15 +711,13 @@ impl Texts {
 	}
 }
 
-/// What's told of to peers: what's held, in the heap's order.
+/// What's told of to peers: what's held, by its entries. (Not in the heap's
+/// order: in that, one that goes moves others.)
 impl<H> crate::relay::Held for Pool<H> {
-	fn count(&self) -> usize {
-		self.heap.len()
-	}
-
-	fn at(&self, at: usize) -> Option<(Hash, u32)> {
-		let entry = &self.entries[*self.heap.get(at)? as usize];
-		Some((entry.id, entry.worth.len as u32))
+	fn next(&self, from: usize) -> Option<(usize, Hash, u32)> {
+		let mut entries = self.entries.iter().enumerate().skip(from);
+		let (at, entry) = entries.find(|(_, entry)| entry.worth.len > 0)?;
+		Some((at, entry.id, entry.worth.len as u32))
 	}
 
 	fn holds(&self, id: &Hash) -> bool {
@@ -2743,6 +2741,50 @@ mod tests {
 		world.state.remove(&made);
 		world.undone(made);
 		assert!(world.pool.get(&on_it).is_none() && world.pool.get(&first).is_some());
+		world.check();
+	}
+
+	/// What peers are told of, by place: each keeps its own as a block takes
+	/// others and as more come, so whoever has been told of some of the pool is
+	/// told of the rest.
+	#[test]
+	fn each_keeps_its_place_while_others_go_and_come() {
+		use crate::relay::Held;
+		let mut world = world();
+		let places = |world: &World| {
+			let mut from = 0;
+			let next = || {
+				let (at, id, len) = world.pool.next(from)?;
+				assert_eq!(len as usize, world.pool.get(&id).unwrap().len());
+				from = at + 1;
+				Some((at, id))
+			};
+			std::iter::from_fn(next).collect::<Vec<_>>()
+		};
+		assert_eq!(places(&world), []);
+		// (The first pay the most: so in the heap they're moved by each that comes.)
+		let each: Vec<(u64, Hash)> = (0..20)
+			.map(|n| {
+				let id = world.pays(COIN / 10 - n * COIN / 1_000).unwrap();
+				(world.next - 1, id)
+			})
+			.collect();
+		let before = places(&world);
+		assert_eq!(before.len(), 20);
+		let gone = [0, 3, 4, 11, 19].map(|n| each[n]);
+		for (position, _) in gone {
+			world.state.remove(&position);
+		}
+		world.taken(gone.map(|(position, _)| position));
+		let mut stay = before.clone();
+		stay.retain(|(_, id)| gone.iter().all(|(_, gone)| gone != id));
+		assert_eq!(places(&world), stay);
+		// New ones take the places left.
+		let new = [(); 3].map(|()| world.pays(COIN / 10).unwrap());
+		let mut after = places(&world);
+		assert_eq!(after.len(), 18);
+		after.retain(|(_, id)| !new.contains(id));
+		assert_eq!(after, stay);
 		world.check();
 	}
 

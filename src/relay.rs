@@ -70,10 +70,10 @@ const BURST: u16 = 8;
 
 /// What the pool holds, as telling needs it.
 pub trait Held {
-	/// How many it holds; and the one at `at` of them, in any order that
-	/// holds while nothing's taken or let go: its id and length.
-	fn count(&self) -> usize;
-	fn at(&self, at: usize) -> Option<(Hash, u32)>;
+	/// The first it holds from the place `from` on, if any: its place, id and
+	/// length. Each keeps its place for as long as it's held, whatever else
+	/// comes and goes.
+	fn next(&self, from: usize) -> Option<(usize, Hash, u32)>;
 	/// Whether it holds `id`.
 	fn holds(&self, id: &Hash) -> bool;
 }
@@ -102,7 +102,7 @@ struct Peer {
 	/// Ids it was first to tell of, waiting; and asks of it out.
 	waiting: u16,
 	fetching: u8,
-	/// Being told of the whole pool: from this one of it on.
+	/// Being told of the whole pool: from this place of it on.
 	catching_up: Option<usize>,
 }
 
@@ -553,19 +553,21 @@ impl Relay {
 				}
 			}
 			if let Some(from) = self.peers[peer].catching_up {
-				let mut at = from;
+				// (By place, as a block may take some out of the pool before the
+				// next turn: were the rest to move, some would never be told of.)
+				let mut next = held.next(from);
 				let mut sent = 0;
 				while sent < CATCH_UP * HAVE_MOST
-					&& let Some((id, len)) = held.at(at)
+					&& let Some((at, id, len)) = next
 				{
-					at += 1;
 					if !self.knows(peer, &id) {
 						self.know(peer, &id);
 						self.push_entry(peer, (id, len), out);
 						sent += 1;
 					}
+					next = held.next(at + 1);
 				}
-				self.peers[peer].catching_up = (at < held.count()).then_some(at);
+				self.peers[peer].catching_up = next.map(|(at, ..)| at);
 			}
 			self.flush(peer, out);
 		}
@@ -660,16 +662,13 @@ mod tests {
 	use super::*;
 	use crate::test_support::allocations_during;
 
-	/// A pool of `held`, as telling sees it.
+	/// A pool, as telling sees it. (One of length 0 is a place with none.)
 	struct Pool(Vec<(Hash, u32)>);
 
 	impl Held for Pool {
-		fn count(&self) -> usize {
-			self.0.len()
-		}
-
-		fn at(&self, at: usize) -> Option<(Hash, u32)> {
-			self.0.get(at).copied()
+		fn next(&self, from: usize) -> Option<(usize, Hash, u32)> {
+			let mut places = self.0.iter().enumerate().skip(from);
+			places.find_map(|(at, &(id, len))| (len > 0).then_some((at, id, len)))
 		}
 
 		fn holds(&self, id: &Hash) -> bool {
@@ -1002,6 +1001,35 @@ mod tests {
 		assert_eq!(asks.len(), ROOMS);
 		assert!(asks.iter().all(|(peer, _, _)| *peer != 0));
 		assert_eq!(relay.waiting(), WAITING - usize::from(WAITING_EACH));
+	}
+
+	/// A peer that connects as a block comes is told of all that stays in the
+	/// pool, whatever the block takes out of it between two turns.
+	#[test]
+	fn all_that_stays_is_told_while_a_block_takes_some() {
+		let turn = CATCH_UP * HAVE_MOST;
+		let all: Vec<Hash> = (0..3 * turn).map(id).collect();
+		// Of those told already and of those not yet: the first of each, the
+		// last, the next to be told, and some between.
+		let gone = [0, 5, turn - 1, turn, turn + 1, 2 * turn - 1, 3 * turn - 1];
+		let mut relay = relay(1);
+		let mut sent = Sent::default();
+		let mut pool = Pool(all.iter().map(|id| (*id, LEN)).collect());
+		let mut told = Vec::new();
+		for at in 0..4 {
+			relay.poll(at * HAVE_EVERY, &pool, &mut sent);
+			told.extend(sent.told().into_iter().flat_map(|(_, ids)| ids));
+			if at == 0 {
+				assert_eq!(told, all[..turn]);
+				for at in gone {
+					pool.0[at].1 = 0;
+				}
+			}
+		}
+		let stays = |(at, id): (usize, &Hash)| (at < turn || !gone.contains(&at)).then_some(*id);
+		let stay: Vec<Hash> = all.iter().enumerate().filter_map(stays).collect();
+		assert_eq!(told, stay);
+		assert!(relay.peers[0].catching_up.is_none());
 	}
 
 	#[test]

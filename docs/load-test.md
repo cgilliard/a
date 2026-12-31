@@ -259,7 +259,7 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
    them, so the pool only grows, as it's to do under this load.
 4. **At the end one more host connects.** The node tells it of every transaction it has.
    That has to be all the payments but the mined ones: none lost, and none kept that a
-   block has.
+   block has. (But for the last block's: a node that's still applying it has those too.)
 
 | Option | |
 |---|---|

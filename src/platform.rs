@@ -12,6 +12,7 @@
 use crate::error::{Code, Error};
 use std::fs::File;
 use std::io;
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 
 #[cfg(not(any(unix, windows)))]
@@ -383,6 +384,27 @@ fn kilobytes(written: &str) -> Option<u64> {
 
 // UDP receive quirks, for the server's reader.
 
+/// Has the OS keep up to `size` bytes of the packets that come to `socket` before
+/// they're read, unless it keeps as many anyway: how many it keeps now, which
+/// may be fewer. (Most systems have a limit. What's kept about each packet may
+/// count too: on Linux, about 1 KB.)
+pub fn keep_unread(socket: &UdpSocket, size: usize) -> io::Result<usize> {
+	let kept = || socket::kept(socket).map(|n| kept_of(n, cfg!(target_os = "linux")));
+	let before = kept()?;
+	if before < size {
+		// (If it's refused, what's kept says so.)
+		socket::keep(socket, i32::try_from(size).unwrap_or(i32::MAX));
+	}
+	kept()
+}
+
+/// How many bytes are kept, as asked for, when the OS says `said`: on Linux
+/// (`doubled`), that's twice what it was asked for.
+fn kept_of(said: i32, doubled: bool) -> usize {
+	let said = usize::try_from(said).unwrap_or(0);
+	if doubled { said / 2 } else { said }
+}
+
 /// Whether a failed receive is really a report about an *earlier send*:
 /// Windows turns an ICMP "port unreachable" for a previous `send_to` into a
 /// `ConnectionReset` error on the next receive. It says nothing about the
@@ -441,10 +463,76 @@ pub fn echo(on: bool) -> bool {
 	}
 }
 
+/// A socket's receive buffer, which std has no call for.
+#[allow(unsafe_code)] // One of the few places: see [lints] in Cargo.toml.
+mod socket {
+	use std::io;
+	use std::net::UdpSocket;
+	#[cfg(unix)]
+	use std::os::fd::AsRawFd;
+	#[cfg(windows)]
+	use std::os::windows::io::AsRawSocket;
+
+	#[cfg(unix)]
+	type Socket = i32;
+	#[cfg(windows)]
+	type Socket = usize;
+
+	/// SOL_SOCKET and SO_RCVBUF. (Linux's are these on the processors we
+	/// support; the rest have BSD's.)
+	#[cfg(target_os = "linux")]
+	const RECEIVE_BUFFER: (i32, i32) = (1, 8);
+	#[cfg(not(target_os = "linux"))]
+	const RECEIVE_BUFFER: (i32, i32) = (0xffff, 0x1002);
+
+	#[cfg_attr(windows, link(name = "ws2_32"))]
+	unsafe extern "system" {
+		fn getsockopt(
+			socket: Socket,
+			level: i32,
+			option: i32,
+			value: *mut i32,
+			len: *mut i32,
+		) -> i32;
+		fn setsockopt(socket: Socket, level: i32, option: i32, value: *const i32, len: i32) -> i32;
+	}
+
+	/// An `i32`'s bytes, as the calls take a value's length.
+	const INT: i32 = size_of::<i32>() as i32;
+
+	fn raw(socket: &UdpSocket) -> Socket {
+		#[cfg(unix)]
+		return socket.as_raw_fd();
+		#[cfg(windows)]
+		return socket.as_raw_socket() as Socket;
+	}
+
+	/// How many bytes the OS says it keeps.
+	pub fn kept(socket: &UdpSocket) -> io::Result<i32> {
+		let (level, option) = RECEIVE_BUFFER;
+		let (mut value, mut len) = (0, INT);
+		// SAFETY: the socket is open while it's borrowed, and `value` and `len`
+		// are written while they're borrowed: an i32, as `len` says.
+		let result = unsafe { getsockopt(raw(socket), level, option, &mut value, &mut len) };
+		match result {
+			0 => Ok(value),
+			_ => Err(io::Error::last_os_error()),
+		}
+	}
+
+	/// Asks the OS to keep `size` bytes. It may keep fewer, or refuse.
+	pub fn keep(socket: &UdpSocket, size: i32) {
+		let (level, option) = RECEIVE_BUFFER;
+		// SAFETY: the socket is open while it's borrowed, and `size` is an i32,
+		// as the length says, only read.
+		unsafe { setsockopt(raw(socket), level, option, &size, INT) };
+	}
+}
+
 /// The Windows calls. Each returns `None` (or `false`) to mean "couldn't do
 /// it here; ask std", never a final failure.
 #[cfg(windows)]
-#[allow(unsafe_code)] // The only place: see [lints] in Cargo.toml.
+#[allow(unsafe_code)] // One of the few places: see [lints] in Cargo.toml.
 mod windows {
 	use std::ffi::c_void;
 	use std::fs::File;
@@ -895,6 +983,33 @@ mod tests {
 			),
 			(None, None, None)
 		);
+	}
+
+	#[test]
+	fn as_many_unread_bytes_are_kept_as_the_os_lets() {
+		assert_eq!(
+			(kept_of(425_984, true), kept_of(65_536, false)),
+			(212_992, 65_536)
+		);
+		assert_eq!((kept_of(-1, false), kept_of(-1, true)), (0, 0));
+		let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let first = keep_unread(&socket, 0).unwrap();
+		assert!(first > 0);
+		// Never fewer than it kept before; and more if it's asked to, unless that's
+		// over its limit. (What it kept at first isn't.)
+		assert_eq!(keep_unread(&socket, first / 2).unwrap(), first);
+		socket::keep(&socket, (first / 2) as i32);
+		assert!(keep_unread(&socket, 0).unwrap() < first);
+		assert_eq!(keep_unread(&socket, first).unwrap(), first);
+		let more = keep_unread(&socket, 1 << 20).unwrap();
+		assert!(more >= first, "{more} {first}");
+		assert_eq!(keep_unread(&socket, 1).unwrap(), more);
+		// Packets come as ever.
+		socket
+			.send_to(b"abc", socket.local_addr().unwrap())
+			.unwrap();
+		let mut read = [0; 8];
+		assert_eq!(socket.recv(&mut read).unwrap(), 3);
 	}
 
 	#[test]

@@ -329,6 +329,7 @@ mod tests {
 		// have any.)
 		let pool = traffic.pool.as_ref().unwrap();
 		assert_eq!((pool.host, pool.ids.len()), (40, 24 - 3));
+		assert_eq!(pool.going.len(), 3);
 		let (offered, told) = traffic.measured.transactions();
 		assert_eq!((offered, told.0.len()), (24, 24));
 		assert_eq!(traffic.measured.lost(&Measured::default()), 24);
@@ -390,7 +391,8 @@ mod tests {
 		traffic.add(&log);
 		assert_eq!(traffic.tip.map(|tip| tip.height), Some(4));
 		// The same payments are mined, and the same are left.
-		assert_eq!(traffic.pool.unwrap().ids.len(), 24 - 3);
+		let pool = traffic.pool.unwrap();
+		assert_eq!((pool.ids.len(), pool.going.len()), (24 - 3, 3));
 		// In as many asks as a block of 2 MB takes, but for the first two.
 		let asks = log
 			.lines

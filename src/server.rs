@@ -80,6 +80,12 @@ impl TestCounters {
 /// stack, once.
 const RECV_BUFFER_SIZE: usize = 65_536;
 
+/// How many bytes of packets the OS is asked to keep till the reader comes to them
+/// (`platform::keep_unread`): what comes in 8 ms at 1 Gbit/s. Linux keeps 212,992
+/// if not asked, which is 92 full packets, and a new node syncing from a fast peer
+/// then lost some in nearly every run; asked for half of this, in none.
+const UNREAD: usize = 1 << 20;
+
 /// The separator line around the startup configuration.
 const SEPARATOR: &str = "----------------------------------------------------------------------------------------------------";
 
@@ -245,6 +251,7 @@ impl Server {
 		}
 		let mut rng = Rng::new()?;
 		let socket = UdpSocket::bind(config.listener).map_err(|e| bind_error(&e))?;
+		let unread = platform::keep_unread(&socket, UNREAD).ok();
 		let local_addr = match socket.local_addr().map_err(|e| unknown_io_error(&e))? {
 			SocketAddr::V4(addr) => addr,
 			// An IPv4 socket only has IPv4 addresses.
@@ -405,6 +412,8 @@ impl Server {
 		};
 		let startup = Startup {
 			started_at,
+			// (In unit tests it isn't said: it's by the machine's settings.)
+			unread: FewUnread::of(unread).filter(|_| !cfg!(test)),
 			mine_to,
 			addresses_loaded,
 			peer_names: &peer_names,
@@ -506,6 +515,9 @@ impl Server {
 		#[cfg(any(test, feature = "dev"))]
 		if config.dev.no_proofs {
 			log.log_all_warning("--no-proofs set: blocks are taken whether or not they're proven.");
+		}
+		if let Some(few) = startup.unread {
+			log.log_all_warning(few);
 		}
 		for (name, problem) in startup.peer_problems {
 			log.log_all_warning(format_args!("peer {name} not used: {problem}"));
@@ -1092,6 +1104,8 @@ impl fmt::Display for OurAddressLine {
 /// What `bind` found at startup, for the startup log.
 struct Startup<'a> {
 	started_at: SystemTime,
+	/// If the OS keeps fewer unread bytes than it was asked to.
+	unread: Option<FewUnread>,
 	/// Where what's mined goes, if the node mines.
 	mine_to: Option<Address>,
 	addresses_loaded: usize,
@@ -1101,6 +1115,29 @@ struct Startup<'a> {
 	seed_names: &'a [&'a str],
 	seed_addrs: &'a [SocketAddrV4],
 	seed_problems: &'a [(&'a str, LookupProblem)],
+}
+
+/// That the OS keeps only so many bytes of packets not read yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FewUnread(usize);
+
+impl FewUnread {
+	/// If `kept`, as the OS says, is fewer than [`UNREAD`].
+	fn of(kept: Option<usize>) -> Option<Self> {
+		kept.filter(|&kept| kept < UNREAD).map(Self)
+	}
+}
+
+impl fmt::Display for FewUnread {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			f,
+			"the system keeps {} bytes of packets that wait to be read, not the {UNREAD} \
+			 asked for: when many come at once, some are lost, and syncing is slower. Its \
+			 limit can be raised (on Linux: sysctl -w net.core.rmem_max={UNREAD}).",
+			self.0
+		)
+	}
 }
 
 /// Names separated by commas, or `none`.
@@ -1455,8 +1492,8 @@ mod tests {
 		(buf[..len].to_vec(), from)
 	}
 
-	/// The next packet of the type `kind` that `client` receives: past the
-	/// PINGs a connected peer gets, of which there are a few at the most.
+	/// The next packet of the type `kind` that `client` receives: past what
+	/// else a connected peer gets, of which there's a little at the most.
 	fn next_of(client: &UdpSocket, kind: Type) -> (Vec<u8>, SocketAddr) {
 		(0..8)
 			.map(|_| next_packet(client))
@@ -1806,6 +1843,21 @@ mod tests {
 		assert_eq!((opened.hash(), opened.next_position()), (state_hash, 1496));
 		drop(opened);
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn few_unread_bytes_are_warned_of() {
+		let of = |kept| FewUnread::of(kept);
+		assert_eq!(
+			(of(None), of(Some(UNREAD)), of(Some(UNREAD + 1))),
+			(None, None, None)
+		);
+		assert_eq!(
+			of(Some(212_992)).unwrap().to_string(),
+			"the system keeps 212992 bytes of packets that wait to be read, not the 1048576 \
+			 asked for: when many come at once, some are lost, and syncing is slower. Its \
+			 limit can be raised (on Linux: sysctl -w net.core.rmem_max=1048576)."
+		);
 	}
 
 	#[test]
@@ -2792,8 +2844,8 @@ mod tests {
 		client.send_to(&packet::hello(LOW_ID, id), addr).unwrap();
 		wait_until("connected", || server.is_connected(from));
 		client.send_to(&ping(id), addr).unwrap();
-		let (pong, _) = next_packet(&client);
-		assert_eq!(Header::parse(&pong).unwrap().kind, Type::Pong);
+		// (The network thread's FOLLOWS, to a peer that connected, may come first.)
+		let (pong, _) = next_of(&client, Type::Pong);
 		// A packet that is one, but false.
 		let false_hello = packet::hello([5; 16], [6; 16]);
 		client.send_to(&false_hello, addr).unwrap();
