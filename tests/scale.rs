@@ -21,8 +21,18 @@
 //! how many: a year's, 52,560, if not set, and 100,000 at the most. Each node
 //! takes about 500 MB of disk.
 //!
+//! **`full_blocks_are_applied_on_a_large_state`**: a node with a state of many
+//! outputs (`TABMINER_SCALE_OUTPUTS`, as above) takes blocks as full as they
+//! may be, from another that made them as it started, without proofs
+//! (`--debug-full-blocks`). Each spends 31,499 outputs from all over the state
+//! and makes as many. It's all a node does with a block: it's fetched, checked,
+//! passed on, and put in `blocks.dat` and the state (which alone is what the
+//! storage benchmark times, `tests/store_bench.rs`). `TABMINER_SCALE_BLOCKS`
+//! says how many: 10 if not set. Each node takes about 75 bytes of disk an
+//! output, and 2 MB a block.
+//!
 //! `TABMINER_SCALE_MEMORY_MOST` is the most the new node may use, in MB: 1,000
-//! if not set. `TABMINER_SCALE_PORT` is the first of the four ports the nodes
+//! if not set. `TABMINER_SCALE_PORT` is the first of the six ports the nodes
 //! listen on, two for each test, at 127.0.0.1: 62090 if not set.
 //! `TABMINER_SCALE_MINUTES` is how long a test may take in all: 300 if not set.
 //!
@@ -41,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tabminer::platform::memory_of;
+use tabminer::state::MAX_BODY;
 
 /// Sync points this many blocks apart.
 const EVERY: u32 = 2;
@@ -259,7 +270,7 @@ fn a_new_node_syncs_a_year_of_headers() {
 	let both = [(&server, &server_most), (&new, &new_most)];
 	let watching = watch(&both, Arc::clone(&stop));
 	let (_, ready_at) = new.wait("Server is ready!", deadline);
-	let (synced, _) = new.wait("Synced the headers of the chain to ", deadline);
+	let (synced, headers_at) = new.wait("Synced the headers of the chain to ", deadline);
 	let all = format!("{headers} {tip}: {headers} above ours, in ");
 	if !synced.contains(&all) {
 		new.fail(&format!("synced others than to {headers} {tip}: {synced}"));
@@ -271,10 +282,20 @@ fn a_new_node_syncs_a_year_of_headers() {
 		"new node's headers a second",
 		(headers as f64 / took.max(0.01)) as u64,
 	);
-	let (taken, _) = new.wait("Took the state at ", deadline);
+	let (taken, taken_at) = new.wait("Took the state at ", deadline);
 	let point: u64 = after(&taken, "Took the state at ").parse().unwrap();
 	report("new node's state taken at", point);
+	report("new node's state taken in s", secs(taken_at - headers_at));
 	let (_, synced_at) = new.wait(&format!("Took block {headers} {tip} "), deadline);
+	report("new node's blocks taken in s", secs(synced_at - taken_at));
+	let log = new.log();
+	let blocks = log.iter().filter(|line| line.contains("Took block "));
+	let (mut heights, mut applied) = (Vec::new(), 0.0);
+	for line in blocks {
+		heights.push(after(line, "Took block ").parse::<u64>().unwrap());
+		applied += after(line, "applied in ").parse::<f64>().unwrap();
+	}
+	report("of which applying them took, in s", format!("{applied:.1}"));
 	report("new node synced in s", secs(synced_at - ready_at));
 	stop.store(true, Ordering::Relaxed);
 	watching.join().unwrap();
@@ -285,15 +306,91 @@ fn a_new_node_syncs_a_year_of_headers() {
 
 	// Of the blocks, only those after the point: the rest is headers, and the
 	// state's.
-	let log = new.log();
-	let blocks = log.iter().filter(|line| line.contains("Took block "));
-	let heights: Vec<u64> = blocks
-		.map(|line| after(line, "Took block ").parse().unwrap())
-		.collect();
 	if !heights.iter().copied().eq(point + 1..=headers) {
 		new.fail(&format!("it took the blocks {heights:?} after {point}"));
 	}
 	if new_most.mb() > most {
 		new.fail(&format!("it had {} MB, more than {most}", new_most.mb()));
+	}
+}
+
+#[test]
+#[ignore = "slow, and needs a lot of disk"]
+fn full_blocks_are_applied_on_a_large_state() {
+	let outputs = setting("TABMINER_SCALE_OUTPUTS", 2_000_000);
+	let blocks = setting("TABMINER_SCALE_BLOCKS", 10);
+	let most = setting("TABMINER_SCALE_MEMORY_MOST", 1_000);
+	let port = setting("TABMINER_SCALE_PORT", 62_090) + 4;
+	let minutes = setting("TABMINER_SCALE_MINUTES", 300);
+	let began = Instant::now();
+	let deadline = began + Duration::from_secs(60 * minutes);
+	let dir = TestDir::new("full");
+	report("outputs", outputs);
+	report("full blocks", blocks);
+	let args = |at: u64, more: &str| -> Vec<String> {
+		let args = format!(
+			"--network dev --no-proofs --no-mine --no-wallet --listener 127.0.0.1:{} \
+			 --debug-fill-outputs {outputs} {more}",
+			port + at
+		);
+		args.split_whitespace().map(String::from).collect()
+	};
+
+	// The node with the blocks: it makes them as it starts.
+	let full = format!("--debug-fill-blocks {blocks} --debug-full-blocks");
+	let mut server = Node::start("server", dir.path().join("server"), &args(0, &full));
+	let wrote = format!("wrote its {outputs} first outputs to the state (in ");
+	let (line, _) = server.wait(&wrote, deadline);
+	report("server's state written in s", after(&line, &wrote));
+	let made = format!("Dev network: made a chain of {blocks} blocks, to ");
+	let (line, _) = server.wait(&made, deadline);
+	let tip = after(&line, &made).to_string();
+	report("server's blocks made in s", after(&line, "(in "));
+	server.wait("Server is ready!", deadline);
+
+	// The other has the same state, and none of the blocks.
+	let peer = format!("--peer 127.0.0.1:{port}");
+	let mut node = Node::start("node", dir.path().join("node"), &args(1, &peer));
+	let stop = Arc::new(AtomicBool::new(false));
+	let (server_most, node_most) = (Most::default(), Most::default());
+	let both = [(&server, &server_most), (&node, &node_most)];
+	let watching = watch(&both, Arc::clone(&stop));
+	let (_, ready_at) = node.wait("Server is ready!", deadline);
+	let (_, taken_at) = node.wait(&format!("Took block {blocks} {tip} "), deadline);
+	stop.store(true, Ordering::Relaxed);
+	watching.join().unwrap();
+
+	// Each of them, in order, and as full as one may be: not half a hundredth less.
+	let log = node.log();
+	let taken = log.iter().filter(|line| line.contains("Took block "));
+	let mut times = Vec::new();
+	for (line, height) in taken.zip(1..) {
+		let bytes: usize = after(line, "(").parse().unwrap();
+		let is_next = after(line, "Took block ") == height.to_string();
+		if !is_next || bytes < MAX_BODY - MAX_BODY / 200 {
+			node.fail(&format!("not full block {height}: {line}"));
+		}
+		if height == 1 {
+			report("a block's bytes", bytes);
+		}
+		times.push(after(line, "applied in ").parse::<f64>().unwrap());
+	}
+	if times.len() as u64 != blocks {
+		node.fail(&format!("it took {} blocks of {blocks}", times.len()));
+	}
+	report("the first block applied in s", format!("{:.3}", times[0]));
+	times.sort_by(f64::total_cmp);
+	let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+	report("a block applied in s, the median", format!("{median:.3}"));
+	report("a block applied in s, the longest", format!("{longest:.3}"));
+	let all: f64 = times.iter().sum();
+	report("all of them applied in s", format!("{all:.1}"));
+	report("all fetched and applied in s", secs(taken_at - ready_at));
+	report("node's disk in MB", size_of_dir(&node.dir) >> 20);
+	report("server's most memory in MB", server_most.mb());
+	report("node's most memory in MB", node_most.mb());
+	report("in all, in s", secs(began.elapsed()));
+	if node_most.mb() > most {
+		node.fail(&format!("it had {} MB, more than {most}", node_most.mb()));
 	}
 }

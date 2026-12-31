@@ -16,12 +16,11 @@ use tabminer::header::{Header, MEDIAN};
 use tabminer::mine::{Making, Miner, search};
 use tabminer::network::MAIN;
 use tabminer::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SECTION_HASH};
-use tabminer::reach::Reach;
-use tabminer::state::{MAX_BODY, StateChange, Verified};
+use tabminer::state::{self, MAX_BODY};
 use tabminer::state_tree::OUTPUT;
 use tabminer::store::{self, Store};
 use tabminer::transaction::{Address, Signed, output};
-use tabminer::{block_bytes, dev, state};
+use tabminer::{block_bytes, dev};
 
 /// How many bytes a block's proof is, as `src/mining.rs` of the node has it.
 const PROOF: usize = 419_000;
@@ -71,9 +70,8 @@ pub struct Chain {
 	/// Whom the rewards go to.
 	to: Address,
 	time: u64,
-	/// How many outputs it began with, and how many of those are spent.
-	first: u64,
-	gone: u64,
+	/// The outputs it began with, for full blocks to spend.
+	old: dev::Spends,
 }
 
 fn said(error: impl std::fmt::Display) -> String {
@@ -115,8 +113,7 @@ impl Chain {
 			chained,
 			to,
 			time: genesis.began + YEAR,
-			first,
-			gone: 0,
+			old: dev::Spends::new(first, 0),
 		})
 	}
 
@@ -179,17 +176,11 @@ impl Chain {
 		outputs.push(output(&self.to, new, &[0; 4]));
 		let left = MAX_BODY - SPEND * spent.len() - OUTPUT * outputs.len();
 		let count = (left / (SPEND + OUTPUT)) as u64;
-		if self.gone + count > self.first {
-			let (gone, first) = (self.gone, self.first);
-			return Err(format!("only {} of {first} outputs left", first - gone));
+		if count > self.old.left() {
+			return Err(format!("only {} outputs left", self.old.left()));
 		}
-		let step = step(self.first);
-		for n in self.gone..self.gone + count {
-			let which = u128::from(n) * u128::from(step) % u128::from(self.first);
-			spent.push(dev::position(which as u64));
-			outputs.push(output(&dice.bytes(), 1, &dice.bytes()));
-		}
-		self.gone += count;
+		spent.extend(self.old.next(count));
+		outputs.extend((0..count).map(|_| output(&dice.bytes(), 1, &dice.bytes())));
 		spent.sort_unstable();
 		let changes = Changes {
 			spent: &spent,
@@ -197,41 +188,8 @@ impl Chain {
 			..Changes::default()
 		};
 
-		// The state after it: as it's there with the block applied, which is then
-		// undone. (The miner's way takes far too long for so many changes.)
-		let change = StateChange {
-			spent: &spent,
-			outputs: &outputs,
-			hash: [0; 32],
-			tip: [0; 32],
-			ops: changes.ops,
-			secrets: changes.secrets,
-		};
-		let next = self.next() + outputs.len() as u64;
-		let state = self.store.state_mut();
-		state
-			.apply(Verified::without_a_hash(change))
-			.map_err(said)?;
-		let after = state.hash();
-		state.undo().map_err(said)?;
-
 		self.time += APART;
-		let before = self.store.tip().id();
-		let came = Reach {
-			height,
-			next,
-			state: after,
-			tip: before,
-		};
-		let mut header = Header {
-			before,
-			height,
-			time: self.time,
-			body: block_bytes::body_of(&changes),
-			state: after,
-			statement: came.hash(),
-			..Header::default()
-		};
+		let mut header = dev::header_of(&mut self.store, &changes, self.time).map_err(said)?;
 		self.work(&mut header);
 		let mut bytes = Vec::with_capacity(block_bytes::MOST);
 		block_bytes::write(&header, &changes, &self.chained, &mut bytes);
@@ -272,33 +230,9 @@ impl Chain {
 	}
 }
 
-/// How far apart outputs that are spent one after another are, of `first`: so
-/// they're from all over them, and each is once until all were.
-fn step(first: u64) -> u64 {
-	let gcd = |mut a: u64, mut b: u64| {
-		while b != 0 {
-			(a, b) = (b, a % b);
-		}
-		a
-	};
-	let golden = (first as f64 * 0.618) as u64;
-	let fits = (golden.max(1)..).find(|&step| gcd(step, first) == 1);
-	fits.expect("one more than a multiple, at the latest")
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn each_output_is_spent_once() {
-		for first in [1, 2, 5, 618, 1_000, 2_000] {
-			let step = step(first);
-			let mut all: Vec<u64> = (0..first).map(|n| n * step % first).collect();
-			all.sort_unstable();
-			assert!(all.into_iter().eq(0..first), "{first}");
-		}
-	}
 
 	/// A full block has no room for another payment, and spends outputs from all
 	/// over the state. (The node's own checks and state took it, as it's made.)

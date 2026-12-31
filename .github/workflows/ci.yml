@@ -228,13 +228,22 @@ jobs:
 
   # A new node takes the state from another at a sync point, on the dev
   # network (src/dev.rs), by the chain's real proof, and then the blocks
-  # after it: two nodes, each its own process. At 2 million outputs here;
-  # scale.yml runs it at 180 million every night. The server mines, which
-  # takes about 5 GB of memory.
-  full-sync:
-    name: full sync
+  # after it: two nodes, each its own process. The server mines, which takes
+  # about 5 GB of memory. And one with a large state takes full blocks from
+  # another, which are applied. At 2 million outputs here; scale.yml runs both
+  # at 180 million every night.
+  large-state:
+    name: ${{ matrix.test.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - name: full sync
+            run: a_fresh_node_takes_a_large_state
+          - name: full blocks applied
+            run: full_blocks_are_applied_on_a_large_state
     env:
       TABMINER_SCALE_OUTPUTS: 2000000
       TABMINER_SCALE_MINUTES: 35
@@ -245,7 +254,7 @@ jobs:
       - shell: bash
         run: |
           cargo test --release --locked --features dev --test scale -- \
-            --ignored --nocapture a_fresh_node_takes_a_large_state \
+            --ignored --nocapture ${{ matrix.test.run }} \
             | tee scale.txt
       - name: Summary
         if: always()

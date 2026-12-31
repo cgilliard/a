@@ -81,6 +81,7 @@ use std::fs::File;
 use std::net::SocketAddrV4;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod take;
 
@@ -883,7 +884,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 	/// it's polled, which is to be soon: so whoever waits for the store has it first.
 	pub fn done(
 		&mut self,
-		Done { store, came }: Done,
+		Done { store, came, took }: Done,
 		(now, secs): (Micros, u64),
 		out: &mut impl Out,
 	) -> Result<(), Error> {
@@ -904,7 +905,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 					world.order_take(h, out);
 				}
 			}
-			(Came::Taken, Some(h)) => world.taken(h, out)?,
+			(Came::Taken, Some(h)) => world.taken(h, took, out)?,
 			(Came::Refused(refused), Some(h)) => world.refused(refused, h, out)?,
 			(_, None) => unreachable!("a block that's held while it's applied"),
 		}
@@ -2248,8 +2249,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		self.moved();
 	}
 
-	/// The block held in room `h` has been applied: it's the store's tip.
-	fn taken(&mut self, h: usize, out: &mut impl Out) -> Result<(), Error> {
+	/// The block held in room `h` has been applied, which took so long: it's the store's
+	/// tip.
+	fn taken(&mut self, h: usize, took: Duration, out: &mut impl Out) -> Result<(), Error> {
 		let header = *self.known.tip();
 		self.moved();
 		self.held[h].live = false;
@@ -2267,17 +2269,19 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			Some((_, made)) => {
 				self.mined_aux(&header, out);
 				out.log(format_args!(
-					"Mined block {} {}: {outputs} outputs, {len} bytes, proven in {:.1} s, worked in {} ms",
+					"Mined block {} {}: {outputs} outputs, {len} bytes, proven in {:.1} s, worked in {} ms, applied in {:.3} s",
 					header.height,
 					Hex(&id),
 					made.proven.as_secs_f64(),
-					made.worked.as_millis()
+					made.worked.as_millis(),
+					took.as_secs_f64()
 				));
 			}
 			None => out.log(format_args!(
-				"Took block {} {} ({len} bytes)",
+				"Took block {} {} ({len} bytes), applied in {:.3} s",
 				header.height,
-				Hex(&id)
+				Hex(&id),
+				took.as_secs_f64()
 			)),
 		}
 		if self.is_to_tell() {
@@ -3552,6 +3556,8 @@ mod tests {
 		let (a, b) = (&net.nodes[0], &net.nodes[1]);
 		assert_eq!(b.chain(), a.chain());
 		assert!(b.logged("Took block 6 "), "{:?}", b.sent.lines);
+		let timed = |line: &String| line.contains(" bytes), applied in ");
+		assert!(b.sent.lines.iter().any(timed), "{:?}", b.sent.lines);
 		assert!(!b.dir.join("sync.dat").exists());
 		assert!(a.sent.bans.is_empty() && b.sent.bans.is_empty());
 		// Then each block mined is told of at once, and taken: the header

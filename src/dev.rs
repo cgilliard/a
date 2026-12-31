@@ -34,15 +34,19 @@
 //! would be mined as fast as they can be sent, so they come no sooner than
 //! [`BLOCK_EVERY`] after one another, or `--debug-block-every <time>`. A node told
 //! `--debug-fill-blocks <n>` as well makes that many as it starts, ten minutes apart
-//! by their times ([`fill_blocks`]): a chain of years, for a new node to sync.
+//! by their times ([`fill_blocks`]): a chain of years, for a new node to sync. With
+//! `--debug-full-blocks` each is as full as a block may be, of spends of the first
+//! outputs: to see what applying such blocks takes on a large state.
 
 use crate::blake3;
+use crate::block_body::{Changes, SPEND};
 use crate::block_bytes;
 use crate::block_check::Tip;
 use crate::coins::new_coins;
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::genesis::{self, Genesis};
+use crate::header::Header;
 use crate::logger::Logger;
 use crate::mine::{Making, Miner, search};
 use crate::mining::{Hex, How, Unproven};
@@ -50,8 +54,9 @@ use crate::name::Ops;
 use crate::network::MAIN;
 use crate::page_file::{self, Disk};
 use crate::past::{LEVELS, SYNC_EVERY};
-use crate::state::{MAX_REORG, State, StateChange, Verified};
-use crate::state_tree::{HEIGHT, Output, Record, StateTree};
+use crate::reach::Reach;
+use crate::state::{MAX_BODY, MAX_REORG, State, StateChange, Verified};
+use crate::state_tree::{HEIGHT, OUTPUT, Output, Record, StateTree};
 use crate::state_unit::{LIST, PIECE_OUTPUTS, Tree};
 use crate::store::Store;
 use crate::target::{Schedule, Target};
@@ -88,6 +93,10 @@ pub const APART: u64 = 600;
 /// The most of them: the last is in 2026, and no block may be of a time to come.
 pub const MOST_BLOCKS: u32 = 100_000;
 
+/// How many outputs a block of `--debug-full-blocks` spends: with as many made, and its
+/// reward, it's as full as a block may be.
+pub const FULL: u64 = ((MAX_BODY - OUTPUT) / (SPEND + OUTPUT)) as u64;
+
 /// The most first outputs: their positions are below 2^41.
 pub const MOST_OUTPUTS: u64 = 1 << 38;
 
@@ -103,6 +112,8 @@ Dev builds only (the dev network, for trying the node at scale):
       --debug-fill-blocks <n>     begin with a chain of <n> blocks, made as the
                                   node starts, ten minutes apart by their times
                                   (with --no-proofs)
+      --debug-full-blocks         each of those as full as a block may be, of
+                                  spends of the first outputs: 31499 a block
       --debug-sync-every <k>      sync points <k> blocks apart (default 144)
       --blocks <h>                mine to the height <h> only
       --debug-block-every <time>  mine no block sooner than this after the last
@@ -116,6 +127,7 @@ pub enum Opt {
 	FillOutputs,
 	GenesisOutputs,
 	FillBlocks,
+	FullBlocks,
 	SyncEvery,
 	Blocks,
 	BlockEvery,
@@ -125,16 +137,17 @@ pub enum Opt {
 impl Opt {
 	/// Whether a value follows it.
 	pub fn takes_value(self) -> bool {
-		self != Opt::NoProofs
+		!matches!(self, Opt::FullBlocks | Opt::NoProofs)
 	}
 }
 
 /// The dev options, as `config`'s are.
-pub const OPTIONS: [(&str, Opt); 8] = [
+pub const OPTIONS: [(&str, Opt); 9] = [
 	("--network", Opt::Network),
 	("--debug-fill-outputs", Opt::FillOutputs),
 	("--debug-genesis-outputs", Opt::GenesisOutputs),
 	("--debug-fill-blocks", Opt::FillBlocks),
+	("--debug-full-blocks", Opt::FullBlocks),
 	("--debug-sync-every", Opt::SyncEvery),
 	("--blocks", Opt::Blocks),
 	("--debug-block-every", Opt::BlockEvery),
@@ -152,6 +165,8 @@ pub struct Dev {
 	pub genesis: Option<u64>,
 	/// `--debug-fill-blocks`.
 	pub fill_blocks: Option<u32>,
+	/// `--debug-full-blocks`.
+	pub full_blocks: bool,
 	/// `--debug-sync-every`.
 	pub sync_every: Option<u64>,
 	/// `--blocks`.
@@ -193,6 +208,7 @@ impl Dev {
 			Opt::BlockEvery => {
 				self.block_every = Some(crate::config::duration_value(value, flag)?);
 			}
+			Opt::FullBlocks => self.full_blocks = true,
 			Opt::NoProofs => self.no_proofs = true,
 		}
 		Ok(())
@@ -205,6 +221,7 @@ impl Dev {
 			(self.fill.is_some(), "--debug-fill-outputs"),
 			(self.genesis.is_some(), "--debug-genesis-outputs"),
 			(self.fill_blocks.is_some(), "--debug-fill-blocks"),
+			(self.full_blocks, "--debug-full-blocks"),
 			(self.sync_every.is_some(), "--debug-sync-every"),
 			(self.blocks.is_some(), "--blocks"),
 			(self.block_every.is_some(), "--debug-block-every"),
@@ -222,6 +239,10 @@ impl Dev {
 		// (Nor on a state it's still to take.)
 		if self.fill_blocks.is_some() && self.genesis.is_some() {
 			return Err(Error::new(Code::FillBlocksWithoutState));
+		}
+		let to_spend = |blocks| self.fill >= Some(u64::from(blocks) * FULL);
+		if self.full_blocks && !self.fill_blocks.is_some_and(to_spend) {
+			return Err(Error::new(Code::FullBlocksWithoutOutputs));
 		}
 		if self.blocks.is_some() && !mines {
 			return Err(Error::new(Code::BlocksWithoutMine));
@@ -288,7 +309,8 @@ impl Dev {
 		}
 		if let Some(blocks) = self.fill_blocks {
 			let began = Instant::now();
-			if fill_blocks(&mut store, genesis, (blocks, MAX_REORG as u32))? {
+			let full = self.full_blocks.then_some(self.outputs());
+			if fill_blocks(&mut store, genesis, (blocks, MAX_REORG as u32), full)? {
 				logger.log_all(format_args!(
 					"Dev network: made a chain of {blocks} blocks, to {} (in {:.1} s)",
 					Hex(&store.tip().id()),
@@ -389,10 +411,91 @@ pub fn root(outputs: u64) -> Hash {
 	tree.list_hash(heights[4], HEIGHT, &lists[4])
 }
 
+/// Which of the first outputs full blocks spend: from all over the state, and each once.
+pub struct Spends {
+	outputs: u64,
+	/// How far apart those spent one after another are: with nothing in common with
+	/// `outputs`, so none comes again until all have.
+	step: u64,
+	gone: u64,
+}
+
+impl Spends {
+	/// Of `outputs`, the first `gone` of which were spent before.
+	pub fn new(outputs: u64, gone: u64) -> Self {
+		let gcd = |mut a: u64, mut b: u64| {
+			while b != 0 {
+				(a, b) = (b, a % b);
+			}
+			a
+		};
+		let golden = (outputs as f64 * 0.618) as u64;
+		let mut steps = golden.max(1)..;
+		let step = steps.find(|&step| gcd(step, outputs) == 1);
+		Self {
+			outputs,
+			step: step.expect("one more than a multiple, at the latest"),
+			gone,
+		}
+	}
+
+	/// How many are left.
+	pub fn left(&self) -> u64 {
+		self.outputs - self.gone
+	}
+
+	/// The positions of the next `count`, in no order. No more than are left.
+	pub fn next(&mut self, count: u64) -> impl Iterator<Item = u64> {
+		assert!(count <= self.left(), "outputs to spend");
+		let from = self.gone;
+		self.gone += count;
+		let (step, outputs) = (u128::from(self.step), u128::from(self.outputs));
+		(from..from + count).map(move |n| position((u128::from(n) * step % outputs) as u64))
+	}
+}
+
+/// The header of the block after `store`'s tip that does `changes`, at `time`: all but
+/// its work. The state after it is as it's there with the block applied, which is then
+/// undone: the miner's way takes far too long for as many changes as a full block has.
+pub fn header_of<D: Disk>(
+	store: &mut Store<D>,
+	changes: &Changes,
+	time: u64,
+) -> Result<Header, Error> {
+	let tip = *store.tip();
+	let change = StateChange {
+		spent: changes.spent,
+		outputs: changes.outputs,
+		hash: [0; 32],
+		tip: [0; 32],
+		ops: changes.ops,
+		secrets: changes.secrets,
+	};
+	let state = store.state_mut();
+	state.apply(Verified::without_a_hash(change))?;
+	let came = Reach {
+		height: tip.height + 1,
+		next: state.next_position(),
+		state: state.hash(),
+		tip: tip.id(),
+	};
+	state.undo()?;
+	Ok(Header {
+		before: came.tip,
+		height: came.height,
+		time,
+		body: block_bytes::body_of(changes),
+		state: came.state,
+		statement: came.hash(),
+		..Header::default()
+	})
+}
+
 /// Makes the blocks of `store` after its tip, up to the height `last`, of the network
-/// `genesis`: each of its reward alone, paid to nobody, [`APART`] after the one before.
-/// The same in every node, and gone on with if it was stopped before. Whether there
-/// were any to make.
+/// `genesis`: each of its reward alone, paid to nobody, [`APART`] after the one before;
+/// or with `full`, how many first outputs there are, each with [`FULL`] of those spent
+/// besides, and as many made. The same in every node, and gone on with if it was stopped
+/// before. Whether there were any to make.
 ///
 /// None is proven, and only the last `whole` are otherwise as a miner's are: as long as
 /// with a proof, their work done. Of those before, a node gives out only the headers,
@@ -403,6 +506,7 @@ pub fn fill_blocks<D: Disk>(
 	store: &mut Store<D>,
 	genesis: &Genesis,
 	(last, whole): (u32, u32),
+	full: Option<u64>,
 ) -> Result<bool, Error> {
 	if store.tip().height >= last {
 		return Ok(false);
@@ -413,6 +517,9 @@ pub fn fill_blocks<D: Disk>(
 	let chained = unproven.nothing();
 	let mut miner = Miner::new(MAIN, 1);
 	let mut bytes = Vec::with_capacity(block_bytes::MOST);
+	let gone = u64::from(store.tip().height) * FULL;
+	let mut spends = full.map(|outputs| Spends::new(outputs, gone));
+	let (mut spent, mut outputs) = (Vec::new(), Vec::new());
 	while store.tip().height < last {
 		let before = *store.tip();
 		let height = before.height + 1;
@@ -427,21 +534,43 @@ pub fn fill_blocks<D: Disk>(
 			time: before.time + APART,
 			aux: [0; 32],
 		};
-		let mut header = miner.header(&tip, store.state(), &[], &making)?;
+		let new = new_coins(height).expect("the rewards last longer than this");
+		spent.clear();
+		outputs.clear();
+		outputs.push(transaction::output(&making.to, new, &making.memo));
+		let mut header = match &mut spends {
+			None => miner.header(&tip, store.state(), &[], &making)?,
+			Some(spends) => {
+				spent.extend(spends.next(FULL));
+				spent.sort_unstable();
+				// (Made of their positions, as the first outputs are of their numbers.)
+				outputs.extend((tip.next + 1..=tip.next + FULL).map(output));
+				let changes = Changes {
+					spent: &spent,
+					outputs: &outputs,
+					..Changes::default()
+				};
+				header_of(store, &changes, making.time)?
+			}
+		};
 		let is_whole = last - height < whole;
 		if is_whole {
 			let target = (rules.schedule).after(rules.began, before.height, before.time);
 			assert!(search(&rules.work, &target, &mut header, 0, u64::MAX));
 		}
 		bytes.clear();
-		miner.write(&header, &chained, &mut bytes);
+		let changes = Changes {
+			spent: &spent,
+			outputs: &outputs,
+			..Changes::default()
+		};
+		block_bytes::write(&header, &changes, &chained, &mut bytes);
 		if is_whole {
 			unproven.lengthen(&mut bytes);
 		}
-		let new = new_coins(height).expect("the rewards last longer than this");
 		let change = StateChange {
-			spent: &[],
-			outputs: &[transaction::output(&making.to, new, &making.memo)],
+			spent: &spent,
+			outputs: &outputs,
 			hash: header.state,
 			tip: header.id(),
 			ops: Ops::default(),
@@ -508,6 +637,7 @@ mod tests {
 			no_proofs: true,
 			fill: None,
 			fill_blocks: None,
+			full_blocks: false,
 		};
 		assert_eq!(dev, want);
 		dev.check(true).unwrap();
@@ -516,6 +646,8 @@ mod tests {
 		assert_eq!((fill.fill, fill.outputs()), (Some(9), 9));
 		let blocks = told(&[("--debug-fill-blocks", "100000")]).unwrap();
 		assert_eq!(blocks.fill_blocks, Some(MOST_BLOCKS));
+		assert!(told(&[("--debug-full-blocks", "")]).unwrap().full_blocks);
+		assert!(USAGE.contains(&format!("{FULL} a block\n")));
 		assert_eq!(Dev::default().outputs(), 0);
 		// Each in the help, as wide as the rest of it.
 		for (name, opt) in OPTIONS {
@@ -562,6 +694,7 @@ mod tests {
 			("--debug-block-every", "1"),
 			("--no-proofs", ""),
 			("--debug-fill-blocks", "1"),
+			("--debug-full-blocks", ""),
 		] {
 			let dev = told(&[(flag, value)]).unwrap();
 			assert_eq!(
@@ -570,7 +703,10 @@ mod tests {
 			);
 			let mut on = dev;
 			on.network = true;
-			on.no_proofs |= flag == "--debug-fill-blocks";
+			on.no_proofs |= flag == "--debug-fill-blocks" || on.full_blocks;
+			if on.full_blocks {
+				(on.fill_blocks, on.fill) = (Some(1), Some(FULL));
+			}
 			on.check(true).unwrap();
 		}
 		// Blocks made as the node starts aren't proven, and go on a state it has.
@@ -583,6 +719,22 @@ mod tests {
 		(blocks.fill, blocks.genesis) = (None, Some(1));
 		let refused = blocks.check(false).unwrap_err();
 		assert_eq!(refused.code(), &Code::FillBlocksWithoutState);
+		// Full ones have outputs to spend.
+		(blocks.genesis, blocks.full_blocks, blocks.fill_blocks) = (None, true, Some(3));
+		for (outputs, are_enough) in [
+			(None, false),
+			(Some(3 * FULL - 1), false),
+			(Some(3 * FULL), true),
+		] {
+			blocks.fill = outputs;
+			let checked = blocks.check(false);
+			let refused = checked.err().map(|e| e.code().clone());
+			let want = (!are_enough).then_some(Code::FullBlocksWithoutOutputs);
+			assert_eq!(refused, want, "{outputs:?}");
+		}
+		blocks.fill_blocks = None;
+		let refused = blocks.check(false).unwrap_err();
+		assert_eq!(refused.code(), &Code::FullBlocksWithoutOutputs);
 		let both = told(&[
 			("--network", "dev"),
 			("--debug-fill-outputs", "1"),
@@ -737,9 +889,9 @@ mod tests {
 			let mut store = crate::store::open(&dir, &genesis.first(), &rules).unwrap();
 			fill(store.state_mut(), 10).unwrap();
 			for &go in goes {
-				assert!(fill_blocks(&mut store, &genesis, go).unwrap());
+				assert!(fill_blocks(&mut store, &genesis, go, None).unwrap());
 				// There already: none is made.
-				assert!(!fill_blocks(&mut store, &genesis, go).unwrap());
+				assert!(!fill_blocks(&mut store, &genesis, go, None).unwrap());
 			}
 			(dir, store)
 		};
@@ -791,6 +943,69 @@ mod tests {
 		drop((store, other));
 		for dir in [dir, other_dir] {
 			fs::remove_dir_all(&dir).unwrap();
+		}
+	}
+
+	/// Full blocks are as full as they may be, any node takes them, and each spends
+	/// outputs no other did: also if the node was stopped between them.
+	#[test]
+	fn full_blocks_are_made_and_taken() {
+		let first = 2 * FULL + 7;
+		let genesis = of(first);
+		let rules = genesis.rules();
+		let begun = |name: &str| {
+			let dir = temp_dir(name);
+			let mut store = crate::store::open(&dir, &genesis.first(), &rules).unwrap();
+			fill(store.state_mut(), first).unwrap();
+			(dir, store)
+		};
+		let (dir, mut store) = begun("dev-full");
+		for last in [1, 2] {
+			assert!(fill_blocks(&mut store, &genesis, (last, 9), Some(first)).unwrap());
+			assert!(!fill_blocks(&mut store, &genesis, (last, 9), Some(first)).unwrap());
+		}
+		let (other_dir, mut other) = begun("dev-full-other");
+		let mut buf = vec![0; block_bytes::MOST];
+		let mut spent = Vec::with_capacity(crate::state::MAX_CHANGES);
+		for height in 1..=2 {
+			let header = store.header(height).unwrap().unwrap();
+			let bytes = store.block(height, &mut buf).unwrap().unwrap();
+			let tip = Tip {
+				header: *other.tip(),
+				times: &[other.tip().time],
+				next: other.state().next_position(),
+			};
+			let any = |_: &[u8], _: &Hash, _: &Hash| true;
+			let now = header.time;
+			let checked = crate::block_check::check(&rules, &tip, now, bytes, &mut spent, any);
+			let change = checked.unwrap().change;
+			other.extend(&header, bytes, change).unwrap();
+			assert_eq!(spent.len() as u64, FULL);
+			// Not one more would fit, with what it makes.
+			let body = bytes.len() - crate::mining::Unproven::LONG;
+			assert!(body > MAX_BODY - SPEND - OUTPUT, "{body}");
+		}
+		assert_eq!(other.tip(), store.tip());
+		assert_eq!(other.state().hash(), store.state().hash());
+		drop((store, other));
+		for dir in [dir, other_dir] {
+			fs::remove_dir_all(&dir).unwrap();
+		}
+	}
+
+	#[test]
+	fn each_first_output_is_spent_once() {
+		for outputs in [1, 2, 5, 618, 1_000, 2_000] {
+			let third = outputs / 3;
+			let mut spends = Spends::new(outputs, 0);
+			let mut all: Vec<u64> = spends.next(third).collect();
+			assert_eq!(spends.left(), outputs - third);
+			// Another goes on where this one stopped.
+			let mut rest = Spends::new(outputs, third);
+			all.extend(rest.next(outputs - third));
+			assert_eq!(rest.left(), 0);
+			all.sort_unstable();
+			assert!(all.into_iter().eq((0..outputs).map(position)), "{outputs}");
 		}
 	}
 

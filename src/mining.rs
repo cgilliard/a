@@ -880,7 +880,7 @@ pub(crate) struct Unproven {
 #[cfg(any(test, feature = "dev"))]
 impl Unproven {
 	/// How long a real one is: they're 415 to 421 KB, whatever's proven.
-	const LONG: usize = 419_000;
+	pub(crate) const LONG: usize = 419_000;
 	const _LONG: () = assert!(Self::LONG <= crate::chained::PROOF_MOST);
 	/// What it's a proof by.
 	const NAME: Hash = *b"tabminer: a block with no proof.";

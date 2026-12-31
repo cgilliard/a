@@ -9,6 +9,9 @@ name: Scale
 # outputs from another at a sync point, on the dev network, by the chain's
 # real proof, and the blocks after it. CI runs it at 2 million for every push.
 #
+# And full blocks applied (tests/scale.rs too): a node with a state of 180 million
+# outputs takes ten full blocks from another. CI runs it at 2 million for every push.
+#
 # And the header sync (tests/scale.rs too): a new node syncs a year of headers
 # from another. CI runs it on Linux for every push.
 #
@@ -16,7 +19,7 @@ name: Scale
 # that of a week ago, on the same machine, so a slow one does fail this. CI has
 # two minutes of it for every push, held only to limits.
 #
-# The first three run on macOS in macos.yml: its runners are often not to be
+# The first four run on macOS in macos.yml: its runners are often not to be
 # had, and this run then failed for that alone.
 on:
   schedule:
@@ -29,7 +32,7 @@ on:
         description: "Unspent outputs, at about 75 bytes of disk each"
         default: "100000000"
       sync_outputs:
-        description: "Outputs in the full sync's state, at about 75 bytes of disk each for each of two nodes"
+        description: "Outputs in the state of the full sync, and of full blocks applied, at about 75 bytes of disk each for each of two nodes"
         default: "180000000"
       older:
         description: "The commit whose node the load test compares with (none: a week ago's)"
@@ -91,16 +94,17 @@ jobs:
           name: storage-bench-${{ matrix.name }}
           path: bench.txt
 
-  full-sync:
-    name: full sync (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+  # The full sync, and full blocks applied.
+  large-state:
+    name: ${{ matrix.test.name }} (${{ matrix.system.name }})
+    runs-on: ${{ matrix.system.os }}
     # Under the six hours a job may have, so what it measured is printed even
     # if it's slow.
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        include:
+        system:
           - name: linux-x64
             os: ubuntu-latest
           - name: linux-arm64
@@ -109,6 +113,13 @@ jobs:
             os: windows-latest
           - name: windows-arm64
             os: windows-11-arm
+        test:
+          - name: full sync
+            run: a_fresh_node_takes_a_large_state
+            file: full-sync
+          - name: full blocks applied
+            run: full_blocks_are_applied_on_a_large_state
+            file: full-blocks-applied
     env:
       TABMINER_SCALE_OUTPUTS: ${{ inputs.sync_outputs || '180000000' }}
       TABMINER_SCALE_MINUTES: 330
@@ -151,7 +162,7 @@ jobs:
           "TEMP=$dir" >> $env:GITHUB_ENV
       - run: |
           cargo test --release --locked --features dev --test scale -- \
-            --ignored --nocapture a_fresh_node_takes_a_large_state \
+            --ignored --nocapture ${{ matrix.test.run }} \
             | tee scale.txt
       - name: Room left
         if: always()
@@ -160,7 +171,7 @@ jobs:
         if: always()
         run: |
           {
-            echo '### ${{ matrix.name }}'
+            echo '### ${{ matrix.test.name }}, ${{ matrix.system.name }}'
             echo '```'
             grep '^SCALE ' scale.txt || true
             echo '```'
@@ -168,7 +179,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: full-sync-${{ matrix.name }}
+          name: ${{ matrix.test.file }}-${{ matrix.system.name }}
           path: scale.txt
 
   header-sync:

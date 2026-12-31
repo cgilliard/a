@@ -191,6 +191,8 @@ pub enum Code {
 	FillBlocksWithProofs,
 	/// `--debug-fill-blocks` with `--debug-genesis-outputs`.
 	FillBlocksWithoutState,
+	/// `--debug-full-blocks` without `--debug-fill-blocks`, or enough outputs to spend.
+	FullBlocksWithoutOutputs,
 	/// The dev network's first state was left half made, as the node was
 	/// stopped while making it.
 	DevStateHalfMade,
@@ -455,6 +457,9 @@ impl fmt::Display for Code {
 			}
 			Code::FillBlocksWithoutState => f.write_str(
 				"--debug-fill-blocks needs the state: not with --debug-genesis-outputs",
+			),
+			Code::FullBlocksWithoutOutputs => f.write_str(
+				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 31499",
 			),
 			Code::VerboseWithoutRequestLog => {
 				f.write_str("--verbose-request-log is of the request log: not with --disable-request-log")
@@ -832,6 +837,10 @@ mod tests {
 				"--debug-fill-blocks needs the state: not with --debug-genesis-outputs",
 			),
 			(
+				Code::FullBlocksWithoutOutputs,
+				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 31499",
+			),
+			(
 				Code::VerboseWithoutRequestLog,
 				"--verbose-request-log is of the request log: not with --disable-request-log",
 			),
@@ -1207,6 +1216,7 @@ mod tests {
 				| Code::BlockEveryWithoutMine
 				| Code::FillBlocksWithProofs
 				| Code::FillBlocksWithoutState
+				| Code::FullBlocksWithoutOutputs
 				| Code::VerboseWithoutRequestLog
 				| Code::DevStateHalfMade
 				| Code::InvalidSize(_)

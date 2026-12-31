@@ -11,7 +11,7 @@ use crate::blocks;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::page_file::Disk;
-use crate::state::{self, MAX_REORG};
+use crate::state::{self, MAX_REORG, StateView};
 use crate::touch;
 
 /// A block of the chain: its height and id. Before the first, the id is zeros,
@@ -91,10 +91,14 @@ impl Way {
 
 /// The block that the state is after, by `state`, and the next position there.
 pub fn tip_of<D: Disk>(state: &mut state::Reader<D>) -> Result<(At, u64), Error> {
-	let view = state.view()?;
+	Ok(tip_in(&state.view()?))
+}
+
+/// The same, as `view` has it.
+pub fn tip_in<D: Disk>(view: &StateView<'_, D>) -> (At, u64) {
 	let state = view.reading();
 	let height = u32::try_from(state.blocks()).unwrap_or(u32::MAX);
-	Ok(((height, state.tip()), state.next_position()))
+	((height, state.tip()), state.next_position())
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Something to do to the chain, with the store to do it to.
 pub struct Order {
@@ -50,6 +51,8 @@ pub enum Task {
 pub struct Done {
 	pub store: Box<Store<File>>,
 	pub came: Result<Came, Error>,
+	/// How long it took.
+	pub took: Duration,
 }
 
 /// What came of an order.
@@ -89,6 +92,7 @@ impl Applier {
 
 	/// Carries `order` out. Allocates nothing, but to build an error.
 	pub fn carry_out(&mut self, order: Order) -> Done {
+		let began = Instant::now();
 		let Order { mut store, task } = order;
 		let came = match task {
 			Task::Take { block, secs } => self.take(&mut store, &block, secs),
@@ -107,7 +111,8 @@ impl Applier {
 				tidied.map(|()| Came::Tidied)
 			}
 		};
-		Done { store, came }
+		let took = began.elapsed();
+		Done { store, came, took }
 	}
 
 	fn take(&mut self, store: &mut Store<File>, block: &[u8], secs: u64) -> Result<Came, Error> {
@@ -177,7 +182,7 @@ mod tests {
 			};
 			assert!(orders.send(Order { store, task }).is_ok());
 			let came;
-			Done { store, came } = done.recv().unwrap();
+			Done { store, came, .. } = done.recv().unwrap();
 			assert_eq!(came.unwrap(), Came::Refused(Refused::Unread));
 			assert_eq!(*store.tip(), begins.first());
 			// The block isn't held on to: its room is used again.
@@ -186,7 +191,7 @@ mod tests {
 		// What can't be done isn't the block's doing: the node can't go on.
 		let task = Task::Undo;
 		assert!(orders.send(Order { store, task }).is_ok());
-		let Done { store, came } = done.recv().unwrap();
+		let Done { store, came, .. } = done.recv().unwrap();
 		assert_eq!(*came.unwrap_err().code(), Code::NothingToUndo);
 		drop(orders);
 		thread.join().unwrap();

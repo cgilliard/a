@@ -33,7 +33,7 @@ use crate::console::{self, Desk, Reply, Request};
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::filing::Small;
-use crate::follow::{At, Way, tip_of};
+use crate::follow::{At, Way, tip_in, tip_of};
 use crate::logger::Logger;
 use crate::mempool;
 use crate::mining;
@@ -41,7 +41,7 @@ use crate::name::Record;
 use crate::page_file::Disk;
 use crate::panic_log::named_thread;
 use crate::pool::{self, Refusal, Texts};
-use crate::state::{self, MAX_CHANGES};
+use crate::state::{self, MAX_CHANGES, StateView};
 use crate::touch;
 use crate::wallet::{StampsSent, Wallet};
 use std::fmt;
@@ -173,7 +173,7 @@ impl<D: Disk> Teller<D> {
 
 	/// The state as it is now.
 	#[cfg(test)]
-	pub(crate) fn state_view(&mut self) -> state::StateView<'_, D> {
+	pub(crate) fn state_view(&mut self) -> StateView<'_, D> {
 		self.state.view().unwrap()
 	}
 
@@ -254,11 +254,12 @@ impl<D: Disk> Book<D> {
 		secs: u64,
 		out: &mut impl Out,
 	) -> Result<(), Error> {
-		let (tip, next) = tip_of(state)?;
+		let view = state.view()?;
 		if !std::mem::replace(&mut self.begun, true) {
+			let (tip, next) = tip_in(&view);
 			self.begin(tip, next);
 			let blocks = tip.0.saturating_sub(self.at.0);
-			if self.go_to((tip, next), state, secs)? && blocks > 0 {
+			if self.go_to(view, secs)? && blocks > 0 {
 				out.log(format_args!(
 					"The wallet followed {blocks} blocks it hadn't, to {}",
 					tip.0
@@ -271,7 +272,7 @@ impl<D: Disk> Book<D> {
 			}
 			return Ok(());
 		}
-		self.go_to((tip, next), state, secs)?;
+		self.go_to(view, secs)?;
 		Ok(())
 	}
 
@@ -290,20 +291,17 @@ impl<D: Disk> Book<D> {
 		}
 	}
 
-	/// Goes through the blocks from the last it's gone through to `tip`, with `next` the
-	/// next position there: whether there's a way. If not, it's to read the state.
-	fn go_to(
-		&mut self,
-		(tip, next): (At, u64),
-		state: &mut state::Reader<D>,
-		secs: u64,
-	) -> Result<bool, Error> {
+	/// Goes through the blocks from the last it's gone through to the one that the state
+	/// is after in `view`: whether there's a way. If not, it's to read the state.
+	fn go_to(&mut self, view: StateView<'_, D>, secs: u64) -> Result<bool, Error> {
+		let (tip, next) = tip_in(&view);
 		if self.at == tip {
 			return Ok(true);
 		}
-		let there = self.way.find(self.at, tip, &mut self.blocks)?
-			&& self.undo(next, state)?
-			&& self.take(secs)?;
+		let undone = self.way.find(self.at, tip, &mut self.blocks)? && self.undo(next, &view)?;
+		// (The blocks ahead may be many, and no view's to be held for long.)
+		drop(view);
+		let there = undone && self.take(secs)?;
 		if !there {
 			self.read_anew(tip, next);
 		}
@@ -311,14 +309,16 @@ impl<D: Disk> Book<D> {
 	}
 
 	/// Goes back to where the way parts from the blocks it's gone through, if it does.
-	/// The next position at the way's end is `next`. False if a block on it isn't there.
+	/// `view` is of the state at the way's end, where the next position is `next`. False if
+	/// a block on it isn't there.
 	///
 	/// The wallet has what those blocks spent of its, if it was following them. But what
 	/// was spent before it read the state isn't there to be read. So of a block that it
 	/// may not have followed ([`Book::unsure`]), what it spent is looked for in the state
-	/// there is now. What isn't there now either has been spent on the way: then it's
-	/// that block that it's unsure of.
-	fn undo(&mut self, next: u64, state: &mut state::Reader<D>) -> Result<bool, Error> {
+	/// at the way's end. What isn't there either has been spent on the way: then it's
+	/// that block that it's unsure of. (Not in the state as it is by now: what's spent
+	/// there may be by a block that's not on the way, and is undone before it's gone to.)
+	fn undo(&mut self, next: u64, view: &StateView<'_, D>) -> Result<bool, Error> {
 		if self.way.behind.is_empty() && self.next.is_some() {
 			return Ok(true);
 		}
@@ -342,7 +342,6 @@ impl<D: Disk> Book<D> {
 		if height >= self.unsure {
 			return Ok(true);
 		}
-		let view = state.view()?;
 		let now = view.reading();
 		for at in 0..self.way.behind.len() {
 			let at = self.way.behind[at];
@@ -1031,6 +1030,25 @@ pub(crate) mod tests {
 	#[test]
 	fn what_was_spent_before_a_wallet_read_the_state_is_its_own_again_once_undone() {
 		[false, true].into_iter().for_each(spent_before);
+	}
+
+	#[test]
+	fn a_coin_spent_past_where_the_wallet_goes_is_its_own_once_that_s_undone() {
+		let mut world = World::new("teller-past", &worth(&[true; 4]));
+		// It's spent before the wallet reads the state; and then that's undone.
+		world.chain.block(&[1], &[], &[]);
+		world.settled();
+		assert_eq!(world.wallet().outputs().len(), 3);
+		world.chain.undo(1);
+		world.chain.block(&[], &[], &[]);
+		let Teller { book, state, .. } = &mut world.teller;
+		let view = state.view().unwrap();
+		// As the wallet goes there, another block spends it; which is undone too.
+		world.chain.block(&[1], &[], &[]);
+		assert!(book.as_mut().unwrap().go_to(view, 0).unwrap());
+		world.chain.undo(1);
+		world.settled();
+		assert_eq!(world.wallet().outputs().len(), 4);
 	}
 
 	#[test]

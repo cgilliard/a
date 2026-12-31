@@ -2283,6 +2283,9 @@ otherwise.
   only the headers, whose work is for the chain's proof to state, so it isn't
   done. Nor does each wait for the disk. So a year of them takes about a minute
   to make.
+- `--debug-full-blocks` (with `--debug-fill-blocks`, and `--debug-fill-outputs` for
+  enough of them): each of those blocks is as full as one may be. It spends 31,499 of
+  the first outputs, from all over the state and each once, and makes as many.
 
 **The full sync test** (`tests/scale.rs`, `a_fresh_node_takes_a_large_state`)
 runs two nodes, each its own process, at 127.0.0.1: one writes the first
@@ -2296,13 +2299,25 @@ each node's disk, and the most memory each had (`platform::memory_of`). CI
 runs it at 2 million outputs for every push, and every night on every
 platform at 180 million (`scale.yml`).
 
+**The full blocks test** (`tests/scale.rs`, `full_blocks_are_applied_on_a_large_state`)
+runs two nodes likewise, without proofs, both with the same first outputs in their
+state: one makes ten full blocks as it starts, and the other takes them from it. It
+fails if the other doesn't take each in turn, if one isn't full, or over the memory
+bound. It reports how long the other took to apply each, which every node also logs
+(`Took block …, applied in 0.612 s`): from having the block's bytes and its proof
+checked to having all of it on the disk. On a laptop, at 2 million outputs, that's
+0.33 s half the time (2026-12-31). CI runs it at 2 million outputs for every push, and
+every night on every platform at 180 million. (The storage benchmark,
+`tests/store_bench.rs`, times the state alone, with blocks of other kinds too, and
+undoing them.)
+
 **The header sync test** (`tests/scale.rs`, `a_new_node_syncs_a_year_of_headers`)
 runs two nodes likewise, without proofs: one makes a chain of a year of blocks
 (52,560), and a new node syncs its headers, takes the state at the sync point, and
 the blocks after it. It fails if the new node syncs to another tip, takes a
 block below the point or misses one after it, or goes over the memory bound. It
-reports how long making the chain, the headers and the whole sync took, and disk
-and memory as above. On an x86-64 laptop, both nodes on it: the headers (12 MB)
+reports how long making the chain, the headers, the state, the blocks after it and the
+whole sync took, and disk and memory as above. On an x86-64 laptop, both nodes on it: the headers (12 MB)
 in 0.1 to 0.2 s and all of it in about 3 s, or 1 to 1.4 s and 6 s when the OS drops
 many packets. CI runs it for every push, and every night on every platform.
 
@@ -2900,7 +2915,7 @@ block to be applied, and nothing in the node waits for it.
   - If the node stops first, it begins again.
 - **What was spent before the wallet read the state** isn't known to it, as the state only
   has what's unspent. If the block that spent it is undone, it's unspent again: so for
-  such a block, what it spent is looked for in the state there is now. The same goes for
+  such a block, what it spent is looked for in the state at the tip it's going to. The same goes for
   names it handed on.
 - **It writes its file itself,** and waits for the disk: before an answer that says
   something was changed is given. When only the last block followed is new, a minute at
@@ -3687,6 +3702,7 @@ and correctness comes from always being able to recover from that.
 | Storage benchmark (`tests/store_bench.rs`): opening the state and applying full blocks at 180 million outputs, in a CI job of its own; the real state, with its hashes and undo records; every night on all platforms at 100 million | done |
 | Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
 | The dev network (`dev`, the `dev` feature): a first header of many outputs, written or only their root, sync points closer, mining to a height, blocks without proofs (`--no-proofs`); and the full sync test (`tests/scale.rs`), a new node taking a state from another by the real proof, in CI at 2 million outputs and every night at 180 million on every platform | done |
+| The full blocks test (`tests/scale.rs`): a node with a large state takes full blocks from another that made them as it started (`--debug-full-blocks`), and says how long each took to apply, in CI at 2 million outputs and every night at 180 million on every platform | done |
 | The header sync test (`tests/scale.rs`): a new node syncs a year of headers from another that made them as it started (`--debug-fill-blocks`), in CI and every night on every platform | done |
 | Payment channels between three nodes of the dev network, made of policies as other wallets would (`tests/channels.rs`), with blocks proven and not, in a CI job of their own: see [Policies](policies.md) | done |
 | Reading pages ahead (`read_ahead`) | done, used by `state` |
