@@ -484,7 +484,7 @@ mod tests {
 		let mut open = came().registers;
 		open.head(&DEV, &[7; 32]).unwrap();
 		open.signer(&A).unwrap();
-		open.output(&output(&A, 5, &[1; 4])).unwrap();
+		open.output(&output(&A, 5, &[1; 16])).unwrap();
 		(open.spent, open.count) = ((1 << 100) + 6, 12);
 		let whole = Registers {
 			id: open.body,

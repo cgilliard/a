@@ -37,7 +37,7 @@
 //! piece: 0, then how many records (2), then for each, by place:
 //!          its place less the part's first (as many bytes as its
 //!          height takes, `place_bytes`) | the record's value (an
-//!          output 44, a name's record 128, a slot 76)
+//!          output 56, a name's record 128, a slot 76)
 //! ```
 //!
 //! Numbers are little-endian. A unit is checked whole: only the one that's
@@ -171,7 +171,7 @@ const LIST_MOST: usize = 1 + LIST * HASH;
 pub const MOST: usize = TOP_HEAD + Tree::Outputs.piece_most();
 
 const _: () = {
-	assert!(Tree::Outputs.piece_most() == 102_403 && MOST == 102_475);
+	assert!(Tree::Outputs.piece_most() == 126_979 && MOST == 127_051);
 	assert!(Tree::Names.piece_most() == 73_731 && Tree::Slots.piece_most() == 79_875);
 	assert!(LIST_MOST <= Tree::Slots.piece_most());
 	assert!(PIECE_OUTPUTS < 1 << (8 * COUNT));
@@ -989,7 +989,7 @@ pub(crate) mod tests {
 		let header = point_header(9, next, state(&outputs));
 		let head = TopHead { next, ..head };
 		put_top_piece(head, &expected, &mut bytes);
-		assert_eq!(bytes.len(), 72 + 3 + 3 * 50);
+		assert_eq!(bytes.len(), 72 + 3 + 3 * 62);
 		let taken = take_top(&tree, &header, &bytes, &mut hashes, &mut records);
 		let top = Top {
 			head,
@@ -1055,7 +1055,7 @@ pub(crate) mod tests {
 			for places in [&[][..], &[0], &[size - 1], &[5, 6, size / 2], &all, &spread] {
 				let (expected, hash) = piece(unit, places);
 				put_piece::<Outputs>(unit, &expected, &mut bytes);
-				assert_eq!(bytes.len(), 3 + (place + 44) * places.len());
+				assert_eq!(bytes.len(), 3 + (place + OUTPUT) * places.len());
 				assert!(take(&bytes, next, &hash, &mut records));
 				assert!(records == expected);
 				let read = read_unit(&tree, unit, next, &hash, &bytes, &mut hashes, &mut records);

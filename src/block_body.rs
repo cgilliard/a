@@ -377,7 +377,7 @@ mod tests {
 	type Unspent = BTreeMap<u64, Output>;
 
 	fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 4])
+		output(address, value, &[9; 16])
 	}
 
 	/// Three outputs there are to spend.
@@ -644,7 +644,11 @@ mod tests {
 			// Someone else's.
 			(there.clone(), A, Code::OutputDiffers(8)),
 			(with(5, paid(&A, 201)), A, Code::OutputDiffers(5)),
-			(with(5, output(&A, 200, &[8; 4])), A, Code::OutputDiffers(5)),
+			(
+				with(5, output(&A, 200, &[8; 16])),
+				A,
+				Code::OutputDiffers(5),
+			),
 		] {
 			let (Code::OutputMissing(at) | Code::OutputDiffers(at)) = code else {
 				unreachable!();
@@ -683,11 +687,11 @@ mod tests {
 		let spends = spend(&there, A, &(0..100).collect::<Vec<_>>(), &[]);
 		let makes = Draft::new(&[], &[paid(&A, 1); 1000]).unwrap();
 		let allocations = allocations_during(|| {
-			for _ in 0..35 {
+			for _ in 0..28 {
 				add(&mut body, &there, &makes).unwrap();
 			}
-			// 35,000 bytes are left: 58 times 600, and 200.
-			for _ in 0..58 {
+			// 7,000 bytes are left: 11 times 600, and 400.
+			for _ in 0..11 {
 				add(&mut body, &there, &spends).unwrap();
 			}
 		});
@@ -695,7 +699,7 @@ mod tests {
 		// Outside what's counted: an error allocates for its backtrace, with
 		// RUST_BACKTRACE set.
 		assert_eq!(error(add(&mut body, &there, &spends)), Code::BlockTooLong);
-		assert_eq!((body.spent.len(), body.outputs.len()), (5800, 35_000));
+		assert_eq!((body.spent.len(), body.outputs.len()), (1100, 28_000));
 		// Nearly all spends: these are there already.
 		body.clear();
 		assert_eq!(body.left_over(0).unwrap(), 0);

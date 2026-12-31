@@ -52,10 +52,8 @@ use std::sync::{Arc, Mutex};
 pub const DIR: &str = "files";
 /// Why each is held: in the data dir.
 pub const INDEX: &str = "files.dat";
-const VERSION: u8 = 2;
+const VERSION: u8 = 1;
 const ENTRY: usize = 32 + 8 + 1 + 4 + 4;
-/// Version 1's, read still: it had no files held as ours.
-const ENTRY_1: usize = 32 + 8 + 1 + 4;
 
 pub const CHUNK: usize = crate::blake3::CHUNK_LEN;
 /// The chunks of a section: what's fetched, and checked, at once.
@@ -773,26 +771,18 @@ fn encode(held: &[Held], out: &mut Vec<u8>) {
 fn decode(bytes: &[u8]) -> Option<Vec<Held>> {
 	let (&version, rest) = bytes.split_first()?;
 	let (count, rest) = rest.split_first_chunk::<4>()?;
-	let size = match version {
-		1 => ENTRY_1,
-		VERSION => ENTRY,
-		_ => return None,
-	};
 	let count = u32::from_le_bytes(*count) as usize;
-	if rest.len() != count.checked_mul(size)? {
+	if version != VERSION || rest.len() != count.checked_mul(ENTRY)? {
 		return None;
 	}
 	let mut held: Vec<Held> = Vec::with_capacity(count);
-	for entry in rest.chunks_exact(size) {
+	for entry in rest.as_chunks::<ENTRY>().0 {
 		let one = Held {
 			hash: entry[..32].try_into().ok()?,
 			len: u64::from_le_bytes(entry[32..40].try_into().ok()?),
 			whys: entry[40],
 			until: u32::from_le_bytes(entry[41..45].try_into().ok()?),
-			ours_until: match entry.get(45..49) {
-				Some(bytes) => u32::from_le_bytes(bytes.try_into().ok()?),
-				None => 0,
-			},
+			ours_until: u32::from_le_bytes(entry[45..49].try_into().ok()?),
 		};
 		if one.whys == 0
 			|| one.whys & !WHYS != 0
@@ -1510,8 +1500,6 @@ mod tests {
 		assert!(files.release(&a, Why::Added));
 		assert!(!files.release(&a, Why::Added));
 		assert!(files.held().is_empty());
-		// Version 1's index is read: it's as this one, but for the last 4
-		// bytes of each entry.
 		let one = Held {
 			hash: [1; 32],
 			len: 5,
@@ -1519,10 +1507,6 @@ mod tests {
 			until: 0,
 			ours_until: 0,
 		};
-		let mut old = encoded(&[one]);
-		old[0] = 1;
-		old.truncate(old.len() - 4);
-		assert_eq!(decode(&old), Some(vec![one]));
 		let ours = Held {
 			whys: 8,
 			ours_until: 77,

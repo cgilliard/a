@@ -6,10 +6,10 @@
 //! Numbers are little-endian.
 //!
 //! ```text
-//! output (44):
+//! output (56):
 //!    0..32  address: the owner's public key
 //!   32..40  value
-//!   40..44  memo
+//!   40..56  memo
 //! transaction:
 //!   how many signers (4) | how many outputs (4) | how many operations on
 //!   names (2) | how many policies (2)
@@ -18,8 +18,8 @@
 //!   for each policy, by address, but one that binds the outputs last:
 //!                              what's shown of it, as below
 //!   for each input, by signer, then policy, and then position:
-//!                              position (6) | value (8) | memo (4)
-//!   for each output:           the output (44)
+//!                              position (6) | value (8) | memo (16)
+//!   for each output:           the output (56)
 //!   for each operation:        as `name` has it: the commit, then the
 //!                              reveals by the name's place, and then the
 //!                              updates, by signer or policy and then the
@@ -101,7 +101,7 @@ use crate::state_tree::{OUTPUT, Output};
 /// What an output is paid to: a public key's bytes.
 pub type Address = [u8; PUBLIC_KEY_SIZE];
 
-pub const MEMO: usize = 4;
+pub const MEMO: usize = 16;
 /// Set by whoever makes an output: the number the recipient asked for, to
 /// tell their payments apart, or zeros. The chain doesn't look at it.
 pub type Memo = [u8; MEMO];
@@ -1155,7 +1155,7 @@ mod tests {
 		let transaction = Transaction::read(draft.as_bytes()).unwrap();
 		assert_eq!(
 			hex(&transaction.commitment(&DEV)),
-			"d1dbab016b4f5b1094449c1692396da3ddccd1530629e420578871e4219fec71"
+			"d377569f26d76a42b7a9571c90cd5ebd9b3e696284d8c61ce3034a166de72003"
 		);
 		assert_ne!(transaction.commitment(&DEV), transaction.commitment(&MAIN));
 	}
@@ -1163,7 +1163,7 @@ mod tests {
 	#[test]
 	fn the_parts_of_an_output() {
 		let output = output(&A, 5, &[7; MEMO]);
-		let expected = [&[1; 32][..], &[5, 0, 0, 0, 0, 0, 0, 0], &[7; 4]].concat();
+		let expected = [&[1; 32][..], &[5, 0, 0, 0, 0, 0, 0, 0], &[7; 16]].concat();
 		assert_eq!(output[..], expected);
 		assert_eq!(address(&output), &A);
 		assert_eq!((value(&output), memo(&output)), (5, [7; MEMO]));
@@ -1173,7 +1173,7 @@ mod tests {
 	fn reading_gives_what_was_written() {
 		let draft = example();
 		let bytes = draft.as_bytes();
-		assert_eq!(bytes.len(), 12 + 2 * 38 + 3 * 18 + 2 * 44 + 2 * 6208);
+		assert_eq!(bytes.len(), 12 + 2 * 38 + 3 * 30 + 2 * 56 + 2 * 6208);
 		let transaction = Transaction::read(bytes).unwrap();
 		let spends: Vec<_> = transaction.spends().collect();
 		assert_eq!(
@@ -1374,7 +1374,7 @@ mod tests {
 		let draft = Draft::with_names(&inputs, &change, &ops, &[(A, bob)]).unwrap();
 		let bytes = draft.as_bytes();
 		let all = name::COMMIT_BYTES + 2 * name::REVEAL_BYTES + name::UPDATE_BYTES;
-		assert_eq!(bytes.len(), 12 + 38 + 18 + 44 + all + 6208);
+		assert_eq!(bytes.len(), 12 + 38 + 30 + 56 + all + 6208);
 		let transaction = Transaction::read(bytes).unwrap();
 		let mut sorted = ops.to_vec();
 		sorted.sort_by_key(op_order);
@@ -1387,7 +1387,7 @@ mod tests {
 		assert_eq!(transaction.fee(), Some(1000));
 		// Each operation's bytes are signed.
 		let commitment = transaction.commitment(&DEV);
-		let start = 12 + 38 + 18 + 44;
+		let start = 12 + 38 + 30 + 56;
 		for at in start..start + all {
 			let mut bytes = bytes.to_vec();
 			bytes[at] ^= 1;
@@ -1501,7 +1501,7 @@ mod tests {
 		assert_eq!(owners, [A, B]);
 		// An operation cut short, or of no kind, is no transaction.
 		let mut bytes = named(paid, &[out], &[commit(1)]);
-		let at = 12 + 38 + 18 + 44;
+		let at = 12 + 38 + 30 + 56;
 		bytes[at] = 9;
 		assert_eq!(error(Transaction::read(&bytes)), Code::TransactionLength);
 		let bytes = named(paid, &[out], &[commit(1)]);
@@ -1715,7 +1715,7 @@ mod tests {
 	fn policies_are_read_as_written() {
 		let draft = with_policies();
 		let bytes = draft.as_bytes();
-		assert_eq!(bytes.len(), AFTER + 4 * 18 + 3 * 44 + 4 * 6208);
+		assert_eq!(bytes.len(), AFTER + 4 * 30 + 3 * 56 + 4 * 6208);
 		let transaction = Transaction::read(bytes).unwrap();
 		let address = Policy(&policy::tests::example()).address();
 		let spends: Vec<_> = transaction.spends().collect();
@@ -1749,7 +1749,7 @@ mod tests {
 		// separate implementation.
 		assert_eq!(
 			hex(&transaction.commitment(&DEV)),
-			"575b68450f8076c6187668acae36bf8bc6dff88c51b545e9e7889dc225aea7ea"
+			"d016f29345d97819f5c0e1b50e135a7700fec2ff1bccebcb26d835b17b2a43cb"
 		);
 		// Whose signatures it has, and of what.
 		let id = [1; 32];

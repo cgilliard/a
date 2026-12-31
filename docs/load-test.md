@@ -283,8 +283,9 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 ### The same, with full blocks
 
 **[done]** `make blocks` is the same load of payments, but each block is as full as one
-may be: 2 MB, with about 31,500 outputs spent and as many made, or 12,600 payments of 2.5
-inputs and 2.5 outputs. A block comes every 30 s if not told otherwise.
+may be: 2 MB, with about 25,400 outputs spent and as many made, or 10,160 payments of 2.5
+inputs and 2.5 outputs. (Until 2026-12-31, with a memo of 4 bytes, 31,500 and 12,600.) A
+block comes every 30 s if not told otherwise.
 
 ```
 target/release/make blocks --for 3m --signatures kept.sigs blocks.log

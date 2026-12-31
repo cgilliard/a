@@ -187,18 +187,18 @@ any state:
 | 13 | `GET_HEADERS` | 1, 85 to 145 bytes | The asker sends; the responder sends `HEADERS` | Asks for runs of parts of a batch of 2,048 headers of the chain to a tip, laid out as `GET_BLOCK` is; see [Header sync](#header-sync). *(Decided.)* |
 | 14 | `HEADERS` | 1..410 | The asker | A part of a batch: 5 whole headers (the last part fewer), answering a `GET_HEADERS`. *(Decided.)* |
 | 15 | `GET_STATE` | 1, 99 to 159 bytes | The asker sends; the responder sends `STATE` | Asks for runs of parts of a unit of the state at a sync point, laid out as `GET_BLOCK` is but for the unit's tree, height and index in place of the height; see [State download](#state-download). *(Implemented: served.)* |
-| 16 | `STATE` | 1..75 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
+| 16 | `STATE` | 1..93 | The asker | A part of a unit of the state, as `BLOCK_FRAGMENT` is of a block, answering a `GET_STATE`. *(Implemented: sent.)* |
 | 17 | `GOODBYE` | 1, exactly 22 bytes | Timer thread sends; reader handles | "Goodbye": the sender dropped the connection on purpose (it let go of a seed, or banned the receiver), carrying the receiver's challenge. Never answered; see [Liveness](#liveness-ping-and-pong). *(Implemented.)* |
 | 18 | `HAVE` | 1, at most 1,390 bytes | Mempool thread | Up to 38 ids of transactions in the sender's pool, with their lengths, carrying the receiver's challenge. *(Proposed.)* |
 | 19 | `GET_TX` | 1, 85 to 145 bytes | The asker sends; the responder sends `TX_FRAGMENT`s | Asks for runs of parts of a transaction, laid out as `GET_BLOCK` is. *(Proposed.)* |
 | 20 | `GET_LEAVES` | 1, 86 to 146 bytes | The asker sends, for a fetch the operator asked for (`aux get`), and for each block under the follow rules, that for stamps among them; the responder sends `LEAVES` | Asks for runs of parts of the answer for a position of a block's aux tree, laid out as `GET_BLOCK` is but for the position's depth (1) and index (4, little-endian) in place of the height. Not of the chain's rules; see [Aux leaves](aux-leaves.md). *(Implemented.)* |
-| 21 | `LEAVES` | 1..75 | The asker | A part of the answer, as `STATE` is of a unit: up to 2,048 leaves, or 16 hashes and up to 8 leaves above them, checked whole against the hash the asker holds. *(Implemented.)* |
+| 21 | `LEAVES` | 1..93 | The asker | A part of the answer, as `STATE` is of a unit: up to 2,048 leaves, or 16 hashes and up to 8 leaves above them, checked whole against the hash the asker holds. *(Implemented.)* |
 | 23 | `FOLLOWS` | 1, 23 to 53 bytes | Network thread: sent once connected, if the node follows anything, and to every peer whenever its rules change | The subtrees of blocks' aux trees the sender follows: a count (at most 5), then for each a depth (1), an index (4, little-endian) and whether it follows files (1); none overlapping. Carries the receiver's challenge. See [Aux leaves](aux-leaves.md#following). *(Implemented.)* |
 | 24 | `GET_FOLLOWERS` | 1, exactly 1,400 bytes | Any node or wallet, to find a protocol's nodes; this node asks while fewer than 2 of its peers follow a subtree it does | "Which nodes do you know that follow this?": a depth (1) and index (4), padded to the largest packet, so the answer is never larger. Answered at most once a second a peer. *(Implemented.)* |
 | 25 | `FOLLOWERS` | 1, 29 to 1,229 bytes | Network thread | The answer: the position, then a count (2) and up to 200 addresses (6 each) of the answerer's other peers whose `FOLLOWS` overlap it; addresses on the answerer's own network only to an asker on it. Ignored unless asked for; the asker tries 2 of them. *(Implemented.)* |
 | 26 | `HAVE_LEAVES` | 1, exactly 59 bytes | Network thread | "I hold the leaves of this block under this subtree": the block's id (32), the subtree's depth (1) and index (4, little-endian): sent, as the sender comes to hold them (by mining or fetching), to the peers that follow an overlapping subtree. Never what they are: a peer fetching them asks the sender next; one that isn't, for a block among its last 8, under a rule of its own, fetches them; otherwise it's dropped. *(Implemented.)* |
 | 27 | `GET_FILE` | 1, 97 to 157 bytes | The asker sends, only for a fetch the operator asked for (`file get`, or a follow rule with `files`); the responder sends `FILE` | Asks for runs of parts of the answer for a part of a held file's tree, laid out as `GET_BLOCK` is but for the file's BLAKE3 hash in place of the block's id, and the part's first chunk and count of chunks (8 each, little-endian; a count of 0 for the root, whatever it is) in place of the height. See [Aux leaves](aux-leaves.md#files). *(Implemented.)* |
-| 28 | `FILE` | 1..75 | The asker | A part of the answer: up to 64 KiB of the file, or the chaining values of up to 1,024 parts below; for the root, after the file's length and with what proves it. Checked whole against the value the asker holds (the hash, at the root); one that doesn't hold bans its sender. *(Implemented.)* |
+| 28 | `FILE` | 1..93 | The asker | A part of the answer: up to 64 KiB of the file, or the chaining values of up to 1,024 parts below; for the root, after the file's length and with what proves it. Checked whole against the value the asker holds (the hash, at the root); one that doesn't hold bans its sender. *(Implemented.)* |
 | 255 | `TEST_STOP` | 1 | Reader, which exits its loop | **Unit tests only** (`cfg(test)`); see [Shutdown](#shutdown). Normal builds treat 255 as an unknown type. |
 
 Blocks: see [Blocks between nodes](#blocks-between-nodes); transactions:
@@ -1585,9 +1585,9 @@ its own.
 
 | Rule | Default | |
 |---|---|---|
-| Size | at most 128 KiB (`--max-tx`, which may lower it, not raise it: 128 KiB is what `GET_TX` carries, 96 parts) | one signer and about 2,830 outputs, or about 6,930 inputs, or 20 signatures. Bitcoin's is 100 kvB, about 500 typical payments; ours is about twenty. Our own wallet makes none over 64 KiB. |
-| Floor | 25 units a byte of the transaction (`--min-fee`), counted as 6,320 bytes at the least | a payment of one input and two outputs, 6,364 bytes, pays about 159,000 units (0.000016 coin) |
-| Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 12 + 6,246 + 18 bytes |
+| Size | at most 128 KiB (`--max-tx`, which may lower it, not raise it: 128 KiB is what `GET_TX` carries, 96 parts) | one signer and about 2,220 outputs, or about 4,150 inputs, or 20 signatures. Bitcoin's is 100 kvB, about 500 typical payments; ours is about twenty. Our own wallet makes none over 64 KiB. |
+| Floor | 25 units a byte of the transaction (`--min-fee`), counted as 6,344 bytes at the least | a payment of one input and two outputs, 6,400 bytes, pays 160,000 units (0.000016 coin) |
+| Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 12 + 6,246 + 30 bytes |
 | Inputs | at least one, and they come to at least the outputs | |
 
 **The fee is by the byte** of the whole transaction, signatures and all:
@@ -1596,11 +1596,11 @@ counts signatures at a quarter, as blocks keep them and the outputs don't;
 ours aren't kept at all, but they're what proving costs.)
 
 **One that no key signs pays as the smallest payment does [built, 2026-12-28].**
-What spends from a [policy](policies.md) may need no signature, and be as short as 178
+What spends from a [policy](policies.md) may need no signature, and be as short as 190
 bytes. But it takes a transaction's place in the pool, and in a block's proof, as any
-does. If it paid for its bytes alone, whoever wanted to could fill the pool's 21,236
-places for a 28th of the price. So wherever a fee is set against bytes (the floor, what
-goes when the pool is full, what's mined first), it counts as 6,320.
+does. If it paid for its bytes alone, whoever wanted to could fill the pool's 21,156
+places for a 33rd of the price. So wherever a fee is set against bytes (the floor, what
+goes when the pool is full, what's mined first), it counts as 6,344.
 
 **How they compare,** at the same market cap as Bitcoin's (say $1T), with
 half our supply out (367.92 million coins, in 7 years: $2,718 a coin): a
@@ -1617,8 +1617,8 @@ payment never waits for a block being applied; all its memory made at startup.
 
 - **Size:** `--pool-size`, by default 128 MiB of transactions' bytes: about
   20,000 payments, more than a full block. **Proposed:** besides it, room
-  for as many transactions as the smallest payment leaves (6,320
-  bytes: 21,236 by default), and for a pool's inputs, at most one for every
+  for as many transactions as the smallest payment leaves (6,344
+  bytes: 21,156 by default), and for a pool's inputs, at most one for every
   256 bytes of it (524,288 by default), indexed by the position they spend.
   **[agreed 2026-12-27]** And for the names its transactions reveal or
   update, at most one for every 1 KiB of it (131,072 by default), indexed
@@ -1753,7 +1753,7 @@ new to it. **Proposed:**
   transactions are being fetched at once, 4 from any one peer: rooms of
   96 parts, 4.2 MB in all. At most 4,096 ids wait to be asked for, 64
   first told of by any one peer. Of a length below the smallest
-  transaction (178 bytes), or above `--max-tx`, an id isn't asked for.
+  transaction (190 bytes), or above `--max-tx`, an id isn't asked for.
 - **The queue:** transactions' messages (`HAVE`, `TX_FRAGMENT`) go to the
   [mempool thread](#mempool-thread) by a queue of its own (1,024 packets), so they
   never crowd out blocks', nor wait for them. `GET_TX` is answered by the
@@ -2284,7 +2284,7 @@ otherwise.
   done. Nor does each wait for the disk. So a year of them takes about a minute
   to make.
 - `--debug-full-blocks` (with `--debug-fill-blocks`, and `--debug-fill-outputs` for
-  enough of them): each of those blocks is as full as one may be. It spends 31,499 of
+  enough of them): each of those blocks is as full as one may be. It spends 25,402 of
   the first outputs, from all over the state and each once, and makes as many.
 
 **The full sync test** (`tests/scale.rs`, `a_fresh_node_takes_a_large_state`)
@@ -2305,8 +2305,9 @@ state: one makes ten full blocks as it starts, and the other takes them from it.
 fails if the other doesn't take each in turn, if one isn't full, or over the memory
 bound. It reports how long the other took to apply each, which every node also logs
 (`Took block …, applied in 0.612 s`): from having the block's bytes and its proof
-checked to having all of it on the disk. On a laptop, at 2 million outputs, that's
-0.33 s half the time (2026-12-31). CI runs it at 2 million outputs for every push, and
+checked to having all of it on the disk. On a laptop, at 2 million outputs, that was
+0.33 s half the time (2026-12-31, with outputs of 44 bytes: 31,499 spent a block). CI
+runs it at 2 million outputs for every push, and
 every night on every platform at 180 million. (The storage benchmark,
 `tests/store_bench.rs`, times the state alone, with blocks of other kinds too, and
 undoing them.)
@@ -2371,13 +2372,13 @@ has at the point (**Decided** 2026-12-27):
 
 | Form | When | Holds | Most |
 |---|---|---|---|
-| piece | the part has at most 2,048 outputs (always, at height 11: it has 2,048 places) | its outputs: a count (2 bytes), then each output's place in the part (as many bytes as its height takes: 2 at 11, 3 at 17 and 23, 4 at 29, 5 at 35, 6 at 41) and its 44 bytes | 102,403 bytes |
+| piece | the part has at most 2,048 outputs (always, at height 11: it has 2,048 places) | its outputs: a count (2 bytes), then each output's place in the part (as many bytes as its height takes: 2 at 11, 3 at 17 and 23, 4 at 29, 5 at 35, 6 at 41) and its 56 bytes | 126,979 bytes |
 | list | it has more | the hashes of its 64 parts six levels down | 2,049 bytes |
 
 - Each unit begins with a byte saying which (0 a piece, 1 a list). The top
   is the next position at the point (8 bytes) and the roots of the names
-  and the slots there (32 each), then its piece or list: so at most 102,475
-  bytes, 75 parts.
+  and the slots there (32 each), then its piece or list: so at most 127,051
+  bytes, 93 parts.
 - **What's sent goes by the outputs, not the positions.** A unit has as many
   outputs as a piece can, however far apart they are: so the download is
   about 50 bytes an output (at 180M outputs, about 9 GB), whether the chain
@@ -2502,8 +2503,8 @@ block id, the unit's tree, height and index, and runs of parts, as
 | 94 | 1 | how many runs follow: 1 to 16 |
 | 95 | 4 each | a run: its first part (2), and how many parts (2) |
 
-A unit that isn't one of a tree's is refused. A unit is at most 75 parts
-(102,475 bytes), so a run past that is refused. **`STATE` (16)** is a part of the unit's bytes as
+A unit that isn't one of a tree's is refused. A unit is at most 93 parts
+(127,051 bytes), so a run past that is refused. **`STATE` (16)** is a part of the unit's bytes as
 `BLOCK_FRAGMENT` is of a block's: `seq` the part, `count` how many, 1,378
 bytes but for the last. A unit is never empty (a piece has its count; a
 unit of the outputs past the point's last output is never asked for, and
@@ -3358,8 +3359,8 @@ files in `<data dir>/state/`, and a fourth while syncing:
   whose id is in `state.dat`'s root record, with the tip before each block
   in its undo record. The threads that serve peers have a copy, with their
   ids. Nothing in memory grows with the chain's age.
-- **`state.dat`**: the unspent outputs, 44 bytes each (address 32,
-  value 8, memo 4; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
+- **`state.dat`**: the unspent outputs, 56 bytes each (address 32,
+  value 8, memo 16; see [Transactions](transactions.md)), in a sparse binary hash tree by position, and the
   undo log. A new output takes the next position, and positions are never
   used again. An output's height isn't stored: no rule needs it. That a
   block doesn't spend its own outputs follows from the proof showing that
@@ -3489,7 +3490,7 @@ block's proof shows how it changed. It's the root of a binary tree with 2^41
 places, one for each position. All hashes are BLAKE3, keyed with a number for
 each use (`src/domain.rs`: 4 bytes little-endian, then zeros):
 
-- a place with an output: the hash of its 44 bytes, with key 1;
+- a place with an output: the hash of its 56 bytes, with key 1;
 - a place without: 32 zero bytes;
 - a node: the hash of the two below it, left then right, with key 2.
 

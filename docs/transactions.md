@@ -25,13 +25,13 @@ replaces it **[agreed]**, which gives two things the prototype didn't have:
 
 ## Outputs
 
-An output is 44 bytes **[agreed]**:
+An output is 56 bytes **[agreed]**:
 
 | Field | Bytes | |
 |---|---|---|
 | Address | 32 | The owner's SPHINCS+ public key |
 | Value | 8 | |
-| Memo | 4 | A number the recipient asked for, or zeros |
+| Memo | 16 | A number the recipient asked for or the sender chose, or zeros |
 
 - **The key isn't hashed.** Bitcoin hashes an elliptic-curve key, which stays
   hidden until the output is spent. Here the key is a random seed and the root of
@@ -39,12 +39,13 @@ An output is 44 bytes **[agreed]**:
   would add nothing, also against a quantum computer.
 - **One address can be paid any number of times.** Change goes back to an address
   of the wallet's.
-- **The memo is for the recipient [agreed].** The sender puts there the number
-  the recipient asked for, so that payments to one address can be told apart: an
-  exchange gives each customer a number. Otherwise it's zeros. Consensus doesn't
-  care what it is. An output is told from every other by its position, which an
-  input names and which is never used again, so two outputs can be the same, bytes
-  and all, and each is spent on its own.
+- **The memo tells payments apart [agreed].** The sender puts there the number
+  the recipient asked for, as an exchange gives each customer a number; or one
+  drawn at random, so that whoever looks for the output knows it by that alone.
+  Otherwise it's zeros. Consensus doesn't care what it is, or whether it's been used
+  before. An output is told from every other by its position, which an input names and
+  which is never used again, so two outputs can be the same, bytes and all, and each is
+  spent on its own.
 - **Anyone can see which outputs have the same address,** and so what an address
   holds. Hashing the key with the memo would have hidden that from those who
   don't know the address, but only until it's first spent from: the transaction
@@ -53,32 +54,43 @@ An output is 44 bytes **[agreed]**:
 ## Paying and being paid
 
 1. The recipient publishes their address, once.
-2. The sender makes an output of the address, the value and the memo the
-   recipient asked for, or zeros.
+2. The sender makes an output of the address, the value and the memo: what the
+   recipient asked for, one of their own, or zeros.
 3. The recipient's wallet looks for its addresses among the new outputs.
 4. To spend one, they sign with its key.
 
 An address is written as text in bech32m, `tab1…` (BIP 350, as Bitcoin's
 taproot addresses are), so that a typing mistake is found rather than paid
 to: 62 characters, or the bare 64 digits of base sixteen. The memo is given
-apart, on `send`.
+apart, on `send`: a number, or `0x` and up to 32 digits of base sixteen. It's on
+the chain with its highest byte first, so any 16 bytes typed as 32 digits are those
+bytes, in that order. The wallet tells one below 2^64 as a number, and a longer one
+by all its digits in base sixteen.
 
 **A payment can be proven** by pointing at the output: it shows that the address
 was paid and how much, not by whom. The payer's signature is only in the
 transaction, which isn't kept.
 
-**The memo** is 4 bytes **[agreed, 2026-12-26]**, which the chain doesn't check:
-4,294,967,296 numbers an address. It's for a recipient who hands out numbers,
-like an exchange, with one address for all its customers. An address for each
-would keep them apart too, but each would then need its own signature when it's
-spent: 6,208 bytes to relay and pay a fee for, and a signature to prove, against
-18 bytes for an input. Neither costs the block more, as it holds only the
-positions spent. Uses where the sender makes up the number, such as a random tag
-or a shop's own long order numbers, would need more bytes, and nothing here needs
-them: a payer shows what they paid by pointing at the output. (Until 2026-12-26 it
-was 16 bytes, random but for a part the recipient asked for, to keep an old
-signature from spending another payment after a reorg. That needn't be kept from
-happening: see [What is signed](#what-is-signed).)
+**The memo** is 16 bytes **[agreed, 2026-12-31]**, which the chain doesn't check.
+
+- **Handed out:** a recipient like an exchange has one address for all its
+  customers, and gives each a number. An address for each would keep them apart
+  too, but each would then need its own signature when it's spent: 6,208 bytes to
+  relay and pay a fee for, and a signature to prove, against 30 bytes for an
+  input. Neither costs the block more, as it holds only the positions spent.
+- **Drawn at random:** a service that needs a name for each output draws one, with
+  nobody to ask and nothing to keep count of. Two of 2^40 drawn (a million million)
+  are the same once in some 560 million million times. Of 4 bytes, two of 77,000
+  are as likely the same as not.
+
+It was 4 bytes from 2026-12-26, enough for numbers handed out alone. What the 12
+more cost: the state is 10.1 GB at 180 million outputs, where it was 7.9; and a full
+block has room for about 10,160 payments of 2.5 inputs and 2.5 outputs, 17 a second,
+where it had 12,600 and 21. The most bytes a block may have stayed as it was. The
+proof hashes no more: an output and an input are each still within one block of the
+hash. (Before that it was 16 bytes as well, random but for a part the recipient asked
+for, to keep an old signature from spending another payment after a reorg. That needn't
+be kept from happening: see [What is signed](#what-is-signed).)
 
 ### Addresses of a wallet
 
@@ -104,7 +116,7 @@ history: spent outputs are gone from the state. For the same reason it can't tel
 which addresses were ever used, so it always looks for all of them.
 
 Nothing is hashed, and all addresses are looked for in one pass. So it takes
-about as long as reading the outputs: 7.9 GB for 180 million. Looking for the
+about as long as reading the outputs: 10.1 GB for 180 million. Looking for the
 addresses comes to 7 s on top for 20 of them and 15 s for 1,000, on one core
 (Ryzen 5 7530U), with the outputs in memory. So the limit could be far higher
 than 20. What an address costs then is making its key.
@@ -197,8 +209,8 @@ A transaction has **[agreed]**:
 | Counts | Signers, outputs, operations on names, policies | 4 + 4 + 2 + 2 |
 | Signers, by key | Public key, how many inputs, how many names it updates | 32 + 4 + 2 |
 | Policies, by address, but one that binds the outputs last | What's shown of it ([Policies](policies.md#the-bytes)) | 148 or more |
-| Inputs, by signer, then policy, and then position | Position, value, memo | 6 + 8 + 4 |
-| Outputs | Address, value, memo | 32 + 8 + 4 |
+| Inputs, by signer, then policy, and then position | Position, value, memo | 6 + 8 + 16 |
+| Outputs | Address, value, memo | 32 + 8 + 16 |
 | Operations on names: the commit, then reveals by the name's place, then updates by signer or policy and then place | A kind, and what it has ([The operations](#the-operations)) | 33, 165 or 129 |
 | Signatures, by signer, then policy and its keys | Signature | 6,208 |
 
@@ -214,7 +226,7 @@ As it's relayed, a stamp may follow it, 48 bytes that are no part of it
 needed a signature for each input. An input doesn't repeat the address: that's
 the signer's key.
 
-A payment with one input and two outputs is 6,364 bytes, and 94 of a block's.
+A payment with one input and two outputs is 6,400 bytes, and 118 of a block's.
 
 ### Rules
 
@@ -365,8 +377,8 @@ transaction, by how many inputs share a key:
 | 4 | 9.1 KB | 6.2 KB |
 | 200 | 454 KB | 6.2 KB |
 
-About 2.7 inputs a key is where the two are even. A full block of some 13,500
-payments with one input each is about 87 MB of transactions, within the 75–150
+About 2.7 inputs a key is where the two are even. A full block of some 10,800
+payments with one input each is about 69 MB of transactions, under the 75–150
 MB that the [protocol](protocol.md) plans for.
 
 ### Proving
@@ -560,8 +572,7 @@ wallet made again from its phrase reveals what it committed to all the
 same (with `reveal NAME ADDRESS` if the commitment wasn't to address 0),
 whatever its password, which goes into neither. The names key is kept in
 `wallet.dat`, so the wallet thread works out commitments without the
-password; it shows only the salts, nothing of the keys. A wallet file from
-before names has its names key made once, as it's opened.
+password; it shows only the salts, nothing of the keys.
 
 **What the wallet keeps:** the records it's committed to, let go once
 revealed (by anyone) or too old to be; and the names its addresses have

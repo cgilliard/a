@@ -132,8 +132,8 @@ mod tests {
 		let path = std::env::temp_dir().join(name);
 		let _ = fs::remove_file(&path);
 		let drafts = |signer: &Signer, count: u64| -> Vec<Draft> {
-			let coin = |at| Input::of(at, &output(&signer.address, 900, &[0; 4]));
-			let pays = [output(&[7; 32], 800, &[0; 4])];
+			let coin = |at| Input::of(at, &output(&signer.address, 900, &[0; 16]));
+			let pays = [output(&[7; 32], 800, &[0; 16])];
 			let draft = |at| Draft::new(&[(signer.address, coin(at))], &pays).unwrap();
 			(0..count).map(draft).collect()
 		};

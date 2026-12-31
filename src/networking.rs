@@ -970,8 +970,14 @@ mod tests {
 		// A stamp was sent for, before.
 		let main = &crate::network::MAIN;
 		let keys = Keys::<Quick>::new(&[3; 16], main, 1);
-		let to_us = crate::transaction::output(&keys.addresses()[0], 1 << 40, &[0; 4]);
-		let mut wallet = Wallet::new(&dir.join(FILE), main, vec![0; 17], keys.addresses());
+		let to_us = crate::transaction::output(&keys.addresses()[0], 1 << 40, &[0; 16]);
+		let mut wallet = Wallet::new(
+			&dir.join(FILE),
+			main,
+			vec![0; 17],
+			keys.addresses(),
+			[6; 32],
+		);
 		wallet.scan((1, &[1; 32]), [(0, to_us)]);
 		let pool = crate::pool::Rules::DEFAULT;
 		let plan = wallet.plan_stamp(&[5; 32], 25, &pool).unwrap();

@@ -2052,7 +2052,7 @@ pub(crate) mod tests {
 	pub(crate) const B: Address = *b"and another key, of other halves";
 
 	pub(crate) fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 4])
+		output(address, value, &[9; 16])
 	}
 
 	/// A tree as its leaves' hashes, by place.
@@ -2948,7 +2948,7 @@ pub(crate) mod tests {
 				.sum()
 		};
 		let all: Vec<usize> = ROOMS.leaves().map(words).collect();
-		let ahead = [52_099_328, 208_396_544, 39_915_392, 51_368_192, 104_444_160];
+		let ahead = [52_132_096, 208_527_616, 40_177_536, 51_376_384, 104_476_928];
 		let states = [20_546_560, 84_476_928, 168_952_832];
 		assert_eq!((all[0], &all[1..6]), (31_139_328, &ahead[..]));
 		assert_eq!(all[6..], states);

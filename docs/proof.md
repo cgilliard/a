@@ -474,27 +474,28 @@ only on what's before it, so a larger block keeps all but the last of a smaller 
 
 #### Sizes
 
-As built, 2026-12-29, with step 4. The rows are what checking a part takes, of the machine and of
-hashing, and a test holds them to these (`slow_nodes_of_every_leaf`). A node has room for
-524,288 and 65,536.
+As built, 2026-12-29, with step 4, and with a memo of 16 bytes since 2026-12-31. The
+rows are what checking a part takes, of the machine and of hashing, and a test holds
+them to these (`slow_nodes_of_every_leaf`). A node has room for 524,288 and 65,536.
 
 | Transaction parts | Holds | Words | Rows of its wrap |
 |---|---|---|---|
-| Payments | 64 signatures, 256 coins in, 256 out, names | 50 million | 304,582 and 16,947 |
-| Payments, large | 256 signatures, 1,024 in, 1,024 out, names | 199 million | 319,813 and 20,721 |
-| Bulk, for payouts and gathering | 4 signatures, 1,536 in, 2,048 out | 38 million | 298,125 and 16,572 |
-| Policies | 12 policies, 64 keys, 44 signatures | 49 million | 323,296 and 17,053 |
-| Policies, large | 32 policies, 128 keys, 96 signatures | 100 million | 334,772 and 20,004 |
+| Payments | 64 signatures, 256 coins in, 256 out, names | 50 million | 305,494 and 16,949 |
+| Payments, large | 256 signatures, 1,024 in, 1,024 out, names | 199 million | 320,725 and 20,723 |
+| Bulk, for payouts and gathering | 4 signatures, 1,536 in, 2,048 out | 38 million | 299,031 and 16,574 |
+| Policies | 12 policies, 64 keys, 44 signatures | 49 million | 324,605 and 17,055 |
+| Policies, large | 32 policies, 128 keys, 96 signatures | 100 million | 336,085 and 20,006 |
 
 | State parts | Hashes | Nodes that change | Blocks of a list | Words | Rows of its tie |
 |---|---|---|---|---|---|
-| Small | 32,768 | 16,384 | 1,024 | 20 million | 432,381 and 32,672 |
-| Medium | 131,072 | 65,536 | 32,768 | 81 million | 448,068 and 36,369 |
-| Large | 262,144 | 131,072 | 65,536 | 161 million | 452,586 and 37,274 |
+| Small | 32,768 | 16,384 | 1,024 | 20 million | 432,385 and 32,672 |
+| Medium | 131,072 | 65,536 | 32,768 | 81 million | 448,072 and 36,369 |
+| Large | 262,144 | 131,072 | 65,536 | 161 million | 452,590 and 37,274 |
 
 (Millions are of 2^20.) How many coins a state part can do depends on where they are and
-how far up they were climbed. **A large one does a third of a full block,** about 10,500
-coins in and 10,500 out, if they were climbed ahead. In simulated full blocks, on chains
+how far up they were climbed. **A large one does two fifths of a full block,** about 10,500
+coins in and 10,500 out, if they were climbed ahead. (It was a third while a memo was 4
+bytes and more fit in a block; a full block takes three of them either way.) In simulated full blocks, on chains
 from 1 to 100 years old, that filled 75 to 84% of its hashing. After 1,007 years of full
 blocks it's 79%, with 7 coins of 10 spent within a week; and 87% if every one were old, for
 which a pool puts fewer coins in each transaction part, to climb 20 levels from each. With
@@ -505,7 +506,7 @@ and 70 of slots in the small one, to 133 and 262 in the large. What any one tran
 part lists, one of the state parts can do, even if nothing it climbed is still good; a
 test and the build hold them to that.
 
-The first part takes 517,444 and 38,294. **The list of accepted circuits stays at eleven
+The first part takes 518,364 and 38,300. **The list of accepted circuits stays at eleven
 names:** the first part's wrap and step, five wraps, three ties and the join. It has room
 for 32.
 
@@ -541,7 +542,9 @@ is 5.3 GB at the most, where it was 4.7: it keeps three kinds of node laid out b
 the step. A miner of blocks of one part keeps none of those, and takes what it did.
 
 **A pool, a full block** (1,575,000 bytes, 12,600 payments of 2.5 coins in and 2.5 out),
-the final step on one card:
+the final step on one card. (That's with a memo of 4 bytes. Since 2026-12-31 it's 16, and a
+full block has about 10,160 such payments: a fifth fewer signatures, coins in and coins
+out to prove than here.)
 
 | A card is | Final step |
 |---|---|
@@ -1118,11 +1121,11 @@ error type, our tests.
    node ends. A node proven and taken against its name and what it states,
    and against nothing else. At the main network's level, a wrap of a
    small block (two inputs, three outputs and the reward, its tables at
-   its room's most) takes 315,119 rows of the machine and 19,679 of
-   hashing; a step from a node of 2^19 and 2^16 by such a block, 506,647
-   and 37,519; a join of two such nodes, 383,062 and 35,682: each in a node
-   of those sizes, the step with 17,641 rows of the machine to spare.
-   (As they are from 2026-12-29, with the state of a larger block done apart.)
+   its room's most) takes 316,039 rows of the machine and 19,685 of
+   hashing; a step from a node of 2^19 and 2^16 by such a block, 507,567
+   and 37,525; a join of two such nodes, 383,062 and 35,682: each in a node
+   of those sizes, the step with 16,721 rows of the machine to spare.
+   (As they are from 2026-12-31, with a memo of 16 bytes.)
    A block's tables are now of its room's most rows, the rows it doesn't
    use idle, so every block of a room is one kind of leaf. Measured on 12
    threads, a block of the reward alone: in a room for it, proven in 3.7
@@ -1139,7 +1142,7 @@ error type, our tests.
    leaf of the state's, tied to it:
    [above](#proving-transactions-before-the-block-is-known-agreed).)*
 
-   *Decided: a block's only limit is its bytes (outputs × 44 + inputs × 6,
+   *Decided: a block's only limit is its bytes (outputs × 56 + inputs × 6,
    at most 1,575,000, `state::MAX_BODY`; the header, 236, and the proof
    are besides, the proof never more than its shape lets it be, 440,746
    bytes, `chained::PROOF_MOST`), and a transaction may be
@@ -1260,10 +1263,10 @@ error type, our tests.
 
    *The block's bytes (`block_bytes`): the header, how many positions it
    spends in three bytes and each in six, how many outputs it makes in
-   two and each in 44, its operations on names likewise, how many secrets
+   two and each in 56, its operations on names likewise, how many secrets
    it shows in two and each in 32, and the chain's proof, all the rest.
    Nothing else says where a part begins, and a count is in as few bytes as
-   hold the most a block may have (262,500 positions, 35,795 outputs, 12,210
+   hold the most a block may have (262,500 positions, 28,125 outputs, 12,210
    operations, 49,218 secrets): nine bytes, so a block is at most 2,015,991.
    The header's body is the hash of what
    it spends and makes, each a hash of one thing after another, as the

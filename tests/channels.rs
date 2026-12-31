@@ -562,7 +562,7 @@ impl Wallet {
 }
 
 fn paid(address: &Address, value: u64) -> Output {
-	output(address, value, &[0; 4])
+	output(address, value, &[0; 16])
 }
 
 // ---- A channel, as two wallets keep it.

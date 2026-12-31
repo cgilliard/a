@@ -171,7 +171,7 @@ fn copy(of: &Chained) -> Chained {
 fn making(header: &Header, to: &Address) -> Making {
 	Making {
 		to: *to,
-		memo: [0; 4],
+		memo: [0; 16],
 		time: header.time + 600,
 		aux: [0; 32],
 	}
@@ -298,7 +298,7 @@ fn a_block_that_only_a_pool_can_make() {
 	let key: SecretKey = SecretKey::from_seeds([1; 16], [3; 16], [5; 16]);
 	let ours = key.public_key().to_bytes();
 	let theirs = [9; 32];
-	let coin = output(&ours, EACH, &[0; 4]);
+	let coin = output(&ours, EACH, &[0; 16]);
 	let path = dir.0.join("state.dat");
 	state::create(&path).unwrap();
 	let mut state = state::open(&path).unwrap();
@@ -334,7 +334,7 @@ fn a_block_that_only_a_pool_can_make() {
 			.collect();
 		let to: Vec<_> = to
 			.iter()
-			.map(|(to, value)| output(to, *value, &[0; 4]))
+			.map(|(to, value)| output(to, *value, &[0; 16]))
 			.collect();
 		Draft::new(&from, &to).unwrap()
 	};

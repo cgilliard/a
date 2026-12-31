@@ -5,7 +5,7 @@
 //! - **The header,** 236 bytes ([`crate::header`]).
 //! - **What it spends:** how many positions, in three bytes, and each in six,
 //!   rising.
-//! - **What it makes:** how many outputs, in two bytes, and each in 44.
+//! - **What it makes:** how many outputs, in two bytes, and each in 56.
 //! - **What it does to names:** how many operations, in two bytes, and each
 //!   as [`crate::name::Op`] writes it: the commit, then the reveals and then
 //!   the updates, each by the name's place.
@@ -644,7 +644,7 @@ mod tests {
 		// And as many outputs as a body may hold.
 		let outputs = vec![[1; OUTPUT]; MAX_BODY / OUTPUT];
 		let bytes = written(&[], &outputs, &chained);
-		assert_eq!(read(&bytes, &mut spent).unwrap().outputs.len(), 35_795);
+		assert_eq!(read(&bytes, &mut spent).unwrap().outputs.len(), 28_125);
 	}
 
 	#[test]

@@ -459,7 +459,7 @@ impl fmt::Display for Code {
 				"--debug-fill-blocks needs the state: not with --debug-genesis-outputs",
 			),
 			Code::FullBlocksWithoutOutputs => f.write_str(
-				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 31499",
+				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 25402",
 			),
 			Code::VerboseWithoutRequestLog => {
 				f.write_str("--verbose-request-log is of the request log: not with --disable-request-log")
@@ -471,7 +471,7 @@ impl fmt::Display for Code {
 				write!(f, "{option} expects a size like 512K, 10M or 1G")
 			}
 			Code::InvalidPoolSize => f.write_str("--pool-size expects a size from 1M to 64G"),
-			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6320 to 128K"),
+			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6344 to 128K"),
 			Code::InvalidFollow => f.write_str(
 				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4, none overlapping another",
 			),
@@ -838,7 +838,7 @@ mod tests {
 			),
 			(
 				Code::FullBlocksWithoutOutputs,
-				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 31499",
+				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 25402",
 			),
 			(
 				Code::VerboseWithoutRequestLog,
@@ -858,7 +858,7 @@ mod tests {
 			),
 			(
 				Code::InvalidMaxTx,
-				"--max-tx expects a size from 6320 to 128K",
+				"--max-tx expects a size from 6344 to 128K",
 			),
 			(
 				Code::InvalidFollow,

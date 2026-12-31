@@ -989,7 +989,7 @@ mod tests {
 	fn making() -> Making {
 		Making {
 			to: A,
-			memo: [4; 4],
+			memo: [4; 16],
 			time: NOW,
 			aux: [6; 32],
 		}
@@ -1012,7 +1012,7 @@ mod tests {
 			.header(&tip, &stored.state, &[payment], &making())
 			.unwrap();
 		let reward = paid(&A, new_coins(3).unwrap() + 5);
-		let reward = output(&A, crate::transaction::value(&reward), &[4; 4]);
+		let reward = output(&A, crate::transaction::value(&reward), &[4; 16]);
 		let made = [paid(&A, 250), paid(&A, 45), reward];
 		let mut after = model.clone();
 		after.clear();
@@ -1446,7 +1446,7 @@ mod tests {
 			fn making(&self, to: &Address) -> Making {
 				Making {
 					to: *to,
-					memo: [self.header.height as u8; 4],
+					memo: [self.header.height as u8; 16],
 					time: self.header.time + 600,
 					aux: [0; 32],
 				}

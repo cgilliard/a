@@ -113,7 +113,7 @@ Dev builds only (the dev network, for trying the node at scale):
                                   node starts, ten minutes apart by their times
                                   (with --no-proofs)
       --debug-full-blocks         each of those as full as a block may be, of
-                                  spends of the first outputs: 31499 a block
+                                  spends of the first outputs: 25402 a block
       --debug-sync-every <k>      sync points <k> blocks apart (default 144)
       --blocks <h>                mine to the height <h> only
       --debug-block-every <time>  mine no block sooner than this after the last
@@ -530,7 +530,7 @@ pub fn fill_blocks<D: Disk>(
 		};
 		let making = Making {
 			to: NAMED,
-			memo: [0; 4],
+			memo: [0; 16],
 			time: before.time + APART,
 			aux: [0; 32],
 		};

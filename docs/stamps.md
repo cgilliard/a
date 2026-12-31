@@ -41,8 +41,8 @@ two blocks would have it, and the later's proof would take the place of the
 earlier's, which is the better. For the same reason, one that's been sent isn't
 put in a block of ours too: our own miner takes its transaction as any does.
 
-**The fee** is the usual one, by the byte. The smallest payment is 6,320 bytes,
-and a stamp adds 48: 159,200 units at the floor, of which the stamp is 1,200.
+**The fee** is the usual one, by the byte. The smallest payment is 6,344 bytes,
+and a stamp adds 48: 159,800 units at the floor, of which the stamp is 1,200.
 Nearly all of it is for the signature, so a payment you're making anyway carries
 a stamp for almost nothing. `send` could take one too, later.
 
@@ -139,12 +139,12 @@ until its block is 1,008 deep.
 ### What it costs the network
 
 The most there can be is a block of nothing but the smallest payments, each with
-a stamp: 50 bytes of the block each, so 31,500 of them.
+a stamp: 62 bytes of the block each, so 25,400 of them.
 
 | | Each stamp | The fullest block |
 |---|---:|---:|
-| The transactions, passed on | 6,368 bytes | about 200 MB |
-| The leaves, passed on and kept | about 40 bytes | 1 MiB, the limit |
+| The transactions, passed on | 6,392 bytes | about 160 MB |
+| The leaves, passed on and kept | about 40 bytes | about 1 MB, near the limit of 1 MiB |
 
 So the leaves add under 1% to what the transactions cost already, and come to
 about 1 GiB for a week of the fullest blocks. A block without

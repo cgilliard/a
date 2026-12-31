@@ -1216,7 +1216,7 @@ pub(crate) mod tests {
 		let coin = store.state().get(0).unwrap().unwrap();
 		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
 		let pay = |coin: &Output| {
-			let paid = crate::transaction::output(&[9; 32], value - 1_000_000, &[0; 4]);
+			let paid = crate::transaction::output(&[9; 32], value - 1_000_000, &[0; 16]);
 			let input = crate::transaction::Input::of(0, coin);
 			let draft = crate::transaction::Draft::new(&[([7; 32], input)], &[paid]).unwrap();
 			draft.as_bytes().to_vec()
@@ -1228,7 +1228,7 @@ pub(crate) mod tests {
 		other[39] ^= 1;
 		assert!(!job.add(&pay(&other), store.state()).unwrap());
 		assert_eq!(job.transactions().count(), 0);
-		assert!(job.has_room(6_320, 1, 1));
+		assert!(job.has_room(6_344, 1, 1));
 		assert!(job.add(&pay(&coin), store.state()).unwrap());
 		assert_eq!(job.transactions().count(), 1);
 		// What it reads of the state is the state's: what's spent, and the
@@ -1349,7 +1349,7 @@ pub(crate) mod tests {
 			let store = store::open(&dir, &begins.first(), &rules).unwrap();
 			let coin = store.state().get(position).unwrap().unwrap();
 			let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
-			let change = output(&me, value - 1_000_000, &[0; 4]);
+			let change = output(&me, value - 1_000_000, &[0; 16]);
 			let input = [(me, Input::of(position, &coin))];
 			let draft = Draft::owned(&input, &[change], ops, me).unwrap();
 			draft.as_bytes().to_vec()
@@ -1423,7 +1423,7 @@ pub(crate) mod tests {
 		let rules = begins.rules();
 		let me = [7; 32];
 		let secret = [3; 32];
-		let bound = [output(&[9; 32], 1_000, &[0; 4])];
+		let bound = [output(&[9; 32], 1_000, &[0; 16])];
 		let shown = [Way {
 			lock: Some(lock(&secret)),
 			older: 4,
@@ -1447,7 +1447,7 @@ pub(crate) mod tests {
 			let draft = Draft::new(&input, outputs).unwrap();
 			draft.as_bytes().to_vec()
 		};
-		let coins = policies.map(|policy| output(&policy.address(), 1_000, &[0; 4]));
+		let coins = policies.map(|policy| output(&policy.address(), 1_000, &[0; 16]));
 		mine_with(&dir, &begins, &[paying(0, &coins)]);
 		let using = |at: usize| {
 			let spent = Using {
@@ -1505,7 +1505,7 @@ pub(crate) mod tests {
 		let mut miner = Miner::new(DEV, CHANGES);
 		let making = Making {
 			to: me,
-			memo: [0; 4],
+			memo: [0; 16],
 			time: now(),
 			aux: [0; 32],
 		};
@@ -1551,7 +1551,7 @@ pub(crate) mod tests {
 		use crate::name::{Name, Record};
 		use crate::transaction::{Draft, Input, output};
 		let me = [7; 32];
-		let coin = output(&me, 10, &[0; 4]);
+		let coin = output(&me, 10, &[0; 16]);
 		let reveal = Op::Reveal {
 			record: Record {
 				name: Name::new("alice").unwrap(),
@@ -2114,7 +2114,7 @@ pub(crate) mod tests {
 			let store = open();
 			let paying = positions.iter().map(|position| {
 				let coin = store.state().get(*position).unwrap().unwrap();
-				let half = output(&me, value(&coin) / 2 - 500_000, &[0; 4]);
+				let half = output(&me, value(&coin) / 2 - 500_000, &[0; 16]);
 				let input = [(me, Input::of(*position, &coin))];
 				let mut draft = Draft::new(&input, &[half, half]).unwrap();
 				assert!(draft.sign(&DEV, &key));
@@ -2202,8 +2202,8 @@ pub(crate) mod tests {
 		mine_these(&dir, &begins, &mut provers, me, &[]);
 		let coin = open().state().get(0).unwrap().unwrap();
 		let paid = [
-			output(&policy.address(), 500, &[0; 4]),
-			output(&me, value(&coin) - 500, &[0; 4]),
+			output(&policy.address(), 500, &[0; 16]),
+			output(&me, value(&coin) - 500, &[0; 16]),
 		];
 		let paying = Draft::new(&[(me, Input::of(0, &coin))], &paid).unwrap();
 		mine_these(&dir, &begins, &mut provers, me, &[signed(paying)]);
@@ -2220,8 +2220,8 @@ pub(crate) mod tests {
 		};
 		let fee = [(me, Input::of(2, &paid[1]))];
 		let got = [
-			output(&b, 500, &[0; 4]),
-			output(&me, value(&coin) - 600, &[0; 4]),
+			output(&b, 500, &[0; 16]),
+			output(&me, value(&coin) - 600, &[0; 16]),
 		];
 		let spending = Draft::with_policies(&fee, &[using], &got).unwrap();
 		mine_these(&dir, &begins, &mut provers, me, &[signed(spending)]);

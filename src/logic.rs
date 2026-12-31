@@ -734,7 +734,7 @@ mod tests {
 	type Unspent = BTreeMap<u64, Output>;
 
 	fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 4])
+		output(address, value, &[9; 16])
 	}
 
 	fn signed(draft: &Draft) -> Signed<'_> {
@@ -1077,7 +1077,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 1,
-			memo: [9; 4],
+			memo: [9; 16],
 		};
 		let output = paid(&A, 1);
 		for (last, signer, input_ok, output_ok) in [
@@ -1124,10 +1124,10 @@ mod tests {
 		let at = |position| Input {
 			position,
 			value: 5,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		let change = registers.input(&at(9)).unwrap();
-		let owned = output(&A, 5, &[4; 4]);
+		let owned = output(&A, 5, &[4; 16]);
 		assert_eq!(
 			change,
 			Change {
@@ -1173,7 +1173,7 @@ mod tests {
 	const AT: Input = Input {
 		position: 5,
 		value: 7,
-		memo: [4; 4],
+		memo: [4; 16],
 	};
 
 	/// What a policy is held to, a condition at a time: one more or less, and
@@ -1199,7 +1199,7 @@ mod tests {
 		let change = spending.change;
 		assert_eq!(spending.message, [7; 32]);
 		assert_eq!((spending.aged, spending.shows), (None, None));
-		let owned = output(&plain.address(), 7, &[4; 4]);
+		let owned = output(&plain.address(), 7, &[4; 16]);
 		assert_eq!((change.position, change.before), (5, leaf(&owned)));
 		assert_eq!(change.after, EMPTY);
 		assert_eq!(registers.spent, u128::from(1500 * COIN) + 7);

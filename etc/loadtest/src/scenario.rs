@@ -8,11 +8,13 @@ use crate::log::Log;
 use crate::payments::{Signer, read};
 use crate::stage::{Dice, Stage};
 use std::collections::VecDeque;
+use tabminer::block_body::SPEND;
 use tabminer::coins::{COIN, new_coins};
 use tabminer::domain::Hash;
 use tabminer::network::MAIN;
 use tabminer::pool::Rules;
-use tabminer::state_tree::Output;
+use tabminer::state::MAX_BODY;
+use tabminer::state_tree::{OUTPUT, Output};
 use tabminer::transaction::{Draft, Input, output};
 
 /// How many hosts tell the node of each block and transaction, one after
@@ -23,10 +25,12 @@ const TELL: usize = 3;
 const TAKE_TX: usize = 15;
 const TAKE_BLOCK: usize = 24;
 
-/// The most coins a block splits a reward into.
-const SPLIT: usize = 30_000;
+/// The most coins a block splits a reward into: it has room for them, and for what it
+/// spends and its own reward.
+const SPLIT: usize = 28_000;
+const _: () = assert!(SPEND + (SPLIT + 1) * OUTPUT <= MAX_BODY);
 /// How many bytes a payment of one coin and two outputs is.
-const PAYMENT: usize = 6_364;
+const PAYMENT: usize = 6_400;
 /// How long after its transactions were given a block may have them, in
 /// milliseconds: whoever mined it had to hear of them too.
 const HEARD: u64 = 5_000;
@@ -183,10 +187,10 @@ impl Load {
 			let block = chain.block(&[])?;
 			self.pass_on(stage, *now, &block);
 			let new = new_coins(chain.height()).expect("a block that makes coins");
-			let reward = Input::of(reward_at, &output(&signer.address, new, &[0; 4]));
+			let reward = Input::of(reward_at, &output(&signer.address, new, &[0; 16]));
 			// (What's left is the next miner's: no less than the fee it owes.)
 			let count = SPLIT.min(self.payments() - coins.len());
-			let coin = output(&signer.address, (new - COIN) / SPLIT as u64, &[0; 4]);
+			let coin = output(&signer.address, (new - COIN) / SPLIT as u64, &[0; 16]);
 			let draft = Draft::new(&[(signer.address, reward)], &vec![coin; count]);
 			let draft = draft.map_err(|error| error.to_string())?;
 			let signed = signer
@@ -266,6 +270,27 @@ mod tests {
 		outputs: 0,
 		seed: 3,
 	};
+
+	#[test]
+	fn more_payments_than_a_block_splits_into_take_two() {
+		// (Their coins alone: to sign so many payments takes minutes.)
+		let load = Load {
+			rate: 1000.0,
+			length: SPLIT as u64 + 1,
+			..SMALL
+		};
+		assert_eq!(load.payments(), SPLIT + 1);
+		let mut signer = Signer::new(load.seed, 8);
+		let mut stage = Stage::new(load.seed);
+		(0..load.hosts).for_each(|_| {
+			stage.joins(0);
+		});
+		let mut chain = Chain::new(signer.address, SPLIT + 2, 0).unwrap();
+		let coins = load.split(&mut stage, &mut chain, &mut signer, &mut 0);
+		let coins = coins.unwrap();
+		assert_eq!((coins.len(), chain.height()), (SPLIT + 1, 4));
+		assert!(coins.is_sorted_by(|a, b| a.position < b.position));
+	}
 
 	#[test]
 	fn a_mempools_log_has_what_it_says() {

@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 /// The directory's name, in the data dir.
 pub const DIR: &str = "leaves";
 const END: &str = ".leaves";
-const VERSION: u8 = 2;
+const VERSION: u8 = 1;
 const CHECK: usize = 8;
 const HEAD: usize = 1 + 4 * 4;
 const ENTRY: usize = 1 + 4 + 32 + 1 + 4 * 4;

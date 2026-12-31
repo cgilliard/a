@@ -32,7 +32,7 @@ use crate::rand::Rng;
 use crate::sphincs::{self, SIGNATURE_SIZE};
 use crate::state::Reading;
 use crate::state_tree::Pages;
-use crate::transaction::{self, Memo};
+use crate::transaction::{self, MEMO, Memo};
 use crate::wallet::{
 	self, Amount, Entropy, GIVE, Incoming, Keys, Kind, Naming, Plan, Stage, Unpaid, Wallet,
 };
@@ -155,7 +155,8 @@ outputs [all]                   The wallet's outputs; with all, those spent too
 txs [ROW|pending|all]           The wallet's history: the last 20 rows, one, those in the pool, or all
 send AMOUNT|all ADDRESS [MEMO] [FEE]
                                 Pay AMOUNT coins (or all that can be spent) to ADDRESS, with the
-                                number MEMO, paying FEE units a byte [default: the pool's least].
+                                number MEMO (0x and its digits in base sixteen will do), paying
+                                FEE units a byte [default: the pool's least].
                                 ADDRESS may be @NAME: the address the name stands for
 bump ROW [FEE]                  Pay more for row ROW's payment, still in the pool
 cancel ROW [FEE]                Replace row ROW's payment with one paying it all back
@@ -222,13 +223,26 @@ pub fn units(text: &str) -> Option<u64> {
 	whole.checked_mul(COIN)?.checked_add(part)
 }
 
-/// A memo as it's typed and told: a number below 2^32.
+/// A memo as it's typed: a number below 2^128, or that in base sixteen, after `0x`. Its
+/// highest byte is first, so 16 bytes typed as digits are those bytes, in their order.
 fn memo_of(text: &str) -> Option<Memo> {
-	Some(text.parse::<u32>().ok()?.to_le_bytes())
+	let number = match text.strip_prefix("0x") {
+		// (Else a sign after it would be taken.)
+		Some(digits) if digits.starts_with('+') => return None,
+		Some(digits) => u128::from_str_radix(digits, 16),
+		None => text.parse(),
+	};
+	Some(number.ok()?.to_be_bytes())
 }
 
-fn memo_text(memo: &Memo) -> u32 {
-	u32::from_le_bytes(*memo)
+/// And as it's told: one below 2^64 as a number that was handed out, a longer one as one
+/// drawn at random, all its digits in base sixteen.
+fn memo_text(memo: &Memo) -> String {
+	let number = u128::from_be_bytes(*memo);
+	match u64::try_from(number) {
+		Ok(number) => number.to_string(),
+		Err(_) => format!("{number:#034x}"),
+	}
 }
 
 /// The network thread's answer to `request`, with `keeper`'s chain and aux leaves, and
@@ -568,12 +582,12 @@ fn wallet_line<P: Pages>(desk: Desk<P>, line: &str) -> Reply {
 				Err(said) => return text(said),
 			};
 			let memo = match args.get(2) {
-				None => Some([0; 4]),
+				None => Some([0; MEMO]),
 				Some(memo) => memo_of(memo),
 			};
 			let Some(memo) = memo else {
 				return text(format!(
-					"'{}' isn't a memo: a number below 4294967296",
+					"'{}' isn't a memo: a number below 2^128, or 0x and up to 32 digits in base sixteen",
 					args[2]
 				));
 			};
@@ -759,9 +773,7 @@ fn to_commit<P: Pages>(
 		return Err(format!("{name} is registered already"));
 	}
 	let record = new_record(wallet, name, value);
-	let salt = wallet
-		.salt(&name)
-		.ok_or_else(|| unpaid_text(Unpaid::NoNamesKey))?;
+	let salt = wallet.salt(&name);
 	if let Some(height) = committed_at(state, &record.commit(&salt))? {
 		return Err(format!(
 			"The wallet committed to {name} in block {height}: reveal it, from block {}",
@@ -789,9 +801,7 @@ fn to_reveal<P: Pages>(
 		(None, Some(committed)) => committed.record,
 		_ => new_record(wallet, name, value),
 	};
-	let salt = wallet
-		.salt(&name)
-		.ok_or_else(|| unpaid_text(Unpaid::NoNamesKey))?;
+	let salt = wallet.salt(&name);
 	let Some(height) = committed_at(state, &record.commit(&salt))? else {
 		return Err(format!(
 			"The state has no commitment of the wallet's to {name}{}: it isn't in a block yet, or it's too old, or it was to another address (reveal {name} ADDRESS)",
@@ -863,9 +873,7 @@ fn names<P: Pages>(state: &Reading<P>, wallet: &Wallet) -> String {
 	let next = height_of(state) + 1;
 	for committed in wallet.committed() {
 		let name = committed.record.name;
-		let Some(salt) = wallet.salt(&name) else {
-			continue;
-		};
+		let salt = wallet.salt(&name);
 		let at = match committed_at(state, &committed.record.commit(&salt)) {
 			Ok(at) => at,
 			Err(e) => return e,
@@ -1176,7 +1184,7 @@ pub(crate) fn to_sign(wallet: &Wallet, plan: Result<Plan, Unpaid>) -> Reply {
 		),
 	};
 	// (The row of what's done to a name keeps what that is there.)
-	if plan.naming.is_none() && plan.memo != [0; 4] {
+	if plan.naming.is_none() && plan.memo != [0; MEMO] {
 		let _ = write!(ask, ", memo {}", memo_text(&plan.memo));
 	}
 	let _ = write!(ask, ", fee: {}?", coins(plan.fee));
@@ -1200,9 +1208,6 @@ fn unpaid_text(unpaid: Unpaid) -> String {
 		),
 		Unpaid::NoRow => String::from("That's no row of a payment of the wallet's in the pool"),
 		Unpaid::FeeTooLow => String::from("That fee is no more than it pays now"),
-		Unpaid::NoNamesKey => {
-			String::from("The wallet has no names key: it's made as the wallet is opened")
-		}
 	}
 }
 
@@ -1637,11 +1642,40 @@ pub(crate) mod tests {
 
 	#[test]
 	fn a_memo_is_a_number() {
-		assert_eq!(memo_of("7"), Some([7, 0, 0, 0]));
-		assert_eq!(memo_of("4294967295"), Some([0xff; 4]));
-		assert_eq!(memo_of("4294967296"), None);
-		assert_eq!(memo_of("-1"), None);
-		assert_eq!(memo_text(&[1, 1, 0, 0]), 257);
+		let number = |number: u128| Some(number.to_be_bytes());
+		assert_eq!(memo_of("7"), number(7));
+		assert_eq!(memo_of("0x101"), number(257));
+		let most = "340282366920938463463374607431768211455";
+		assert_eq!(memo_of(most), Some([0xff; MEMO]));
+		assert_eq!(memo_of(&format!("0x{}", "fF".repeat(MEMO))), memo_of(most));
+		let over = [
+			"340282366920938463463374607431768211456",
+			"0x100000000000000000000000000000000",
+		];
+		for wrong in over
+			.iter()
+			.chain(&["-1", "", "0x", "0x+1", "0x-1", "ff", "1.5"])
+		{
+			assert_eq!(memo_of(wrong), None, "{wrong}");
+		}
+		// Any 16 bytes, as they are.
+		let bytes: Memo = std::array::from_fn(|at| 0xa0 + at as u8);
+		let text = "0xa0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
+		assert_eq!(
+			(memo_of(text), memo_text(&bytes)),
+			(Some(bytes), text.into())
+		);
+		// What's told can be typed: a random one with all its digits.
+		let told = [
+			(257, "257"),
+			(u64::MAX.into(), "18446744073709551615"),
+			(1 << 64, "0x00000000000000010000000000000000"),
+			(u128::MAX, "0xffffffffffffffffffffffffffffffff"),
+		];
+		for (number, text) in told {
+			assert_eq!(memo_text(&number.to_be_bytes()), text);
+			assert_eq!(memo_of(text), Some(number.to_be_bytes()));
+		}
 	}
 
 	use crate::network::DEV;
@@ -1705,8 +1739,8 @@ pub(crate) mod tests {
 			let entropy = [4; 16];
 			let record = wallet::seal(&entropy, password, &mut Rng::new().unwrap());
 			let addresses = Keys::<Quick>::new(&entropy, &DEV, 2).addresses();
-			let mut wallet = Wallet::new(&dir.join(wallet::FILE), &DEV, record, addresses);
-			let paid = transaction::output(&wallet.addresses()[1], 5 * COIN, &[0; 4]);
+			let mut wallet = Wallet::new(&dir.join(wallet::FILE), &DEV, record, addresses, [6; 32]);
+			let paid = transaction::output(&wallet.addresses()[1], 5 * COIN, &[0; 16]);
 			wallet.taken((1, &[1; 32]), &[], (0, &[paid]), 5, 0);
 			std::fs::write(dir.join("a file"), b"held").unwrap();
 			Self {
@@ -1722,7 +1756,7 @@ pub(crate) mod tests {
 				Request::Line(line) if line == "send" => {
 					let plan = self.wallet.plan(
 						&[9; 32],
-						&[0; 4],
+						&[0; 16],
 						Amount::Units(COIN),
 						25,
 						&Rules::DEFAULT,

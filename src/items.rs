@@ -57,7 +57,7 @@ use crate::name::Record;
 use crate::network::Network;
 use crate::par;
 use crate::state_tree::{OUTPUT, Output};
-use crate::transaction::{Address, INPUT, Input};
+use crate::transaction::{Address, INPUT, Input, MEMO};
 
 pub mod policies;
 
@@ -187,27 +187,27 @@ mod at {
 		pub const POSITION: usize = OWN;
 		pub const VALUE: usize = OWN + 2;
 		pub const MEMO: usize = OWN + 4;
-		pub const BELOW: usize = OWN + 5;
-		pub const LEAF: usize = OWN + 7;
-		pub const BODY: usize = OWN + 15;
-		pub const SPENT: usize = OWN + 23;
-		pub const CLIMBS: usize = OWN + 27;
-		pub const FREE: usize = OWN + 28;
+		pub const BELOW: usize = OWN + 8;
+		pub const LEAF: usize = OWN + 10;
+		pub const BODY: usize = OWN + 18;
+		pub const SPENT: usize = OWN + 26;
+		pub const CLIMBS: usize = OWN + 30;
+		pub const FREE: usize = OWN + 31;
 	}
 
-	/// An output's: its address, value and memo (the word after the
+	/// An output's: its address, value and memo (the four words after the
 	/// value's two); one less than its value; its leaf; the body after it;
 	/// the next position then; and what's made then.
 	pub mod output {
 		use super::OWN;
 		pub const ADDRESS: usize = OWN;
 		pub const VALUE: usize = OWN + 8;
-		pub const LESS: usize = OWN + 11;
-		pub const LEAF: usize = OWN + 13;
-		pub const BODY: usize = OWN + 21;
-		pub const NEXT: usize = OWN + 29;
-		pub const MADE: usize = OWN + 31;
-		pub const FREE: usize = OWN + 35;
+		pub const LESS: usize = OWN + 14;
+		pub const LEAF: usize = OWN + 16;
+		pub const BODY: usize = OWN + 24;
+		pub const NEXT: usize = OWN + 32;
+		pub const MADE: usize = OWN + 34;
+		pub const FREE: usize = OWN + 38;
 	}
 
 	/// A commit's: the commitment, and the body after it.
@@ -604,7 +604,7 @@ fn input<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, to: To) {
 	all_held(c, &whole, &regs[reg::BELOW..reg::BELOW + 2], &k.on);
 	let spent = Spent {
 		position,
-		paid: words(VALUE, 3),
+		paid: words(VALUE, PAID),
 		leaf: words(LEAF, 8),
 		body: words(BODY, 8),
 		spent: words(SPENT, 4),
@@ -623,6 +623,9 @@ fn input<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, to: To) {
 	left.first = &first;
 	ended(bus, &kind, &free, left);
 }
+
+/// How many words an output's value and memo are.
+pub(crate) const PAID: usize = 2 + MEMO / 4;
 
 /// The words of what an item spends: its position, its value and memo, its
 /// leaf, the body after it, and what's spent then; and whether its lowest levels
@@ -665,7 +668,7 @@ fn spend<C: Ctx, B: Bus<C::V>>(
 	all_held(c, it.spent, &spent, &k.on);
 	// The leaf: the key, the value and the memo.
 	let [k0, k1] = halves(Some(key));
-	let block = [k0, k1, Some(it.paid), None];
+	let block = [k0, k1, Some(&it.paid[..4]), Some(&it.paid[4..])];
 	hash(
 		c,
 		bus,
@@ -677,16 +680,16 @@ fn spend<C: Ctx, B: Bus<C::V>>(
 	// What's taken into the body: the position's six bytes, the value and
 	// the memo, two bytes on in each word from where they are.
 	let low_half = c.constant(0xffff);
-	let turned: [(C::V, C::V); 3] = std::array::from_fn(|at| {
+	let turned: [(C::V, C::V); PAID] = std::array::from_fn(|at| {
 		let turned = c.rotr(&it.paid[at], 16);
 		let low = c.and(&turned, &low_half);
 		(c.xor(&turned, &low), low)
 	});
-	let taken: [C::V; 5] = std::array::from_fn(|at| {
+	let taken: [C::V; PAID + 2] = std::array::from_fn(|at| {
 		let word = match at {
 			0 => it.position[0].clone(),
 			1 => c.xor(&it.position[1], &turned[0].0),
-			4 => turned[2].1.clone(),
+			_ if at == PAID + 1 => turned[PAID - 1].1.clone(),
 			_ => c.xor(&turned[at - 2].1, &turned[at - 1].0),
 		};
 		c.checkpoint(&word)
@@ -774,8 +777,8 @@ fn put<C: Ctx, B: Bus<C::V>>(
 	let block = [
 		Some(address.0),
 		Some(address.1),
-		Some(words(VALUE, 3)),
-		None,
+		Some(words(VALUE, 4)),
+		Some(words(VALUE + 4, PAID - 4)),
 	];
 	hash(c, bus, &k.on, (Domain::Output, OUTPUT as u32), block, leaf);
 	let before = regs[reg::BODY..reg::BODY + 8].split_at(4);
@@ -1438,11 +1441,17 @@ fn input_row(
 	let below = before.below.wrapping_sub(input.position).wrapping_sub(1);
 	free[POSITION..][..2].copy_from_slice(&wide::<2>(input.position.into()));
 	free[VALUE..][..2].copy_from_slice(&wide::<2>(input.value.into()));
-	free[MEMO] = u32::from_le_bytes(input.memo);
+	free[MEMO..][..4].copy_from_slice(&memo_words(input));
 	free[BELOW..][..2].copy_from_slice(&wide::<2>(below.into()));
 	let from = (&before.key, &before.body, before.spent);
 	spent_words(&mut free, [LEAF, BODY, SPENT], from, input, asked);
 	free
+}
+
+/// The words of the memo of what `input` spends.
+fn memo_words(input: &Input) -> [u32; MEMO / 4] {
+	let (words, _) = input.memo.as_chunks();
+	std::array::from_fn(|at| u32::from_le_bytes(words[at]))
 }
 
 /// Into `free`, what spending `input` comes to, of `key`, after `body` and so
@@ -1495,7 +1504,7 @@ fn put_words(
 	let body = asked.push(call(Domain::NewOutput, block_of(&bytes), 64));
 	let value = crate::transaction::value(output);
 	let block = block_of(output);
-	free[ADDRESS..][..11].copy_from_slice(&block[..11]);
+	free[ADDRESS..][..8 + PAID].copy_from_slice(&block[..8 + PAID]);
 	free[LESS..][..2].copy_from_slice(&wide::<2>(value.wrapping_sub(1).into()));
 	free[LEAF..][..8].copy_from_slice(&leaf);
 	free[BODY..][..8].copy_from_slice(&body);
@@ -1701,7 +1710,7 @@ mod tests {
 	type Unspent = BTreeMap<u64, Output>;
 
 	fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[9; 4])
+		output(address, value, &[9; 16])
 	}
 
 	fn unspent() -> Unspent {
@@ -1904,7 +1913,7 @@ mod tests {
 		});
 		assert_eq!(
 			shapes,
-			[(6, 74, 1, 1), (7, 75, 3, 1), (7, 126, 4, 1), (7, 128, 4, 1)]
+			[(6, 74, 1, 1), (7, 75, 3, 1), (7, 135, 4, 1), (7, 131, 4, 1)]
 		);
 	}
 
@@ -2025,7 +2034,7 @@ mod tests {
 		let input = Input {
 			position: 0xffff_ffff,
 			value: 0xffff_ffff_8000_0000,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		items.input(&mut registers, &input, &mut asked).unwrap();
 		for value in [0x8000_0000, 0x8000_0000, 1 << 32] {
@@ -2055,7 +2064,7 @@ mod tests {
 		let input = Input {
 			position: first - 1,
 			value: 3,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		items.input(&mut registers, &input, &mut asked).unwrap();
 		for _ in 0..3 {
@@ -2078,7 +2087,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 1,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		let unchanged =
 			|items: &mut Items, registers: &mut Registers, broken: Result<(), Broken>| {
@@ -2136,7 +2145,7 @@ mod tests {
 		let input = |position| Input {
 			position,
 			value: 5,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		let holds =
 			|kind, free: &[u32; at::MOST]| table(of(kind), &made(kind, free)).broken().is_none();
@@ -2214,7 +2223,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 5,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		let (was, now) = (record("bob", B), record("bob", A));
 		let shown = (&record("alice", A), &[8; 32], 200);
@@ -2266,7 +2275,7 @@ mod tests {
 			let input = Input {
 				position,
 				value: 5,
-				memo: [4; 4],
+				memo: [4; 16],
 			};
 			let words = made(Kind::Input, &input_row(2, &aged, &input, &mut asked));
 			let done = table(of(Kind::Input), &words).broken().is_none();
@@ -2358,7 +2367,7 @@ mod tests {
 		let input = Input {
 			position: 3,
 			value: 1,
-			memo: [4; 4],
+			memo: [4; 16],
 		};
 		let n = allocations_during(|| {
 			let mut registers = Registers::begin(1, 20).unwrap();
@@ -2551,7 +2560,7 @@ mod tests {
 						let input = Input {
 							position: (1 << 32) + 4,
 							value: u64::MAX,
-							memo: [4, 3, 2, 1],
+							memo: std::array::from_fn(|at| 16 - at as u8),
 						};
 						let change = items.input(registers, &input, asked).unwrap();
 						assert_eq!(change.position, input.position);
@@ -2628,7 +2637,7 @@ mod tests {
 		#[test]
 		fn the_circuits() {
 			let shapes = EVERY.map(|kind| own(kind).log_cols);
-			assert_eq!(shapes, [7, 7, 7, 7, 7, 8, 8, 9, 8]);
+			assert_eq!(shapes, [7, 7, 8, 7, 7, 8, 8, 9, 8]);
 			// A signer does nothing: theirs is the same.
 			let same = |a: &Circuit, b: &Circuit| {
 				(a.constraints.len(), a.sends.len(), a.log_cols)
@@ -2715,7 +2724,7 @@ mod tests {
 				let input = Input {
 					position,
 					value: 5,
-					memo: [4; 4],
+					memo: [4; 16],
 				};
 				holds(Kind::Input, &input_row(4, before, &input, &mut asked))
 			};

@@ -19,7 +19,7 @@
 //!   56..88  the chain's tip before the block: its header's id
 //!   88..104 reference to the page of what it did to the names, or zeros:
 //!           only in a block's last undo page
-//!  104..    outputs it spent: position (6) | output (44)
+//!  104..    outputs it spent: position (6) | output (56)
 //! names undo page: for each thing done, in the order it's undone:
 //!           what (1) | where (16) | what was there (128)
 //!           (a name registered, a record replaced; a slot written where
@@ -3132,13 +3132,13 @@ pub(crate) mod tests {
 		let full = count(Unit::new(Tree::Outputs, 11, 0));
 		assert_eq!(
 			read(Unit::new(Tree::Outputs, 11, 0), &mut out),
-			3 + 46 * full
+			3 + 58 * full
 		);
 		assert!(full > 1500, "{full}");
 		let apart = count(Unit::new(Tree::Outputs, 29, 64));
 		assert_eq!(
 			read(Unit::new(Tree::Outputs, 29, 64), &mut out),
-			3 + 48 * apart
+			3 + 60 * apart
 		);
 		assert!(apart > 100, "{apart}");
 		assert_eq!(read(Unit::new(Tree::Outputs, 11, 2), &mut out), 3);

@@ -1954,8 +1954,8 @@ mod tests {
 		longer.push(0);
 		assert!(read_get_block(&longer).is_none());
 		// No more parts than a unit may have.
-		assert_eq!(STATE_PARTS, 75);
-		assert_eq!(Type::State.max_count(), 75);
+		assert_eq!(STATE_PARTS, 93);
+		assert_eq!(Type::State.max_count(), 93);
 		let asked = Asked::State(Unit::TOP);
 		assert_eq!((asked.kind(), asked.parts()), (Type::GetState, Type::State));
 		assert_eq!(asked.part_size(), PART_SIZE);
@@ -1966,9 +1966,9 @@ mod tests {
 		};
 		let good = [
 			state(Tree::Outputs, 41, 0, &[(0, 3)]),
-			state(Tree::Outputs, 35, 63, &[(0, 75)]),
+			state(Tree::Outputs, 35, 63, &[(0, 93)]),
 			state(Tree::Outputs, 11, (1 << 30) - 1, &[(0, 44)]),
-			state(Tree::Names, 127, 0, &[(74, 1)]),
+			state(Tree::Names, 127, 0, &[(92, 1)]),
 			state(Tree::Names, 7, (1 << 120) - 1, &[(0, 1)]),
 			state(Tree::Slots, 16, 0, &[(0, 59)]),
 			state(Tree::Slots, 10, 63, &[(0, 59)]),
@@ -1984,8 +1984,8 @@ mod tests {
 				height: 1,
 				..good[0]
 			},
-			state(Tree::Outputs, 35, 0, &[(74, 2)]),
-			state(Tree::Outputs, 35, 0, &[(0, 76)]),
+			state(Tree::Outputs, 35, 0, &[(92, 2)]),
+			state(Tree::Outputs, 35, 0, &[(0, 94)]),
 		];
 		for ask in bad {
 			assert!(!ask.holds(), "{ask:?}");
@@ -2032,12 +2032,12 @@ mod tests {
 		let unit: Vec<u8> = (0..state_unit::MOST).map(|i| i as u8).collect();
 		let mut out = [0u8; MAX_PACKET_SIZE];
 		let mut whole: Vec<u8> = Vec::new();
-		for seq in 0..75 {
+		for seq in 0..93 {
 			let len = state_fragment(ID, &unit, seq, &mut out);
 			let header = Header::parse(&out[..len]).unwrap();
 			assert_eq!(
 				(header.kind, header.seq, header.count),
-				(Type::State, seq, 75)
+				(Type::State, seq, 93)
 			);
 			whole.extend(fragment_bytes(&header, &out[..len]).unwrap());
 		}

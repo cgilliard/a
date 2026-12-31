@@ -1268,7 +1268,7 @@ pub(crate) mod tests {
 		let begin = Registers::begin(came.height + 1, came.next).unwrap();
 		let mut end = begin;
 		let units = crate::coins::new_coins(came.height + 1).unwrap();
-		let reward = Draft::new(&[], &[output(&A, units, &[1; 4])]).unwrap();
+		let reward = Draft::new(&[], &[output(&A, units, &[1; 16])]).unwrap();
 		let reward = Signed::without_checking(Transaction::read(reward.as_bytes()).unwrap());
 		end.paying(&DEV, &reward, |_| ()).unwrap();
 		assert_eq!(end.end(), Ok(came.next + 1));

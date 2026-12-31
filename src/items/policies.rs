@@ -108,15 +108,15 @@ pub(super) mod at {
 	pub const POSITION: usize = OWN + 197;
 	pub const VALUE: usize = OWN + 199;
 	pub const MEMO: usize = OWN + 201;
-	pub const LEAF: usize = OWN + 202;
-	pub const BODIES: usize = OWN + 210;
+	pub const LEAF: usize = OWN + 205;
+	pub const BODIES: usize = OWN + 213;
 	pub const BODY: usize = BODIES + 16;
-	pub const SPENT: usize = OWN + 234;
+	pub const SPENT: usize = OWN + 237;
 	/// The key it leaves: its address, or the hash of the outputs it binds.
-	pub const KEY: usize = OWN + 238;
+	pub const KEY: usize = OWN + 241;
 	/// A mask: whether the lowest levels of the first input are climbed.
-	pub const CLIMBS: usize = OWN + 246;
-	pub const FREE: usize = OWN + 247;
+	pub const CLIMBS: usize = OWN + 249;
+	pub const FREE: usize = OWN + 250;
 }
 
 /// Where the words are of an output that a policy binds: those of an output,
@@ -357,7 +357,7 @@ pub(super) fn policy<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B, start: &[u32;
 	hash_numbered(c, bus, on, shown, [b0, b1, w0, w1], bodies[1]);
 	let spent = Spent {
 		position: words(POSITION, 2),
-		paid: words(VALUE, 3),
+		paid: words(VALUE, PAID),
 		leaf: words(LEAF, 8),
 		body: words(BODY, 8),
 		spent: words(SPENT, 4),
@@ -561,7 +561,7 @@ pub(super) fn policy_row(
 	spent_words(&mut free, spent, (&address, &body, value), input, asked);
 	free[POSITION..][..2].copy_from_slice(&wide::<2>(input.position.into()));
 	free[VALUE..][..2].copy_from_slice(&wide::<2>(input.value.into()));
-	free[MEMO] = u32::from_le_bytes(input.memo);
+	free[MEMO..][..4].copy_from_slice(&memo_words(input));
 	// What it leaves.
 	free[KEY..][..8].copy_from_slice(&node);
 	if way.binds() {
@@ -935,7 +935,7 @@ mod tests {
 		Input {
 			position,
 			value: 1 << 40,
-			memo: [1, 2, 3, 4],
+			memo: std::array::from_fn(|at| at as u8 + 1),
 		}
 	}
 
@@ -1159,7 +1159,7 @@ mod tests {
 		});
 		assert_eq!(
 			shapes[..3],
-			[(9, 549, 19, 2), (8, 157, 5, 1), (7, 84, 3, 1)]
+			[(9, 558, 19, 2), (8, 160, 5, 1), (7, 84, 3, 1)]
 		);
 	}
 
@@ -1974,9 +1974,9 @@ mod tests {
 	#[test]
 	fn the_outputs_a_policy_binds_are_the_logics() {
 		let outputs = [
-			output(&A, 5, &[1; 4]),
-			output(&B, 6, &[2; 4]),
-			output(&C, 7, &[3; 4]),
+			output(&A, 5, &[1; 16]),
+			output(&B, 6, &[2; 16]),
+			output(&C, 7, &[3; 16]),
 		];
 		let mut registers = Registers {
 			key: policy::cover(&outputs),
@@ -2001,7 +2001,7 @@ mod tests {
 				let registers = Registers { last, ..registers };
 				assert_eq!(covered_said(&registers, (output, &rest)), None);
 			}
-			let nothing = crate::transaction::output(&A, 0, &[1; 4]);
+			let nothing = crate::transaction::output(&A, 0, &[1; 16]);
 			let bound = Registers {
 				key: policy::cover(&[nothing]),
 				..registers
@@ -2044,7 +2044,7 @@ mod tests {
 	#[test]
 	fn nothing_of_a_bound_output_can_be_changed() {
 		let mut rng = FuzzRng::new(9);
-		let (output, rest) = (output(&A, 5, &[1; 4]), [6; 32]);
+		let (output, rest) = (output(&A, 5, &[1; 16]), [6; 32]);
 		let leaf = domain::hash(Domain::Output, &[&output]);
 		let before = Registers {
 			key: policy::covered(&leaf, &rest),
@@ -2173,7 +2173,7 @@ mod tests {
 		let mut asked = Compressions::with_room(64);
 		let (mut keys, mut locks) = (Keys::with_room(8), Locks::with_room(1));
 		let listed = [A, B, C];
-		let (cover, secret) = (output(&A, 5, &[1; 4]), [8; 32]);
+		let (cover, secret) = (output(&A, 5, &[1; 16]), [8; 32]);
 		let way = Way {
 			lock: Some(policy::lock(&secret)),
 			outputs: Outputs::These(policy::cover(&[cover])),

@@ -2857,6 +2857,9 @@ mod tests {
 	use super::*;
 	use std::collections::VecDeque;
 
+	/// A memo that's drawn at random, say: all its bytes differ.
+	const ASKED: crate::transaction::Memo = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
 	/// The outputs' unit of `height` at `index`.
 	fn out_unit(height: u32, index: u64) -> Option<Unit> {
 		Unit::new(crate::state_unit::Tree::Outputs, height, u128::from(index))
@@ -3731,7 +3734,7 @@ mod tests {
 		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
 		let from = key.public_key().to_bytes();
 		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
-		let paid = output(&from, value - 1_000_000, &[1, 2, 3, 4]);
+		let paid = output(&from, value - 1_000_000, &ASKED);
 		let inputs = [(from, Input::of(at, &coin))];
 		let updates = ops.iter().filter_map(|op| match op {
 			Op::Update { record } => Some((from, *record)),
@@ -3930,7 +3933,7 @@ mod tests {
 		let at = |k: u64| piece(k).base() as u64;
 		let put = |node: &mut Node, k: u64| {
 			let taking = &mut node.keeper.world.taking;
-			taking.piece_came(piece(k), &[(at(k), [k as u8; 44])], since);
+			taking.piece_came(piece(k), &[(at(k), [k as u8; 56])], since);
 		};
 		let (_, begun) = waiting(node);
 		put(node, 1);
@@ -3948,12 +3951,12 @@ mod tests {
 		(2..2 + most).for_each(|k| put(node, k));
 		assert_eq!(waiting(node), (lot::PIECES, begun + 1));
 		let next = piece(0);
-		let records = [(next.base() as u64, [7; 44])];
+		let records = [(next.base() as u64, [7; 56])];
 		let taking = &mut node.keeper.world.taking;
 		let hash = (taking.tree()).records_hash(next.base() as u64, 11, &records);
 		taking.ask(next, hash);
 		let mut bytes = vec![0, 1, 0, 0, 0];
-		bytes.extend_from_slice(&[7; 44]);
+		bytes.extend_from_slice(&[7; 56]);
 		let point = taking.point().unwrap().id();
 		let has_room = |node: &Node| node.keeper.world.taking.has_room(next, &bytes);
 		assert!(!has_room(node));
@@ -4009,7 +4012,7 @@ mod tests {
 		state_unit::put_list(&hashes, &mut bytes);
 		for k in 0..lot::PIECES as u64 {
 			let piece = out_unit(11, (k + 1) << 20).unwrap();
-			let records = [(piece.base() as u64, [k as u8; 44])];
+			let records = [(piece.base() as u64, [k as u8; 56])];
 			world.taking.piece_came(piece, &records, since);
 		}
 		let hash = world.taking.tree().list_hash(11, 17, &hashes);
@@ -4054,7 +4057,7 @@ mod tests {
 		let root = world.store().state().taking().unwrap().1;
 		let piece = out_unit(11, 0).unwrap();
 		let mut bytes = vec![0, 1, 0, 0, 0];
-		bytes.extend_from_slice(&[7; 44]);
+		bytes.extend_from_slice(&[7; 56]);
 		let put = world.taking.waiting().1;
 		let peer = node.keeper.fetch.who_of(0);
 		for (from, banned) in [(None, vec![]), (Some(peer), vec![0])] {
@@ -4090,7 +4093,7 @@ mod tests {
 		let state = store.state_mut();
 		for k in 1..=6u64 {
 			let piece = out_unit(11, k << 24).unwrap();
-			state.put_piece(piece, &[(k << 35, [k as u8; 44])]).unwrap();
+			state.put_piece(piece, &[(k << 35, [k as u8; 56])]).unwrap();
 		}
 		net.run(|net| net.synced(1, 0));
 		let (a, b) = (&net.nodes[0], &net.nodes[1]);
@@ -4123,7 +4126,7 @@ mod tests {
 			let piece = out_unit(11, k << 24).unwrap();
 			let outputs = if k == 7 { 17 } else { 1 };
 			let records: Vec<_> = (0..outputs)
-				.map(|i| ((k << 35) + i, [k as u8; 44]))
+				.map(|i| ((k << 35) + i, [k as u8; 56]))
 				.collect();
 			state.put_piece(piece, &records).unwrap();
 		}
@@ -4180,7 +4183,7 @@ mod tests {
 		// as a peer may send.
 		let unit = out_unit(17, 0).unwrap();
 		assert!(world.store().state().crowded(unit).unwrap());
-		let records = [(5, [2; 44])];
+		let records = [(5, [2; 56])];
 		let hash = world
 			.taking
 			.tree()
@@ -4508,7 +4511,7 @@ mod tests {
 		for k in 1..=8u64 {
 			let piece = out_unit(11, k << 18).unwrap();
 			let records: Vec<_> = (0..1_500)
-				.map(|at| ((k << 29) + at, [k as u8; 44]))
+				.map(|at| ((k << 29) + at, [k as u8; 56]))
 				.collect();
 			state.put_piece(piece, &records).unwrap();
 		}
@@ -4602,10 +4605,8 @@ mod tests {
 		let path = node.dir.join(wallet::FILE);
 		let wallet = Wallet::read(&path, &MAIN).unwrap().unwrap_or_else(|| {
 			let record = wallet::seal(&[entropy; 16], "", &mut Rng::new().unwrap());
-			let mut wallet = Wallet::new(&path, &MAIN, record, keys.addresses());
-			let seed = crate::phrase::seed(&[entropy; 16], &MAIN);
-			wallet.set_names_key(wallet::names_key(&seed));
-			wallet
+			let names_key = wallet::names_key(&crate::phrase::seed(&[entropy; 16], &MAIN));
+			Wallet::new(&path, &MAIN, record, keys.addresses(), names_key)
 		});
 		given(node, wallet);
 		keys
@@ -4625,7 +4626,7 @@ mod tests {
 	fn pay(node: &mut Node, keys: &Keys<Signing>, to: &Address, amount: u64) -> u32 {
 		let rules = node.keeper.rules();
 		let wallet = node.wallet();
-		let plan = wallet.plan(to, &[1, 2, 3, 4], Amount::Units(amount), 30, &rules);
+		let plan = wallet.plan(to, &ASKED, Amount::Units(amount), 30, &rules);
 		let plan = plan.unwrap();
 		let bytes = keys.sign(&plan, &MAIN);
 		node.offer(&bytes, now()).unwrap();
@@ -5571,21 +5572,6 @@ mod tests {
 			said_text(&mut a, "names"),
 			format!("alice  stands for {other}, owned by address 0")
 		);
-	}
-
-	/// A wallet's names are of a key made from its seed: one from before it
-	/// had it says so.
-	#[test]
-	fn a_wallet_with_no_names_key_commits_to_none() {
-		let mut a = Node::new("keeper-no-names-key");
-		let keys = Keys::<Signing>::new(&[1; 16], &MAIN, 3);
-		let record = wallet::seal(&[1; 16], "", &mut Rng::new().unwrap());
-		let path = a.dir.join(wallet::FILE);
-		let wallet = Wallet::new(&path, &MAIN, record, keys.addresses());
-		given(&mut a, wallet);
-		a.mine_to(1, keys.addresses()[0]);
-		let says = "The wallet has no names key: it's made as the wallet is opened";
-		answers(&mut a, &[("commit alice", says), ("reveal alice", says)]);
 	}
 
 	#[test]
@@ -7418,7 +7404,7 @@ mod tests {
 		let received = theirs.rows()[0];
 		assert_eq!(
 			(received.kind, received.to, received.memo),
-			(Kind::Received, to, [1, 2, 3, 4])
+			(Kind::Received, to, ASKED)
 		);
 		assert_eq!(received.stage, Stage::Confirmed(3));
 	}
@@ -7661,7 +7647,7 @@ mod tests {
 		);
 		assert_eq!(
 			(plan.memo, record.as_slice()),
-			([7, 0, 0, 0], a.wallet().record())
+			(7u128.to_be_bytes(), a.wallet().record())
 		);
 		let bytes = keys.sign(&plan, &MAIN);
 		let sent = match a.asked(Request::Signed(plan.clone(), bytes.clone())) {
@@ -7735,10 +7721,10 @@ mod tests {
 		for (line, answer) in said {
 			assert_eq!(text(&mut a, line), answer, "{line}");
 		}
-		let wrong = format!("send 1 {to} 4294967296");
+		let wrong = format!("send 1 {to} 7f");
 		assert_eq!(
 			text(&mut a, &wrong),
-			"'4294967296' isn't a memo: a number below 4294967296"
+			"'7f' isn't a memo: a number below 2^128, or 0x and up to 32 digits in base sixteen"
 		);
 		let wrong = format!("send 1 {to} 7 x");
 		assert_eq!(
@@ -7798,7 +7784,7 @@ mod tests {
 		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
 		let from = key.public_key().to_bytes();
 		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
-		let paid = output(&to, value - fee, &[1, 2, 3, 4]);
+		let paid = output(&to, value - fee, &ASKED);
 		let mut draft = Draft::new(&[(from, Input::of(at, &coin))], &[paid]).unwrap();
 		assert!(draft.sign(&MAIN, key));
 		draft.as_bytes().to_vec()
@@ -7995,7 +7981,7 @@ mod tests {
 		let coin = net.nodes[0].keeper.store().state().get(0).unwrap().unwrap();
 		let value = crate::transaction::value(&coin);
 		let from = key.public_key().to_bytes();
-		let change = output(&from, value - 1_000_000, &[0; 4]);
+		let change = output(&from, value - 1_000_000, &[0; 16]);
 		let draft = Draft::new(&[(from, Input::of(0, &coin))], &[change]).unwrap();
 		let mut draft = draft.stamped(&[5; 32]);
 		assert!(draft.sign(&MAIN, &key));
@@ -8032,7 +8018,7 @@ mod tests {
 		net.connect(0, 1);
 		net.connect(0, 2);
 		net.run(|net| net.synced(1, 0) && net.synced(2, 0));
-		let paying = payment(&net.nodes[0], &key, 0, [9; 32], 25 * 6_320);
+		let paying = payment(&net.nodes[0], &key, 0, [9; 32], 25 * 6_344);
 		let id = Transaction::read(&paying).unwrap().commitment(&MAIN);
 		let longer = [&paying[..], &[7; 48]].concat();
 		let a = &mut net.nodes[0];
@@ -8149,7 +8135,7 @@ mod tests {
 		let coin = node.keeper.store().state().get(at).unwrap().unwrap();
 		let value = u64::from_le_bytes(coin[32..40].try_into().unwrap());
 		let each = (value - 10_000_000) / 64;
-		let paid: Vec<_> = (0..64).map(|_| output(&[9; 32], each, &[0; 4])).collect();
+		let paid: Vec<_> = (0..64).map(|_| output(&[9; 32], each, &[0; 16])).collect();
 		let from = (key.public_key().to_bytes(), Input::of(at, &coin));
 		let mut draft = Draft::new(&[from], &paid).unwrap();
 		assert!(draft.sign(&MAIN, &key));
@@ -8243,7 +8229,7 @@ mod tests {
 			covered: 0,
 		};
 		let value = crate::transaction::value(coin) - fee;
-		let draft = Draft::with_policies(&[], &[using], &[output(&to, value, &[0; 4])]);
+		let draft = Draft::with_policies(&[], &[using], &[output(&to, value, &[0; 16])]);
 		draft.unwrap().as_bytes().to_vec()
 	}
 
@@ -8262,7 +8248,7 @@ mod tests {
 		// 32 coins of ours, and two of the policy's.
 		let each = crate::transaction::value(&coin) / 35;
 		let paid: Vec<_> = (0..34)
-			.map(|at| output([&me, &policy.address()][at / 32], each, &[0; 4]))
+			.map(|at| output([&me, &policy.address()][at / 32], each, &[0; 16]))
 			.collect();
 		let mut draft = Draft::new(&[(me, Input::of(0, &coin))], &paid).unwrap();
 		assert!(draft.sign(&MAIN, &key));
@@ -9547,7 +9533,10 @@ mod tests {
 		for (n, node) in nodes.iter_mut().enumerate() {
 			node.slow = slow(&mut rng);
 			let path = node.dir.join(wallet::FILE);
-			given(node, Wallet::new(&path, &MAIN, vec![0; 17], vec![of(n)]));
+			given(
+				node,
+				Wallet::new(&path, &MAIN, vec![0; 17], vec![of(n)], [6; 32]),
+			);
 		}
 		let mut net = Net::new(nodes);
 		// In a row, so all are, and a few more.
@@ -9658,7 +9647,10 @@ mod tests {
 		for (n, node) in nodes.iter_mut().enumerate() {
 			node.slow = slow(&mut rng);
 			let path = node.dir.join(wallet::FILE);
-			given(node, Wallet::new(&path, &MAIN, vec![0; 17], vec![of(n)]));
+			given(
+				node,
+				Wallet::new(&path, &MAIN, vec![0; 17], vec![of(n)], [6; 32]),
+			);
 		}
 		// (Long enough for those that have only the root of the first state.)
 		let was = nodes[0].slow.take();

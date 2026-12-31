@@ -58,8 +58,8 @@
 use crate::ahead::{self, Ahead};
 use crate::ask::{CHANGE, COMPRESSION, DOING, LIST, NAMES, REACH, SLOTS};
 use crate::block::{
-	self, ALONE_44, ALONE_64, FIRST_64, HEADS, LAST_12, LAST_32, Laid, MIDDLE_64, compress, fix,
-	mask, reg, said, same, same_if, state_of, trees_hashed, within, within_hashed, words_of,
+	self, ALONE, ALONE_64, FIRST_64, HEADS, LAST_12, LAST_32, Laid, MIDDLE_64, compress, fix, mask,
+	reg, said, same, same_if, state_of, trees_hashed, within, within_hashed, words_of,
 };
 use crate::bus::{Bus, Gathered, Part, Silent};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
@@ -67,7 +67,7 @@ use crate::compression::{Call, Compressions};
 use crate::doing::{self, Registers, said_as};
 use crate::domain::{Domain, Hash};
 use crate::field::F;
-use crate::items::{COUNT, REGISTERS, added, block_of, gated, held, sum, wide};
+use crate::items::{COUNT, PAID, REGISTERS, added, block_of, gated, held, sum, wide};
 use crate::name::REVEALS;
 use crate::reach::{self, Trees, WITHIN, Within};
 use crate::state_tree::{OUTPUT, Output};
@@ -81,7 +81,7 @@ const OWN_HEADS: [(u32, u32); 7] = [
 	HEADS[LAST_32],
 	HEADS[LAST_12],
 	HEADS[ALONE_64],
-	HEADS[ALONE_44],
+	(OUTPUT as u32, ALONE),
 	ahead::HEADS[2],
 ];
 const _: () = assert!(
@@ -156,7 +156,7 @@ pub mod at {
 	pub const PAYS: usize = LEFT + 1;
 	pub const ADDRESS: usize = PAYS + 1;
 	pub const VALUE: usize = ADDRESS + 8;
-	pub const LESS: usize = VALUE + 3;
+	pub const LESS: usize = VALUE + super::PAID;
 	pub const LEAF: usize = LESS + 2;
 	/// What says the change of the outputs' root ([`crate::shared::head`]).
 	pub const CHANGED: usize = LEAF + 8;
@@ -381,7 +381,12 @@ fn row<C: Ctx, B: Bus<C::V>>(c: &mut C, bus: &mut B) {
 	let value: [C::V; 2] = sum(c, words(at::LESS, 2), &one);
 	same(c, words(at::VALUE, 2), &value);
 	let [a0, a1] = halves(at::ADDRESS);
-	let output = [a0, a1, Some(words(at::VALUE, 3)), None];
+	let output = [
+		a0,
+		a1,
+		Some(words(at::VALUE, 4)),
+		Some(words(at::VALUE + 4, PAID - 4)),
+	];
 	compress(bus, head(5), key(5), output, words(at::LEAF, 8));
 	let position = words(at::LAST_NEXT, 2);
 	let put = [
@@ -585,7 +590,7 @@ pub fn part(given: &Given, asked: &mut Compressions) -> Row {
 	w[at::PAYS] = set(given.reward.is_some());
 	w[at::LESS..][..2].copy_from_slice(&wide::<2>(less.into()));
 	let block = block_of(output);
-	w[at::ADDRESS..][..11].copy_from_slice(&block[..11]);
+	w[at::ADDRESS..][..8 + PAID].copy_from_slice(&block[..8 + PAID]);
 	hashed(&mut w, key(Domain::Output), block, OWN_HEADS[5], at::LEAF);
 	// The trees.
 	for (tree, count) in given.counts.into_iter().enumerate() {
@@ -731,7 +736,7 @@ mod tests {
 				doing: [first, last],
 				changed: Trees::of(&[8; 32], &[9; 32], &[12; 32]),
 				counts: [4, 9],
-				reward: Some(output(&A, 50, &[1; 4])),
+				reward: Some(output(&A, 50, &[1; 16])),
 				closes: true,
 			}
 		}
@@ -1038,14 +1043,14 @@ mod tests {
 		// As much made as spent, by the miner's too: no more and no less.
 		for value in [49, 51] {
 			let mut of = Of::last();
-			of.reward = Some(output(&A, value, &[1; 4]));
+			of.reward = Some(output(&A, value, &[1; 16]));
 			assert!(!of.forced(|_| {}));
 			of.closes = false;
 			assert!(of.forced(|_| {}));
 		}
 		// The miner's of no value, in either; or a value that's paid to nobody.
 		let mut of = Of::last();
-		of.reward = Some(output(&A, 0, &[1; 4]));
+		of.reward = Some(output(&A, 0, &[1; 16]));
 		of.closes = false;
 		assert!(!of.forced(|_| {}));
 		of.reward = None;

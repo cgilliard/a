@@ -140,7 +140,7 @@ impl Chain {
 		self.time += APART;
 		let making = Making {
 			to: self.to,
-			memo: [0; 4],
+			memo: [0; 16],
 			time: self.time,
 			aux: [0; 32],
 		};
@@ -173,7 +173,7 @@ impl Chain {
 		}
 		let height = self.height() + 1;
 		let new = new_coins(height).ok_or("past the last block")?;
-		outputs.push(output(&self.to, new, &[0; 4]));
+		outputs.push(output(&self.to, new, &[0; 16]));
 		let left = MAX_BODY - SPEND * spent.len() - OUTPUT * outputs.len();
 		let count = (left / (SPEND + OUTPUT)) as u64;
 		if count > self.old.left() {

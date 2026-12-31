@@ -817,12 +817,18 @@ pub(crate) mod tests {
 	/// One worth its own, to one of the wallet's or to another.
 	fn some_output(rng: &mut FuzzRng) -> Output {
 		let to = [OURS[0], OURS[1], OTHERS][rng.below(3)];
-		output(&to, COIN + (rng.next() >> 20), &[0; 4])
+		output(&to, COIN + (rng.next() >> 20), &[0; 16])
 	}
 
 	/// A wallet of `OURS`, not written, that's to read the state.
 	fn restored(dir: &std::path::Path) -> Wallet {
-		Wallet::new(&dir.join(wallet::FILE), &MAIN, vec![0; 17], OURS.to_vec())
+		Wallet::new(
+			&dir.join(wallet::FILE),
+			&MAIN,
+			vec![0; 17],
+			OURS.to_vec(),
+			[6; 32],
+		)
 	}
 
 	/// A teller of `wallet` on `chain`. (There's a pool that holds nothing.)
@@ -893,7 +899,7 @@ pub(crate) mod tests {
 		let to = |ours| if ours { OURS[0] } else { OTHERS };
 		(1..)
 			.zip(ours)
-			.map(|(worth, ours)| output(&to(*ours), worth * COIN, &[0; 4]))
+			.map(|(worth, ours)| output(&to(*ours), worth * COIN, &[0; 16]))
 			.collect()
 	}
 
@@ -1111,8 +1117,8 @@ pub(crate) mod tests {
 		let dir = temp_dir(name);
 		let keys = Keys::<Quick>::new(&[3; 16], &MAIN, 2);
 		let ours = keys.addresses();
-		let chain = Chain::new(&dir, &[output(&ours[0], COIN, &[0; 4])]);
-		let wallet = Wallet::new(&dir.join(wallet::FILE), &MAIN, vec![0; 17], ours);
+		let chain = Chain::new(&dir, &[output(&ours[0], COIN, &[0; 16])]);
+		let wallet = Wallet::new(&dir.join(wallet::FILE), &MAIN, vec![0; 17], ours, [6; 32]);
 		let pool = Pool::<Quick>::new(MAIN, Rules::DEFAULT, 1 << 16);
 		let readers = chain.store.followed_by().unwrap();
 		let texts = (pool.texts(), Rules::DEFAULT);
@@ -1131,7 +1137,7 @@ pub(crate) mod tests {
 		let (mut world, keys, mut pool) = with_keys("teller-pool");
 		let wallet = world.teller.wallet_mut().unwrap();
 		let half = Amount::Units(COIN / 2);
-		let plan = wallet.plan(&OTHERS, &[0; 4], half, 25, &Rules::DEFAULT);
+		let plan = wallet.plan(&OTHERS, &[0; 16], half, 25, &Rules::DEFAULT);
 		let plan = plan.unwrap();
 		let row = wallet.sent(&plan, keys.sign(&plan, &MAIN), 0);
 		// The pool doesn't have it: but it's not of the block that the wallet is of.

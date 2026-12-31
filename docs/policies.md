@@ -146,7 +146,7 @@ is below the first one of the block N - 1 back.
 **[built, 2026-12-28]** (`src/slots.rs`) The state had a slot a block, for
 [names' commitments](transactions.md#names): 289 of them, about 10 KB. Now there are
 65,536, one for each of the last 455 days' blocks, each with its block's first
-position: **5 MB in all, whatever the number of outputs.** An output stays 44 bytes. A
+position: **5 MB in all, whatever the number of outputs.** An output is as it was. A
 slot is 76: the first position (8), the height (4), the block's commitment to a name
 (32) and the hash of its [secrets](#secrets-are-in-the-block) (32). Without secrets it
 would be 44, and 2.9 MB in all. Blocks don't have the slots: each node works them out.
@@ -221,14 +221,14 @@ for a second signature a payment. The rules allow either.)
 | Putting out a channel's last state alone | about 19 KB to relay, three signatures (one for the fee) |
 
 **The proof has room.** Each part of a block's proof is taken in by a proof of 524,288
-rows. As built on 2026-12-29, with the state
+rows. As of 2026-12-31, with a memo of 16 bytes and the state
 [done apart](proof.md#proving-transactions-before-the-block-is-known-agreed):
 
 | | Rows | To spare |
 |---|---|---|
-| The first part, which every block has | 517,444 | 6,844 |
-| A part for policies | 323,296 | 200,992 |
-| A larger one, for pools | 334,772 | 189,516 |
+| The first part, which every block has | 518,364 | 5,924 |
+| A part for policies | 324,605 | 199,683 |
+| A larger one, for pools | 336,085 | 188,203 |
 
 **The policies' part has tables of its own:** besides those of any transactions, one each
 for a way, an output that's held to, a key, and SHA-256.

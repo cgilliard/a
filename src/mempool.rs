@@ -741,7 +741,7 @@ mod tests {
 	/// The outputs that the block at `height` makes on the branch `branch`.
 	fn made(height: usize, branch: u8, count: usize) -> Vec<Output> {
 		let worth = |at| COIN + (height * 1000 + at) as u64 * 256 + u64::from(branch);
-		let each = (0..count).map(|at| output(&OPEN.address(), worth(at), &[0; 4]));
+		let each = (0..count).map(|at| output(&OPEN.address(), worth(at), &[0; 16]));
 		each.collect()
 	}
 
@@ -762,7 +762,7 @@ mod tests {
 			covered: 0,
 		};
 		let worth: u64 = coins.iter().map(|(_, coin)| value(coin)).sum();
-		let rest = [output(&OPEN.address(), worth - fee, &[0; 4])];
+		let rest = [output(&OPEN.address(), worth - fee, &[0; 16])];
 		let draft = Draft::with_policies(&[], &[using], &rest).unwrap();
 		draft.as_bytes().to_vec()
 	}

@@ -335,7 +335,7 @@ pub(crate) mod tests {
 
 	/// The outputs that the ways of [`example`] bind.
 	pub(crate) fn bound() -> [Output; 2] {
-		[output(&A, 500, &[6; 4]), output(&B, 5400, &[7; 4])]
+		[output(&A, 500, &[6; 16]), output(&B, 5400, &[7; 16])]
 	}
 
 	/// A policy with a way of each kind.
@@ -372,21 +372,21 @@ pub(crate) mod tests {
 			[
 				"612ef08f6b570f925f7ffd466bba11ceae3c75310226872fd6bf12232cfd6b72",
 				"40f60da8e7d3b7c43ccc5c85ef00a5de56b257f1bfc46cb3564874fd4e45093f",
-				"ece892a2111dbc0aaffffcedf575dbbf10f5253024efa7001f14c0bad50c2c78",
+				"b39b25f604173a3c34c04f9119db67695b24fe035fbd7d11630214a66f42decc",
 				"c0e7851f4cd760185a64621f347f72823443f6cf7313ae99ebc6b062752f2c59",
 			]
 		);
 		assert_eq!(
 			hex(&Policy(&ways).address()),
-			"685fda0a39655c1490eef6f285b8beeb4384268fe621f952448bd22c3a7a617b"
+			"fbd743e18b86826fc43273352db51f22c2ca6305a8deb3332a5285c29d5fdcf8"
 		);
 		assert_eq!(
 			hex(&cover(&bound())),
-			"fd2bac18ddeb1f7be74b0efb2f6ebc840c249c05ad62f27d8e2982501457796b"
+			"31a88e24680c77235640c5fd574d2bc725f24411f9e69e520dcda8831d51fcd0"
 		);
 		assert_eq!(
 			hex(&state_signed(&DEV, &[5; 32], 0x0102_0304, &cover(&bound()))),
-			"a0992a929a0a7d3c424eabe879810e31d754404aa93af608b98cc233e04af286"
+			"6f55a467720f49f3f22a0a0e1f5f8191b8f9fc5e57ad506b5393f72f22d15ce1"
 		);
 	}
 
@@ -724,7 +724,7 @@ pub(crate) mod tests {
 	}
 
 	fn paid(address: &Address, value: u64) -> Output {
-		output(address, value, &[0; 4])
+		output(address, value, &[0; 16])
 	}
 
 	/// How a way of `policy` is used with no more than its keys: all of them.

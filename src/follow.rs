@@ -114,7 +114,7 @@ mod tests {
 		let mut chain = Chain::new(&dir, &[]);
 		let (mut state, mut blocks) = chain.store.followed_by().unwrap();
 		let mut way = Way::new();
-		let made = |value| [output(&[1; 32], value, &[0; 4])];
+		let made = |value| [output(&[1; 32], value, &[0; 16])];
 		// From before the first block to the last, and back.
 		let begun = (0, [0; 32]);
 		let (parts, next) = tip_of(&mut state).unwrap();

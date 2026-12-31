@@ -22,9 +22,7 @@ use std::path::Path;
 
 /// The file's name, in the data dir.
 pub const FILE: &str = "follow_rules.dat";
-/// The version before had no word on stamps.
-const VERSION: u8 = 2;
-const BEFORE_STAMPS: u8 = 1;
+const VERSION: u8 = 1;
 const ENTRY: usize = 1 + 4 + 1 + 8 + 4;
 
 /// The operator's rules, at most, but for one at [`STAMPS`]' position; and all of
@@ -298,10 +296,8 @@ fn encode(rules: &[Rule], stamps: bool, out: &mut Vec<u8>) {
 
 /// The rules kept, and whether stamps are followed besides.
 fn decode(bytes: &[u8]) -> Option<(Vec<Rule>, bool)> {
-	let (stamps, count, rest) = match *bytes {
-		[BEFORE_STAMPS, count, ref rest @ ..] => (true, count, rest),
-		[VERSION, stamps @ 0..=1, count, ref rest @ ..] => (stamps == 1, count, rest),
-		_ => return None,
+	let [VERSION, stamps @ 0..=1, count, ref rest @ ..] = *bytes else {
+		return None;
 	};
 	let (entries, tail) = rest.as_chunks::<ENTRY>();
 	if !tail.is_empty() || entries.len() != usize::from(count) || entries.len() > MOST {
@@ -327,7 +323,7 @@ fn decode(bytes: &[u8]) -> Option<(Vec<Rule>, bool)> {
 		}
 		rules.push(rule);
 	}
-	Some((rules, stamps))
+	Some((rules, stamps == 1))
 }
 
 /// A `FOLLOWS`' body: a count, then for each a depth (1), an index (4,
@@ -524,13 +520,6 @@ mod tests {
 			let given = Rules::open(&dir, &[rule(other).unwrap()]).unwrap();
 			assert!(!ats(&given).contains(&STAMPS.at));
 		}
-		// Rules kept by a node before stamps were: followed besides.
-		let mut before = encoded(&[rule("4 0").unwrap()], true);
-		before.remove(1);
-		before[0] = BEFORE_STAMPS;
-		fs::write(dir.join(FILE), &before).unwrap();
-		let rules = Rules::open(&dir, &[]).unwrap();
-		assert_eq!(ats(&rules), [at(4, 0), at(4, 15)]);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

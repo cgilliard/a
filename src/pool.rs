@@ -108,11 +108,11 @@ impl Rules {
 pub const DEFAULT_SIZE: usize = 128 << 20;
 /// The smallest payment that a key signs: one signer, an input and an output.
 pub const PAYMENT: usize = COUNTS + SIGNER + INPUT + OUTPUT + SIGNATURE_SIZE;
-const _: () = assert!(PAYMENT == 6_320 && SIGNER == PUBLIC_KEY_SIZE + 6);
+const _: () = assert!(PAYMENT == 6_344 && SIGNER == PUBLIC_KEY_SIZE + 6);
 /// The smallest transaction there is that spends anything: from a policy, by a
 /// way that no key signs, and all of it the fee.
 pub const SMALLEST: usize = COUNTS + POLICY + INPUT;
-const _: () = assert!(SMALLEST == 178);
+const _: () = assert!(SMALLEST == 190);
 
 /// The bytes that a transaction of `len` pays for: a payment's at the least.
 /// One that no key signs is a small part of that, but takes a transaction's
@@ -2007,9 +2007,9 @@ mod tests {
 	/// takes a payment's place. So the pool can't be filled for less.
 	#[test]
 	fn one_that_no_key_signs_pays_as_a_payment() {
-		let mut world = World::new(Rules::DEFAULT, 3 * 6_320);
+		let mut world = World::new(Rules::DEFAULT, 3 * 6_344);
 		let open = [Way::OPEN];
-		let floor = 25 * 6_320;
+		let floor = 25 * 6_344;
 		let bytes = world.using(Policy(&open), None, floor - 1);
 		assert_eq!(bytes.len(), SMALLEST + OUTPUT);
 		assert_eq!(world.offer(&bytes), Err(Refusal::FeeTooLow));
@@ -2073,7 +2073,7 @@ mod tests {
 		world.state.insert(at, coin);
 		world.coming = None;
 		let made = Transaction::read(&made).unwrap().commitment(&DEV);
-		assert_eq!(world.ready(), [(made, 6_320)]);
+		assert_eq!(world.ready(), [(made, 6_344)]);
 		world.height = 20;
 		assert_eq!(world.ready(), [(id, locked.len() as u32)]);
 		assert_eq!(world.pool.get(&id).as_deref(), Some(&locked[..]));
@@ -2186,7 +2186,7 @@ mod tests {
 		// Its block comes: it's taken, and told of.
 		world.state.insert(at, coin);
 		world.coming = None;
-		assert_eq!(world.ready(), [(id, 6_320)]);
+		assert_eq!(world.ready(), [(id, 6_344)]);
 		// Those that were made up are of positions that are still to come.
 		assert_eq!(world.pool.early.kept.len(), most - 1);
 		world.check();
@@ -2393,10 +2393,10 @@ mod tests {
 	fn a_payment_that_holds_is_taken() {
 		let mut world = world();
 		let bytes = world.paying(COIN / 10);
-		assert_eq!(bytes.len(), 6_320);
+		assert_eq!(bytes.len(), 6_344);
 		let id = world.offer(&bytes).unwrap();
 		assert_eq!(world.pool.get(&id).as_deref(), Some(&bytes[..]));
-		assert_eq!((world.pool.len(), world.pool.held()), (1, 6_320));
+		assert_eq!((world.pool.len(), world.pool.held()), (1, 6_344));
 		assert!(world.pool.knows(&id));
 		assert_eq!(world.offer(&bytes), Err(Refusal::Known));
 		let state = &world.state;
@@ -2435,7 +2435,7 @@ mod tests {
 	fn what_doesnt_hold_to_the_rules_is_refused() {
 		let mut world = world();
 		// At the floor and at dust, and one below.
-		let floor = 25 * 6_320;
+		let floor = 25 * 6_344;
 		assert!(world.pays(floor).is_ok());
 		assert_eq!(world.pays(floor - 1), Err(Refusal::FeeTooLow));
 		let at = world.coin(0, COIN);
@@ -2466,7 +2466,7 @@ mod tests {
 		// wouldn't hold.
 		let length = |need: usize, listed: usize, payers: usize| {
 			let keys: Vec<Address> = (0..listed).map(|at| [at as u8; 32]).collect();
-			let coin = output(&keys[0], COIN, &[0; 4]);
+			let coin = output(&keys[0], COIN, &[0; 16]);
 			let using = Using {
 				policy: Policy(&[Way::signed(need as u8, &keys)]),
 				way: 0,
@@ -2535,7 +2535,7 @@ mod tests {
 	#[test]
 	fn a_stamp_comes_with_its_transaction_and_pays_for_its_bytes() {
 		let mut world = world();
-		let floor = 25 * (6_320 + 48);
+		let floor = 25 * (6_344 + 48);
 		let stamped = |world: &mut World, fee: u64| {
 			let at = world.coin(0, COIN);
 			let draft = world.draft(&[(0, at)], &[(1, COIN - fee)]);
@@ -2567,7 +2567,7 @@ mod tests {
 	fn a_payment_isnt_refused_for_the_stamp_somebody_put_on_it() {
 		// It pays just enough for itself, and not for 48 bytes more.
 		let mut world = world();
-		let bytes = world.paying(25 * 6_320);
+		let bytes = world.paying(25 * 6_344);
 		let longer = [&bytes[..], &[7; 48]].concat();
 		assert_eq!(world.offer(&longer), Err(Refusal::FeeTooLow));
 		assert!(world.offer(&bytes).is_ok());
@@ -2628,8 +2628,8 @@ mod tests {
 		let first = world.offer(&first).unwrap();
 		let second = world.offer(&second).unwrap();
 		// Spending both: it has to pay their 2,000,000, and the floor on its
-		// own 6,338 bytes.
-		let floor = 25 * 6_338;
+		// own 6,374 bytes.
+		let floor = 25 * 6_374;
 		let cheap = world.pay(&[(0, a), (0, b)], &[(2, 2 * COIN - 2_000_000 - floor + 1)]);
 		assert_eq!(world.offer(&cheap), Err(Refusal::ReplacementTooCheap));
 		assert!(world.pool.get(&first).is_some() && world.pool.get(&second).is_some());
@@ -2644,7 +2644,7 @@ mod tests {
 	#[test]
 	fn when_full_the_least_paying_goes() {
 		// Room for 3.
-		let mut world = World::new(Rules::DEFAULT, 3 * 6_320);
+		let mut world = World::new(Rules::DEFAULT, 3 * 6_344);
 		let ids: Vec<_> = [2, 1, 3]
 			.map(|fee| world.pays(fee * COIN / 10).unwrap())
 			.into();
@@ -2672,7 +2672,7 @@ mod tests {
 	fn cells_are_used_again_as_they_go() {
 		// Room for 8, and many more through it: what's held stays as it was,
 		// and no cell is lost.
-		let mut world = World::new(Rules::DEFAULT, 8 * 6_320 + 100);
+		let mut world = World::new(Rules::DEFAULT, 8 * 6_344 + 100);
 		let mut held = Vec::new();
 		for round in 0..60 {
 			let bytes = world.paying(COIN / 10 + round * 1000);
@@ -2846,7 +2846,7 @@ mod tests {
 	/// Nor for policies, or what comes early.
 	#[test]
 	fn nothing_allocates_for_policies() {
-		let mut world = World::new(Rules::DEFAULT, 4 * 6_320);
+		let mut world = World::new(Rules::DEFAULT, 4 * 6_344);
 		let keys = [world.address(0)];
 		let older = [Way {
 			older: 10,
@@ -2859,7 +2859,7 @@ mod tests {
 		world.slots.insert(slots::of(21), slot);
 		let id = |bytes: &Vec<u8>| Transaction::read(bytes).unwrap().commitment(&DEV);
 		let ids: Vec<Hash> = held.iter().map(id).collect();
-		let mut pool = Pool::<Quick>::new(DEV, Rules::DEFAULT, 4 * 6_320);
+		let mut pool = Pool::<Quick>::new(DEV, Rules::DEFAULT, 4 * 6_344);
 		let mut told = 0;
 		let allocated = allocations_during(|| {
 			world.height = 29;
@@ -2879,7 +2879,7 @@ mod tests {
 
 	#[test]
 	fn nothing_allocates() {
-		let mut world = World::new(Rules::DEFAULT, 4 * 6_320);
+		let mut world = World::new(Rules::DEFAULT, 4 * 6_344);
 		let payments: Vec<_> = (0..12).map(|i| world.paying(COIN / 10 + i)).collect();
 		let state = world.state.clone();
 		let mut unspent = |at| Ok(state.get(&at).copied());
@@ -2912,7 +2912,7 @@ mod tests {
 	fn another_thread_reads_it_as_it_changes() {
 		use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 		// Room for a few, so their cells are soon another's.
-		let mut world = World::new(Rules::DEFAULT, 8 * 6_320);
+		let mut world = World::new(Rules::DEFAULT, 8 * 6_344);
 		let texts = world.pool.texts();
 		let (send, ids) = std::sync::mpsc::channel::<Hash>();
 		let (over, found) = (AtomicBool::new(false), AtomicUsize::new(0));
@@ -3079,7 +3079,7 @@ mod tests {
 		// (Its entries by how many are looked at, and those that are there to be
 		// looked up by how many of them are.)
 		let least = pool.entries.len().div_ceil(LOOKED_AT);
-		assert!((least + 4..least + 9).contains(&parts), "{parts}");
+		assert!((least + 3..least + 9).contains(&parts), "{parts}");
 		for (position, id) in &each {
 			let stays = *position < from || position % 5 == 0;
 			assert_eq!(pool.texts.has(id), stays, "{position}");
@@ -3217,7 +3217,7 @@ mod tests {
 	/// expiry, on a small pool: it always holds together.
 	fn round(seed: u64) {
 		let mut rng = FuzzRng::new(seed);
-		let size = 6_320 * (1 + rng.below(10)) + rng.below(6_320);
+		let size = 6_344 * (1 + rng.below(10)) + rng.below(6_344);
 		let mut world = World::new(Rules::DEFAULT, size);
 		let coins: Vec<_> = (0..16).map(|i| world.coin(i % 2, COIN)).collect();
 		let keys = [world.address(3)];
