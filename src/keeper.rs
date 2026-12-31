@@ -9038,8 +9038,9 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		net.nodes[0].mine(1);
 		net.run(|net| net.synced(1, 0));
-		// (And the wallet's reading the state, as it was given.)
-		assert_eq!(net.nodes[1].sent.logged, 7);
+		// (And the headers synced, and the wallet's reading the state, as it was
+		// given.)
+		assert_eq!(net.nodes[1].sent.logged, 8);
 		// And payments passed on: told of, asked for, sent and taken.
 		for at in 0..3 {
 			let paying = payment(&net.nodes[0], &key, at, [9; 32], 1_000_000);
@@ -9064,9 +9065,9 @@ mod tests {
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
 		net.run(|net| net.nodes[1].keeper.store().state().can_take());
-		// Taking it, it, the wallet's reading it, and the 6 blocks after;
-		// and the wallet's reading the first, as it was given.
-		assert_eq!(net.nodes[1].sent.logged, 10);
+		// The headers synced; taking it, it, the wallet's reading it, and the 6
+		// blocks after; and the wallet's reading the first, as it was given.
+		assert_eq!(net.nodes[1].sent.logged, 11);
 		assert_eq!(net.allocations, 0);
 	}
 }
