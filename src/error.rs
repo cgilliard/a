@@ -350,6 +350,10 @@ pub enum Code {
 	/// The index of the node's held files is damaged, or a held file's tree
 	/// isn't as long as its file needs.
 	FilesIndexCorrupt,
+	/// The list of the files the operator refused is damaged.
+	RefusedFilesCorrupt,
+	/// The operator refused the file (`file refuse`).
+	FileRefused,
 	/// The wallet is of another network than the node's.
 	WalletOtherNetwork,
 	/// `--password-file` names no file.
@@ -594,6 +598,8 @@ impl fmt::Display for Code {
 			Code::OwnLeavesCorrupt => f.write_str("the file of the miner's aux leaves is damaged"),
 			Code::FollowRulesCorrupt => f.write_str("the file of the node's aux follow rules is damaged"),
 			Code::FilesIndexCorrupt => f.write_str("the index of the node's held files is damaged"),
+			Code::RefusedFilesCorrupt => f.write_str("the list of the files refused is damaged"),
+			Code::FileRefused => f.write_str("it's refused, and 'file allow' takes that back"),
 			Code::WalletPassword => f.write_str("that is not the wallet's password"),
 			Code::WalletOtherNetwork => f.write_str("the wallet is of another network"),
 			Code::PasswordFileNotFound => f.write_str("--password-file names no file"),
@@ -1167,6 +1173,14 @@ mod tests {
 				Code::FilesIndexCorrupt,
 				"the index of the node's held files is damaged",
 			),
+			(
+				Code::RefusedFilesCorrupt,
+				"the list of the files refused is damaged",
+			),
+			(
+				Code::FileRefused,
+				"it's refused, and 'file allow' takes that back",
+			),
 			(Code::WalletPassword, "that is not the wallet's password"),
 			(Code::WalletOtherNetwork, "the wallet is of another network"),
 			(Code::PasswordFileNotFound, "--password-file names no file"),
@@ -1290,6 +1304,8 @@ mod tests {
 				| Code::OwnLeavesCorrupt
 				| Code::FollowRulesCorrupt
 				| Code::FilesIndexCorrupt
+				| Code::RefusedFilesCorrupt
+				| Code::FileRefused
 				| Code::WalletPassword
 				| Code::WalletOtherNetwork
 				| Code::PasswordFileNotFound

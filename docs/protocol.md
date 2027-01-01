@@ -2814,7 +2814,8 @@ they come, as other packets are: a block is up to 1,463 of them.
 network thread doesn't: a sync takes a millisecond on a good disk, and 10 ms or more
 beside the chain thread's, or on a slow one.
 
-- **It writes the node's small files,** each whole: the index of held files, our own
+- **It writes the node's small files,** each whole: the index of held files, the list of
+  those refused, our own
   leaves and our follow rules. (The wallet's is written the same way by the [wallet
   thread](#wallet-thread), which can wait for the disk itself.) The network thread writes
   one out in memory. The files thread puts that in a file beside it, syncs it, and

@@ -145,6 +145,8 @@ pub enum FileFetching {
 	Busy(Hash),
 	/// It's held already: held for this too.
 	Held,
+	/// The operator refused it.
+	Refused,
 	Begun,
 }
 
@@ -1422,7 +1424,8 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	/// What's kept in each of the node's small files.
 	fn small(&self) -> impl Iterator<Item = (Which, &dyn Small)> {
 		self.aux.iter().flat_map(|aux| {
-			let small: [(_, &dyn Small); 3] = [
+			let small: [(_, &dyn Small); 4] = [
+				(Which::Refused, &aux.files.refused),
 				(Which::Index, &aux.files),
 				(Which::Leaves, &aux.mine),
 				(Which::Rules, &aux.rules),
@@ -1437,12 +1440,13 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 	fn file(&mut self, out: &mut impl Out) {
 		let secs = self.secs;
 		if let Some(aux) = &mut self.aux {
-			let small: [(_, &mut dyn Small); 3] = [
-				(Which::Index, &mut aux.files),
-				(Which::Leaves, &mut aux.mine),
-				(Which::Rules, &mut aux.rules),
-			];
-			for (which, small) in small {
+			for which in Which::ALL {
+				let small: &mut dyn Small = match which {
+					Which::Refused => &mut aux.files.refused,
+					Which::Index => &mut aux.files,
+					Which::Leaves => &mut aux.mine,
+					Which::Rules => &mut aux.rules,
+				};
 				if let Some(sheet) = small.sheet(secs) {
 					out.file(Job::Write(which, sheet));
 				}
@@ -1475,6 +1479,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				}
 				if let Some(aux) = &mut self.aux {
 					let small: &mut dyn Small = match which {
+						Which::Refused => &mut aux.files.refused,
 						Which::Index => &mut aux.files,
 						Which::Leaves => &mut aux.mine,
 						Which::Rules => &mut aux.rules,
@@ -2614,6 +2619,10 @@ fn queue_files(
 	// (One of zeros names none: it's how a miner may leave a place empty.)
 	let named = (leaves.iter()).filter(|leaf| at.contains(leaf.at) && leaf.value != [0; 32]);
 	for (nth, leaf) in named.take(aux_node::FILES_A_BLOCK).enumerate() {
+		// (We don't wait for one the operator refused, so we say that none is to come.)
+		if aux.files.refused.has(&leaf.value) {
+			continue;
+		}
 		match aux.files.get(&leaf.value).map(|held| held.len) {
 			Some(len) => {
 				(aux.files).hold(&leaf.value, aux_file::Why::Followed, until);
@@ -2816,6 +2825,9 @@ fn find_followers(
 /// Begins fetching the file `hash`, of at most `max` bytes, as the operator
 /// asked: what came of it. Allocates.
 fn begin_file(aux: &mut Aux, hash: &Hash, max: u64) -> FileFetching {
+	if aux.files.refused.has(hash) {
+		return FileFetching::Refused;
+	}
 	if let Some(get) = &aux.file_get {
 		return FileFetching::Busy(get.hash);
 	}
@@ -2869,6 +2881,9 @@ fn get_named(
 		FileFetching::Held => {
 			out.log(format_args!("{place} names file {hex}: held already"));
 		}
+		FileFetching::Refused => {
+			out.log(format_args!("{place} names file {hex}: it's refused"));
+		}
 		_ => out.log(format_args!(
 			"{place} names file {hex}: a file's being fetched, so 'file get' it after"
 		)),
@@ -2894,6 +2909,15 @@ fn file_failed(aux: &mut Aux, e: &Error, wanted: Option<aux_node::FileWanted>, o
 /// asked for it.
 fn file_named(aux: &mut Aux, hash: &Hash, named: Result<(), Error>, out: &mut impl Out) {
 	let is = |get: &FileGet| get.is_naming() && get.hash == *hash;
+	// The operator refused it meanwhile: it's removed, and the next is begun.
+	if aux.files.refused.has(hash) {
+		let _ = aux.files.adopt(hash, aux_file::Why::Fetched, 0);
+		drop(aux.file_get.take_if(|get| is(get)));
+		if let Some((get, _)) = aux.file_follow.take_if(|(get, _)| is(get)) {
+			aux.let_go(get);
+		}
+		return;
+	}
 	if let Some(get) = aux.file_get.take_if(|get| is(get)) {
 		let len = get.len.unwrap_or(0);
 		match named.and_then(|()| aux.files.adopt(hash, aux_file::Why::Fetched, 0)) {
@@ -7154,6 +7178,18 @@ mod tests {
 		net.nodes[1].wake = wake;
 		let back = net.nodes[1].keeper.aux().unwrap().back;
 		assert_eq!(back, Some(139 - aux_node::BACK - aux_node::BACK_AT_ONCE));
+		// Where it has a block's stamps, or that there are none, it isn't looked at again.
+		let keeper = &mut net.nodes[1].keeper;
+		let (world, fetch) = (&keeper.world, &mut keeper.fetch);
+		let (aux, known) = (world.aux.as_ref().unwrap(), &world.known);
+		let mut begins = |at| {
+			let mut wanted = LeavesWanted::from_before((old.id(), 45));
+			wanted.under[0] = Some(at);
+			begin_leaves(aux, known, &mut wanted, fetch)
+				.unwrap()
+				.is_some()
+		};
+		assert!(!begins(BRANCH) && begins(at(0)));
 		// (A few at a time, one after the other: it waits for nothing else.)
 		let took = net.run(|net| {
 			for kind in [Type::GetLeaves, Type::GetFile, Type::HaveLeaves] {
@@ -7162,6 +7198,182 @@ mod tests {
 			idle(net)
 		});
 		assert!(took < SECOND, "{took}");
+	}
+
+	/// A file the operator refuses is let go of at once, whatever it's held for, and isn't
+	/// had again, by a rule, by its hash or as a file of ours; the others named beside it
+	/// are. Its peers aren't kept waiting for it. Allowed again, it's fetched, as the last
+	/// blocks name it.
+	#[test]
+	fn a_file_refused_is_let_go_of_and_isnt_had_again() {
+		let at = |index| Position::new(4, index).unwrap();
+		let mut nodes = Vec::new();
+		for name in ["a", "b", "c"] {
+			let mut node = Node::new(&format!("keeper-refused-{name}"));
+			with_aux(&mut node);
+			nodes.push(node);
+		}
+		let [bad, good, new] = [1, 2, 3].map(|byte| holds(&mut nodes[0], &[byte; 1_000]));
+		let hex = Hex(&bad).to_string();
+		commits_to(&mut nodes[0], &[(at(0), bad), (at(1), good)]);
+		nodes[0].mine(1);
+		let refuse = format!("file refuse {hex}");
+		answers(
+			&mut nodes[0],
+			&[(&refuse, &format!("A leaf of ours names file {hex}: ..")[..])],
+		);
+		let mut net = Net::new(nodes);
+		net.connect(0, 1);
+		net.connect(1, 2);
+		net.run(|net| [bad, good].iter().all(|hash| has_file(net, 2, hash)));
+		let b = &mut net.nodes[1];
+		let reader = b.keeper.aux().unwrap().files.reader();
+		let serves = |hash| reader.serves(hash, aux_file::Part::root(1_000));
+		let path = b.dir.join(aux_file::DIR).join(&hex);
+		assert!(serves(&bad) && path.exists());
+		let allow = format!("file allow {hex}");
+		let (get, wont) = (
+			format!("file get {hex}"),
+			"won't be held, fetched or served, ..",
+		);
+		answers(
+			b,
+			&[
+				("file refused", "No files are refused"),
+				(&allow, &format!("File {hex} isn't refused")),
+				(
+					&refuse,
+					&format!("Let go of file {hex}, 1000 bytes: it {wont}"),
+				),
+				(&refuse, &format!("File {hex} is refused already")),
+				("file refused", &format!("Files refused: 1\n{hex}")),
+				(&get, &format!("File {hex} is refused: ..")),
+				("file at 1 4 0", &format!("(4, 0) {hex}: refused")),
+			],
+		);
+		assert!(!serves(&bad) && serves(&good) && !path.exists());
+		// It's here again, but isn't taken.
+		let source = b.dir.join("source");
+		fs::write(&source, [1; 1_000]).unwrap();
+		for line in ["file add", "publish 4 5"] {
+			let said = prompted(b, format!("{line} {}", source.display()));
+			assert!(
+				said.iter().any(|said| said.contains("it's refused")),
+				"{said:?}"
+			);
+			assert!(!path.exists());
+		}
+		assert!(!b.keeper.aux().unwrap().mine.names(&bad));
+		said_text(b, "aux get 1 4 0 files");
+		let named = format!("Block 1's leaf under (4, 0) names file {hex}: it's refused");
+		net.run(|net| net.nodes[1].logged(&named));
+		// Nor as the node starts again, and another block names it.
+		commits_to(&mut net.nodes[1], &[]);
+		commits_to(
+			&mut net.nodes[0],
+			&[(at(0), bad), (at(1), good), (at(2), new)],
+		);
+		net.nodes[0].mine(1);
+		let second = net.nodes[0].keeper.tip().id();
+		let mut told = Vec::new();
+		let took = net.run(|net| {
+			assert!(!asked_for(net, (1, 0), Type::GetFile).contains(&bad));
+			assert!(!asked_for(net, (1, 2), Type::GetFile).contains(&bad));
+			let of_it = |(id, at, files)| (id == second).then_some((at, files));
+			told.extend(says(net, (1, 2)).into_iter().filter_map(of_it));
+			has_file(net, 2, &new)
+		});
+		assert!(took < 2 * SECOND, "{took}");
+		assert!(
+			told.iter()
+				.any(|(under, files)| under.contains(at(0)) && *files)
+		);
+		assert!(!has_file(&net, 1, &bad) && has_file(&net, 1, &good) && has_file(&net, 2, &bad));
+		let listed = format!("Files refused: 1\n{hex}");
+		let again = format!("File {hex} is refused no longer: ..");
+		answers(
+			&mut net.nodes[1],
+			&[
+				("file refused", &listed),
+				(&allow, &again),
+				("file refused", "No files are refused"),
+			],
+		);
+		let took = net.run(|net| has_file(net, 1, &bad));
+		assert!(took < 2 * SECOND && path.exists(), "{took}");
+	}
+
+	/// A file that's refused while it's waited for, as it comes, or as it's put in its
+	/// place: nothing's left of it, and the other's fetched. One whose place is followed no
+	/// more as it's put there is held, as those fetched before are.
+	#[test]
+	fn what_ends_a_files_fetch_leaves_nothing_behind() {
+		let at = |index| Position::new(4, index).unwrap();
+		for (case, when) in ["waits", "comes", "named", "unfollowed"]
+			.into_iter()
+			.enumerate()
+		{
+			let [mut a, mut b] =
+				["a", "b"].map(|node| Node::new(&format!("keeper-ends-{when}-{node}")));
+			with_aux(&mut a);
+			with_aux(&mut b);
+			let files = [1, 2].map(|byte| holds(&mut a, &[byte; 300_000]));
+			commits_to(&mut a, &[(at(0), files[0]), (at(1), files[1])]);
+			a.mine(1);
+			b.sent.stuck = case >= 2;
+			let mut net = Net::new(vec![a, b]);
+			net.connect(0, 1);
+			let found = |net: &Net| {
+				let aux = net.nodes[1].keeper.aux().unwrap();
+				let (get, wanted) = aux.file_follow.as_ref()?;
+				match case {
+					0 => aux.file_queue.first().copied(),
+					1 => (get.got > 0 && !get.is_naming()).then_some(*wanted),
+					_ => get.is_naming().then_some(*wanted),
+				}
+			};
+			net.run(|net| found(net).is_some());
+			let wanted = found(&net).unwrap();
+			let hex = Hex(&wanted.hash).to_string();
+			let line = match when {
+				"unfollowed" => format!("unfollow 4 {}", wanted.rule.index),
+				_ => format!("file refuse {hex}"),
+			};
+			let now = net.now;
+			let b = &mut net.nodes[1];
+			let request = crate::console::Request::Line(line);
+			let crate::console::Reply::Text(said) =
+				crate::console::answer(&mut b.keeper, request, None)
+			else {
+				panic!("not text");
+			};
+			assert!(
+				said.starts_with(["File ", "No longer"][usize::from(case == 3)]),
+				"{said}"
+			);
+			// (While it's put in its place, no other's begun.)
+			let aux = b.keeper.aux().unwrap();
+			assert_eq!(aux.file_follow.is_some(), case != 1, "{when}");
+			b.sent.stuck = false;
+			b.wake = b.poll((now, self::now()));
+			let other = files.into_iter().find(|hash| *hash != wanted.hash).unwrap();
+			let took = net.run(|net| has_file(net, 1, &other));
+			assert!(took < 2 * SECOND, "{when}: {took}");
+			let then = net.now + SECOND;
+			net.run(|net| net.now >= then);
+			assert_eq!(has_file(&net, 1, &wanted.hash), case == 3, "{when}");
+			let b = &net.nodes[1];
+			assert!(
+				!b.sent
+					.lines
+					.iter()
+					.any(|line| line.contains("none is fetched"))
+			);
+			// On the disk there's what's held, and no more.
+			let held = b.keeper.aux().unwrap().files.held();
+			let there = fs::read_dir(b.dir.join(aux_file::DIR)).unwrap().count();
+			assert_eq!(there, 2 * held.len(), "{when}");
+		}
 	}
 
 	/// A block's stamps, that may be many, aren't read to see which files they name: none is
@@ -7184,6 +7396,13 @@ mod tests {
 		assert!(named(place, 1).iter().any(|leaf| leaf.value == file));
 		assert!(named(place, 0).is_empty());
 		assert!(named(BRANCH, 1).is_empty());
+		// Nor if they were read with others, as a few leaves are.
+		let aux = node.keeper.aux_mut().unwrap();
+		let leaves = aux.kept.leaves(&id).unwrap();
+		assert_eq!(leaves.len(), 2);
+		let under = Under::new(BRANCH, 1 << 20);
+		assert!(!queue_files(aux, (&id, 1), (&under, &leaves), 0));
+		assert!(aux.file_queue.is_empty());
 	}
 
 	/// A node that was off has a file from before, held to no later than now, that a block

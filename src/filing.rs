@@ -46,18 +46,20 @@ const AGAIN: u64 = 60;
 /// One of the node's small files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
+	Refused,
 	Index,
 	Leaves,
 	Rules,
 }
 
 impl Which {
-	pub const ALL: [Self; 3] = [Self::Index, Self::Leaves, Self::Rules];
+	pub const ALL: [Self; 4] = [Self::Refused, Self::Index, Self::Leaves, Self::Rules];
 }
 
 impl fmt::Display for Which {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.write_str(match self {
+			Self::Refused => "The list of files refused",
 			Self::Index => "The index of held files",
 			Self::Leaves => "The file of our leaves",
 			Self::Rules => "The file of our rules",

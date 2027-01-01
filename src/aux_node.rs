@@ -541,18 +541,53 @@ impl Aux {
 		}
 	}
 
-	/// The rules are others now: what was queued for the old ones is let go of, and it's
-	/// looked back from the tip again. (What's held isn't fetched again.)
-	pub fn rules_changed(&mut self) {
-		(self.tell, self.followed) = (true, None);
+	/// It's looked back from the tip again, for what the rules follow. (What's held isn't
+	/// fetched again.)
+	fn look_again(&mut self) {
+		self.followed = None;
 		self.queue.clear();
 		self.queued.clear();
+	}
+
+	/// The operator refuses the file `hash`: it's let go of, whatever it was held for, and
+	/// isn't fetched any more. How long it is, if it was held. Allocates.
+	pub fn refuse(&mut self, hash: &Hash) -> Option<u64> {
+		// (One that's being named is let go of once that's done: see `keeper::file_named`.)
+		let is = |get: &FileGet| get.hash == *hash && !get.is_naming();
+		let asked = self.file_get.take_if(|get| is(get));
+		let followed = self.file_follow.take_if(|(get, _)| is(get));
+		for get in asked.into_iter().chain(followed.map(|(get, _)| get)) {
+			self.let_go(get);
+		}
+		self.file_queue.retain(|file| file.hash != *hash);
+		self.changed = true;
+		self.files.refuse(hash)
+	}
+
+	/// The operator refuses it no longer: whether that was so. If one of the last blocks
+	/// names it, where a rule takes files, it's fetched.
+	pub fn allow(&mut self, hash: &Hash) -> bool {
+		let was = self.files.refused.remove(hash);
+		if was {
+			self.look_again();
+		}
+		was
+	}
+
+	/// The rules are others now: what was queued for the old ones is let go of, and it's
+	/// looked back from the tip again.
+	pub fn rules_changed(&mut self) {
+		self.tell = true;
+		self.look_again();
 		self.finding = Finding::new();
 		let rules = &self.rules;
 		let follows = |at: Position| rules.all().any(|rule| rule.files && rule.at == at);
 		self.file_queue.retain(|file| follows(file.rule));
 		self.untold.retain(|(_, at, _)| follows(*at));
-		if let Some((get, _)) = (self.file_follow).take_if(|(_, file)| !follows(file.rule)) {
+		// (One that's being named is held all the same, as what was fetched before is.)
+		let over =
+			|(get, file): &mut (FileGet, FileWanted)| !get.is_naming() && !follows(file.rule);
+		if let Some((get, _)) = self.file_follow.take_if(over) {
 			self.let_go(get);
 		}
 		self.changed = true;
@@ -819,6 +854,28 @@ mod tests {
 			assert_eq!(waiting(aux), None);
 			aux.queue((&[99; 32], 1), at(1));
 			assert_eq!(waiting(aux), Some(1));
+		});
+	}
+
+	/// A file that's refused isn't fetched any more, whoever it was for; and what else there
+	/// is goes on.
+	#[test]
+	fn a_file_refused_is_fetched_no_more() {
+		with_aux("aux-node-refused", |aux| {
+			let (bad, other) = (file(1, 1), file(2, 1));
+			for wanted in [other, bad] {
+				let get = || FileGet::new(aux.files.dir(), &wanted.hash, 9, 1);
+				let gets = (get(), get());
+				aux.file_get = Some(gets.0);
+				aux.file_follow = Some((gets.1, wanted));
+				aux.file_queue = vec![bad, other];
+				assert_eq!(aux.refuse(&bad.hash), None);
+				let goes_on = wanted.hash != bad.hash;
+				assert_eq!(aux.file_get.is_some(), goes_on);
+				assert_eq!(aux.file_follow.is_some(), goes_on);
+				let waits: Vec<Hash> = aux.file_queue.iter().map(|file| file.hash).collect();
+				assert_eq!(waits, [other.hash]);
+			}
 		});
 	}
 

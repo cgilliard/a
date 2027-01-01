@@ -35,6 +35,7 @@
 //! each file is held is in `files.dat` ([`Files`]).
 
 use crate::aux_get::{Pieces, Step};
+use crate::aux_refused::Refused;
 use crate::blake3::{chunk_value, parent_value};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
@@ -407,6 +408,8 @@ impl Held {
 /// The files held. Allocates as files come and go.
 pub struct Files {
 	dir: PathBuf,
+	/// Those that aren't to be held.
+	pub refused: Refused,
 	page: Page,
 	held: Vec<Held>,
 	/// Those there are to serve.
@@ -475,6 +478,7 @@ impl Files {
 		fs::create_dir_all(&dir).map_err(|e| io_error(&e))?;
 		let mut files = Self {
 			page: Page::new(&data_dir.join(INDEX)),
+			refused: Refused::open(data_dir)?,
 			dir,
 			held: Vec::new(),
 			served: Arc::default(),
@@ -487,6 +491,10 @@ impl Files {
 			files.held = decode(&bytes).ok_or(Error::new(Code::FilesIndexCorrupt))?;
 		}
 		let whole = |held: &Held| {
+			// (The node stopped as it was being let go of.)
+			if files.refused.has(&held.hash) {
+				return false;
+			}
 			let (data, tree) = files.paths(&held.hash);
 			let len = |path: &Path| fs::metadata(path).map(|m| m.len()).ok();
 			if len(&data) != Some(held.len) {
@@ -573,8 +581,12 @@ impl Files {
 	}
 
 	/// The file `hash`, now whole in `files/` with its tree, held for
-	/// `why`. Allocates.
+	/// `why`; or removed, if it's refused. Allocates.
 	pub fn adopt(&mut self, hash: &Hash, why: Why, until: u32) -> Result<(), Error> {
+		if self.refused.has(hash) {
+			self.remove(hash);
+			return Err(Error::new(Code::FileRefused));
+		}
 		if self.hold(hash, why, until) {
 			return Ok(());
 		}
@@ -599,6 +611,17 @@ impl Files {
 		self.page.change();
 		self.tell();
 		Ok(())
+	}
+
+	/// The file `hash` isn't to be held any more, whatever it was held for: how long it was,
+	/// if it was held. Allocates.
+	pub fn refuse(&mut self, hash: &Hash) -> Option<u64> {
+		self.refused.add(hash);
+		let held = self.held.remove(self.find(hash).ok()?);
+		self.page.change();
+		self.tell();
+		self.remove(hash);
+		Some(held.len)
 	}
 
 	/// Holds the file `hash` no longer for `why`: whether it was. If
@@ -656,11 +679,16 @@ impl Files {
 		self.page.change();
 		self.tell();
 		for hash in over {
-			let (data, tree) = self.paths(&hash);
-			self.go(&data);
-			self.go(&tree);
+			self.remove(&hash);
 		}
 		cleared
+	}
+
+	/// The file `hash`, that isn't held, is to be removed, and its tree.
+	fn remove(&mut self, hash: &Hash) {
+		let (data, tree) = self.paths(hash);
+		self.go(&data);
+		self.go(&tree);
 	}
 
 	/// The file at `path`, in `files/`, is to be removed ([`Files::gone`]). At once it
@@ -1449,6 +1477,44 @@ mod tests {
 		fs::write(&tree, b"").unwrap();
 		assert!(Files::open(&dir).unwrap().get(&hash).is_none());
 		assert!(!data.exists());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// What's refused is let go of, whatever it's held for, and isn't taken again. Nor if
+	/// the node stopped once that was on the disk, and nothing else.
+	#[test]
+	fn a_file_refused_isnt_held_for_anything() {
+		let dir = dir("aux-file-refused");
+		let (mut files, hash) = holding(&dir, &bytes(5_000));
+		let (data, tree) = files.paths(&hash);
+		files.hold(&hash, Why::Followed, 9);
+		files.save().unwrap();
+		let index = fs::read(dir.join(INDEX)).unwrap();
+		let source = dir.join("again");
+		fs::copy(&data, &source).unwrap();
+		let is_there = || data.exists() || tree.exists();
+		let reader = files.reader();
+		assert!(reader.serves(&hash, Part::root(5_000)) && is_there());
+		assert_eq!(files.refuse(&hash), Some(5_000));
+		assert!(files.page().is_changed() && files.refused.page().is_changed());
+		assert!(files.get(&hash).is_none() && !is_there());
+		assert!(!reader.serves(&hash, Part::root(5_000)));
+		assert_eq!(files.refuse(&hash), None);
+		import(files.dir(), &source).unwrap();
+		assert!(is_there());
+		let code = files.adopt(&hash, Why::Added, 0).err();
+		assert_eq!(code.map(|e| e.code().clone()), Some(Code::FileRefused));
+		assert!(files.held().is_empty() && !is_there());
+		files.refused.save().unwrap();
+		import(files.dir(), &source).unwrap();
+		fs::write(dir.join(INDEX), index).unwrap();
+		let mut files = Files::open(&dir).unwrap();
+		assert!(files.held().is_empty() && !is_there());
+		// Allowed again, it's as any other.
+		assert!(files.refused.remove(&hash));
+		import(files.dir(), &source).unwrap();
+		files.adopt(&hash, Why::Added, 0).unwrap();
+		assert!(files.get(&hash).is_some() && is_there());
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

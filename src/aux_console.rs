@@ -47,7 +47,11 @@ file at HEIGHT|tip DEPTH INDEX  Where the file is that the block's leaf at (DEPT
                                 under it, names
 file add PATH                   Hold and serve the file at PATH: a copy, in the data dir
 file get HASH [max=SIZE]        Fetch the file whose BLAKE3 hash is HASH from peers (max default 1G)
-file remove HASH                Let go of a file held by file add or file get";
+file remove HASH                Let go of a file held by file add or file get
+file refuse HASH                Let go of a file, whatever it's held for, and never hold, fetch or
+                                serve it again
+file refused                    The files refused
+file allow HASH                 Refuse it no longer";
 
 /// The most bytes `file get` fetches, if it isn't told.
 pub const FILE_MAX: u64 = 1 << 30;
@@ -114,16 +118,68 @@ pub fn file_answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 				(true, None) => Ok(format!("Let go of file {}", Hex(&hash))),
 			}
 		}),
+		(Some("refuse"), [hash]) => value(hash).and_then(|hash| file_refuse(keeper, &hash)),
+		(Some("refused"), []) => Ok(refused_text(aux.files.refused.all())),
+		(Some("allow"), [hash]) => {
+			value(hash).and_then(|hash| match keeper.aux_mut().expect("kept").allow(&hash) {
+				true => Ok(format!(
+					"File {} is refused no longer: it's fetched if a block names it where we \
+					 follow files, or one of the last {} did",
+					Hex(&hash),
+					crate::aux_follow::FILES_KEEP
+				)),
+				false => Err(format!("File {} isn't refused", Hex(&hash))),
+			})
+		}
 		_ => Err(String::from(FILE_USAGE)),
 	};
 	Reply::Text(said.unwrap_or_else(|said| said))
+}
+
+/// Refuses the file `hash`, unless a leaf of ours names it.
+fn file_refuse<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
+	keeper: &mut Keeper<P>,
+	hash: &Hash,
+) -> Result<String, String> {
+	let aux = keeper.aux_mut().expect("kept");
+	let hex = Hex(hash);
+	if aux.mine.names(hash) {
+		return Err(format!(
+			"A leaf of ours names file {hex}: 'unpublish' takes that out, and then it can be refused"
+		));
+	}
+	if aux.files.refused.has(hash) {
+		return Err(format!("File {hex} is refused already"));
+	}
+	let went = match aux.refuse(hash) {
+		Some(len) => format!("Let go of file {hex}, {len} bytes: it"),
+		None => format!("File {hex}"),
+	};
+	Ok(format!(
+		"{went} won't be held, fetched or served, till 'file allow' takes that back"
+	))
+}
+
+/// The files `refused`. Allocates.
+fn refused_text(refused: &[Hash]) -> String {
+	if refused.is_empty() {
+		return String::from("No files are refused");
+	}
+	let mut said = format!("Files refused: {}", refused.len());
+	for hash in refused {
+		let _ = write!(said, "\n{}", Hex(hash));
+	}
+	said
 }
 
 /// The file `hash`: its bytes and where it is, in full; or that it isn't
 /// held.
 pub(crate) fn file_place(files: &aux_file::Files, hash: &Hash) -> String {
 	let Some(held) = files.get(hash) else {
-		return String::from("not held");
+		return String::from(match files.refused.has(hash) {
+			true => "refused",
+			false => "not held",
+		});
 	};
 	let path = files.dir().join(Hex(hash).to_string());
 	let path = std::path::absolute(&path).unwrap_or(path);
@@ -164,7 +220,7 @@ fn file_at<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	}
 	if leaves
 		.iter()
-		.any(|leaf| aux.files.get(&leaf.value).is_none())
+		.any(|leaf| aux.files.get(&leaf.value).is_none() && !aux.files.refused.has(&leaf.value))
 	{
 		said.push(match leaves.len() {
 			1 => format!("{get} fetches it"),
@@ -197,6 +253,10 @@ fn file_get<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 			Hex(hash)
 		)),
 		FileFetching::Held => Ok(format!("File {} is held already", Hex(hash))),
+		FileFetching::Refused => Err(format!(
+			"File {} is refused: 'file allow' takes that back",
+			Hex(hash)
+		)),
 		FileFetching::Busy(other) => Err(format!(
 			"File {} is being fetched: one at a time",
 			Hex(&other)

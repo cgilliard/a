@@ -389,7 +389,7 @@ With no rule (`--no-default-follow`), a node fetches nothing and advertises noth
 
 ### Followed by default
 
-**[agreed, 2026-12-31]**, and **[built]** but for `file refuse`. If each operator had to
+**[agreed, 2026-12-31]**, and **[built]**. If each operator had to
 choose what to follow, few would, and what's published wouldn't spread. So the network has
 defaults, and an operator can opt out.
 
@@ -445,7 +445,15 @@ what makes it dear to fill every node with junk.
 - `follow` lists the operator's rules, then the defaults, then those that were stopped.
 - **`file refuse HASH`** lets go of a file at once, and never fetches or serves it again.
   Operators hold what strangers publish, so they need a way to say no to one file without
-  giving up the slot. `file refused` lists them, and `file allow HASH` takes it back.
+  giving up the slot. `file refused` lists them, and `file allow HASH` takes it back:
+  then it's fetched if one of the last 100 blocks names it.
+
+  It's refused whatever it was held for, and by whatever way it would come: a rule,
+  `file get`, `file add` or `publish`. Only one that a leaf of ours names can't be, till
+  `unpublish` takes that out. Peers aren't kept waiting for it: what the node says it has
+  of a block (`HAVE_LEAVES`) is that none of its files is still to come, and asked for
+  this one, it says it hasn't it. The list is kept over a restart
+  (`refused_files.dat`), and is of any length.
 
 **Two things had to change first [built].** They were bearable with one or two rules, but
 not with 16:
@@ -534,7 +542,11 @@ It publishes it all the same, as followers can agree on more (`max=`), or on ano
    its leaves, and one with none nothing; a node told to follow nothing is told nothing.
    And with a node that was off for 134 blocks: it has the files of the last 100, the newest
    first, and none from before; started again, it asks for nothing.*
-4. `file refuse`.
+4. **[built]** `file refuse`, `file refused` and `file allow`. *Tested in the middle of a
+   line of three: the file's gone from its disk at once, and isn't served or asked for when
+   the next block names it, nor after a restart, while the others beside it go through. And
+   refused as it's waited for, as it comes and as it's put in its place: nothing's left of
+   it on the disk.*
 5. **Measured:** 15 MiB of new files in each block beside full blocks and 30 payments a
    second, with the [load test](load-test.md). Requests are to be answered as fast as
    without, and blocks applied as fast.
@@ -633,6 +645,8 @@ And for developers, the parts these are made of:
 | `file add PATH` | hold and serve a file |
 | `file get HASH` | fetch a file by its hash, once |
 | `file remove HASH` | let go of a file held by `file add` or `file get` |
+| `file refuse HASH` / `file allow HASH` | let go of a file whatever it's held for, and never hold, fetch or serve it again; or take that back |
+| `file refused` | the files refused |
 
 `VALUE` is 64 hex digits: `publish` and `stamp` are what take files. Positions
 that aren't prefix-free are refused.
