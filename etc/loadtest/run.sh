@@ -14,6 +14,12 @@
 #   --full-blocks                           blocks as full as they may be, on a state
 #     of 2 million outputs, instead of nearly empty ones; and with each as many
 #     files and stamps as nodes take by default
+#   --outputs <n>                           a state of so many outputs instead. 180
+#     million, about what Bitcoin has, take 11 GB of disk, and as much before that to
+#     make the log
+#   --memory <size>                         the node has only so much memory, such as
+#     3G, with what the system keeps of its files: so a large state isn't all in
+#     memory. (By systemd-run, so on Linux, where the user has a systemd of their own.)
 #
 # What it made and measured is in etc/loadtest/target/run/, and what there is to
 # read in summary.txt there. The payments' signatures are kept in
@@ -28,7 +34,11 @@ cd "$(dirname "$0")"
 # system's buffers are full: the tool doesn't ask again, as a node would.)
 scenario=mempool
 has=()
-limits=(--longest-wait 3s --block-told 2s --tx-told 2s --lost 0 --ended 0 --unanswered 50)
+#
+# What's small (a payment, a ping) is answered within 15 ms, whatever else goes on. The
+# limit is what docs/threads.md asks for on shared machines.
+all_limits=(--small-wait 250ms --lost 0 --ended 0 --unanswered 50)
+limits=(--longest-wait 3s --block-told 2s --tx-told 2s "${all_limits[@]}")
 
 # With full blocks, 24 hosts take 2 MB each, 8 at a time, a second or two each. The
 # node tells of one as soon as it has it, about 0.15 s, not once it has applied it, two
@@ -38,20 +48,23 @@ limits=(--longest-wait 3s --block-told 2s --tx-told 2s --lost 0 --ended 0 --unan
 # applied, and have to be told of before the next one comes.
 full_has=(--files 15 --stamps 28326)
 full_limits=(--longest-wait 15s --block-told 2s --tx-told 4s --file-told 10s
-	"${limits[@]:6}")
+	"${all_limits[@]}")
 
-against="" length=""
+against="" length="" memory=""
 while [ $# -gt 0 ]; do
 	case "$1 ${2:-}" in
 		"--full-blocks "*)
-			scenario=blocks has=("${full_has[@]}") limits=("${full_limits[@]}")
+			scenario=blocks has+=("${full_has[@]}") limits=("${full_limits[@]}")
 			shift
 			continue
 			;;
 		"--against "?*) against=$2 ;;
 		"--for "?*) length=$2 ;;
+		"--outputs "?*) has+=(--outputs "$2") ;;
+		"--memory "?*) memory=$2 ;;
 		*)
-			echo "usage: run.sh [--full-blocks] [--against <commit>] [--for <time>]" >&2
+			echo "usage: run.sh [--full-blocks] [--against <commit>] [--for <time>]" \
+				"[--outputs <n>] [--memory <size>]" >&2
 			exit 1
 			;;
 	esac
@@ -60,6 +73,13 @@ done
 if [ -z "$length" ]; then
 	length=2m
 	[ -z "$against" ] || length=5m
+fi
+
+# What the node is run by: what it's held to is its own and the system's for its files.
+within=()
+if [ -n "$memory" ]; then
+	within=(systemd-run --user --scope --quiet -p "MemoryMax=$memory" -p MemorySwapMax=0)
+	"${within[@]}" true # It fails here if there's no such thing.
 fi
 
 port=${TABMINER_LOAD_PORT:-62075}
@@ -84,7 +104,7 @@ build() {
 play() {
 	local dir=$out/$2.node result=0
 	mkdir -p "$dir"
-	"$1" "${options[@]}" --listener "127.0.0.1:$port" --data-dir "$dir" \
+	"${within[@]}" "$1" "${options[@]}" --listener "127.0.0.1:$port" --data-dir "$dir" \
 		< /dev/null > "$out/$2.out" 2>&1 &
 	node=$!
 	until grep -qs "ready!" "$dir/main.log"; do

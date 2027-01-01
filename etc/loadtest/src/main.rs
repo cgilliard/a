@@ -26,6 +26,8 @@ to nobody: --no-mine --no-wallet --seed none --max-outbound-peers 0
                              long until the first part came and the last (us)
   It fails if the node answers wrongly, or doesn't come to the logs' last tip, or:
       --longest-wait <time>  an answer took longer than this to begin, e.g. 50ms
+      --small-wait <time>    the same, of all but blocks, headers, state, leaves and
+                             files, which are given to a few at a time
       --block-told <time>    a block took longer than this to be passed on
       --tx-told <time>       a transaction did
       --file-told <time>     a file or some leaves did, from when a host had them
@@ -65,6 +67,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 			"--save" if !value.is_empty() => save = Some(value),
 			"--waits" if !value.is_empty() => waits = Some(value),
 			"--longest-wait" => limits.longest_wait = Some(time(&value).ok_or_else(wrong)?),
+			"--small-wait" => limits.small_wait = Some(time(&value).ok_or_else(wrong)?),
 			"--block-told" => limits.block_told = Some(time(&value).ok_or_else(wrong)?),
 			"--tx-told" => {
 				limits.transaction_told = Some(time(&value).ok_or_else(wrong)?);
@@ -158,7 +161,7 @@ mod tests {
 
 	#[test]
 	fn options_are_read() {
-		let line = "--speed 2.5 --save c 127.0.0.1:5 a.log --longest-wait 50ms --block-told 1.5s --tx-told 1m \
+		let line = "--speed 2.5 --save c 127.0.0.1:5 a.log --longest-wait 50ms --small-wait 20ms --block-told 1.5s --tx-told 1m \
 		            b.log --lost 2 --unanswered 0 --ended 3 --file-told 20s --waits d";
 		let options = read(line).unwrap();
 		assert_eq!(options.node.port(), 5);
@@ -168,6 +171,7 @@ mod tests {
 		assert_eq!(options.waits.as_deref(), Some("d"));
 		let limits = Limits {
 			longest_wait: Some(Duration::from_millis(50)),
+			small_wait: Some(Duration::from_millis(20)),
 			block_told: Some(Duration::from_millis(1500)),
 			transaction_told: Some(Duration::from_secs(60)),
 			file_told: Some(Duration::from_secs(20)),

@@ -1,5 +1,8 @@
 //! Nodes run as their own processes, for tests of more than one.
 
+// (Each test uses what it needs of it.)
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +28,15 @@ pub struct Node {
 
 impl Node {
 	pub fn start(name: &'static str, dir: PathBuf, args: &[String]) -> Self {
+		Self::with(name, dir, args, Stdio::null)
+	}
+
+	/// One whose prompt is used: its stdin and stdout are the child's.
+	pub fn typed(name: &'static str, dir: PathBuf, args: &[String]) -> Self {
+		Self::with(name, dir, args, Stdio::piped)
+	}
+
+	fn with(name: &'static str, dir: PathBuf, args: &[String], ends: fn() -> Stdio) -> Self {
 		fs::create_dir_all(&dir).unwrap();
 		let printed = fs::File::create(dir.join(PRINTED)).unwrap();
 		let child = Command::new(env!("CARGO_BIN_EXE_tabminer"))
@@ -32,8 +44,8 @@ impl Node {
 			.arg("--data-dir")
 			.arg(&dir)
 			.args(["--seed", "none", "--disable-request-log"])
-			.stdin(Stdio::null())
-			.stdout(Stdio::null())
+			.stdin(ends())
+			.stdout(ends())
 			.stderr(printed)
 			.spawn()
 			.unwrap();

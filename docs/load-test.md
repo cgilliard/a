@@ -211,6 +211,7 @@ limit that's given:
 | Option | Fails if |
 |---|---|
 | `--longest-wait 50ms` | an answer took longer to begin |
+| `--small-wait 20ms` | the same, of all but blocks, headers, state, leaves and files, which are given to a few at a time |
 | `--block-told 2s` | a block took longer to be passed on |
 | `--tx-told 1s` | a transaction did |
 | `--file-told 5s` | a file did, or a part of a block's leaves |
@@ -305,8 +306,10 @@ target/release/make blocks --for 3m --signatures kept.sigs blocks.log
   make for a test. What fills the block needs no signatures either, as a block doesn't
   have them. The node checks all else, and has the whole block to apply, which is what's
   measured. Real proofs are made and checked in the node's own tests, as before.
-- **Not shown:** a state too large for the system's memory. 180 million outputs take
-  `--outputs 180000000`, and 13 GB of disk for the node and as much to make the log.
+- **A state too large for memory:** `--outputs 180000000`, about what Bitcoin has, takes
+  11 GB of disk for the node, and as much before that to make the log. `run.sh --memory 3G`
+  holds the node to so much memory, with what the system keeps of its files. Else a machine
+  with room to spare keeps all of the state in memory, and nothing's shown.
 
 ### Files and stamps with the blocks
 
@@ -357,11 +360,15 @@ what fails there can be run here.
 |---|---|---|
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
 | Every push (`ci.yml`, "full blocks") | two minutes of `make blocks`, on a state of 2 million outputs, each block with 15 files and a full slot of stamps (`run.sh --full-blocks`) | the same, with limits of its own |
-| Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
+| Every night (`scale.yml`, "full blocks, a large state") | ten minutes of the same on a state of 180 million outputs, by a node with 3 GB of memory (`run.sh --full-blocks --outputs 180000000 --memory 3G --for 10m`) | the same |
+| Every night (`scale.yml`, "full pool") | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
 
 - **The limits** are in `run.sh`, above what's measured now: 3 s for the longest wait,
   which is about 1.3 s. They're to be tightened as the node gets better. They only catch
   what's very wrong, as runners differ too much for more.
+- **What's small is answered within 250 ms,** a payment or a ping, whatever else goes on:
+  the limit that [threads](threads.md#what-passes) asks for on shared machines. On CI's
+  it took 12 to 15 ms at the longest in each of eight runs before the limit was set.
 - **With full blocks** a node has to tell of a block within 2 s: it does in 0.15 s, and
   took over 2 s when it applied a block first. A payment has to be passed on within 4 s,
   as one that's lost on the way is asked for again only after 2 s. The longest wait may
@@ -508,6 +515,26 @@ that pace.)
 | A host has it whole, from its first ask, half within | 6.0 s | 4.0 s |
 | The longest | 6.0 s | 6.0 s |
 | Cut off with the last bit missing, of 144 | 96 | none |
+
+**[2027-01-01] A state that isn't in memory is no slower to serve from.** 180 million
+outputs, 11 GB, and a node with 3 GB for itself and what the system keeps of its files. Ten
+minutes, 30 payments a second, and every 30 s a full block with 15 files and 28,326 stamps.
+Beside it, two minutes of the same with 13 GB to spare, so nearly all of the state was in
+memory. (A laptop with an SSD; one run of each.)
+
+| | In memory | 3 GB |
+|---|---|---|
+| A payment asked for, 99 of 100 within | 5 ms | 6 ms |
+| The longest | 18 ms, of 54,000 | 16 ms, of 270,000 |
+| A payment sent to the node and passed on, all within | 0.25 s | 0.26 s |
+| A block sent to the node and told of, all within | 12 ms | 12 ms |
+| A full block applied | 0.7 to 0.9 s | 1.2 to 1.7 s |
+| A file that a host has, passed on, all within | 1.4 s | 2.3 s |
+| Payments waiting at the end, all that were to be | 3,568 | 17,840 |
+| The node's memory at its peak | 306 MB | 398 MB |
+
+Not shown: payments that spend outputs from all over the state, so the mempool thread has
+to wait for the disk. These spend what the log's first blocks made.
 
 ## Order of work
 

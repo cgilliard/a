@@ -881,17 +881,13 @@ impl Wallet {
 	/// were in them: to be given to the pool again.
 	pub fn undone(&mut self, (height, id): (u64, &Hash), next: u64) -> Vec<Vec<u8>> {
 		self.followed = (height, *id);
-		let gone: Vec<Owned> = self
-			.outputs
-			.iter()
-			.filter(|o| o.position >= next)
-			.copied()
-			.collect();
 		self.outputs.retain(|owned| owned.position < next);
-		for owned in gone {
-			let hash = domain::hash(Domain::Output, &[&owned.output]);
-			(self.rows).retain(|row| !(row.kind == Kind::Received && row.id == hash));
-		}
+		// (By the row's own block: what was spent since isn't among the outputs any more,
+		// and there may be another just like it in a block that stays.)
+		(self.rows).retain(|row| match (row.kind, row.stage) {
+			(Kind::Received, Stage::Confirmed(at)) => at <= height,
+			_ => true,
+		});
 		for at in (0..self.spent.len()).rev() {
 			if self.spent[at].height <= height {
 				continue;
@@ -1972,11 +1968,19 @@ mod tests {
 		}
 
 		fn undo(&mut self) -> Vec<Vec<u8>> {
-			let (gone, next) = self.blocks.pop().unwrap();
-			self.state.retain(|p, _| *p < next);
-			self.state.extend(gone);
-			self.next = next;
-			self.height -= 1;
+			self.undo_at_once(1)
+		}
+
+		/// The last `blocks` of them undone, of which the wallet is told once.
+		fn undo_at_once(&mut self, blocks: usize) -> Vec<Vec<u8>> {
+			for _ in 0..blocks {
+				let (gone, next) = self.blocks.pop().unwrap();
+				self.state.retain(|p, _| *p < next);
+				self.state.extend(gone);
+				self.next = next;
+				self.height -= 1;
+			}
+			let next = self.next;
 			let id = [self.height as u8; 32];
 			let again = self.wallet.undone((self.height, &id), next);
 			let state = &self.state;
@@ -3012,6 +3016,48 @@ mod tests {
 		wallet.dropped(&missing);
 		let _ = wallet.undone((at - 1, &[2; 32]), at);
 		let _ = wallet.balance();
+	}
+
+	#[test]
+	fn what_was_got_and_spent_in_blocks_that_are_undone_has_no_row() {
+		let mut world = World::new("wallet-undone-rows");
+		let (a, b) = (world.address(0), world.address(1));
+		let got = transaction::output(&a, 7, &[1; 16]);
+		world.block(&[], &[transaction::output(&a, 5, &[2; 16])]);
+		world.block(&[], &[got]);
+		world.block(&[1], &[transaction::output(&b, 3, &[3; 16])]);
+		let rows = |world: &World| -> Vec<(u64, Stage)> {
+			(world
+				.wallet
+				.rows()
+				.iter()
+				.map(|row| (row.amount, row.stage)))
+			.collect()
+		};
+		let first = (5, Stage::Confirmed(1));
+		let all = [first, (7, Stage::Confirmed(2)), (3, Stage::Confirmed(3))];
+		assert_eq!(rows(&world), all);
+		// The coin was spent by then, so the wallet hadn't it any more.
+		assert!(world.undo_at_once(2).is_empty());
+		assert_eq!(rows(&world), [first]);
+		assert_eq!(world.wallet.balance(), (5, 5));
+		// In a block again, it's there once.
+		world.block(&[], &[]);
+		world.block(&[], &[got]);
+		assert_eq!(rows(&world), [first, (7, Stage::Confirmed(3))]);
+	}
+
+	#[test]
+	fn a_payment_just_like_one_thats_undone_keeps_its_row() {
+		let mut world = World::new("wallet-undone-twin");
+		let output = transaction::output(&world.address(0), 7, &[1; 16]);
+		world.block(&[], &[output]);
+		world.block(&[], &[output]);
+		assert_eq!(world.wallet.rows().len(), 2);
+		world.undo();
+		let stages: Vec<Stage> = world.wallet.rows().iter().map(|row| row.stage).collect();
+		assert_eq!(stages, [Stage::Confirmed(1)]);
+		assert_eq!(world.wallet.balance(), (7, 7));
 	}
 
 	#[test]

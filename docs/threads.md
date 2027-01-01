@@ -349,8 +349,8 @@ it, not measured.
 ### What simulated peers can't show
 
 - **That real nodes agree with each other.** The tool only knows what we taught it,
-  so a mistake made in both wouldn't show. Three real nodes on one machine, as
-  tried by hand until now, become a test of their own.
+  so a mistake made in both wouldn't show. Three real nodes on one machine are a
+  test of their own: see [three real nodes](#three-real-nodes).
 - **What real routers, providers and clocks do.** For that, a public test network
   runs for weeks before launch, with the tool against some of its nodes.
 
@@ -360,6 +360,29 @@ A full block's proof takes hundreds of parts, more than a test can prove. So the
 is told not to check proofs, on the dev network only: see
 [blocks without proofs](load-test.md#blocks-without-proofs). The full sync test keeps
 real proofs.
+
+
+### Three real nodes
+
+**[built, 2027-01-01]** `tests/network.rs` runs three nodes of the dev network, each its
+own process with its own wallet, used by its prompt. They mine and pay one another, and
+what they send goes through the test, which loses a packet in a hundred.
+
+- **Cut off:** each in turn from the other two. Both sides mine and pay, then meet again,
+  and the one with less work undoes its blocks, at least three.
+- **Killed:** ten times, at any moment, and started again.
+- **At the end** they have the same tip and nothing waits in their pools. Each payment is
+  in the same block for its sender and its receiver, or in none for both. The three wallets
+  have every coin there is, to the unit. A new node takes the same chain from one of them,
+  and nobody was banned.
+
+A payment can be in no block only if its sender has undone blocks since it made it: what
+it spent may have been made in one of them. Blocks aren't proven here; `tests/channels.rs`
+has two nodes that prove theirs.
+
+The first runs found a mistake in the wallet: a payment that was received and spent again
+in blocks that were then undone stayed in its history, and was there twice once it was in a
+block again. (The balance was right.)
 
 ### What passes
 
@@ -385,10 +408,13 @@ hold.
 | | Size | When |
 |---|---|---|
 | All drivers against a node, at the tested rates | 2 million outputs, a few minutes | every push |
-| The same | 180 million outputs, an hour | every night |
+| The same | 180 million outputs, 3 GB of memory, ten minutes | every night |
 | A node syncing from the tool | 2 million; 180 million | every push; every night |
-| Three real nodes | a few minutes | every push |
+| Three real nodes | about a minute and a half | every push |
 | A day at full blocks | 180 million outputs | before each release |
+
+Ten minutes a night and not an hour, as each payment sent has to be signed first: 18,000
+of them for ten minutes. CI keeps the signatures for the nights after.
 
 ## Order of work
 
@@ -430,7 +456,10 @@ last), then this, so that it's measured with all of them in.
 7. **Hashing in parallel,** in two parts, as [above](#making-the-worst-block-faster):
    1. **[built] Side by side** on one processor.
    2. **[built] Divided among threads,** the leaves a block changes.
-8. **The nightly runs at 180 million outputs, and the three real nodes.**
+8. **The nightly runs at 180 million outputs, and the three real nodes,** in two parts:
+   1. **[built] Full blocks on a large state,** every night: see
+      [what it found](load-test.md#what-it-found).
+   2. **[built] [Three real nodes](#three-real-nodes),** on every push.
 9. **The public test network.**
 
 ## To decide

@@ -20,6 +20,11 @@ required-features = ["dev"]
 name = "channels"
 required-features = ["dev"]
 
+# Three nodes cut off and killed (tests/network.rs): of the dev network too.
+[[test]]
+name = "network"
+required-features = ["dev"]
+
 [profile.dev]
 panic = "abort"
 

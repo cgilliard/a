@@ -12,14 +12,17 @@ use std::time::Duration;
 pub struct Limits {
 	/// How long until the first part of any answer.
 	pub longest_wait: Option<Duration>,
+	/// The same of what's small ([`is_small`]), which nobody has to wait in line for.
+	pub small_wait: Option<Duration>,
 	/// How long until a block is told of.
 	pub block_told: Option<Duration>,
 	/// How long until a transaction is.
 	pub transaction_told: Option<Duration>,
 	/// How long until a file is, or some leaves.
 	pub file_told: Option<Duration>,
-	/// How many transactions, and files or parts of leaves, the node may not pass on that the log's did. (With
-	/// one host telling of it, a transaction is lost if a packet of it is.)
+	/// How many transactions, and files or parts of leaves, the node may not pass on that
+	/// the log's did. (With one host telling of it, a transaction is lost if a packet of it
+	/// is.)
 	pub lost: usize,
 	pub unanswered: Option<usize>,
 	pub ended: Option<usize>,
@@ -30,6 +33,7 @@ impl Limits {
 	pub fn untimed(&self) -> Self {
 		Self {
 			longest_wait: None,
+			small_wait: None,
 			block_told: None,
 			transaction_told: None,
 			file_told: None,
@@ -62,6 +66,19 @@ fn counts(kinds: &BTreeMap<String, usize>) -> String {
 		true => "none".to_string(),
 		false => kinds.join(", "),
 	}
+}
+
+/// Whether an answer of this kind is small: all are but what's downloaded, which is given to
+/// a few at a time.
+fn is_small(kind: &str) -> bool {
+	let large = [
+		"GET_BLOCK",
+		"GET_HEADERS",
+		"GET_STATE",
+		"GET_LEAVES",
+		"GET_FILE",
+	];
+	!large.contains(&kind)
 }
 
 /// The longest of the waits for a first part, and what for.
@@ -296,6 +313,9 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 	};
 	let longest = longest_wait(&kinds).map(|(time, _)| time);
 	over("an answer", longest, limits.longest_wait);
+	let small = longest_wait(kinds.iter().filter(|(kind, _)| is_small(kind)));
+	let small = small.map(|(time, _)| time);
+	over("an answer to a small request", small, limits.small_wait);
 	let told = played.measured.blocks().0.longest();
 	over("telling of a block", told, limits.block_told);
 	let told = played.measured.transactions().1.longest();
@@ -328,6 +348,23 @@ mod tests {
 	use tabminer::packet::{Header, Type};
 
 	#[test]
+	fn whats_downloaded_isnt_small() {
+		let kinds = |small| {
+			let all = [
+				"GET_BLOCK",
+				"GET_FILE",
+				"GET_PEERS",
+				"GET_TX",
+				"HELLO",
+				"PING",
+			];
+			all.into_iter().filter(move |kind| is_small(kind) == small)
+		};
+		assert!(kinds(false).eq(["GET_BLOCK", "GET_FILE"]));
+		assert!(kinds(true).eq(["GET_PEERS", "GET_TX", "HELLO", "PING"]));
+	}
+
+	#[test]
 	fn whats_wrong_or_over_a_limit_is_a_fault() {
 		let block = Block::after(None, 1);
 		let mut log = Made::default();
@@ -355,6 +392,7 @@ mod tests {
 		assert_eq!(faults(&traffic, &played, &limits), [""; 0]);
 		limits = Limits {
 			longest_wait: Some(ms(30)),
+			small_wait: Some(ms(30)),
 			block_told: Some(ms(1500)),
 			transaction_told: Some(ms(250)),
 			file_told: Some(ms(400)),
@@ -365,6 +403,7 @@ mod tests {
 		assert_eq!(faults(&traffic, &played, &limits), [""; 0]);
 		limits = Limits {
 			longest_wait: Some(ms(29)),
+			small_wait: Some(ms(29)),
 			block_told: Some(ms(1499)),
 			transaction_told: Some(ms(249)),
 			file_told: Some(ms(399)),
@@ -374,7 +413,7 @@ mod tests {
 		};
 		limits.unanswered = Some(1);
 		limits.ended = Some(2);
-		assert_eq!(faults(&traffic, &played, &limits).len(), 4);
+		assert_eq!(faults(&traffic, &played, &limits).len(), 5);
 		assert_eq!(faults(&traffic, &played, &limits.untimed()), [""; 0]);
 		limits.unanswered = Some(0);
 		limits.ended = Some(1);
@@ -401,6 +440,7 @@ mod tests {
 				"2 files or parts of leaves weren't passed on, over 0",
 				"the node's transactions at the end weren't the log's: 1 missing, 2 others",
 				"an answer took 30.00 ms, over 29.00 ms",
+				"an answer to a small request took 30.00 ms, over 29.00 ms",
 				"telling of a block took 1.50 s, over 1.50 s",
 				"telling of a transaction took 250.00 ms, over 249.00 ms",
 				"telling of a file took 400.00 ms, over 399.00 ms",

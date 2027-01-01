@@ -161,7 +161,8 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
   pool's rule above the last. Whichever version is mined, the others are
   let go.
 - **A reorg:** what the wallet held at or above the block undone goes, and
-  what was spent of it there comes back. What it spent
+  what was spent of it there comes back. What it was paid there isn't in its
+  history any more, until it's in a block again. What it spent
   is kept for good, for `outputs all`; a restored wallet has none of it, as
   the state doesn't. Its payments undone are
   given to the pool again.
