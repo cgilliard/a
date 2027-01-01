@@ -36,30 +36,6 @@ impl Default for LogOptions {
 	}
 }
 
-/// `--check-in`: how often a node that has enough peers tells a seed its
-/// address, so a seed that lost its address book learns the network again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckIn {
-	/// As often as keeps each seed at about one check-in every
-	/// `timer::CHECK_IN_GAP`, whatever the network's size: from how many
-	/// addresses the node's book has tried (see `timer::check_in_interval`).
-	Auto,
-	/// Every this long, on average.
-	Every(Duration),
-	/// Never.
-	Never,
-}
-
-impl fmt::Display for CheckIn {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Auto => f.write_str("auto"),
-			Self::Every(every) => fmt::Display::fmt(&crate::units::Span(*every), f),
-			Self::Never => f.write_str("none"),
-		}
-	}
-}
-
 pub struct NodeConfig {
 	/// IPv4 only: the node never listens on or talks to IPv6.
 	pub listener: SocketAddrV4,
@@ -91,9 +67,6 @@ pub struct NodeConfig {
 	/// `--enough-peers`: how many outbound connections, besides seeds, are
 	/// enough: below it the seeds are used, and at it they're let go.
 	pub enough_peers: usize,
-	/// `--check-in`: how often a node that has enough peers tells a seed
-	/// its address.
-	pub check_in: CheckIn,
 	pub debug: bool,
 	/// `--data-dir`: where the node keeps its data, and its logs unless
 	/// `--logs-dir` or a log's own path says otherwise. Created at startup if
@@ -187,7 +160,6 @@ impl Default for NodeConfig {
 			max_inbound_per_16: Self::DEFAULT_MAX_INBOUND_PER_16,
 			seeds: None,
 			enough_peers: Self::DEFAULT_ENOUGH_PEERS,
-			check_in: CheckIn::Auto,
 			debug: false,
 			data_dir: None,
 			logs_dir: None,
@@ -233,7 +205,6 @@ enum Opt {
 	Peer,
 	Seed,
 	EnoughPeers,
-	CheckIn,
 	MaxPeers,
 	MaxOutboundPeers,
 	MaxInboundPerIp,
@@ -299,7 +270,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 45] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 44] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -308,7 +279,6 @@ const OPTIONS: [(&str, Option<&str>, Opt); 45] = [
 	("--peer", Some("-p"), Opt::Peer),
 	("--seed", None, Opt::Seed),
 	("--enough-peers", None, Opt::EnoughPeers),
-	("--check-in", None, Opt::CheckIn),
 	("--max-peers", None, Opt::MaxPeers),
 	("--max-outbound-peers", None, Opt::MaxOutboundPeers),
 	("--max-inbound-per-ip", None, Opt::MaxInboundPerIp),
@@ -461,12 +431,6 @@ options:
       --enough-peers <n>          outbound connections, besides seeds, that are
                                   enough: seeds are used below it, and let go at it
                                   (default 8)
-      --check-in <time>           how often, on average, to tell a seed this node's
-                                  address while it has enough peers, so a seed
-                                  that lost its address book learns the network
-                                  again; `auto` (the default) keeps each seed at
-                                  about one every 10s, whatever the network's
-                                  size; `none` for never
       --max-peers <n>             most peers to be connected to at once (default 256)
       --max-outbound-peers <n>    of those, room kept for the connections this node
                                   starts (default 16)
@@ -798,13 +762,6 @@ options:
 				}
 			}
 			Opt::EnoughPeers => self.enough_peers = count(value, 0, Code::InvalidEnoughPeers)?,
-			Opt::CheckIn => {
-				self.check_in = match value {
-					"auto" => CheckIn::Auto,
-					"none" => CheckIn::Never,
-					value => CheckIn::Every(duration_value(value, flag)?),
-				};
-			}
 			Opt::Peer => {
 				let peer = peer_value(value)?;
 				if !self.peers.iter().any(|p| p == peer) {
@@ -1822,7 +1779,6 @@ mod tests {
 			"--peers-write-interval",
 			"--seed",
 			"--enough-peers",
-			"--check-in",
 			"--external",
 			"--fetch-rooms",
 			"--fetch-peers",
@@ -1987,35 +1943,6 @@ mod tests {
 			"a.example:70000",
 		] {
 			assert_eq!(parse_err(&["--seed", bad]), Code::InvalidSeed, "{bad}");
-		}
-	}
-
-	#[test]
-	fn check_in() {
-		let check_in = |args: &[&str]| parse(args).unwrap().check_in;
-		assert_eq!(check_in(&[]), CheckIn::Auto);
-		assert_eq!(
-			check_in(&["--check-in", "none", "--check-in", "auto"]),
-			CheckIn::Auto
-		);
-		assert_eq!(
-			check_in(&["--check-in", "1h"]),
-			CheckIn::Every(Duration::from_secs(60 * 60))
-		);
-		assert_eq!(check_in(&["--check-in", "none"]), CheckIn::Never);
-		let shown = [
-			CheckIn::Auto,
-			CheckIn::Never,
-			CheckIn::Every(Duration::from_secs(60)),
-		];
-		let shown = shown.map(|check_in| check_in.to_string());
-		assert_eq!(shown, ["auto", "none", "1 min"]);
-		for bad in ["0s", "often", "10ms"] {
-			assert_eq!(
-				parse_err(&["--check-in", bad]),
-				Code::InvalidDuration("--check-in"),
-				"{bad:?}"
-			);
 		}
 	}
 

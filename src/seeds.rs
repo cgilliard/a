@@ -10,10 +10,9 @@
 //! in the address book, so the dialer doesn't make every node a permanent
 //! peer of the seeds, and they aren't announced.
 //!
-//! While it has enough peers, a node also checks in with a seed now and
-//! then (`--check-in`): it dials one, tells it its address, and lets it go.
-//! So a seed that lost its address book learns the network again from the
-//! nodes, not from what it kept.
+//! A seed that lost its address book would hear only from newcomers, who know
+//! nothing. Whoever runs one gives it `--peer`s: the other seeds, and nodes that
+//! are always there (pools, exchanges), which tell it of the rest.
 //!
 //! Seeds are given as `host:port`, the host a name or an IPv4 address. Names
 //! are looked up once, at startup, before the node is ready: a lookup blocks

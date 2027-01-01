@@ -306,7 +306,7 @@ sent of each block and each transaction.
 |---|---|---|---|
 | **Chain** | Gives the node new blocks, and asks it for them; headers and `TIP`s; other branches, for reorgs | A block of up to 2 MB every 10 minutes, sent on 15 times | Full blocks, sent on 24 times, a minute apart so a short run has several; reorgs of 1 to 3 blocks, and now and then of 10, 100 and 1,008 |
 | **Mempool** | Sends transactions, tells of them, and asks for those the node tells of | 15 to 20 a second in, 300 out | **30 in, 450 out**; the pool full, and some replaced by fee |
-| **Peers** | Peers come, go, vanish without a word, ask for peers, check in; more want in than there's room for | One new connection every 10 s | One every 5 s; once a run, a third of all at once |
+| **Peers** | Peers come, go, vanish without a word, ask for peers; more want in than there's room for | One new connection every 10 s | One every 5 s; once a run, a third of all at once |
 | **Files and leaves** | Gives the node each block's leaves and the files it follows; asks for them | Up to 1 MiB of stamps a block, sent on 15 times; a file of 1 MB now and then | 1 MiB for each block, sent on 24 times; three files of 1 to 20 MB at once |
 | **Sync** | New nodes take the headers and the state from the node | One at a time: 8 GB each | Two at a time |
 | **Operator** | Uses the prompt: `status`, `balance`, `send`, a wallet restored | Now and then | Always one of them going |

@@ -302,7 +302,6 @@ impl Server {
 			Arc::clone(&stats),
 			book_file,
 		)
-		.with_check_in(config.check_in)
 		.with_verbose(verbose.as_ref().map(PacketLog::another));
 		let stat_log = StatLog::new(
 			Logger::new(config.stat_log_config(&paths))?,
@@ -479,7 +478,6 @@ impl Server {
 		setting("seeds", &Names(startup.seed_names));
 		setting("seed_addresses", &List(startup.seed_addrs));
 		setting("enough_peers", &Count(config.enough_peers as u64));
-		setting("check_in", &config.check_in);
 		let limits = config.peer_limits();
 		setting("max_peers", &Count(limits.max_peers as u64));
 		setting("max_outbound_peers", &Count(limits.max_outbound as u64));
@@ -1948,7 +1946,6 @@ mod tests {
 				setting("seeds", "203.0.113.9:3737, seed.example:3737".into()),
 				setting("seed_addresses", "203.0.113.9:3737".into()),
 				setting("enough_peers", "8".into()),
-				setting("check_in", "auto".into()),
 				setting("max_peers", "256".into()),
 				setting("max_outbound_peers", "16".into()),
 				setting("max_inbound_per_ip", "2".into()),

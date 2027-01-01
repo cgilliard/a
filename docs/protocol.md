@@ -296,9 +296,8 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     introduces the node to each one when it starts, keeps retrying until
     they answer, and reconnects whenever they drop. Fixed peers are never
     forgotten. A seed given as a `--peer` is only a fixed peer, never let
-    go: nodes that matter to the network (pools, exchanges) keep the seeds
-    so, and a seed that lost its address book hears from them within a
-    minute.
+    go: nodes that matter to the network (pools, exchanges) can keep the seeds
+    so, as the seeds keep them (see [Seeds](#seeds)).
   - **The [dialer](#dialer)** fills the rest of the outbound slots from the
     address book.
   - **[Seeds](#seeds)** bootstrap a node that's short of peers.
@@ -826,44 +825,21 @@ find its addresses dead.
 - **Seed nodes themselves** are ordinary nodes: their books fill from every
   handshake, which makes them the best address source. Their operators
   raise `--max-peers`.
-- **Check-ins** (`--check-in`; `Peers::check_in`, the timer's
-  `check_in`): so the network doesn't depend on what's in a seed's
-  `peers.dat`. Nodes that have enough peers let the seeds go and don't
-  come back, so a seed wiped (its data directory, `peers.dat` in it), or
-  every seed wiped at once, would otherwise hear only from newcomers, who
-  know nothing. So now and then, while it has enough peers, a node that
-  advertises its address dials one seed at random, as when short of
-  peers: it's told our address, and so holds it tried and shares it, and
-  is then let go (see above). A wiped seed's book fills again from the
-  nodes that check in, and from their `PEERS`.
-  - **How often,** with `auto` (the default): every 10 seconds
-    (`CHECK_IN_GAP`) times the addresses the node's book has tried (its
-    guess at how many nodes can be reached), divided by its seed
-    addresses, on average, from a minute to 30 days. With `n` nodes
-    checking in, the seeds share `n` check-ins in that time, so each seed
-    gets about one every 10 seconds, whatever the network's size: a wiped
-    seed hears from a node within seconds, and the load on the seeds
-    doesn't grow with the network. (About: the tried addresses count nodes
-    gone a while too, which makes check-ins a little rarer.) A node only
-    checks in once it has let the seeds go, with `--enough-peers` others,
-    so in a network of 9 nodes or more; with 2 seeds, below 12 a node
-    waits the minute, and a seed gets one every 11 to 13 seconds. With 256
-    nodes and 2 seeds, a node checks in about every 21 minutes; with
-    10,000, about every 14 hours. A node's book
-    can't easily be made to guess high (it holds at most 2 addresses per
-    IP and 32 per /16), and guessing high only makes check-ins rarer.
-    `--check-in <time>` is a fixed average instead, and `--check-in none`
-    turns them off.
-  - **When:** the first a random time within a minute of the start (or
-    within `--check-in`'s time, if that's shorter), each
-    after it a random time from half the interval to half as much again;
-    one that can't be made (a seed that doesn't answer, or has no room)
-    isn't tried again before the next is due. Until one is due, the timer
-    takes no lock for it.
-  - **Known cost:** a check-in holds one of the seed's inbound slots until
-    the seed's probe finds us gone, up to `PROBE_AFTER` (40 seconds): about
-    4 slots, at one check-in every 10 seconds. A goodbye packet would free
-    it at once.
+- **A seed that lost its address book** (its data directory wiped, say) would
+  hear only from newcomers, who know nothing: nodes with enough peers let the
+  seeds go and don't come back. So whoever runs a seed gives it **fixed peers**
+  (`--peer`): the other seeds, and some nodes that are always there, in
+  networks of their own (pools, large miners, exchanges).
+  - It connects to those as it starts, and asks each for addresses, up to 228.
+    The dialer then connects to some of them, one a second.
+  - A seed tells newcomers only of addresses it has connected to, or whose node
+    vouched for them. So how many it has to tell soon after depends on
+    `--max-outbound-peers`, fixed peers included. 16 will do, as each of those
+    tells the newcomer of more; with 64, newcomers don't all begin at the same
+    few. Those connections are part of `--max-peers`, so that's raised too.
+  - *Before 2027-01-01* nodes dialed a seed now and then to tell it their
+    address (`--check-in`). Fixed peers do the same with nothing in the node
+    for it, and the seeds hear from nobody who doesn't need them.
 - **Later:** separate built-in seeds per network, once there are test
   networks.
 
@@ -3689,7 +3665,7 @@ and correctness comes from always being able to recover from that.
 | `GET_PEERS` / `PEERS`: asked per outbound connection, again every 5 seconds while unanswered (3 times at most), padded to 1,400 bytes; answered up to 3 times per connection with the asker's address as we see it and up to 228 tried addresses (picked hourly, or as more become tried); answers' addresses added untried, filtered | done |
 | Our address: learned once 2 outbound peers' `PEERS` agree, advertised (to outbound peers once connected, to all daily; again to all if it changes) only if no NAT rewrote the port; `--external` to give it; every agreed address treated as ours (never dialed); logged when known; a node's own announcement of the address it's connected from makes it tried (vouched), so it's shared | done |
 | `ANNOUNCE`: our address (see above); addresses new from an `ANNOUNCE` passed on to 2 random peers in batches of up to 10 (at 10 waiting, or every 30 seconds); per-peer allowance of 10 at once, then one per 10 seconds; `AddrIn`/`AddrNew` in the stat log | done |
-| Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough, each once told our address (a minute at most); never in the address book; check-ins (`--check-in`, `auto`: each seed about one every 10 seconds, whatever the network's size); `--peer` takes names too | done |
+| Seeds: `tabernacle1.root.sx:3737`, `tabernacle2.root.sx:3737` built in, `--seed` (or `none`) instead; looked up at startup (IPv4, up to 16); all dialed when short of `--enough-peers` (default 8) other outbound connections for a minute (at once on an empty book); let go at enough, each once told our address (a minute at most); never in the address book; `--peer` takes names too, and a seed has some, in case it loses its book | done |
 | `--peer` entries renamed fixed peers (were "seeds") | done |
 | Outbound peers count, and are tried, only once they show they took us; a node with no room answers with a `RESET` | done |
 | At most one outbound connection per /16 (fixed peers and seeds exempt); at most 2 vouched addresses per IP, 32 per /16 | done |
