@@ -39,10 +39,10 @@
 //!   the tip moves, and to all every [`TIPS_EVERY`].
 
 use crate::aux_file::{self, FileGet};
-use crate::aux_follow::Rules as FollowRules;
-use crate::aux_get::{self, Get, Next};
+use crate::aux_follow::{MOST, Rules as FollowRules};
+use crate::aux_get::{Get, Next, Under};
 use crate::aux_kept::{Kept, Why};
-use crate::aux_node::{self, Aux};
+use crate::aux_node::{self, Aux, LeavesWanted};
 use crate::aux_own::Mine;
 use crate::aux_tree::{self, Leaf, Position};
 use crate::block_bytes;
@@ -398,7 +398,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 	) -> Result<Self, Error> {
 		// (And pieces of a block's leaves and of a file, for the operator and
 		// under the rules.)
-		let pieces = 2 * (aux_get::FLIGHT + aux_file::FLIGHT);
+		let pieces = 2 * (crate::aux_get::FLIGHT + aux_file::FLIGHT);
 		let wants = 2 * sizes.rooms + AHEAD as usize + 8 + fetch::UNIT_ROOMS + pieces;
 		let fetch = Fetch::new(
 			fetch::Sizes {
@@ -544,10 +544,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 	pub fn aux_rules<R>(&mut self, f: impl FnOnce(&mut FollowRules) -> R) -> Option<R> {
 		let aux = self.world.aux.as_mut()?;
 		let r = f(&mut aux.rules);
-		(aux.tell, aux.followed) = (true, None);
-		// (What's held isn't fetched again, and a rule may want more now.)
-		aux.queued.clear();
-		aux.finding = aux_node::Finding::new();
+		aux.rules_changed();
 		Some(r)
 	}
 
@@ -766,9 +763,10 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			}
 			Type::HaveLeaves => {
 				if header.id == from.ours
-					&& let Some((id, at)) = packet::read_have_leaves(bytes)
+					&& let Some((block, at, files)) = packet::read_have_leaves(bytes)
 				{
-					world.have_leaves_came(peer, (&id, at), &mut self.fetch);
+					let said = aux_node::Said { block, at, files };
+					world.have_leaves_came(peer, said, &mut self.fetch);
 				}
 				true
 			}
@@ -987,13 +985,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			Some(leaves) => {
 				let held = aux.kept.put_tree((&id, height), &leaves);
 				if held.is_ok() {
-					have_leaves(
-						aux,
-						&self.peers,
-						&mut self.packet,
-						(&id, Position::ROOT),
-						out,
-					);
+					aux.mined = Some(id);
+					let all = (&id, [Position::ROOT].as_slice(), true);
+					have_leaves(aux, &self.peers, &mut self.packet, all, out);
 				}
 				held
 			}
@@ -1047,9 +1041,9 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				match get.map_or(Ok(None), |get| get.came(part, bytes)) {
 					Ok(holds) => holds.unwrap_or(true),
 					Err(e) => {
-						out.log(format_args!("Aux files: {e}"));
 						let get = file_get.take_if(|get| is(get));
 						let follow = file_follow.take_if(|(get, _)| is(get));
+						file_failed(aux, &e, follow.as_ref().map(|(_, wanted)| *wanted), out);
 						for get in get.into_iter().chain(follow.map(|(get, _)| get)) {
 							aux.let_go(get);
 						}
@@ -1141,19 +1135,51 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		out.send(peer, &self.packet[..len]);
 	}
 
-	/// `peer` says it holds the leaves of the block `id` under `at`: it's
-	/// asked next by a fetch of them; or, if none is, and the block is one
-	/// of our last and under a rule of ours, they're queued to be fetched.
-	/// Otherwise dropped. Allocates nothing.
-	fn have_leaves_came(&mut self, peer: usize, (id, at): (&Hash, Position), fetch: &mut Fetch) {
+	/// `peer` says it holds the leaves of a block under a position, and maybe
+	/// the files they name: it's asked next by a fetch of them; or, if none is,
+	/// and the block is one of our last and under a rule of ours, they're queued
+	/// to be fetched. And it's remembered, if a rule is for it: the block may not
+	/// be here yet. Allocates nothing.
+	fn have_leaves_came(&mut self, peer: usize, said: aux_node::Said, fetch: &mut Fetch) {
 		let Some(aux) = &mut self.aux else {
 			return;
 		};
+		let (id, at) = (&said.block, said.at);
+		let new = aux.rules.over(at).is_none() || aux.said.note(peer, said);
+		// (Told again once one more file came: so that's looked at in any case.)
+		if said.files {
+			let has = |rule: &Position| aux.files_of(peer, id, *rule) == Some(true);
+			let rules = aux
+				.rules
+				.follows()
+				.map(|rule| rule.map(|rule| rule.at).filter(has));
+			let its = |file: &aux_node::FileWanted| {
+				file.block.0 == *id && file.rule.overlaps(at) && rules.contains(&Some(file.rule))
+			};
+			if let Some((get, file)) = &mut aux.file_follow
+				&& its(file)
+			{
+				get.hint(peer, fetch);
+			}
+			for file in aux.file_queue.iter_mut().filter(|file| its(file)) {
+				file.tries.wake(peer);
+			}
+		}
+		if !new {
+			return;
+		}
 		let mut hinted = false;
 		let gets = [aux.get.as_mut(), aux.follow.as_mut().map(|(get, _)| get)];
 		for get in gets.into_iter().flatten() {
-			if get.id == *id && get.target.overlaps(at) {
+			if get.id == *id && get.left().iter().any(|under| under.at.overlaps(at)) {
 				get.hint(peer, fetch);
+				hinted = true;
+			}
+		}
+		// On the side, it's taken up again, and the peer asked first.
+		for wanted in aux.queue.iter_mut().filter(|wanted| wanted.block.0 == *id) {
+			if (wanted.under.iter().flatten()).any(|under| under.overlaps(at)) {
+				wanted.tries.wake(peer);
 				hinted = true;
 			}
 		}
@@ -1225,7 +1251,10 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 					aux.queue((&header.id(), height), follow.at);
 				}
 			}
-			// The node was off, or its rules are others: the stamps before.
+			if again {
+				aux.queue.iter_mut().for_each(|wanted| wanted.told = true);
+			}
+			// The node was off, or its rules are others: those before, one by one.
 			if again || tip > aux.reached + aux_node::BACK {
 				aux.back = Some(back - 1);
 			}
@@ -1245,16 +1274,20 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				} {
 				out.log(format_args!("Aux leaves: {e}"));
 			}
-			let (height, target, id) = (get.height, get.target, get.id);
+			let (height, id, left) = (get.height, get.id, get.left().first().copied());
+			// (One subtree, done only as the fetch is.)
+			let under = get.ended().first().copied().or(left).expect("one");
+			let target = under.at;
 			match next {
 				Next::Wait(at) => wake = Some(wake.map_or(at, |wake| wake.min(at))),
-				Next::Done | Next::Over => {
+				Next::Done => {
 					out.log(format_args!(
 						"Fetched the aux leaves of block {height} under ({}, {}): {} leaves",
-						target.depth, target.index, get.leaves
+						target.depth, target.index, under.leaves
 					));
 					aux.get = None;
-					have_leaves(aux, peers, buffer, (&id, target), out);
+					// (Of its files it says nothing: none is to come, for all we know.)
+					have_leaves(aux, peers, buffer, (&id, &[target], true), out);
 					if let Some(max) = aux.get_file.take() {
 						get_named(aux, (&id, height), target, max, out);
 					}
@@ -1268,79 +1301,80 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 				}
 			}
 		}
-		let mut ran = false;
+		let (mut ran, mut looked) = (false, 0);
 		loop {
 			if aux.follow.is_none() {
-				let queued = aux.queue.pop_front().map(|next| (next, aux_get::ROUNDS));
-				let before = || (!syncing).then(|| stamps_before(aux, known, tip)).flatten();
-				let next = queued.or_else(before);
-				let Some(((id, height, at), rounds)) = next else {
+				let mut next = aux.next_leaves(now);
+				if next.is_none() && !syncing {
+					if looked == aux_node::BACK_AT_ONCE {
+						let soon = now + fetch::MILLI;
+						wake = Some(wake.map_or(soon, |wake| wake.min(soon)));
+						break;
+					}
+					next = leaves_before(aux, known, tip);
+					looked += 1;
+				}
+				let Some(mut wanted) = next else {
 					break;
 				};
-				let Some(&rule) = aux.rules.all().find(|rule| rule.at == at) else {
-					continue;
-				};
-				match known.header(height) {
-					Ok(Some(header)) if header.id() == id => {
-						// A block's stamps are held together: once.
-						if at == BRANCH && aux.kept.has_stamps(&id, rule.until(height)) {
-							continue;
-						}
-						let get = Get::new((id, height), header.aux, at).budget(rule.max);
-						aux.follow = Some((get.rounds(rounds), rule.until(height)));
-					}
-					Ok(_) => continue,
+				match begin_leaves(aux, known, &mut wanted, fetch) {
+					Ok(Some(get)) => aux.follow = Some((get, wanted)),
+					Ok(None) => continue,
 					Err(e) => {
 						out.log(format_args!("Aux leaves: {e}"));
 						continue;
 					}
 				}
 			}
-			let (get, until) = aux.follow.as_mut().expect("one");
+			let (get, wanted) = aux.follow.as_mut().expect("one");
 			let next = drive(get, &aux.kept, (now, fetch), out);
-			let (height, target, id, leaves, spent) =
-				(get.height, get.target, get.id, get.leaves, get.spent);
-			let whole = matches!(next, Next::Done | Next::Over);
-			ran |= whole && target == BRANCH;
-			if whole
-				&& let Err(e) = {
-					let hold = (Why::Followed, *until);
-					(aux.kept).put((&id, height), hold, &get.taken, target == BRANCH)
-				} {
-				out.log(format_args!("Aux leaves: {e}"));
+			let (id, height) = wanted.block;
+			let ended = get.ended();
+			let is_new = get.is_fetched || !wanted.told;
+			if !ended.is_empty() {
+				ran |= ended.iter().any(|under| under.at == BRANCH);
+				hold_leaves(&mut aux.kept, &aux.rules, get, &ended, out);
+				followed_leaves(height, &ended, out);
+				let (mut whole, mut more) = (Vec::new(), Vec::new());
+				let leaves = naming(aux, &id, &ended, out);
+				for under in &ended {
+					let to_come = queue_files(aux, (&id, height), (under, &leaves), now);
+					let which = if to_come { &mut more } else { &mut whole };
+					which.push(under.at);
+				}
+				// (Of one our miner found they were told as it was.)
+				if aux.mined != Some(id) && is_new {
+					for (ats, files) in [(whole, true), (more, false)] {
+						let these = (&id, Position::joined(ats));
+						have_leaves(aux, peers, buffer, (these.0, &these.1, files), out);
+					}
+				}
 			}
 			match next {
 				Next::Wait(at) => {
 					wake = Some(wake.map_or(at, |wake| wake.min(at)));
 					break;
 				}
-				Next::Done => {
-					if leaves > 0 {
-						out.log(format_args!(
-							"Fetched the aux leaves of block {height} under ({}, {}), followed: {leaves} leaves",
-							target.depth, target.index
-						));
-					}
-					aux.follow = None;
-					have_leaves(aux, peers, buffer, (&id, target), out);
-					queue_files(aux, (&id, height), target, spent, out);
-				}
-				Next::Over => {
-					out.log(format_args!(
-						"Stopped fetching the aux leaves of block {height} under ({}, {}) at the rule's max: {leaves} leaves, {spent} bytes",
-						target.depth, target.index
-					));
-					aux.follow = None;
-					have_leaves(aux, peers, buffer, (&id, target), out);
-					queue_files(aux, (&id, height), target, spent, out);
-				}
+				Next::Done => aux.follow = None,
+				// What there is of the rest is kept: it's gone on from there.
 				Next::GivenUp => {
+					let (get, mut wanted) = aux.follow.take().expect("one");
+					hold_leaves(&mut aux.kept, &aux.rules, &get, get.left(), out);
+					wanted.under = [None; MOST];
+					let left = get.left().iter().map(|under| Some(under.at));
+					(wanted.under.iter_mut().zip(left)).for_each(|(under, left)| *under = left);
+					let asked = fetch.is_anyone_there(now);
+					if wanted.tries.again((now, asked), wanted.most) {
+						aux.put_back(wanted);
+						continue;
+					}
 					out.log(format_args!(
-						"Gave up fetching the aux leaves of block {height} under ({}, {}), followed: no peer has them",
-						target.depth, target.index
+						"Gave up fetching the aux leaves of block {height} under {}, followed: no peer has them",
+						Places(get.left())
 					));
-					aux.follow = None;
-					aux.given_up(&id, target);
+					for under in get.left() {
+						aux.given_up(&id, under.at);
+					}
 				}
 			}
 		}
@@ -1348,25 +1382,27 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 			sent_stamps(aux, known, tip, out);
 		}
 		let files = drive_files(aux, now, fetch, out);
-		// Caught up: the tip's blocks queued, and fetched.
+		while let Some((id, at)) = aux.next_told() {
+			have_leaves(aux, peers, buffer, (&id, &[at], true), out);
+		}
+		// Caught up: the tip's blocks queued, and fetched, but for what no peer has.
 		let queued = !syncing && aux.followed == Some(tip_id);
-		let caught_up = queued && aux.queue.is_empty() && aux.follow.is_none();
-		let files_caught_up = aux.file_queue.is_empty() && aux.file_follow.is_none();
-		if caught_up && files_caught_up && aux.files_expired != tip {
+		if queued && aux.files_expired != tip && aux.is_caught_up(now) && !aux.is_looking_back(tip)
+		{
 			aux.files_expired = tip;
 			let horizon = tip.saturating_sub(crate::state::MAX_REORG as u32);
 			if let Err(e) = aux.kept.expire(horizon, tip) {
 				out.log(format_args!("Aux leaves: {e}"));
 			}
 			aux.files.expire(tip);
+			// (Those given up too, that wait for a peer to say it has them.)
+			aux.file_queue.retain(|file| file.until >= tip);
 			// Our leaves' files, as long as their blocks' leaves.
 			let (mine, more) = (&aux.mine, crate::state::MAX_REORG as u32);
 			(aux.files).keep_ours(tip, more, |hash| mine.names(hash));
 		}
-		match (wake, files) {
-			(Some(a), Some(b)) => Some(a.min(b)),
-			(a, b) => a.or(b),
-		}
+		let later = aux.due_next(now);
+		[wake, files].into_iter().chain(later).flatten().min()
 	}
 
 	/// `result`'s, or `or` if it failed: kept, to be seen by `after`.
@@ -2440,57 +2476,172 @@ fn drive(
 		};
 		match held {
 			Ok(Some(answer)) if answer.check(at, &hash) => get.had(at, hash, answer),
-			Ok(_) => break,
+			Ok(_) => get.hasnt(at),
 			Err(e) => {
 				out.log(format_args!("Aux leaves: {e}"));
-				break;
+				get.hasnt(at);
 			}
 		}
 	}
 	get.next(now, fetch)
 }
 
-/// The files the leaves of the block `id` at `height` under `at` name,
-/// if a rule follows `at` with files: those held, held for it too; the
-/// rest queued, in what's left of its budget after `spent`.
+/// The fetch of the block `wanted`, under those of its positions that are our
+/// rules' still, of those first that say they have them: none if it isn't our
+/// chain's any more, or there's nothing to fetch. Allocates.
+fn begin_leaves(
+	aux: &Aux,
+	known: &Known<File>,
+	wanted: &mut LeavesWanted,
+	fetch: &mut Fetch,
+) -> Result<Option<Get>, Error> {
+	let (id, height) = wanted.block;
+	let Some(header) = known.header(height)?.filter(|header| header.id() == id) else {
+		return Ok(None);
+	};
+	let rules = (wanted.under.iter().flatten())
+		.filter_map(|&at| aux.rules.all().find(|rule| rule.at == at))
+		// A block's stamps are held together: once.
+		.filter(|rule| rule.at != BRANCH || !aux.kept.has_stamps(&id, rule.until(height)));
+	let unders: Vec<Under> = rules.map(|rule| Under::new(rule.at, rule.max)).collect();
+	if unders.is_empty() {
+		return Ok(None);
+	}
+	let ats: Vec<Position> = unders.iter().map(|under| under.at).collect();
+	let most = aux.point_out(&id, (&id, &ats), false, (&mut wanted.tries, fetch));
+	Ok(Some(Get::under((id, height), header.aux, unders, most)))
+}
+
+/// What `get` took of `unders` is held, each answer as long as the rule keeps it
+/// longest that has any of it; and that the block's stamps are all here, if they're
+/// among those done. Allocates.
+fn hold_leaves(
+	kept: &mut Kept,
+	rules: &FollowRules,
+	get: &Get,
+	unders: &[Under],
+	out: &mut impl Out,
+) {
+	let until = |under: &Under| {
+		let rule = rules.all().find(|rule| rule.at == under.at);
+		rule.map(|rule| rule.until(get.height))
+	};
+	let all_of = |under: &&Under| !get.left().iter().any(|left| left.at == under.at);
+	let stamps = (unders.iter().filter(all_of)).find(|under| under.at == BRANCH);
+	let stamps = stamps.and_then(until).unwrap_or(0);
+	let to = |at: Position| {
+		let over = unders.iter().filter(|under| under.at.overlaps(at));
+		over.filter_map(until).max()
+	};
+	if let Err(e) = kept.put_to((&get.id, get.height), Why::Followed, to, &get.taken, stamps) {
+		out.log(format_args!("Aux leaves: {e}"));
+	}
+}
+
+/// Tells that the leaves of the block at `height` under `ended` were fetched: in one
+/// line, but for those with more than their rule's max.
+fn followed_leaves(height: u32, ended: &[Under], out: &mut impl Out) {
+	for under in ended.iter().filter(|under| under.over) {
+		out.log(format_args!(
+			"Stopped fetching the aux leaves of block {height} under ({}, {}) at the rule's max: {} leaves, {} bytes",
+			under.at.depth, under.at.index, under.leaves, under.spent
+		));
+	}
+	let all = |under: &&Under| !under.over && under.leaves > 0;
+	let all: Vec<Under> = ended.iter().filter(all).copied().collect();
+	if !all.is_empty() {
+		out.log(format_args!(
+			"Fetched the aux leaves of block {height} under {}, followed: {} leaves",
+			Places(&all),
+			all.iter().map(|under| under.leaves).sum::<usize>()
+		));
+	}
+}
+
+/// Where they are, for a line of the log: the first's position, and how many more.
+struct Places<'a>(&'a [Under]);
+
+impl std::fmt::Display for Places<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let [first, others @ ..] = self.0 else {
+			return Ok(());
+		};
+		write!(f, "({}, {})", first.at.depth, first.at.index)?;
+		match others.len() {
+			0 => Ok(()),
+			more => write!(f, " and {more} more"),
+		}
+	}
+}
+
+/// The leaves of the block `id` that came under those of `ended` that a rule follows with
+/// files: read once for all of them. Allocates if there are any.
+fn naming(aux: &Aux, id: &Hash, ended: &[Under], out: &mut impl Out) -> Vec<Leaf> {
+	let has_files = |at| aux.rules.all().any(|rule| rule.files && rule.at == at);
+	let ats: Vec<Position> = (ended.iter())
+		.filter(|under| under.leaves > 0 && has_files(under.at))
+		.map(|under| under.at)
+		.collect();
+	if ats.is_empty() {
+		return Vec::new();
+	}
+	aux.kept.leaves_under(id, &ats).unwrap_or_else(|e| {
+		out.log(format_args!("Aux leaves: {e}"));
+		Vec::new()
+	})
+}
+
+/// The files `leaves` name, those of the block `id` at `height` that came under `under`,
+/// if a rule follows that with files: those held, held for it too; the rest queued, in
+/// what's left of its budget. Whether any is to come.
 fn queue_files(
 	aux: &mut Aux,
 	(id, height): (&Hash, u32),
-	at: Position,
-	spent: u64,
-	out: &mut impl Out,
-) {
+	(under, leaves): (&Under, &[Leaf]),
+	now: Micros,
+) -> bool {
+	let at = under.at;
 	let Some(&rule) = aux.rules.all().find(|rule| rule.at == at) else {
-		return;
+		return false;
 	};
 	if !rule.files {
-		return;
+		return false;
 	}
-	let leaves = match aux.kept.leaves(id) {
-		Ok(leaves) => leaves,
-		Err(e) => {
-			out.log(format_args!("Aux leaves: {e}"));
-			return;
-		}
-	};
+	let (mut to_come, mut any) = (false, false);
+	let next = aux.files_due(id, at, now);
 	let until = rule.until(height);
-	let mut max = rule.max.saturating_sub(spent);
-	let named = leaves.iter().filter(|leaf| at.contains(leaf.at));
-	for leaf in named.take(aux_node::FILES_A_BLOCK) {
+	let mut max = rule.max.saturating_sub(under.spent);
+	// (One of zeros names none: it's how a miner may leave a place empty.)
+	let named = (leaves.iter()).filter(|leaf| at.contains(leaf.at) && leaf.value != [0; 32]);
+	for (nth, leaf) in named.take(aux_node::FILES_A_BLOCK).enumerate() {
 		match aux.files.get(&leaf.value).map(|held| held.len) {
 			Some(len) => {
 				(aux.files).hold(&leaf.value, aux_file::Why::Followed, until);
 				max = max.saturating_sub(len);
-				aux.spent_on(id, len);
+				aux.spent_on((id, at), len);
+				any = true;
 			}
-			None => aux.queue_file(aux_node::FileWanted {
-				hash: leaf.value,
-				block: (*id, height),
-				until,
-				max,
-			}),
+			None => {
+				aux.queue_file(aux_node::FileWanted {
+					hash: leaf.value,
+					block: (*id, height),
+					rule: at,
+					nth,
+					until,
+					max,
+					tries: aux_node::Tries {
+						next,
+						..Default::default()
+					},
+				});
+				to_come = true;
+			}
 		}
 	}
+	if to_come {
+		aux.to_tell(id, at, any);
+	}
+	to_come
 }
 
 /// Has the stamp of each once leaf written that's in a block and has none, and
@@ -2523,29 +2674,28 @@ fn write_stamps(aux: &mut Aux, tip: u32, out: &mut impl Out) {
 	gone.iter().for_each(|hash| aux.stamps.settled(hash));
 }
 
-/// The next block, down from the last few, whose stamps aren't held and
-/// may be had still: for [`Aux::queue`]'s place, once there's nothing in it.
-fn stamps_before(
-	aux: &mut Aux,
-	known: &Known<File>,
-	tip: u32,
-) -> Option<((Hash, u32, Position), u32)> {
-	let most = crate::state::MAX_REORG as u32;
-	let rule = aux.rules.all().find(|rule| rule.at == BRANCH);
-	let keep = rule.map(|rule| match rule.keep {
-		0 => most,
-		keep => keep.min(most),
-	});
-	while let (Some(height), Some(keep)) = (aux.back, keep) {
-		if height == 0 || height + keep <= tip {
+/// The next block, down from the last few, to be looked at for the rules that go back so
+/// far ([`crate::aux_follow::Rule::back`]): once there's nothing in [`Aux::queue`] to
+/// fetch.
+fn leaves_before(aux: &mut Aux, known: &Known<File>, tip: u32) -> Option<LeavesWanted> {
+	if !aux.may_look_back() {
+		return None;
+	}
+	while let Some(height) = aux.back {
+		let mut wanted = LeavesWanted::from_before(([0; 32], height));
+		let rules = (aux.rules.all()).filter(|rule| height + rule.back() > tip);
+		for (under, rule) in wanted.under.iter_mut().zip(rules) {
+			*under = Some(rule.at);
+		}
+		if height == 0 || wanted.under[0].is_none() {
 			break;
 		}
 		aux.back = Some(height - 1);
 		if let Ok(Some(header)) = known.header(height)
 			&& header.aux != [0; 32]
-			&& !aux.kept.has_stamps(&header.id(), 1)
 		{
-			return Some(((header.id(), height, BRANCH), aux_node::BACK_ROUNDS));
+			wanted.block.0 = header.id();
+			return Some(wanted);
 		}
 	}
 	aux.back = None;
@@ -2709,6 +2859,10 @@ fn get_named(
 		));
 		return;
 	};
+	if leaf.value == [0; 32] {
+		out.log(format_args!("{place} is zeros: it names no file"));
+		return;
+	}
 	let hex = Hex(&leaf.value);
 	match begin_file(aux, &leaf.value, max) {
 		FileFetching::Begun => out.log(format_args!("{place} names file {hex}: fetching it")),
@@ -2718,6 +2872,21 @@ fn get_named(
 		_ => out.log(format_args!(
 			"{place} names file {hex}: a file's being fetched, so 'file get' it after"
 		)),
+	}
+}
+
+/// A file fetched couldn't be written: `wanted`, if it was under a rule. Then that waits,
+/// and the others, for a while: a line is told, and not one for each.
+fn file_failed(aux: &mut Aux, e: &Error, wanted: Option<aux_node::FileWanted>, out: &mut impl Out) {
+	match wanted {
+		None => out.log(format_args!("Aux files: {e}")),
+		Some(wanted) => {
+			aux.couldnt_write(wanted);
+			out.log(format_args!(
+				"Aux files: {e}: none is fetched for {} minutes, under the rules",
+				aux_node::PAUSE / (60 * fetch::SECOND)
+			));
+		}
 	}
 }
 
@@ -2734,14 +2903,16 @@ fn file_named(aux: &mut Aux, hash: &Hash, named: Result<(), Error>, out: &mut im
 	} else if let Some((get, wanted)) = aux.file_follow.take_if(|(get, _)| is(get)) {
 		let (len, height) = (get.len.unwrap_or(0), wanted.block.1);
 		let (why, until) = (aux_file::Why::Followed, wanted.until);
+		aux.spent_on((&wanted.block.0, wanted.rule), len);
 		match named.and_then(|()| aux.files.adopt(hash, why, until)) {
 			Ok(()) => out.log(format_args!(
 				"Fetched file {}, named in block {height}'s aux leaves, followed: {len} bytes",
 				Hex(hash)
 			)),
-			Err(e) => out.log(format_args!("Aux files: {e}")),
+			Err(e) => file_failed(aux, &e, Some(wanted), out),
 		}
-		aux.spent_on(&wanted.block.0, len);
+		let held = aux.files.get(hash).is_some();
+		aux.to_tell(&wanted.block.0, wanted.rule, held);
 	}
 }
 
@@ -2777,30 +2948,38 @@ fn drive_files(
 			}
 		}
 	}
+	if std::mem::take(&mut aux.file_failed) {
+		aux.files_at = now + aux_node::PAUSE;
+	}
 	loop {
 		if aux.file_follow.is_none() {
-			let Some(wanted) = aux.file_queue.pop_front() else {
+			if now < aux.files_at {
+				let at = aux.files_at;
+				wake = Some(wake.map_or(at, |wake: Micros| wake.min(at)));
+				break;
+			}
+			// (One the operator's fetching waits: it's held for the rule once it's here.)
+			let Some(mut wanted) = aux.next_file(now) else {
 				break;
 			};
-			if aux
-				.file_get
-				.as_ref()
-				.is_some_and(|get| get.hash == wanted.hash)
-			{
-				// The operator's fetching it: held for the rule once it's here.
-				aux.file_queue.push_back(wanted);
-				break;
-			}
 			if aux.files.get(&wanted.hash).is_some() {
 				(aux.files).hold(&wanted.hash, aux_file::Why::Followed, wanted.until);
+				aux.to_tell(&wanted.block.0, wanted.rule, true);
 				continue;
 			}
-			let get = FileGet::new(
-				aux.files.dir(),
-				&wanted.hash,
-				wanted.max,
-				aux_node::RULE_FILE_ROUNDS,
-			);
+			// Nobody's there to ask: none of them is begun, however many there are.
+			if !fetch.is_anyone_there(now) {
+				aux.queue_file(wanted);
+				let soon = now + fetch::SECOND;
+				wake = Some(wake.map_or(soon, |wake: Micros| wake.min(soon)));
+				break;
+			}
+			let (hash, block, rule) = (wanted.hash, wanted.block.0, [wanted.rule]);
+			let who = (&mut wanted.tries, &mut *fetch);
+			let most = aux.point_out(&hash, (&block, &rule), true, who);
+			let (dir, rounds) = (aux.files.dir(), aux_node::RULE_FILE_ROUNDS);
+			let get = FileGet::new(dir, &hash, wanted.max, rounds);
+			let get = get.brief(most);
 			aux.file_follow = Some((get, wanted));
 		}
 		let (get, wanted) = aux.file_follow.as_mut().expect("one");
@@ -2825,9 +3004,22 @@ fn drive_files(
 				let (get, _) = aux.file_follow.take().expect("one");
 				aux.let_go(get);
 			}
-			// Many leaves name no file: given up on quietly.
+			// Many leaves name no file: given up on quietly, after some tries, unless a
+			// peer says it has it. But not one that began to come: what came of it is
+			// spent.
 			aux_file::Next::GivenUp => {
-				let (get, _) = aux.file_follow.take().expect("one");
+				let (get, mut wanted) = aux.file_follow.take().expect("one");
+				let asked = fetch.is_anyone_there(now);
+				if get.len.is_some() {
+					let (block, _) = wanted.block;
+					aux.spent_on((&block, wanted.rule), get.got);
+					aux.after_others(&block);
+				} else {
+					if !(wanted.tries).again((now, asked), aux_node::RULE_FILE_ROUNDS) {
+						wanted.tries.sleep();
+					}
+					aux.queue_file(wanted);
+				}
 				aux.let_go(get);
 			}
 		}
@@ -2835,19 +3027,22 @@ fn drive_files(
 	wake
 }
 
-/// That we hold the leaves of the block `id` under `at`, to the peers that
+/// That we hold the leaves of the block `id` under each of `ats`, and whether
+/// none of the files they name is to come any more (`files`), to the peers that
 /// follow a subtree overlapping it (`HAVE_LEAVES`).
 fn have_leaves(
 	aux: &Aux,
 	peers: &[Peer],
 	buffer: &mut [u8; MAX_PACKET_SIZE],
-	(id, at): (&Hash, Position),
+	(id, ats, files): (&Hash, &[Position], bool),
 	out: &mut impl Out,
 ) {
 	for (peer, to) in peers.iter().enumerate() {
-		if to.on && !to.banned && aux.follows_over(peer, at) {
-			let len = packet::have_leaves(to.theirs, (id, at), buffer);
-			out.send(peer, &buffer[..len]);
+		for &at in ats {
+			if to.on && !to.banned && aux.follows_over(peer, at) {
+				let len = packet::have_leaves(to.theirs, (id, at, files), buffer);
+				out.send(peer, &buffer[..len]);
+			}
 		}
 	}
 }
@@ -2864,6 +3059,7 @@ mod tests {
 	fn out_unit(height: u32, index: u64) -> Option<Unit> {
 		Unit::new(crate::state_unit::Tree::Outputs, height, u128::from(index))
 	}
+	use crate::aux_follow::{self, DEFAULTS, Rule};
 	use crate::chain::Applier;
 	use crate::genesis::Genesis;
 	use crate::lot;
@@ -3469,7 +3665,7 @@ mod tests {
 			let kind = packet::Header::parse(packet).map(|header| header.kind);
 			let gives = matches!(
 				kind,
-				Ok(Type::BlockFragment | Type::Headers | Type::NoBlock)
+				Ok(Type::BlockFragment | Type::Headers | Type::NoBlock | Type::Leaves | Type::File)
 			);
 			let ask = packet::read_get_block(packet).filter(|ask| {
 				ask.asked == packet::Asked::Block && self.withheld.contains(&ask.block)
@@ -4859,7 +5055,16 @@ mod tests {
 
 	/// Gives `node` aux leaves, kept in its dir.
 	fn with_aux(node: &mut Node) {
-		let mut aux = crate::aux_node::Aux::open(&node.dir, 8, &[]).unwrap();
+		with_rules(node, (&[], true));
+	}
+
+	/// The same, of a node that follows nothing by default but stamps.
+	fn with_stamps(node: &mut Node) {
+		with_rules(node, (&DEFAULTS[15..], false));
+	}
+
+	fn with_rules(node: &mut Node, given: (&[Rule], bool)) {
+		let mut aux = crate::aux_node::Aux::open(&node.dir, 8, given).unwrap();
 		aux.pays = node.teller.wallet().is_some();
 		node.keeper.with_aux(aux);
 		node.reads = AtOnce::new(node.keeper.reads().unwrap());
@@ -4870,7 +5075,7 @@ mod tests {
 		use crate::aux_tree::verify;
 		let hex = |byte: u8| Hex(&[byte; 32]).to_string();
 		let mut a = Node::new("keeper-aux-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		// A standing leaf, and a once leaf under a subtree.
 		let said = said_text(&mut a, &format!("aux keep 4 0 {}", hex(1)));
 		assert!(
@@ -4902,9 +5107,9 @@ mod tests {
 		// b fetches from a; c, which only b is connected to, from b. Before b
 		// holds them, b says so: c asks again later.
 		let mut b = Node::new("keeper-aux-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		let mut c = Node::new("keeper-aux-c");
-		with_aux(&mut c);
+		with_stamps(&mut c);
 		for node in [&mut a, &mut b, &mut c] {
 			said_text(node, "unfollow 4 15");
 		}
@@ -4952,7 +5157,7 @@ mod tests {
 		let a = net.nodes.remove(0);
 		std::mem::forget(a);
 		let mut a = Node::open(dir);
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		assert!(said_text(&mut a, "aux").contains("in block 1 at (4, 15)"));
 		assert!(said_text(&mut a, "aux 1").contains("42 of its leaves are held"));
 		assert!(said_text(&mut a, "aux off 4 0").contains("no leaves"));
@@ -4971,11 +5176,11 @@ mod tests {
 		// a commits to a leaf at (4, 15); b follows it, keeping 2 blocks;
 		// c, behind b, follows it for good.
 		let mut a = Node::new("keeper-follow-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		said_text(&mut a, "unfollow 4 15");
 		said_text(&mut a, &format!("aux keep 4 15 {}", hex(1)));
 		let mut b = Node::new("keeper-follow-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		let said = said_text(&mut b, "aux follow 4 15 keep=2");
 		assert!(
 			said.starts_with("Following (4, 15), at most 1048576 bytes a block, kept 2 blocks"),
@@ -4990,11 +5195,11 @@ mod tests {
 				.starts_with("That isn't a rule: following files needs a keep")
 		);
 		let mut c = Node::new("keeper-follow-c");
-		with_aux(&mut c);
+		with_stamps(&mut c);
 		said_text(&mut c, "aux follow 4 15");
 		assert!(
 			said_text(&mut c, "aux")
-				.ends_with("We follow:\n(4, 15), at most 1048576 bytes a block, kept for good")
+				.contains("\nFollowing:\n(4, 15), at most 1048576 bytes a block, kept for good\n")
 		);
 		let mut net = Net::new(vec![a, b, c]);
 		net.connect(0, 1);
@@ -5065,7 +5270,7 @@ mod tests {
 					.count();
 				net.nodes[1].logged(&line) && net.nodes[2].logged(&line)
 			});
-			assert!(took < aux_get::LATER, "{took}");
+			assert!(took < aux_node::LATER, "{took}");
 			// b told c it has them, as c follows them too.
 			assert!(told > 0);
 			assert!(miner_told > 0);
@@ -5140,7 +5345,7 @@ mod tests {
 		// A file of 40 chunks, so it's fetched down through values.
 		let bytes: Vec<u8> = (0..40 * 1024 + 9).map(|k| (k % 253) as u8).collect();
 		let mut a = Node::new("keeper-files-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let source = a.dir.join("the-file");
 		fs::write(&source, &bytes).unwrap();
 		let hash = file_add(&mut a, &source);
@@ -5150,11 +5355,11 @@ mod tests {
 		// And a leaf that names no file.
 		said_text(&mut a, &format!("aux keep 4 1 {}", Hex(&[5; 32])));
 		let mut b = Node::new("keeper-files-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		let said = said_text(&mut b, "aux follow 4 0 files keep=1");
 		assert!(said.ends_with(", and the files they name"), "{said}");
 		let mut c = Node::new("keeper-files-c");
-		with_aux(&mut c);
+		with_stamps(&mut c);
 		let mut net = Net::new(vec![a, b, c]);
 		net.connect(0, 1);
 		net.connect(1, 2);
@@ -5268,7 +5473,8 @@ mod tests {
 		}
 		let hold = (Why::Followed, 8);
 		aux.kept.put((&id, 7), hold, &taken, false).unwrap();
-		queue_files(aux, (&id, 7), at, 0, &mut a.sent);
+		let leaves = aux.kept.leaves(&id).unwrap();
+		queue_files(aux, (&id, 7), (&Under::new(at, 0), &leaves), 0);
 		// The held one's held for the rule too; the rest, up to 32, queued.
 		let file = aux.files.get(&held).unwrap();
 		assert!(file.is(crate::aux_file::Why::Followed) && file.until == 8);
@@ -5278,14 +5484,29 @@ mod tests {
 		aux.queue_file(aux_node::FileWanted {
 			hash: held,
 			block: (id, 9),
+			rule: at,
+			nth: 0,
 			until: 10,
 			max: 1000,
+			tries: aux_node::Tries::default(),
 		});
 		let Keeper { fetch, world } = &mut a.keeper;
 		let aux = world.aux.as_mut().unwrap();
 		drive_files(aux, 0, fetch, &mut a.sent);
 		assert!(aux.file_queue.is_empty());
 		assert_eq!(aux.files.get(&held).unwrap().until, 10);
+		// Others wait while nobody's there to ask, and that's no try.
+		let leaves = aux.kept.leaves(&id).unwrap();
+		queue_files(aux, (&id, 7), (&Under::new(at, 0), &leaves), 0);
+		let waiting = aux.file_queue.len();
+		for now in [0, 5 * SECOND, 60 * SECOND] {
+			assert_eq!(
+				drive_files(aux, now, fetch, &mut a.sent),
+				Some(now + SECOND)
+			);
+		}
+		assert!(aux.file_follow.is_none() && aux.file_queue.len() == waiting);
+		assert!(aux.file_queue.iter().all(|file| file.tries.made == 0));
 	}
 
 	/// A terminal with lines typed at it, and what's said.
@@ -5328,7 +5549,7 @@ mod tests {
 	#[test]
 	fn a_file_published_is_held_named_replaced_and_let_go_of() {
 		let mut a = Node::new("keeper-publish");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let hex = |bytes: &[u8]| Hex(&crate::blake3::hash(bytes)).to_string();
 		let holds = |a: &Node, bytes: &[u8]| {
 			let files = &a.keeper.aux().unwrap().files;
@@ -5577,7 +5798,7 @@ mod tests {
 	#[test]
 	fn what_is_typed_wrong_of_leaves_files_and_stamps_is_told() {
 		let mut a = Node::new("keeper-aux-wrong");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let [one, two] = [1, 2].map(|byte| Hex(&[byte; 32]).to_string());
 		let not_hex = "'x' isn't 64 hex digits";
 		// With nothing held, nor any block.
@@ -5687,17 +5908,24 @@ mod tests {
 		assert!(said.ends_with("\n'file get HASH' fetches one"), "{said}");
 		// As many rules as there may be, and stamps' besides.
 		for index in 0..crate::aux_follow::RULES {
-			let said = said_text(&mut a, &format!("aux follow 4 {index}"));
-			assert!(said.starts_with("Following (4, "), "{said}");
+			let said = said_text(&mut a, &format!("aux follow 6 {index}"));
+			assert!(said.starts_with("Following (6, "), "{said}");
 		}
 		answers(
 			&mut a,
 			&[
-				("aux follow 4 9", "There are 4 rules already, the most"),
-				("follow 4 9", "There are 4 rules already, the most"),
+				(
+					"aux follow 6 9",
+					"There are 4 rules already, the most besides those at (4, 0) to (4, 15)",
+				),
+				("follow 6 9", "There are 4 rules already, .."),
+				(
+					"follow 4 9",
+					"Following (4, 9), files, at most 1048576 bytes a block, kept 100 blocks: ..",
+				),
 				(
 					"aux follow 5 0",
-					"That overlaps the rule following (4, 0): unfollow it first",
+					"That overlaps the rule following (6, 0): unfollow it first",
 				),
 			],
 		);
@@ -5870,7 +6098,7 @@ mod tests {
 		a.poll((SECOND, now() + 61));
 		assert_eq!(tries(&a), before);
 		assert!(a.keeper.is_filed() && a.keeper.unfiled().is_empty());
-		let aux = Aux::open(&a.dir, 8, &[]).unwrap();
+		let aux = Aux::open(&a.dir, 8, (&[], true)).unwrap();
 		let node = a.keeper.aux().unwrap();
 		assert_eq!(aux.mine.leaves(), node.mine.leaves());
 		assert!(aux.mine.leaves().len() >= 4, "{:?}", aux.mine.leaves());
@@ -5895,7 +6123,7 @@ mod tests {
 	#[test]
 	fn a_slow_disk_holds_up_nothing_but_what_is_written() {
 		let mut a = Node::new("keeper-slow-disk-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let mut hashes = Vec::new();
 		for byte in [1, 2] {
 			let source = a.dir.join(format!("source-{byte}"));
@@ -5908,7 +6136,7 @@ mod tests {
 		}
 		let mut b = Node::new("keeper-slow-disk-b");
 		let keys = with_wallet(&mut b, 1);
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		for k in 0..2 {
 			let said = said_text(&mut b, &format!("aux follow 4 {k} files keep=0"));
 			assert!(said.starts_with("Following "), "{said}");
@@ -5920,7 +6148,7 @@ mod tests {
 			for file in [crate::aux_own::FILE, crate::aux_follow::FILE] {
 				let _ = fs::copy(dir.join(file), copy.join(file));
 			}
-			let count = of(&Aux::open(&copy, 8, &[]).unwrap());
+			let count = of(&Aux::open(&copy, 8, (&DEFAULTS[15..], false)).unwrap());
 			fs::remove_dir_all(&copy).unwrap();
 			count
 		};
@@ -6122,7 +6350,7 @@ mod tests {
 	#[test]
 	fn fetches_of_what_nobody_has_are_given_up_and_told() {
 		let mut a = Node::new("keeper-given-up-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let [none, held] = [vec![7; 3000], vec![8; 9000]];
 		let names = |bytes: &[u8]| Hex(&crate::blake3::hash(bytes)).to_string();
 		said_text(&mut a, &format!("aux keep 4 0 {}", names(&held)));
@@ -6132,7 +6360,7 @@ mod tests {
 		file_add(&mut a, &path);
 		a.mine(1);
 		let mut b = Node::new("keeper-given-up-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
@@ -6230,6 +6458,1128 @@ mod tests {
 		let id = b.keeper.tip().id();
 		let held = b.keeper.aux_mut().unwrap().kept.leaves(&id).unwrap().len();
 		assert!((1..MANY).contains(&held), "{held}");
+	}
+
+	/// `node`'s blocks have `leaves` from the next one on, and no others.
+	fn commits_to(node: &mut Node, leaves: &[(Position, Hash)]) {
+		let own = |&(at, value): &(Position, Hash)| crate::aux_own::Own::standing(at, value);
+		let leaves: Vec<_> = leaves.iter().map(own).collect();
+		crate::aux_own::keep(&node.dir, &leaves);
+		// (Its peers told it already what they follow.)
+		let follows = node.keeper.aux().map(|aux| aux.follows.clone());
+		match node.keeper.aux().map(|aux| &aux.rules) {
+			Some(rules) => {
+				let (own, defaults) = (rules.own().to_vec(), !rules.has_no_defaults());
+				with_rules(node, (&own, defaults));
+			}
+			None => with_stamps(node),
+		}
+		if let (Some(follows), Some(aux)) = (follows, node.keeper.aux_mut()) {
+			aux.follows = follows;
+		}
+	}
+
+	/// What `node` asks `peer` for next, of the kind `kind`: each ask's block or file.
+	fn asked_for(net: &Net, (node, peer): (usize, usize), kind: Type) -> Vec<Hash> {
+		let packets = net.nodes[node].sent.packets.iter();
+		let asks = packets.filter(|(to, ..)| *to == peer);
+		asks.map(|(_, len, bytes)| &bytes[..*len])
+			.filter(|bytes| packet::Header::parse(bytes).unwrap().kind == kind)
+			.map(|bytes| packet::read_get_block(bytes).unwrap().block)
+			.collect()
+	}
+
+	/// A miner `a` that has done `first`; `b`, that has its chain, and follows (4, 0) to
+	/// (4, 3) with the files from now on; and `c`, a peer of `b` that answers no ask.
+	fn followed_by_four(name: &str, first: impl FnOnce(&mut Node)) -> Net {
+		let [mut a, mut b, c] = ["a", "b", "c"].map(|node| Node::new(&format!("{name}-{node}")));
+		with_stamps(&mut a);
+		with_stamps(&mut b);
+		first(&mut a);
+		let mut net = Net::new(vec![a, b, c]);
+		net.mute.push(2);
+		net.connect(0, 1);
+		net.connect(1, 2);
+		net.run(|net| net.now >= SECOND && net.synced(1, 0));
+		for slot in 0..4 {
+			said_text(&mut net.nodes[1], &format!("follow 4 {slot}"));
+		}
+		net
+	}
+
+	/// A file `node` holds, of `bytes`.
+	fn holds(node: &mut Node, bytes: &[u8]) -> Hash {
+		let source = node.dir.join("source");
+		fs::write(&source, bytes).unwrap();
+		file_add(node, &source)
+	}
+
+	/// The hash of a file of `bytes`, which a node named `name` alone has.
+	fn hash_of(name: &str, bytes: &[u8]) -> Hash {
+		let mut node = Node::new(name);
+		with_stamps(&mut node);
+		holds(&mut node, bytes)
+	}
+
+	/// The node `from` says to `to` that it has all of its tip's leaves, and their files.
+	fn says_it_has_all(net: &mut Net, from: usize, to: usize) {
+		let keeper = &net.nodes[from].keeper;
+		let (id, theirs) = (keeper.tip().id(), keeper.world.peers[to].theirs);
+		let mut have = [0; MAX_PACKET_SIZE];
+		let len = packet::have_leaves(theirs, (&id, Position::ROOT, true), &mut have);
+		net.nodes[from].sent.packets.push((to, len, have));
+	}
+
+	/// A miner keeps its block's leaves to itself. They're asked for once for all the
+	/// rules, not once for each, and the next block's are here at once: the first's are
+	/// asked for again beside them, and had once there's somebody who has them.
+	#[test]
+	fn leaves_kept_from_all_hold_up_no_other_block_s() {
+		let mut net = followed_by_four("keeper-withheld", |_| ());
+		let slots = [0, 1, 2, 3].map(|slot| Position::new(4, slot).unwrap());
+		let leaves = |byte: u8| slots.map(|at| (at, [byte; 32]));
+		commits_to(&mut net.nodes[0], &leaves(1));
+		net.nodes[0].mine(1);
+		let first = net.nodes[0].keeper.tip().id();
+		let kept = &mut net.nodes[0].keeper.aux_mut().unwrap().kept;
+		kept.drop_block(&first, Why::Mined).unwrap();
+		let mut asks = 0;
+		let begun = net.now;
+		while net.now < begun + aux_node::LATER / 2 {
+			let asked = asked_for(&net, (1, 0), Type::GetLeaves);
+			asks += asked.iter().filter(|&&block| block == first).count();
+			net.step();
+		}
+		assert_eq!(asks, 1);
+		let aux = net.nodes[1].keeper.aux().unwrap();
+		assert!(aux.follow.is_none() && aux.queue.len() == 1);
+		commits_to(&mut net.nodes[0], &leaves(2));
+		net.nodes[0].mine(1);
+		let line = |block| {
+			format!(
+				"Fetched the aux leaves of block {block} under (4, 0) and 3 more, followed: 4 leaves"
+			)
+		};
+		// (The silent peer may be asked first. The first block's aren't again by then.)
+		let took = net.run(|net| net.nodes[1].logged(&line(2)));
+		assert!(took < aux_node::LATER / 2, "{took}");
+		// Somebody has them now: asked for again, they're had.
+		let all: Vec<Leaf> = leaves(1).map(|(at, value)| Leaf { at, value }).to_vec();
+		let kept = &mut net.nodes[0].keeper.aux_mut().unwrap().kept;
+		kept.put_tree((&first, 1), &all).unwrap();
+		let took = net.run(|net| net.nodes[1].logged(&line(1)));
+		assert!(took < 2 * aux_node::LATER, "{took}");
+		assert!(!net.nodes[1].logged("Gave up"));
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+		// Each answer is for all of the rules, and is kept as long as the one that keeps
+		// it longest says: the stamps', though the others were done at the same time.
+		let kept = &mut net.nodes[1].keeper.aux_mut().unwrap().kept;
+		kept.expire(0, 1_009).unwrap();
+		assert!(kept.answer(&first, Position::ROOT).unwrap().is_some());
+		kept.expire(0, 1_010).unwrap();
+		assert!(kept.answer(&first, Position::ROOT).unwrap().is_none());
+	}
+
+	/// Some of what's under one rule of a large block is kept from all, and the rest isn't:
+	/// that's here at once, and only what's missing is asked for again. A peer that says it
+	/// has it is asked first.
+	#[test]
+	fn a_rules_leaves_kept_from_all_hold_up_none_of_the_others() {
+		let at = |depth, index| Position::new(depth, index).unwrap();
+		// Stamps, more than an answer lists, and a leaf under (4, 1).
+		let many = crate::aux_tree::LIST as u32 + 1;
+		let mut leaves: Vec<_> = (0..many).map(|k| (at(16, 0xf000 | k), [3; 32])).collect();
+		leaves.push((at(4, 1), [0; 32]));
+		let withheld = at(8, 0xf3);
+		let mut all = Vec::new();
+		let mut net = followed_by_four("keeper-one-withheld", |a| {
+			said_text(a, "unfollow 4 15");
+			commits_to(a, &leaves);
+			a.mine(1);
+			all = (leaves.iter().map(|&(at, value)| Leaf { at, value })).collect::<Vec<Leaf>>();
+			aux_tree::sort(&mut all);
+			let id = a.keeper.tip().id();
+			let kept = &mut a.keeper.aux_mut().unwrap().kept;
+			kept.drop_block(&id, Why::Mined).unwrap();
+			let mut next = vec![(Position::ROOT, aux_tree::root(&all))];
+			let mut taken = Vec::new();
+			while let Some((at, hash)) = next.pop() {
+				let answer = aux_tree::Answer::of(&all, at);
+				next.extend(answer.below(at));
+				if at != withheld {
+					taken.push((at, hash, answer));
+				}
+			}
+			assert!(taken.len() > 8);
+			kept.put((&id, 1), (Why::Mined, 0), &taken, false).unwrap();
+		});
+		let id = net.nodes[0].keeper.tip().id();
+		// What a is asked for, each as often as it is.
+		let mut asked = std::collections::BTreeMap::<Position, usize>::new();
+		let mut count = |net: &Net| {
+			for (to, len, bytes) in &net.nodes[1].sent.packets {
+				if let Some(ask) = packet::read_get_block(&bytes[..*len])
+					&& let packet::Asked::Leaves(at) = ask.asked
+					&& *to == 0
+				{
+					*asked.entry(at).or_insert(0) += 1;
+				}
+			}
+		};
+		let others = "Fetched the aux leaves of block 1 under (4, 1), followed: 1 leaves";
+		net.run(|net| {
+			count(net);
+			net.nodes[1].logged(others)
+		});
+		let begun = net.now;
+		net.run(|net| {
+			count(net);
+			net.now > begun + 3 * aux_node::LATER
+		});
+		let aux = net.nodes[1].keeper.aux().unwrap();
+		let wanted = aux.queue[0];
+		assert_eq!(wanted.under.iter().flatten().collect::<Vec<_>>(), [&BRANCH]);
+		assert!(wanted.tries.made >= 2 && aux.follow.is_none());
+		// What came of it is held, but not as all of the block's stamps.
+		assert_eq!(aux.kept.leaves(&id).unwrap().len(), all.len() - 256);
+		assert!(!aux.kept.has_stamps(&id, 1));
+		// a has them all now, and says so.
+		let a = &mut net.nodes[0];
+		(a.keeper.aux_mut().unwrap().kept.put_tree((&id, 1), &all)).unwrap();
+		let mut have = [0; MAX_PACKET_SIZE];
+		let len = packet::have_leaves(challenge(1, 0), (&id, Position::ROOT, true), &mut have);
+		a.sent.packets.push((1, len, have));
+		let line =
+			format!("Fetched the aux leaves of block 1 under (4, 15), followed: {many} leaves");
+		let mut first = None;
+		let took = net.run(|net| {
+			count(net);
+			let of = |peer| !asked_for(net, (1, peer), Type::GetLeaves).is_empty();
+			first = first.or([0, 2].into_iter().find(|&peer| of(peer)));
+			net.nodes[1].logged(&line)
+		});
+		assert!(first == Some(0) && took < SECOND, "{took}");
+		// Only what was missing was asked for more than once.
+		assert!(asked.remove(&withheld).unwrap() > 2);
+		assert!(
+			asked.len() > 8 && asked.values().all(|&times| times == 1),
+			"{asked:?}"
+		);
+		let lines = net.nodes[1].sent.lines.iter();
+		assert_eq!(lines.filter(|line| *line == others).count(), 1);
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+		// What the two rules share is kept as long as the stamps are, and what's the other's
+		// alone as long as that says.
+		let kept = &mut net.nodes[1].keeper.aux_mut().unwrap().kept;
+		assert!(kept.has_stamps(&id, 1009));
+		kept.expire(0, 500).unwrap();
+		let held = |at| kept.answer(&id, at).unwrap().is_some();
+		assert!(held(Position::ROOT) && held(BRANCH) && !held(at(4, 1)));
+	}
+
+	/// A miner names as many files as a rule takes of a block, and none of them exist.
+	/// The next block's file is fetched at once all the same; and that of the block
+	/// before once each of those was asked for, not once they're given up.
+	#[test]
+	fn files_that_dont_exist_hold_up_no_other_block_s() {
+		let at = |slot: u32, k: u32| Position::new(9, slot << 5 | k).unwrap();
+		let none = |slot, k| {
+			let mut hash = [7; 32];
+			(hash[0], hash[1]) = (slot as u8, k as u8);
+			(at(slot, k), hash)
+		};
+		let none: Vec<_> = (0..4)
+			.flat_map(|slot| (0..32).map(move |k| none(slot, k)))
+			.collect();
+		let mut before = [0; 32];
+		let mut net = followed_by_four("keeper-no-files", |a| {
+			before = holds(a, &[1; 3000]);
+			commits_to(a, &[(at(0, 0), before)]);
+			a.mine(1);
+			commits_to(a, &none);
+			a.mine(1);
+		});
+		let after = holds(&mut net.nodes[0], &[2; 40_000]);
+		let held = |net: &Net, hash: &Hash| {
+			let files = &net.nodes[1].keeper.aux().unwrap().files;
+			files.get(hash).is_some()
+		};
+		let idle = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			let asleep = |file: &aux_node::FileWanted| file.tries.next == Micros::MAX;
+			aux.file_queue.iter().all(asleep) && aux.file_follow.is_none()
+		};
+		let mut asks = std::collections::HashMap::<Hash, usize>::new();
+		let (mut mined, mut after_at, mut before_at) = (None, None, None);
+		while before_at.is_none() || !idle(&net) {
+			for file in asked_for(&net, (1, 0), Type::GetFile) {
+				*asks.entry(file).or_insert(0) += 1;
+			}
+			// Some of them were asked for, and not all, as the next block comes.
+			if mined.is_none() && asks.len() == 10 {
+				assert!(!held(&net, &before));
+				commits_to(&mut net.nodes[0], &[(at(3, 9), after)]);
+				net.nodes[0].mine(1);
+				mined = Some(net.now);
+			}
+			if after_at.is_none() && held(&net, &after) {
+				after_at = Some((net.now, asks.len()));
+			}
+			if before_at.is_none() && held(&net, &before) {
+				before_at = Some((net.now, asks.len()));
+			}
+			assert!(net.now < 600 * SECOND);
+			net.step();
+		}
+		let (mined, (after_at, asked)) = (mined.unwrap(), after_at.unwrap());
+		assert!(after_at - mined < aux_node::LATER / 2);
+		assert!(asked < none.len() / 2, "{asked}");
+		let (before_at, asked) = before_at.unwrap();
+		assert_eq!(asked, none.len() + 2);
+		assert!(before_at - mined < aux_node::LATER);
+		// Each of the others was asked for as often as it's to be, and no more.
+		for (_, hash) in none {
+			assert_eq!(asks[&hash], aux_node::RULE_FILE_ROUNDS as usize);
+		}
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+	}
+
+	/// What `node` says it has to `peer` next (`HAVE_LEAVES`).
+	fn says(net: &Net, (node, peer): (usize, usize)) -> Vec<(Hash, Position, bool)> {
+		let packets = net.nodes[node].sent.packets.iter();
+		let to = packets.filter(|(to, ..)| *to == peer);
+		let of = |bytes: &[u8]| packet::Header::parse(bytes).unwrap().kind == Type::HaveLeaves;
+		(to.map(|(_, len, bytes)| &bytes[..*len]))
+			.filter(|bytes| of(bytes))
+			.map(|bytes| packet::read_have_leaves(bytes).unwrap())
+			.collect()
+	}
+
+	/// A miner and three more in a line, each connected only to the next: a file goes down
+	/// it with no wait for a timer, each told of it by the one before once that has it, and
+	/// asking for it then. One that no one has holds the others up no longer than that
+	/// takes to be known. Had by the first after all, once the others gave it up, it goes
+	/// down as fast.
+	#[test]
+	fn a_file_goes_from_node_to_node_as_each_says_it_has_it() {
+		let at = |depth, index| Position::new(depth, index).unwrap();
+		let mut nodes = Vec::new();
+		for name in ["a", "b", "c", "d"] {
+			let mut node = Node::new(&format!("keeper-line-{name}"));
+			with_stamps(&mut node);
+			if name != "a" {
+				said_text(&mut node, "follow 4 0");
+			}
+			nodes.push(node);
+		}
+		let late = hash_of("keeper-line-late", &[3; 50_000]);
+		let mut net = Net::new(nodes);
+		(1..4).for_each(|node| net.connect(node - 1, node));
+		net.run(|net| net.now >= SECOND);
+		let held = |net: &Net, node: usize, hash: &Hash| {
+			let files = &net.nodes[node].keeper.aux().unwrap().files;
+			files.get(hash).is_some()
+		};
+		let has_all = |net: &Net, hash: &Hash| (1..4).all(|node| held(net, node, hash));
+		for (byte, more) in [(1, None), (2, Some(late))] {
+			let file = holds(&mut net.nodes[0], &[byte; 300_000]);
+			let mut leaves = vec![(at(9, 0), file)];
+			leaves.extend(more.map(|hash| (at(9, 1), hash)));
+			commits_to(&mut net.nodes[0], &leaves);
+			net.nodes[0].mine(1);
+			let id = net.nodes[0].keeper.tip().id();
+			let mut said = [Vec::new(), Vec::new(), Vec::new()];
+			let took = net.run(|net| {
+				for (node, said) in said.iter_mut().enumerate() {
+					said.extend(says(net, (node, node + 1)));
+					// None asks for it before the one it asks has it.
+					let asked = asked_for(net, (node + 1, node), Type::GetFile);
+					assert!(held(net, node, &file) || !asked.contains(&file));
+				}
+				has_all(net, &file)
+			});
+			assert!(took < 2 * SECOND, "{took}");
+			// The miner has all there is; the others the leaves first, then the files.
+			assert_eq!(said[0], [(id, Position::ROOT, true)]);
+			for said in &said[1..] {
+				let (stamps, leaves) = ((id, BRANCH, true), (id, at(4, 0), false));
+				assert_eq!(said[..], [stamps, leaves, (id, at(4, 0), true)]);
+			}
+		}
+		// The one nobody has is given up by all, and asked for no more.
+		let asleep = |net: &Net, node: usize| {
+			let aux = net.nodes[node].keeper.aux().unwrap();
+			let gave_up = |file: &aux_node::FileWanted| file.tries.next == Micros::MAX;
+			aux.file_follow.is_none() && aux.file_queue.iter().all(gave_up)
+		};
+		net.run(|net| (1..4).all(|node| asleep(net, node)));
+		let wanted = |net: &Net, node: usize| {
+			let aux = net.nodes[node].keeper.aux().unwrap();
+			aux.file_queue.iter().any(|file| file.hash == late)
+		};
+		assert!((1..4).all(|node| wanted(&net, node)));
+		// Then the miner has it, and says so again.
+		assert_eq!(holds(&mut net.nodes[0], &[3; 50_000]), late);
+		says_it_has_all(&mut net, 0, 1);
+		let took = net.run(|net| {
+			// Only the one that says so is asked.
+			let others = (1..3).map(|node| asked_for(net, (node, node + 1), Type::GetFile));
+			assert!(others.flatten().next().is_none());
+			has_all(net, &late)
+		});
+		assert!(took < 2 * SECOND, "{took}");
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+	}
+
+	/// A peer that hadn't a file says it has it while another, that's silent, is asked: it's
+	/// asked again at once.
+	#[test]
+	fn a_file_had_while_its_looked_for_is_fetched_at_once() {
+		let at = Position::new(4, 0).unwrap();
+		let file = hash_of("keeper-while-file", &[4; 50_000]);
+		let mut net = followed_by_four("keeper-while", |a| {
+			commits_to(a, &[(at, file)]);
+			// (So it's asked first.)
+			said_text(a, "follow 4 0");
+			a.mine(1);
+		});
+		let mut asked = [false; 2];
+		let fetches = |net: &Net| net.nodes[1].keeper.aux().unwrap().file_follow.is_some();
+		net.run(|net| {
+			for (asked, peer) in asked.iter_mut().zip([0, 2]) {
+				*asked |= asked_for(net, (1, peer), Type::GetFile).contains(&file);
+			}
+			asked == [true; 2]
+		});
+		let begun = net.now;
+		net.run(|net| net.now >= begun + 5 * fetch::MILLI);
+		assert!(fetches(&net));
+		assert_eq!(holds(&mut net.nodes[0], &[4; 50_000]), file);
+		says_it_has_all(&mut net, 0, 1);
+		let took = net.run(|net| {
+			net.nodes[1]
+				.keeper
+				.aux()
+				.unwrap()
+				.files
+				.get(&file)
+				.is_some()
+		});
+		assert!(took < SECOND, "{took}");
+	}
+
+	/// How many of `net`'s packets on their way from `node` to `peer` are of the kind `kind`.
+	fn sent_now(net: &Net, (node, peer): (usize, usize), kind: Type) -> usize {
+		let to = net.nodes[node].sent.to(peer);
+		to.filter(|bytes| packet::Header::parse(bytes).unwrap().kind == kind)
+			.count()
+	}
+
+	fn has_file(net: &Net, node: usize, hash: &Hash) -> bool {
+		let aux = net.nodes[node].keeper.aux().unwrap();
+		aux.files.get(hash).is_some()
+	}
+
+	/// With nothing said at any prompt, a file in any of the 15 places goes from node to
+	/// node, and nothing's asked for that isn't there or is held: one ask for a block's
+	/// leaves, none if they're as another's, and the file once. A node that follows nothing
+	/// has the chain as the others do, and isn't told of any of it.
+	#[test]
+	fn whats_followed_by_default_spreads_and_what_isnt_there_costs_nothing() {
+		let at = |index| Position::new(4, index).unwrap();
+		// (Not as an array: four of them are more than a thread's stack has room for.)
+		let mut nodes = Vec::new();
+		for name in ["a", "b", "c", "d"] {
+			let mut node = Node::new(&format!("keeper-default-{name}"));
+			with_rules(&mut node, (&[], name != "d"));
+			nodes.push(node);
+		}
+		let mut net = Net::new(nodes);
+		for (one, other) in [(0, 1), (1, 2), (1, 3)] {
+			net.connect(one, other);
+		}
+		// What b asks a for, and is told of to d.
+		const KINDS: [Type; 2] = [Type::GetLeaves, Type::GetFile];
+		let (mut first, mut asked) = (true, [0; 2]);
+		let mut until = |net: &mut Net, done: &dyn Fn(&Net) -> bool| {
+			asked = [0; 2];
+			let took = net.run(|net| {
+				for (asked, kind) in asked.iter_mut().zip(KINDS) {
+					*asked += sent_now(net, (1, 0), kind);
+				}
+				let told = [Type::Follows, Type::GetFollowers];
+				for kind in KINDS.into_iter().chain(told) {
+					assert_eq!(sent_now(net, (3, 1), kind), 0, "{kind:?}");
+				}
+				assert_eq!(sent_now(net, (1, 3), Type::HaveLeaves), 0);
+				done(net)
+			});
+			assert!(first || took < 2 * SECOND, "{took}");
+			first = false;
+			asked
+		};
+		until(&mut net, &|net| net.now >= SECOND);
+		let file = holds(&mut net.nodes[0], &[1; 300_000]);
+		// One place with a file, one with a leaf of zeros, and the rest with nothing.
+		commits_to(&mut net.nodes[0], &[(at(3), file), (at(5), [0; 32])]);
+		net.nodes[0].mine(1);
+		let asks = until(&mut net, &|net| has_file(net, 2, &file));
+		// (Its tree's hashes, and then its five sections, some of them more than once.)
+		assert!(asks[0] == 1 && (5..=12).contains(&asks[1]), "{asks:?}");
+		let quiet = |net: &mut Net| net.now + aux_node::LATER + SECOND;
+		let begun = quiet(&mut net);
+		net.run(|net| {
+			for kind in KINDS {
+				assert_eq!(sent_now(net, (1, 0), kind) + sent_now(net, (2, 1), kind), 0);
+			}
+			net.now >= begun
+		});
+		// Named again, it's kept longer, and nothing's asked for.
+		net.nodes[0].mine(1);
+		let held_to = |net: &Net, node: usize| {
+			let aux = net.nodes[node].keeper.aux().unwrap();
+			aux.files.get(&file).unwrap().until
+		};
+		let longer = |net: &Net| [1, 2].iter().all(|&node| held_to(net, node) == 102);
+		assert_eq!(until(&mut net, &longer), [0, 0]);
+		// Nor for a block with nothing in it, but for that it's told of by nobody.
+		commits_to(&mut net.nodes[0], &[]);
+		net.nodes[0].mine(1);
+		let all = |net: &Net| (1..4).all(|node| net.synced(node, 0));
+		assert_eq!(until(&mut net, &all), [0, 0]);
+		let d = &net.nodes[3];
+		assert!(d.keeper.aux().unwrap().kept.held().is_empty());
+		assert!(net.nodes.iter().all(|node| node.sent.bans.is_empty()));
+	}
+
+	/// One place isn't followed any more, and then is again: what the last blocks named
+	/// there meanwhile is fetched then. A node told at startup to follow nothing but what
+	/// it's given has that alone.
+	#[test]
+	fn a_place_thats_stopped_isnt_fetched_till_its_followed_again() {
+		let at = |index| Position::new(4, index).unwrap();
+		let [mut a, mut b, mut c] =
+			["a", "b", "c"].map(|name| Node::new(&format!("keeper-stopped-{name}")));
+		for node in [&mut a, &mut b] {
+			with_aux(node);
+		}
+		with_rules(&mut c, (&DEFAULTS[4..5], false));
+		let files = [3, 4].map(|byte| holds(&mut a, &[byte; 1_000]));
+		let missing = [9; 32];
+		commits_to(&mut a, &[(at(3), files[0]), (at(4), files[1])]);
+		assert_eq!(
+			said_text(&mut b, "unfollow 4 3"),
+			"No longer following (4, 3): what was fetched goes as its keep says"
+		);
+		answers(
+			&mut b,
+			&[
+				("unfollow 4 3", "No rule follows (4, 3)"),
+				(
+					"follow",
+					"Following:\nBy default:\n\
+					(4, 0) to (4, 2), files, at most 1048576 bytes a block, kept 100 blocks\n\
+					(4, 4) to (4, 14), files, at most 1048576 bytes a block, kept 100 blocks\n\
+					(4, 15), at most 1048576 bytes a block, kept 1008 blocks\n\
+					Stopped, of the defaults: (4, 3) ('follow DEPTH INDEX' takes one up again)",
+				),
+			],
+		);
+		assert_eq!(
+			said_text(&mut c, "follow"),
+			"Following:\n(4, 4), files, at most 1048576 bytes a block, kept 100 blocks\n\
+			The defaults aren't followed in this run: --no-default-follow"
+		);
+		let mut net = Net::new(vec![a, b, c]);
+		net.connect(0, 1);
+		net.connect(0, 2);
+		net.nodes[0].mine(1);
+		net.run(|net| (1..3).all(|node| has_file(net, node, &files[1])));
+		// (More blocks than are looked at each time there's a new one.)
+		commits_to(&mut net.nodes[0], &[(at(5), missing)]);
+		net.nodes[0].mine(aux_node::BACK + 2);
+		net.run(|net| net.now >= 2 * SECOND && (1..3).all(|node| net.synced(node, 0)));
+		assert!((1..3).all(|node| !has_file(&net, node, &files[0])));
+		let b = &mut net.nodes[1];
+		assert!(said_text(b, "follow 4 3").ends_with("'show 4 3' says what's there"));
+		let took = net.run(|net| has_file(net, 1, &files[0]));
+		assert!(took < 2 * SECOND, "{took}");
+		// What it waits for of a place goes with that, and so does what's being fetched.
+		let waiting = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			let mut queue = aux.file_queue.iter();
+			let follow = aux.file_follow.as_ref().map(|(_, file)| file.hash);
+			queue.any(|file| file.hash == missing) || follow == Some(missing)
+		};
+		assert!(waiting(&net));
+		said_text(&mut net.nodes[1], "unfollow 4 5");
+		assert!(!waiting(&net));
+		said_text(&mut net.nodes[1], "follow 4 5");
+		net.nodes[0].keeper.disconnect(1);
+		net.run(|net| net.nodes[1].keeper.aux().unwrap().file_follow.is_some());
+		said_text(&mut net.nodes[1], "unfollow 4 5");
+		assert!(!waiting(&net));
+		assert!(!has_file(&net, 2, &files[0]));
+	}
+
+	/// An operator's rule takes the place of the defaults it overlaps, which is said; and
+	/// they're followed again once it goes.
+	#[test]
+	fn a_rule_takes_the_place_of_the_defaults_it_overlaps() {
+		let mut a = Node::new("keeper-instead");
+		with_aux(&mut a);
+		let files = "files, at most 1048576 bytes a block, kept 100 blocks";
+		let last = |said: String| said.lines().nth(1).unwrap().to_string();
+		assert_eq!(
+			last(said_text(&mut a, "follow 3 3")),
+			"It takes the place of what's followed by default: (4, 6) to (4, 7)"
+		);
+		assert_eq!(
+			last(said_text(&mut a, "follow 6 1")),
+			"It takes the place of what's followed by default: (4, 0), the rest of which isn't any more"
+		);
+		// (In its own place there's nothing to say.)
+		let said = said_text(&mut a, "aux follow 4 9 keep=0");
+		assert_eq!(said.lines().count(), 1, "{said}");
+		let (_, all) = said_text(&mut a, "aux")
+			.split_once("Following:\n")
+			.map(|(mine, all)| (mine.to_string(), all.to_string()))
+			.unwrap();
+		assert_eq!(
+			all,
+			format!(
+				"(3, 3), {files}\n(6, 1), {files}\n\
+				(4, 9), at most 1048576 bytes a block, kept for good\n\
+				By default:\n(4, 1) to (4, 5), {files}\n(4, 8), {files}\n(4, 10) to (4, 14), {files}\n\
+				(4, 15), at most 1048576 bytes a block, kept 1008 blocks"
+			)
+		);
+		assert_eq!(
+			last(said_text(&mut a, "unfollow 3 3")),
+			"What's followed by default there is again: (4, 6) to (4, 7)"
+		);
+		// (Its own place is stopped with it.)
+		assert_eq!(said_text(&mut a, "unfollow 4 9").lines().count(), 1);
+		let said = said_text(&mut a, "follow");
+		assert!(
+			said.contains("Stopped, of the defaults: (4, 9) ("),
+			"{said}"
+		);
+	}
+
+	/// A node that was off has the files the last 100 blocks named, the newest first, and
+	/// those alone. Started again, with all of them held, it asks for nothing, tells
+	/// nobody, and does no more than a little of its looking at a time.
+	#[test]
+	fn a_node_that_was_off_has_the_files_of_the_last_100_blocks() {
+		let at = |index| Position::new(4, index).unwrap();
+		let [mut a, mut b] = ["a", "b"].map(|name| Node::new(&format!("keeper-off-{name}")));
+		with_aux(&mut a);
+		with_aux(&mut b);
+		// Each ten blocks name another; and so does (4, 9), blocks 1 to 5 and 60.
+		let files: Vec<Hash> = (0..14).map(|n| holds(&mut a, &[n; 1_000])).collect();
+		let again = holds(&mut a, &[99; 1_000]);
+		let mine = |a: &mut Node, heights: std::ops::RangeInclusive<u32>| {
+			for height in heights {
+				let mut leaves = vec![(at(height % 9), files[height as usize / 10])];
+				leaves.extend(
+					[1, 2, 3, 4, 5, 60]
+						.contains(&height)
+						.then_some((at(9), again)),
+				);
+				commits_to(a, &leaves);
+				a.mine(1);
+			}
+		};
+		mine(&mut a, 1..=5);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| has_file(net, 1, &files[0]) && has_file(net, 1, &again));
+		// It's off for long enough that what it has would go, if it weren't named since.
+		net.nodes[1].disconnect(0);
+		net.nodes[0].disconnect(1);
+		mine(&mut net.nodes[0], 6..=139);
+		net.connect(0, 1);
+		let mut order = Vec::new();
+		let of_now = |net: &Net, order: &mut Vec<usize>| {
+			let held = |n: &usize| has_file(net, 1, &files[*n]);
+			let new: Vec<usize> = (1..14)
+				.filter(held)
+				.filter(|n| !order.contains(n))
+				.collect();
+			order.extend(new);
+		};
+		// What it fetched of an old block it tells of: once for all the places, as the file
+		// is here by then, named by block 49 too.
+		let old = net.nodes[0].keeper.store().header(45).unwrap().unwrap();
+		let (mut asks, mut told) = (0, Vec::new());
+		let mut tells = |net: &Net| {
+			let of_it = says(net, (1, 0))
+				.into_iter()
+				.filter(|(id, ..)| *id == old.id());
+			told.extend(of_it.map(|(_, at, files)| (at, files)));
+		};
+		let took = net.run(|net| {
+			of_now(net, &mut order);
+			tells(net);
+			asks += asked_for(net, (1, 0), Type::GetFile)
+				.iter()
+				.filter(|hash| **hash == again)
+				.count();
+			order.len() == 10
+		});
+		assert!(took < 10 * SECOND, "{took}");
+		let idle = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			aux.files_expired == 139 && aux.back.is_none() && aux.is_caught_up(net.now)
+		};
+		net.run(|net| {
+			of_now(net, &mut order);
+			tells(net);
+			idle(net)
+		});
+		assert_eq!(told, [(Position::new(0, 0).unwrap(), true)]);
+		// (Block 40's is named by the 99th block back; 39's, the 100th, isn't looked at.)
+		assert_eq!(order, (4..14).rev().collect::<Vec<_>>());
+		// What it had still, and was named since, wasn't asked for again.
+		assert_eq!(asks, 0);
+		let aux = net.nodes[1].keeper.aux().unwrap();
+		assert_eq!(aux.files.get(&again).unwrap().until, 160);
+		assert!(aux.files.get(&files[0]).is_none());
+		// Started again.
+		net.step();
+		commits_to(&mut net.nodes[1], &[]);
+		let now = net.now;
+		let wake = net.nodes[1].poll((now, self::now()));
+		net.nodes[1].wake = wake;
+		let back = net.nodes[1].keeper.aux().unwrap().back;
+		assert_eq!(back, Some(139 - aux_node::BACK - aux_node::BACK_AT_ONCE));
+		// (A few at a time, one after the other: it waits for nothing else.)
+		let took = net.run(|net| {
+			for kind in [Type::GetLeaves, Type::GetFile, Type::HaveLeaves] {
+				assert_eq!(sent_now(net, (1, 0), kind), 0, "{kind:?}");
+			}
+			idle(net)
+		});
+		assert!(took < SECOND, "{took}");
+	}
+
+	/// A block's stamps, that may be many, aren't read to see which files they name: none is
+	/// fetched for them, as no rule says so.
+	#[test]
+	fn stamps_arent_read_for_the_files_they_name() {
+		let mut node = Node::new("keeper-naming");
+		with_aux(&mut node);
+		let (file, stamp) = (holds(&mut node, &[1; 1_000]), [2; 32]);
+		let place = Position::new(4, 3).unwrap();
+		commits_to(&mut node, &[(place, file), (BRANCH, stamp)]);
+		node.mine(1);
+		let id = node.keeper.tip().id();
+		let aux = node.keeper.aux().unwrap();
+		let mut named = |at, leaves| {
+			let mut under = Under::new(at, 1 << 20);
+			under.leaves = leaves;
+			super::naming(aux, &id, &[under], &mut node.sent)
+		};
+		assert!(named(place, 1).iter().any(|leaf| leaf.value == file));
+		assert!(named(place, 0).is_empty());
+		assert!(named(BRANCH, 1).is_empty());
+	}
+
+	/// A node that was off has a file from before, held to no later than now, that a block
+	/// named since. Most blocks after that one name what's held, so there's nothing to
+	/// fetch for a while: the file isn't let go of till that block's been looked at.
+	#[test]
+	fn whats_held_from_before_stays_till_all_that_may_name_it_is_looked_at() {
+		let at = |index| Position::new(4, index).unwrap();
+		let [mut a, mut b] = ["a", "b"].map(|name| Node::new(&format!("keeper-stays-{name}")));
+		with_aux(&mut a);
+		with_aux(&mut b);
+		let [old, other] = [1, 2].map(|byte| holds(&mut a, &[byte; 1_000]));
+		commits_to(&mut a, &[(at(0), old), (at(1), other)]);
+		a.mine(1);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| has_file(net, 1, &old) && has_file(net, 1, &other));
+		net.nodes[1].disconnect(0);
+		net.nodes[0].disconnect(1);
+		for (leaves, blocks) in [
+			(&[][..], 78),
+			(&[(at(0), old)][..], 1),
+			(&[(at(1), other)][..], 59),
+		] {
+			commits_to(&mut net.nodes[0], leaves);
+			net.nodes[0].mine(blocks);
+		}
+		net.connect(0, 1);
+		net.run(|net| {
+			assert_eq!(sent_now(net, (1, 0), Type::GetFile), 0);
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			aux.files_expired == 139 && aux.back.is_none()
+		});
+		let aux = net.nodes[1].keeper.aux().unwrap();
+		let until = [old, other].map(|hash| aux.files.get(&hash).map(|held| held.until));
+		assert_eq!(until, [Some(180), Some(239)]);
+	}
+
+	/// While a file can't be written, none is fetched that would come to the same: for a
+	/// while, and a line is told once. What's old is let go of all the same.
+	#[test]
+	fn files_wait_while_the_disk_cant_take_them() {
+		let at = |index| Position::new(4, index).unwrap();
+		let [mut a, mut b] = ["a", "b"].map(|name| Node::new(&format!("keeper-full-{name}")));
+		with_aux(&mut a);
+		with_aux(&mut b);
+		let files = [1, 2].map(|byte| holds(&mut a, &[byte; 1_000]));
+		let mut net = Net::new(vec![a, b]);
+		net.connect(0, 1);
+		net.run(|net| net.now >= SECOND);
+		// Something's where the first is to be.
+		let there = net.nodes[1].dir.join(aux_file::DIR);
+		let there = there.join(Hex(&files[0]).to_string());
+		fs::create_dir_all(there.join("inside")).unwrap();
+		commits_to(&mut net.nodes[0], &[(at(0), files[0]), (at(1), files[1])]);
+		net.nodes[0].mine(1);
+		let failed = |net: &Net| {
+			let lines = net.nodes[1].sent.lines.iter();
+			lines
+				.filter(|line| line.contains("none is fetched for 10 minutes"))
+				.count()
+		};
+		net.run(|net| failed(net) == 1);
+		let begun = net.now;
+		net.run(|net| {
+			assert!(sent_now(net, (1, 0), Type::GetFile) == 0 || net.now < begun + SECOND);
+			net.now >= begun + aux_node::PAUSE - SECOND
+		});
+		assert!(files.iter().all(|hash| !has_file(&net, 1, hash)));
+		assert_eq!(net.nodes[1].keeper.aux().unwrap().files_expired, 1);
+		fs::remove_dir_all(&there).unwrap();
+		net.run(|net| files.iter().all(|hash| has_file(net, 1, hash)));
+		assert!(net.now < begun + aux_node::PAUSE + 2 * SECOND);
+		assert_eq!(failed(&net), 1);
+	}
+
+	/// What's published that nodes won't fetch by default is said as it is: more in a place
+	/// than they take, all that's under it counted, or where they don't look.
+	#[test]
+	fn whats_published_that_few_will_fetch_is_told() {
+		let mut a = Node::new("keeper-few");
+		with_aux(&mut a);
+		let most = aux_follow::MAX as usize - aux_tree::LEAF_BYTES;
+		let publish = |a: &mut Node, bytes: usize, at: &str| {
+			let source = a.dir.join("source");
+			fs::write(&source, vec![7; bytes]).unwrap();
+			let said = prompted(a, format!("publish {at} {}", source.display()));
+			let said = said.last().unwrap();
+			assert!(said.starts_with("Publishing "), "{said}");
+			said.lines().nth(1).unwrap_or("").to_string()
+		};
+		assert_eq!(publish(&mut a, most, "4 3"), "");
+		let more = publish(&mut a, most + 1, "4 3");
+		assert!(
+			more.starts_with(
+				"1048577 bytes a block is more than nodes fetch by default, 1048576 for all there is at (4, 3)"
+			),
+			"{more}"
+		);
+		assert!(more.contains("'follow 4 3 max=SIZE'"), "{more}");
+		// Two under one place: neither's too much by itself.
+		assert_eq!(publish(&mut a, 600_000, "6 20"), "");
+		let more = publish(&mut a, 600_000, "5 11");
+		assert!(
+			more.starts_with("With what else we publish there, 1200074 bytes"),
+			"{more}"
+		);
+		said_text(&mut a, "aux off 6 20");
+		assert_eq!(publish(&mut a, 600_000, "5 11"), "");
+		// Above the places.
+		let above = publish(&mut a, 10, "3 3");
+		assert!(
+			above.starts_with(
+				"Nodes don't follow (3, 3) by default, but what's at or under (4, 0) to (4, 14)"
+			),
+			"{above}"
+		);
+	}
+
+	/// A miner `a` and who fetches after it, `b`: both follow (4, 0) as `rule` says, and `a`
+	/// has mined a block with `leaves`.
+	fn two_following(name: &str, rule: &str, leaves: &[(Position, Hash)]) -> Net {
+		let [mut a, mut b] = ["a", "b"].map(|node| Node::new(&format!("{name}-{node}")));
+		[&mut a, &mut b].into_iter().for_each(with_stamps);
+		commits_to(&mut a, leaves);
+		said_text(&mut a, rule);
+		said_text(&mut b, rule);
+		a.mine(1);
+		let mut net = Net::new(vec![a, b]);
+		net.connect(1, 0);
+		net.run(|net| net.synced(1, 0));
+		net
+	}
+
+	/// What's done at the same time is told of in one message, if it's all there is under
+	/// one position; and a place with files that are held but for one nobody has is told of
+	/// as having them, once that's known.
+	#[test]
+	fn places_done_together_are_told_of_together_and_files_once_the_rest_are_missing() {
+		let at = |depth, index| Position::new(depth, index).unwrap();
+		let mut net = two_following("keeper-together", "follow 4 14", &[]);
+		net.run(|net| net.now >= SECOND);
+		let said = |net: &mut Net, leaves: &[(Position, Hash)], many: usize| {
+			commits_to(&mut net.nodes[0], leaves);
+			net.nodes[0].mine(1);
+			let (id, mut said) = (net.nodes[0].keeper.tip().id(), Vec::new());
+			let took = net.run(|net| {
+				said.extend(says(net, (1, 0)));
+				said.len() >= many
+			});
+			net.step();
+			assert!(took < SECOND, "{took}");
+			assert!(said.iter().all(|(of, ..)| *of == id));
+			said.into_iter()
+				.map(|(_, at, files)| (at, files))
+				.collect::<Vec<_>>()
+		};
+		// Nothing's at either: that's (4, 14) and (4, 15).
+		let both = said(&mut net, &[(at(4, 3), [1; 32])], 1);
+		assert_eq!(both, [(at(3, 7), true)]);
+		let file = holds(&mut net.nodes[0], &[5; 1_000]);
+		let first = said(&mut net, &[(at(9, 14 << 5), file)], 3);
+		let of_one = [(at(4, 15), true), (at(4, 14), false), (at(4, 14), true)];
+		assert_eq!(first, of_one);
+		let missing = (at(9, 14 << 5 | 1), [9; 32]);
+		let second = said(&mut net, &[(at(9, 14 << 5), file), missing], 3);
+		assert_eq!(second, of_one);
+		// With none of them, there's nothing more to tell.
+		let none = said(&mut net, &[missing], 2);
+		assert_eq!(none, of_one[..2]);
+		let begun = net.now;
+		net.run(|net| {
+			assert!(says(net, (1, 0)).is_empty());
+			net.now >= begun + 2 * aux_node::LATER
+		});
+	}
+
+	/// A file that's more than a rule takes is passed over, and then there's none to come:
+	/// the peers are told of the other.
+	#[test]
+	fn a_file_too_large_for_a_rule_keeps_nobody_waiting_for_the_others() {
+		let at = |index| Position::new(9, index).unwrap();
+		let mut net = two_following("keeper-too-large", "follow 4 0 max=64K", &[]);
+		net.run(|net| net.now >= SECOND);
+		let a = &mut net.nodes[0];
+		let (fits, large) = (holds(a, &[1; 60_000]), holds(a, &[2; 60_000]));
+		commits_to(a, &[(at(0), fits), (at(1), large)]);
+		a.mine(1);
+		let mut said = Vec::new();
+		let took = net.run(|net| {
+			said.extend(
+				says(net, (1, 0))
+					.into_iter()
+					.map(|(_, at, files)| (at, files)),
+			);
+			said.contains(&(Position::new(4, 0).unwrap(), true))
+		});
+		assert!(took < SECOND, "{took}");
+		assert!(has_file(&net, 1, &fits) && !has_file(&net, 1, &large));
+		let line = format!("Skipped file {}", Hex(&large));
+		assert!(net.nodes[1].logged(&line));
+	}
+
+	/// A file a rule waits for is had some other way, the operator's: the peers are told,
+	/// as if it had been fetched, and fetch it. One that isn't had is waited for as long
+	/// as it would be kept.
+	#[test]
+	fn a_file_waited_for_is_told_of_if_its_had_some_other_way() {
+		let at = Position::new(4, 0).unwrap();
+		let file = hash_of("keeper-other-file", &[6; 1_000]);
+		let rule = "aux follow 4 0 files keep=2";
+		let mut net = two_following("keeper-other", rule, &[(at, file)]);
+		let wanted = |net: &Net, node: usize| {
+			let queue = &net.nodes[node].keeper.aux().unwrap().file_queue;
+			queue.iter().find(|wanted| wanted.hash == file).copied()
+		};
+		net.run(|net| {
+			(0..2).all(|node| wanted(net, node).is_some_and(|wanted| wanted.tries.made == 1))
+		});
+		let id = net.nodes[0].keeper.tip().id();
+		assert_eq!(holds(&mut net.nodes[1], &[6; 1_000]), file);
+		let mut said = Vec::new();
+		let took = net.run(|net| {
+			said.extend(says(net, (1, 0)));
+			!said.is_empty()
+		});
+		assert!(took < 2 * aux_node::LATER, "{took}");
+		assert_eq!(said, [(id, at, true)]);
+		// Another, that's never had.
+		let missing = [9; 32];
+		commits_to(&mut net.nodes[0], &[(at, missing)]);
+		net.nodes[0].mine(1);
+		let asleep = |net: &Net| {
+			let queue = &net.nodes[1].keeper.aux().unwrap().file_queue;
+			let mut its = queue.iter().filter(|wanted| wanted.hash == missing);
+			its.any(|wanted| wanted.tries.next == Micros::MAX)
+		};
+		net.run(asleep);
+		commits_to(&mut net.nodes[0], &[]);
+		for more in 1..=3 {
+			net.nodes[0].mine(1);
+			net.run(|net| net.synced(1, 0));
+			let begun = net.now;
+			net.run(|net| net.now >= begun + SECOND);
+			assert_eq!(asleep(&net), more <= 2, "{more}");
+		}
+	}
+
+	/// A file of a block from before, that no peer says anything of, is asked first of one
+	/// that follows its place with the files: not of one that follows it without.
+	#[test]
+	fn a_file_nobody_tells_of_is_asked_first_of_who_follows_its_place() {
+		let at = Position::new(4, 0).unwrap();
+		let [mut a, mut b, mut c] =
+			["a", "b", "c"].map(|node| Node::new(&format!("keeper-follower-{node}")));
+		[&mut a, &mut b, &mut c].into_iter().for_each(with_aux);
+		said_text(&mut a, "aux follow 4 0");
+		let file = holds(&mut c, &[1; 100_000]);
+		commits_to(&mut c, &[(at, file)]);
+		said_text(&mut c, "follow 4 0");
+		c.mine(1);
+		// (All else alike, b would sooner ask a, the last, as it's one it connected to.)
+		let mut net = Net::new(vec![c, b, a]);
+		net.connect(0, 1);
+		net.connect(1, 2);
+		net.run(|net| net.now >= SECOND && net.synced(1, 0) && net.synced(2, 0));
+		let follows = |net: &Net, peer: usize| {
+			let follows = net.nodes[1].keeper.aux().unwrap().follows[peer];
+			follows.into_iter().flatten().find(|follow| follow.at == at)
+		};
+		assert_eq!(follows(&net, 2).map(|follow| follow.files), Some(false));
+		assert_eq!(follows(&net, 0).map(|follow| follow.files), Some(true));
+		said_text(&mut net.nodes[1], "follow 4 0");
+		let took = net.run(|net| {
+			assert!(asked_for(net, (1, 2), Type::GetFile).is_empty());
+			net.nodes[1]
+				.keeper
+				.aux()
+				.unwrap()
+				.files
+				.get(&file)
+				.is_some()
+		});
+		assert!(took < SECOND, "{took}");
+	}
+
+	/// A miner says it has a block's leaves and files as it finds it, so that comes before
+	/// the block. It's remembered: a peer that's silent isn't asked first, and waited for.
+	#[test]
+	fn who_said_it_has_the_leaves_before_the_block_came_is_asked_first() {
+		let at = |index| Position::new(4, index).unwrap();
+		let mut net = followed_by_four("keeper-before", |_| {});
+		// (More leaves than an answer lists: they're asked for in some pieces.)
+		let file = holds(&mut net.nodes[0], &[1; 200_000]);
+		let deep = |k: u32| Position::new(12, 1 << 8 | k).unwrap();
+		let mut leaves: Vec<_> = (0..40).map(|k| (deep(k), [k as u8 + 1; 32])).collect();
+		leaves.push((at(2), file));
+		commits_to(&mut net.nodes[0], &leaves);
+		net.nodes[0].mine(1);
+		let tip = net.nodes[0].keeper.tip().id();
+		let (mut early, mut silent) = (false, 0);
+		let took = net.run(|net| {
+			let b = &net.nodes[1].keeper;
+			let aux = b.aux().unwrap();
+			let said = aux.said.of(0, &tip, at(2));
+			early |= said == Some(true) && b.tip().height == 0;
+			for kind in [Type::GetLeaves, Type::GetFile] {
+				silent += asked_for(net, (1, 2), kind).len();
+			}
+			aux.files.get(&file).is_some()
+		});
+		assert!(early && took < SECOND, "{early} {took}");
+		assert_eq!(silent, 0);
+	}
+
+	/// A file that began to come, and then doesn't: what came is off its rule's budget
+	/// for the block, and no other's, and nothing's left of it. What else the block
+	/// names is fetched after what wasn't asked for yet.
+	#[test]
+	fn a_file_that_stops_coming_costs_its_own_rule_alone() {
+		let at = |depth, index| Position::new(depth, index).unwrap();
+		let mut hashes = Vec::new();
+		let mut net = followed_by_four("keeper-stops", |a| {
+			let bytes: Vec<u8> = (0..900_000).map(|k| (k % 251) as u8).collect();
+			hashes = vec![holds(a, &bytes), [5; 32], [6; 32]];
+			let places = [at(9, 0), at(9, 1), at(4, 1)];
+			let leaves: Vec<_> = places.into_iter().zip(hashes.iter().copied()).collect();
+			commits_to(a, &leaves);
+			a.mine(1);
+		});
+		let got = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			(aux.file_follow.as_ref()).map_or(0, |(get, _)| get.got)
+		};
+		net.run(|net| got(net) > 200_000);
+		let before = net.nodes[1].keeper.aux().unwrap().file_queue.clone();
+		let (mut last, mut left) = (got(&net), Vec::new());
+		net.nodes[1].disconnect(0);
+		// (The silent one's asked for it, till that's known to be.)
+		net.run(|net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			last = last.max(got(net));
+			left = aux.file_queue.clone();
+			aux.file_follow
+				.as_ref()
+				.is_none_or(|(get, _)| get.hash != hashes[0])
+		});
+		let aux = net.nodes[1].keeper.aux().unwrap();
+		let going = aux.file_follow.as_ref().map(|(_, wanted)| *wanted);
+		left.extend(going);
+		let of = |files: &[aux_node::FileWanted], k: usize| {
+			(files.iter()).find(|file| file.hash == hashes[k]).copied()
+		};
+		assert_eq!(of(&left, 0), None);
+		for (k, spent) in [(1, last), (2, 0)] {
+			let (was, is) = (of(&before, k).unwrap(), of(&left, k).unwrap());
+			assert_eq!(is.max, was.max - spent);
+			assert!(is.tries.made >= 1);
+		}
+		let b = &mut net.nodes[1];
+		b.poll((net.now, now()));
+		let there = fs::read_dir(b.dir.join(aux_file::DIR)).unwrap().count();
+		assert_eq!(there, 2 * usize::from(got(&net) > 0));
+	}
+
+	/// A block names one file: its other places are empty, or a miner filled them with
+	/// zeros. Only that file's asked for.
+	#[test]
+	fn a_place_thats_empty_or_zeros_has_nothing_asked_for() {
+		let mut net = followed_by_four("keeper-zeros", |_| ());
+		let at = |slot| Position::new(4, slot).unwrap();
+		let file = holds(&mut net.nodes[0], &[9; 100]);
+		for (height, zeros) in [(1, &[][..]), (2, &[0, 2][..])] {
+			let mut leaves = vec![(at(1), file)];
+			leaves.extend(zeros.iter().map(|&slot| (at(slot), [0; 32])));
+			commits_to(&mut net.nodes[0], &leaves);
+			net.nodes[0].mine(1);
+			let (mut leaves, mut files) = (0, Vec::new());
+			let begun = net.now;
+			while net.now < begun + 2 * aux_node::LATER {
+				leaves += asked_for(&net, (1, 0), Type::GetLeaves).len();
+				files.extend(asked_for(&net, (1, 0), Type::GetFile));
+				net.step();
+			}
+			let held = net.nodes[1].keeper.aux().unwrap().files.get(&file).unwrap();
+			assert_eq!(held.until, height + 100);
+			// (It's held already as it's named again.)
+			assert_eq!(leaves, 1);
+			assert!(files.iter().all(|asked| *asked == file));
+			assert_eq!(files.len(), usize::from(height == 1));
+		}
+		// Asked for by position, one of zeros is said to name none.
+		said_text(&mut net.nodes[1], "aux get 2 4 0 files");
+		net.run(|net| {
+			net.nodes[1].logged("Block 2's leaf under (4, 0) is zeros: it names no file")
+		});
 	}
 
 	#[test]
@@ -6770,7 +8120,7 @@ mod tests {
 	#[test]
 	fn stamps_are_looked_back_for_as_far_as_theyre_kept() {
 		let mut a = Node::new("keeper-look-back");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		a.mine(1);
 		said_text(&mut a, &format!("aux keep 4 15 {}", Hex(&[5; 32])));
 		a.mine(11);
@@ -6778,12 +8128,22 @@ mod tests {
 			let World { aux, known, .. } = &mut a.keeper.world;
 			let aux = aux.as_mut().unwrap();
 			aux.back = Some(11);
-			let next = || stamps_before(aux, known, 12).map(|((_, height, _), _)| height);
+			let next = || leaves_before(aux, known, 12).map(|wanted| wanted.block.1);
 			std::iter::from_fn(next).collect::<Vec<u32>>()
 		};
 		// (Block 1 has none.)
 		assert_eq!(looked(&mut a), (2..=11).rev().collect::<Vec<_>>());
+		// Not while many no peer has are on the side: they'd be let go of.
+		for at in 0..aux_node::QUEUE as u32 / 2 {
+			let wanted = LeavesWanted::new(([at as u8; 32], at), 2);
+			a.keeper.aux_mut().unwrap().put_back(wanted);
+		}
+		assert_eq!(looked(&mut a), []);
+		a.keeper.aux_mut().unwrap().queue.pop();
+		assert_eq!(looked(&mut a).len(), 10);
+		// The rules changed, what waited for the old ones is let go of.
 		said_text(&mut a, "follow 4 15 keep=4");
+		assert!(a.keeper.aux().unwrap().queue.is_empty());
 		assert_eq!(looked(&mut a), [11, 10, 9]);
 		said_text(&mut a, "follow 4 15 keep=0");
 		assert_eq!(looked(&mut a).len(), 10);
@@ -6884,7 +8244,7 @@ mod tests {
 	#[test]
 	fn a_file_followed_is_shown_with_how_many_blocks_name_it() {
 		let mut a = Node::new("keeper-show-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let path = a.dir.join("consensus.txt");
 		let hex = |bytes: &[u8]| Hex(&crate::blake3::hash(bytes)).to_string();
 		assert_eq!(said_text(&mut a, "show 4 0"), "There are no blocks yet");
@@ -6895,7 +8255,7 @@ mod tests {
 			a.mine(blocks);
 		}
 		let mut b = Node::new("keeper-show-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
@@ -6911,8 +8271,9 @@ mod tests {
 		);
 		// Stamps, unless told not to.
 		assert!(
-			said_text(b, "follow")
-				.ends_with("Following:\n(4, 15), at most 1048576 bytes a block, kept 1008 blocks")
+			said_text(b, "follow").starts_with(
+				"Following:\n(4, 15), at most 1048576 bytes a block, kept 1008 blocks\n"
+			)
 		);
 		assert!(said_text(b, "follow 4 15 files").contains("is where stamps go"));
 		assert!(said_text(b, "follow 8 241").contains("is where stamps go"));
@@ -6961,7 +8322,7 @@ mod tests {
 		// c follows as d does, and is b's peer alone; d is b's too.
 		let nodes = ["a", "b", "c", "d"].map(|name| {
 			let mut node = Node::new(&format!("keeper-find-{name}"));
-			with_aux(&mut node);
+			with_stamps(&mut node);
 			said_text(&mut node, "unfollow 4 15");
 			node
 		});
@@ -7036,7 +8397,7 @@ mod tests {
 	#[test]
 	fn an_aux_file_is_got_by_its_position_and_only_if_its_changed() {
 		let mut a = Node::new("keeper-at-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		let path = a.dir.join("consensus");
 		let commit = |a: &mut Node, bytes: &[u8]| {
 			said_text(a, "aux remove 4 0");
@@ -7054,7 +8415,7 @@ mod tests {
 		said_text(&mut a, "aux remove 4 0");
 		a.mine(1);
 		let mut b = Node::new("keeper-at-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);
 		net.run(|net| net.synced(1, 0));
@@ -7145,7 +8506,7 @@ mod tests {
 		let served = net.nodes[0].reads.reads.aux.take();
 		lost_ask(&mut net, 1, 0, Type::GetLeaves);
 		let begun = net.now;
-		net.run(|net| net.now >= begun + aux_get::LATER / 2);
+		net.run(|net| net.now >= begun + aux_node::LATER / 2);
 		let line = "Fetched the aux leaves of block 1 under (4, 15), followed: 1 leaves";
 		net.nodes[0].keeper.world.aux = aux;
 		net.nodes[0].reads.reads.aux = served;
@@ -7154,10 +8515,34 @@ mod tests {
 		assert!(!net.nodes[1].logged(line));
 		// a says it has them: asked at once.
 		let mut have = [0; MAX_PACKET_SIZE];
-		let len = packet::have_leaves(challenge(1, 0), (&id, Position::ROOT), &mut have);
+		let len = packet::have_leaves(challenge(1, 0), (&id, Position::ROOT, true), &mut have);
 		net.nodes[0].sent.packets.push((1, len, have));
 		let took = net.run(|net| net.nodes[1].logged(line));
 		assert!(took < SECOND, "{took}");
+		// It says it has the next block's too, but gives them to nobody: asked once more,
+		// it isn't again however often it says so.
+		said_text(&mut net.nodes[0], &format!("aux once {} 4 3", hex(2)));
+		net.nodes[0].mine(1);
+		let id = net.nodes[0].keeper.tip().id();
+		let leaves = net.nodes[0].dir.join("leaves");
+		fs::rename(&leaves, net.nodes[0].dir.join("away")).unwrap();
+		let on_the_side = |net: &Net| {
+			let aux = net.nodes[1].keeper.aux().unwrap();
+			aux.follow.is_none() && aux.queue.iter().any(|wanted| wanted.block.0 == id)
+		};
+		net.run(on_the_side);
+		let len = packet::have_leaves(challenge(1, 0), (&id, Position::ROOT, true), &mut have);
+		let mut asks = [0; 50];
+		for asks in &mut asks {
+			net.nodes[0].sent.packets.push((1, len, have));
+			let begun = net.now;
+			net.run(|net| {
+				*asks += asked_for(net, (1, 0), Type::GetLeaves).len();
+				net.now >= begun + 20 * fetch::MILLI
+			});
+			assert!(on_the_side(&net));
+		}
+		assert!(asks[0] == 1 && asks[1..] == [0; 49], "{asks:?}");
 	}
 
 	#[test]
@@ -7165,11 +8550,11 @@ mod tests {
 		use crate::aux_tree::{ANSWER_BYTES, Answer, Leaf};
 		let hex = |byte: u8| Hex(&[byte; 32]).to_string();
 		let mut a = Node::new("keeper-aux-false-a");
-		with_aux(&mut a);
+		with_stamps(&mut a);
 		said_text(&mut a, &format!("aux keep 4 0 {}", hex(1)));
 		a.mine(1);
 		let mut b = Node::new("keeper-aux-false-b");
-		with_aux(&mut b);
+		with_stamps(&mut b);
 		said_text(&mut b, "unfollow 4 15");
 		let mut net = Net::new(vec![a, b]);
 		net.connect(0, 1);

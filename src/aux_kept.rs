@@ -407,16 +407,32 @@ impl Kept {
 			Why::Followed => until,
 			_ => 0,
 		};
+		let stamps = if stamps { until } else { 0 };
+		self.put_to((id, height), why, |_| Some(until), taken, stamps)
+	}
+
+	/// The same, each answer to the height `until` says for its position, if it
+	/// does: others aren't held. And the block's stamps to `stamps`, if that isn't
+	/// 0. Allocates.
+	pub fn put_to(
+		&mut self,
+		(id, height): (&Hash, u32),
+		why: Why,
+		until: impl Fn(Position) -> Option<u32>,
+		taken: &[Taken],
+		stamps: u32,
+	) -> Result<(), Error> {
 		let block = self.blocks.get(id);
 		let mut block = block.map_or_else(Block::default, |block| Block::clone(block));
 		let before = (block.stamps, block.entries.len());
 		block.height = height;
-		if stamps {
-			block.stamps = block.stamps.max(until);
-		}
+		block.stamps = block.stamps.max(stamps);
 		let mut changed = before.0 != block.stamps;
 		let mut new: Vec<(Position, &Answer)> = Vec::new();
 		for (at, hash, answer) in taken {
+			let Some(until) = until(*at) else {
+				continue;
+			};
 			match block.entries.binary_search_by_key(at, |entry| entry.at) {
 				Ok(k) => {
 					let entry = &mut block.entries[k];
@@ -667,9 +683,16 @@ impl Kept {
 
 	/// The leaves held of the block `id`, in order. Allocates.
 	pub fn leaves(&self, id: &Hash) -> Result<Vec<Leaf>, Error> {
+		self.leaves_under(id, &[Position::ROOT])
+	}
+
+	/// Those of its leaves that are under one of `ats`, and others read with them, in
+	/// order: a block's stamps are many. Allocates.
+	pub fn leaves_under(&self, id: &Hash, ats: &[Position]) -> Result<Vec<Leaf>, Error> {
 		let mut leaves = Vec::new();
 		for entry in self.blocks.get(id).iter().flat_map(|block| &block.entries) {
 			if entry.leaves > 0
+				&& ats.iter().any(|at| at.overlaps(entry.at))
 				&& let Some(answer) = self.read(id, entry.at)?
 			{
 				leaves.extend_from_slice(answer.leaves());
@@ -863,6 +886,28 @@ mod tests {
 		assert!(kept.held().is_empty() && kept.like.is_empty());
 		assert!(!kept.path(&id).exists());
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// What's under a place is read without the block's stamps, that are many, if it's held
+	/// by itself.
+	#[test]
+	fn the_leaves_under_a_place_are_read_without_the_others() {
+		let dir = temp_dir("aux-kept-under");
+		let mut kept = Kept::open(&dir).unwrap();
+		let at = |index| Position::new(4, index).unwrap();
+		let files = [leaf(4, 3, 1), leaf(6, 20, 2), leaf(4, 9, 3)];
+		let leaves = stamps(LIST as u32 + 1, &files);
+		kept.put_tree((&[1; 32], 1), &leaves).unwrap();
+		assert_eq!(kept.leaves(&[1; 32]).unwrap(), leaves);
+		let under = |ats: &[Position]| kept.leaves_under(&[1; 32], ats).unwrap();
+		assert_eq!(under(&[at(3)]), [files[0]]);
+		let both = under(&[at(9), at(5)]);
+		assert_eq!(both, [files[1], files[2]]);
+		assert_eq!(under(&[at(7)]), []);
+		// In one list with them, they're read with them.
+		kept.put_tree((&[2; 32], 2), &files).unwrap();
+		assert_eq!(kept.leaves_under(&[2; 32], &[at(3)]).unwrap().len(), 3);
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -1139,6 +1184,35 @@ mod tests {
 		let held = kept.held();
 		let third = held.iter().find(|held| held.id == [3; 32]).unwrap();
 		assert_eq!((third.whys, third.until), (Why::Fetched as u8, 0));
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Fetched at once for some rules, each answer is held as long as its own says; and
+	/// one that none of them has isn't held.
+	#[test]
+	fn answers_put_at_once_are_held_each_to_its_own_height() {
+		let dir = temp_dir("aux-kept-each");
+		let mut kept = Kept::open(&dir).unwrap();
+		let at = |index| Position::new(4, index).unwrap();
+		let all: Vec<Taken> = (0..3)
+			.map(|index| {
+				let answer = Answer::of(&[leaf(4, index, 1)], at(index));
+				let hash = answer.hash_at(at(index), at(index)).unwrap();
+				(at(index), hash, answer)
+			})
+			.collect();
+		let until = |pos: Position| [Some(20), Some(30), None][pos.index as usize];
+		let of = (&[1; 32], 10);
+		kept.put_to(of, Why::Followed, until, &all, 30).unwrap();
+		let held = |kept: &Kept| {
+			[0, 1, 2].map(|index| kept.answer(&[1; 32], at(index)).unwrap().is_some())
+		};
+		assert_eq!(held(&kept), [true, true, false]);
+		assert!(kept.has_stamps(&[1; 32], 30));
+		kept.expire(0, 21).unwrap();
+		assert_eq!(held(&kept), [false, true, false]);
+		kept.expire(0, 31).unwrap();
+		assert!(!kept.holds(&[1; 32]));
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

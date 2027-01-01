@@ -121,10 +121,9 @@ So nodes have to pass them on.
 what it fetches 1,008 blocks, a week, on disk **[agreed]**. Both can be set, as for
 any rule: `follow 4 15 max=SIZE keep=BLOCKS`, or `--follow` at startup. It uses what's built: the miner tells its peers it has a
 block's leaves (`HAVE_LEAVES`), they fetch them and tell theirs. `unfollow 4 15`
-turns it off. This is the one
-exception to [opt-in only](aux-leaves.md#what-it-is-and-what-it-isnt) **[agreed]**:
-what's elsewhere in a block's tree is still fetched only by those who follow it. It
-never fetches a file: a stamp is 32 bytes that nobody reads.
+turns it off, and so does `--no-default-follow`, unless `--follow 4:15` is given with it.
+It's one of the 16 places [followed by default](aux-leaves.md#followed-by-default), and the
+only one of them where no file is fetched: a stamp is 32 bytes that nobody reads.
 
 Then each node looks for its own waiting stamps in every block's leaves as they
 come, and writes the proof when it finds one. It needn't know which transaction
@@ -202,5 +201,5 @@ Both have a test at that size (`slow_a_week_of_the_fullest_blocks_is_held`,
 - **What's waiting** is the wallet's own history: a stamp's row says its hash and
   which block took its payment, so nothing else is kept. A reorg puts the row back
   to waiting, and the stamp with it.
-- **A node with no wallet** can't send a stamp, nor one that was told
-  `unfollow 4 15`: the proof wouldn't get to it.
+- **A node with no wallet** can't send a stamp, nor one that was told not to follow
+  (4, 15): the proof wouldn't get to it.

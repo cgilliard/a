@@ -578,7 +578,7 @@ impl<'a> Play<'a> {
 				}
 			}
 			Type::HaveLeaves if header.id == ours => {
-				if let Some((block, _)) = packet::read_have_leaves(bytes) {
+				if let Some((block, ..)) = packet::read_have_leaves(bytes) {
 					self.told(Told::Leaves(block), now);
 				}
 			}

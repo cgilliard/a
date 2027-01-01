@@ -336,7 +336,12 @@ impl Server {
 		// can be.
 		let (rooms, pool, at_once, disk_readers) = match cfg!(test) {
 			true => (1, 1 << 20, 1, 1),
-			false => (config.fetch_rooms, config.pool_size, 8, DISK_READERS),
+			false => (
+				config.fetch_rooms,
+				config.pool_size,
+				config.serve_peers,
+				DISK_READERS,
+			),
 		};
 		let sizes = Sizes {
 			peers: config.max_peers + peer_addrs.len(),
@@ -376,7 +381,11 @@ impl Server {
 			exchange: mining.is_some().then(|| Arc::new(Exchange::new())),
 			mining,
 			wallet,
-			aux: Some(Aux::open(&paths.data_dir, sizes.peers, &config.follow)?),
+			aux: Some(Aux::open(
+				&paths.data_dir,
+				sizes.peers,
+				(&config.follow, !config.no_default_follow),
+			)?),
 			give_out: config.max_addresses,
 		});
 		let mut server = Self {
@@ -494,6 +503,7 @@ impl Server {
 			false => setting("wallet", &paths.data_dir.join(wallet::FILE).display()),
 		}
 		setting("max_addresses", &Count(u64::from(config.max_addresses)));
+		setting("default_follow", &!config.no_default_follow);
 		setting("debug", &config.debug);
 		if config.debug {
 			log.log_all_warning("--debug set. Must not be set in prod environment.");
@@ -1946,6 +1956,7 @@ mod tests {
 				setting("mine", "no".into()),
 				setting("wallet", "no".into()),
 				setting("max_addresses", "20".into()),
+				setting("default_follow", "true".into()),
 				setting("debug", "true".into()),
 				"WARNING: --debug set. Must not be set in prod environment.".into(),
 				"WARNING: peer node.example:3737 not used: lookup failed: unit tests don't look names up".into(),

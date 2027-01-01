@@ -3,8 +3,8 @@
 //! `GET_STATE`), each ask at the pace its asker set.
 //!
 //! What's served is a resource ([`What::resource`]): a block, a transaction, a
-//! batch of headers, a unit of the state, a whole file, or a block's leaves
-//! under one position. Each is sent to a few hosts at a time ([`AT_ONCE`]), in
+//! batch of headers, a unit of the state, a whole file, or all of a block's
+//! leaves. Each is sent to a few hosts at a time (`--serve-peers`), in
 //! the order they came to it. So where many ask for the same block at once, a
 //! few have it soon and can send it on, where all would else have it late and
 //! together. Different resources don't wait for each other: a payment isn't
@@ -38,7 +38,7 @@
 //! jobs waiting than another of its host, by more than one, takes the
 //! place of that one's newest. A job is only what was asked, so a line is
 //! small; the parts are cut as they're sent, from what's read whole: a few
-//! blocks and batches ([`AT_ONCE`] of them, about 2 MB each), as nearly
+//! blocks and batches (as many as hosts at a time, about 2 MB each), as nearly
 //! everyone asks for the same block; and more of the units and pieces, which
 //! are small ([`SMALL_EACH`]). With all of those in use, a line waits for one.
 //! A transaction is in memory, so it waits for none.
@@ -60,8 +60,6 @@ use crate::packet::{self, Asked, BATCH, GetBlock, MAX_PACKET_SIZE, MAX_RUNS, Run
 use crate::touch;
 use std::net::{IpAddr, SocketAddr};
 
-/// How many hosts are sent one resource at once, at the most.
-pub const AT_ONCE: usize = 8;
 /// How many jobs wait in a line, at the most: as many asks as a peer has out
 /// of a host at once.
 pub const JOBS_EACH: usize = crate::fetch::ASKS_EACH;
@@ -154,11 +152,16 @@ impl What {
 		matches!(self.asked, Asked::Leaves(_) | Asked::File(_))
 	}
 
-	/// The resource it's of: all of a file, if it's a piece of one; else itself.
+	/// The resource it's of: all of a file or of a block's leaves, if it's a piece of
+	/// one; else itself.
 	fn resource(&self) -> Self {
 		match self.asked {
 			Asked::File(_) => Self {
 				asked: Asked::File(crate::aux_file::Part::ROOT),
+				..*self
+			},
+			Asked::Leaves(_) => Self {
+				asked: Asked::Leaves(crate::aux_tree::Position::ROOT),
 				..*self
 			},
 			_ => *self,
@@ -1433,6 +1436,38 @@ mod tests {
 		assert_eq!(first(&sent, 2), last(&sent, 0));
 		assert_eq!(sent.packets.len(), 7 * 40);
 		assert_eq!(kept.reads, 7);
+	}
+
+	/// So are all of a block's leaves, whatever's asked of them: else each host would have
+	/// some of them soon, and none all of them.
+	#[test]
+	fn a_blocks_leaves_are_sent_to_a_few_hosts_at_once_wherever_they_are() {
+		let leaves = |block: u8, index: u32| What {
+			asked: Asked::Leaves(crate::aux_tree::Position::new(4, index).unwrap()),
+			id: [block; 32],
+			height: 0,
+		};
+		let len = 40 * packet::PART_SIZE;
+		let mut kept = kept(0, len);
+		let all = (0..6).map(|n| leaves(1, n)).chain([leaves(2, 0)]);
+		(kept.items).extend(all.zip((0..).map(|n| bytes_of(n, len))));
+		let mut serve = Serve::new(SIZES, None);
+		let mut sent = Sent::default();
+		for (peer, what) in [(0, 0), (0, 1), (1, 2), (1, 3), (2, 4), (2, 5)] {
+			let what = leaves(1, what);
+			give(&mut serve, (&mut kept, &mut sent), peer, &what, (0, 40));
+		}
+		give(
+			&mut serve,
+			(&mut kept, &mut sent),
+			3,
+			&leaves(2, 0),
+			(0, 40),
+		);
+		run(&mut serve, &mut kept, &mut sent, u64::MAX);
+		assert_eq!([0, 1, 3].map(|peer| first(&sent, peer)), [0; 3]);
+		assert_eq!(first(&sent, 2), last(&sent, 0));
+		assert_eq!(sent.packets.len(), 7 * 40);
 	}
 
 	#[test]

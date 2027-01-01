@@ -6,7 +6,7 @@
 //! value is 64 digits of base sixteen.
 
 use crate::aux_file::{self, Why as FileWhy};
-use crate::aux_follow::{self, Rule};
+use crate::aux_follow::{self, Rule, Rules};
 use crate::aux_kept::{FOREVER, Why};
 use crate::aux_own::{Kind, Own, Place, Refusal, Which};
 use crate::aux_tree::{self, Position};
@@ -390,39 +390,60 @@ pub fn answer<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	said.unwrap_or_else(|said| said)
 }
 
-pub(crate) fn rule_text(rule: &Rule) -> String {
+fn rule_text(rule: &Rule) -> String {
+	format!("{}{}", place(rule.at), terms(rule))
+}
+
+/// What a rule says but for where it is.
+fn terms(rule: &Rule) -> String {
 	let keep = match rule.keep {
 		0 => String::from("kept for good"),
 		keep => format!("kept {keep} blocks"),
 	};
 	let files = if rule.files { ", files" } else { "" };
-	format!(
-		"({}, {}){files}, at most {} bytes a block, {keep}",
-		rule.at.depth, rule.at.index, rule.max
-	)
+	format!("{files}, at most {} bytes a block, {keep}", rule.max)
 }
 
 pub(crate) fn follow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	keeper: &mut Keeper<P>,
 	rule: Rule,
 ) -> Result<String, String> {
+	let rules = &keeper.aux().expect("kept").rules;
+	let instead: Vec<Rule> = (rules.by_default().iter())
+		.filter(|default| default.at != rule.at && default.at.overlaps(rule.at))
+		.copied()
+		.collect();
 	match keeper.aux_rules(|rules| rules.follow(rule)).expect("kept") {
-		Ok(()) => Ok(format!(
-			"Following {}: each block's leaves under it are fetched, from the last {} on{}",
-			rule_text(&rule),
-			crate::aux_node::BACK,
-			if rule.files {
-				", and the files they name"
-			} else {
-				""
+		Ok(()) => {
+			let mut said = format!(
+				"Following {}: each block's leaves under it are fetched, from the last {} on{}",
+				rule_text(&rule),
+				rule.back(),
+				if rule.files {
+					", and the files they name"
+				} else {
+					""
+				}
+			);
+			if let [default, ..] = instead[..] {
+				let _ = write!(said, "\nIt takes the place of what's followed by default: ");
+				let _ = match default.at.contains(rule.at) {
+					true => write!(
+						said,
+						"{}, the rest of which isn't any more",
+						place(default.at)
+					),
+					false => write!(said, "{}", places(&instead)),
+				};
 			}
-		)),
+			Ok(said)
+		}
 		Err(aux_follow::Refusal::Overlaps(at)) => Err(format!(
 			"That overlaps the rule following ({}, {}): unfollow it first",
 			at.depth, at.index
 		)),
 		Err(aux_follow::Refusal::Full) => Err(format!(
-			"There are {} rules already, the most",
+			"There are {} rules already, the most besides those at (4, 0) to (4, 15)",
 			aux_follow::RULES
 		)),
 		Err(aux_follow::Refusal::Unknown) => Err(String::from("No such rule")),
@@ -434,33 +455,85 @@ pub(crate) fn unfollow_rule<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	at: Position,
 ) -> Result<String, String> {
 	match keeper.aux_rules(|rules| rules.unfollow(at)).expect("kept") {
-		Ok(()) => Ok(format!(
-			"No longer following ({}, {}): what was fetched goes as its keep says",
-			at.depth, at.index
-		)),
+		Ok(()) => {
+			let mut said = format!(
+				"No longer following {}: what was fetched goes as its keep says",
+				place(at)
+			);
+			// (Those that a rule for more, or less, than one of them took the place of.)
+			let rules = &keeper.aux().expect("kept").rules;
+			let again = rules
+				.by_default()
+				.iter()
+				.filter(|rule| rule.at.overlaps(at));
+			let again: Vec<Rule> = again.copied().collect();
+			if !again.is_empty() {
+				let _ = write!(
+					said,
+					"\nWhat's followed by default there is again: {}",
+					places(&again)
+				);
+			}
+			Ok(said)
+		}
 		Err(_) => Err(format!("No rule follows ({}, {})", at.depth, at.index)),
 	}
 }
 
 fn ours<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
 	let mut said = mine_text(keeper);
-	let rules: Vec<String> = keeper
-		.aux()
-		.expect("kept")
-		.rules
-		.all()
-		.map(rule_text)
-		.collect();
-	match rules.is_empty() {
-		true => said.push_str("\nWe follow nothing"),
-		false => {
-			said.push_str("\nWe follow:");
-			for rule in rules {
-				let _ = write!(said, "\n{rule}");
-			}
-		}
+	let _ = write!(said, "\n{}", rules_text(&keeper.aux().expect("kept").rules));
+	said
+}
+
+/// What's followed: the operator's rules, then the defaults, those beside each other that
+/// are alike in one line; and which of these aren't.
+pub(crate) fn rules_text(rules: &Rules) -> String {
+	let (own, by_default) = (rules.own(), rules.by_default());
+	let mut said = match own.is_empty() && by_default.is_empty() {
+		true => String::from("Following nothing"),
+		false => String::from("Following:"),
+	};
+	for rule in own {
+		let _ = write!(said, "\n{}", rule_text(rule));
+	}
+	if !by_default.is_empty() {
+		said.push_str("\nBy default:");
+	}
+	for alike in runs(by_default) {
+		let text = terms(&alike[0]);
+		let _ = write!(said, "\n{}{text}", places(alike));
+	}
+	let stopped: Vec<Rule> = rules.stopped().copied().collect();
+	if !stopped.is_empty() {
+		let _ = write!(
+			said,
+			"\nStopped, of the defaults: {} ('follow DEPTH INDEX' takes one up again)",
+			places(&stopped)
+		);
+	}
+	if rules.has_no_defaults() {
+		said.push_str("\nThe defaults aren't followed in this run: --no-default-follow");
 	}
 	said
+}
+
+/// `rules`, in order, in those runs that are beside each other and alike but for where
+/// they are.
+fn runs(rules: &[Rule]) -> impl Iterator<Item = &[Rule]> {
+	rules.chunk_by(|a, b| {
+		let next = (a.at.depth, a.at.index + 1) == (b.at.depth, b.at.index);
+		next && Rule { at: b.at, ..*a } == *b
+	})
+}
+
+/// Where `rules` are, in order: `(4, 0) to (4, 2), (4, 15)`.
+fn places(rules: &[Rule]) -> String {
+	let of = |run: &[Rule]| match run {
+		[first, .., last] => format!("{} to {}", place(first.at), place(last.at)),
+		_ => place(run[0].at),
+	};
+	runs(rules).map(of).collect::<Vec<_>>().join(", ")
 }
 
 fn mine_text<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {

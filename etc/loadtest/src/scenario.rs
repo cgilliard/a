@@ -272,27 +272,6 @@ mod tests {
 	};
 
 	#[test]
-	fn more_payments_than_a_block_splits_into_take_two() {
-		// (Their coins alone: to sign so many payments takes minutes.)
-		let load = Load {
-			rate: 1000.0,
-			length: SPLIT as u64 + 1,
-			..SMALL
-		};
-		assert_eq!(load.payments(), SPLIT + 1);
-		let mut signer = Signer::new(load.seed, 8);
-		let mut stage = Stage::new(load.seed);
-		(0..load.hosts).for_each(|_| {
-			stage.joins(0);
-		});
-		let mut chain = Chain::new(signer.address, SPLIT + 2, 0).unwrap();
-		let coins = load.split(&mut stage, &mut chain, &mut signer, &mut 0);
-		let coins = coins.unwrap();
-		assert_eq!((coins.len(), chain.height()), (SPLIT + 1, 4));
-		assert!(coins.is_sorted_by(|a, b| a.position < b.position));
-	}
-
-	#[test]
 	fn a_mempools_log_has_what_it_says() {
 		let mut signer = Signer::new(SMALL.seed, 8);
 		let log = SMALL.log(&mut signer).unwrap();

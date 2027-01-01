@@ -1006,28 +1006,31 @@ pub fn have(
 	at
 }
 
-/// A `HAVE_LEAVES`' body: a block's id, and a position of its aux tree.
-const HAVE_LEAVES_SIZE: usize = 32 + 1 + 4;
+/// A `HAVE_LEAVES`' body: a block's id, a position of its aux tree, and whether none of
+/// the files is still to come.
+const HAVE_LEAVES_SIZE: usize = 32 + 1 + 4 + 1;
 
 /// A `HAVE_LEAVES` to the peer whose challenge is `challenge`, of the
-/// position `at` of the block `id`, into `out`. Returns its length.
+/// position `at` of the block `id`, into `out`; `files` if none of the files the leaves
+/// there name is still to come. Returns its length.
 pub fn have_leaves(
 	challenge: [u8; 16],
-	(id, at): (&Hash, aux_tree::Position),
+	(id, at, files): (&Hash, aux_tree::Position, bool),
 	out: &mut [u8; MAX_PACKET_SIZE],
 ) -> usize {
 	out[..HEADER_SIZE].copy_from_slice(&Header::single(Type::HaveLeaves, challenge).to_bytes());
 	out[HEADER_SIZE..HEADER_SIZE + 32].copy_from_slice(id);
 	position_into(&mut out[HEADER_SIZE + 32..], at);
+	out[HEADER_SIZE + HAVE_LEAVES_SIZE - 1] = u8::from(files);
 	HEADER_SIZE + HAVE_LEAVES_SIZE
 }
 
-/// The block and position a `HAVE_LEAVES` is of: `None` if it isn't one.
-/// Check the header first.
-pub fn read_have_leaves(packet: &[u8]) -> Option<(Hash, aux_tree::Position)> {
+/// The block and position a `HAVE_LEAVES` is of, and whether no file's still to come:
+/// `None` if it isn't one. Check the header first.
+pub fn read_have_leaves(packet: &[u8]) -> Option<(Hash, aux_tree::Position, bool)> {
 	let (id, rest) = packet.get(HEADER_SIZE..)?.split_first_chunk::<32>()?;
 	match read_position(rest)? {
-		(at, []) => Some((*id, at)),
+		(at, &[files @ (0 | 1)]) => Some((*id, at, files == 1)),
 		_ => None,
 	}
 }
@@ -1460,10 +1463,17 @@ mod tests {
 		assert!(got.eq(addrs[..MAX_FOLLOWERS].iter().copied()));
 		assert!(read_followers(&out[..len - 1]).is_none());
 		// Of a block's leaves held.
-		let len = have_leaves(ID, (&[3; 32], at), &mut out);
-		assert_eq!(len, HEADER_SIZE + 37);
-		assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::HaveLeaves);
-		assert_eq!(read_have_leaves(&out[..len]), Some(([3; 32], at)));
+		for files in [false, true] {
+			let len = have_leaves(ID, (&[3; 32], at, files), &mut out);
+			assert_eq!(len, HEADER_SIZE + 38);
+			assert_eq!(Header::parse(&out[..len]).unwrap().kind, Type::HaveLeaves);
+			let read = read_have_leaves(&out[..len]);
+			assert_eq!(read, Some(([3; 32], at, files)));
+		}
+		let len = HEADER_SIZE + 38;
+		out[len - 1] = 2;
+		assert_eq!(read_have_leaves(&out[..len]), None);
+		out[len - 1] = 1;
 		assert_eq!(read_have_leaves(&out[..len - 1]), None);
 		assert_eq!(read_have_leaves(&out[..len + 1]), None);
 		out[HEADER_SIZE + 32] = 33;

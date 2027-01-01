@@ -173,11 +173,13 @@ publish DEPTH INDEX PATH        Share a file: our blocks name it at (DEPTH, INDE
 publish                         What we publish, and how many of our last blocks named it
 unpublish DEPTH INDEX           Stop
 follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]
-                                Fetch the file blocks name at (DEPTH, INDEX) whenever it changes,
-                                and serve it. Each is kept BLOCKS after the last block naming it
-                                (default 100); max is the bytes fetched a block (default 1M)
+                                Fetch the files blocks name at or under (DEPTH, INDEX) whenever
+                                they change, and serve them. Each is kept BLOCKS after the last
+                                block naming it (default 100); max is the bytes fetched a block
+                                (default 1M). Nodes follow (4, 0) to (4, 14) by default, and the
+                                stamps at (4, 15); this takes the place of those it overlaps
 follow                          What we follow
-unfollow DEPTH INDEX            Stop
+unfollow DEPTH INDEX            Stop, for good: one of those followed by default too
 show DEPTH INDEX                What the last 100 blocks name there, and where each file is
 stamp FILE|HASH [FEE]           Prove a document was there by now: its hash goes in a block. Nobody
                                 sees the document. It's sent with a payment to yourself, at FEE

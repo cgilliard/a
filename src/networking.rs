@@ -1003,7 +1003,7 @@ mod tests {
 			exchange: None,
 			mining: None,
 			wallet: Some(wallet),
-			aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
+			aux: Some(crate::aux_node::Aux::open(&dir, 2, (&[], true)).unwrap()),
 			give_out: 20,
 		});
 		let running = thread.spawn();
@@ -1064,7 +1064,7 @@ mod tests {
 			exchange: Some(Arc::clone(&exchange)),
 			mining: Some((miner, 1)),
 			wallet: None,
-			aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
+			aux: Some(crate::aux_node::Aux::open(&dir, 2, (&[], true)).unwrap()),
 			give_out: 20,
 		});
 		assert!(thread.mines());
@@ -1114,7 +1114,7 @@ mod tests {
 				exchange: mines.then(|| Arc::new(Exchange::new())),
 				mining: None,
 				wallet: None,
-				aux: Some(crate::aux_node::Aux::open(&dir, 2, &[]).unwrap()),
+				aux: Some(crate::aux_node::Aux::open(&dir, 2, (&[], true)).unwrap()),
 				give_out: 20,
 			});
 			let running = thread.spawn();
@@ -1155,7 +1155,7 @@ mod tests {
 		};
 		let proof = |_: &[u8], _: &Hash, _: &Hash| true;
 		let mut keeper = Keeper::new((store, sync), (rules, proof), sizes, [1; 32]).unwrap();
-		keeper.with_aux(Aux::open(&dir, 2, &[]).unwrap());
+		keeper.with_aux(Aux::open(&dir, 2, (&[], true)).unwrap());
 		let config = crate::logger::LogConfig {
 			path: Some(dir.join("main.log")),
 			..crate::logger::LogConfig::default()

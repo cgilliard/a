@@ -32,11 +32,12 @@ which takes them in only as part of the header's hash.
   consensus file for onion routing, a timestamp, a network's settings) belongs
   to whatever is built on top. Unlike the reference (`tmp/z/src/consensus.rs`),
   this node counts no votes and reads no file.
-- **Opt-in only, but for stamps [agreed].** A node fetches only what its operator
-  asked for, by a one-off `aux get` or a follow rule, and it serves only what it
-  holds. The one exception is the leaves under (4, 15): every node fetches and
-  serves them for a week unless told not to, so that a stamp's proof gets to
-  its owner ([Stamps](stamps.md#getting-the-proof-back)).
+- **Some by default, and the rest opt-in [agreed, 2026-12-31].** Every node fetches and
+  serves the files named under (4, 0) to (4, 14), and the stamps under (4, 15), unless
+  it's told not to: or what's published wouldn't spread
+  ([Followed by default](#followed-by-default)). Anything else it fetches only if its
+  operator asked for it, by a one-off `aux get` or a follow rule; and it serves only what
+  it holds.
 - **Scales linearly [agreed].** What a node keeps grows with what its operator
   asks for and what its miner commits to, like the outputs set grows with use,
   and what it fetched under a rule expires on that rule's keep (see
@@ -74,8 +75,8 @@ opposite things **[agreed]**:
   payment it's sent with ([Stamps sent with transactions](stamps.md)). Or, with
   `mine` after it, the next one this node mines, free. The document is neither
   copied nor served.
-- `verify contract.pdf` (or its hash): whether it's stamped, by the hash of what's in it now,
-  and its proof. With `> contract.proof`, the proof is saved there, in place of
+- `verify contract.pdf` (or its hash): whether it's stamped, by the hash of what's in it
+  now, and its proof. With `> contract.proof`, the proof is saved there, in place of
   nothing but another proof.
 - `verify-proof contract.proof contract.pdf`: checks the document against a
   proof from anyone, and the proof against our chain's headers. The document's hash
@@ -171,13 +172,12 @@ leaf cancels it: for when another miner's block already has it. The node knows
 only about its own blocks, so finding out what other miners included is for a
 tool outside the node.
 
-A change counts at once: the miner drops the block it's on, once any proof it has
-begun is done, and starts another.
-The set is kept in the data dir, so a restart keeps it **[agreed]**. The miner also
-keeps the leaves of every block it made, as long as it keeps the block, so it can
-serve them: they differ from block to block as once leaves come and go. A node keeps blocks back
-to the horizon (`state::MAX_REORG`, 1,008 blocks, a week at 10-minute
-blocks), so that's how long.
+A change counts at once: the miner drops the block it's on, once any proof it has begun
+is done, and starts another. The set is kept in the data dir, so a restart keeps it
+**[agreed]**. The miner also keeps the leaves of every block it made, as long as it
+keeps the block, so it can serve them: they differ from block to block as once leaves
+come and go. A node keeps blocks back to the horizon (`state::MAX_REORG`, 1,008 blocks,
+a week at 10-minute blocks), so that's how long.
 
 The once leaves under a subtree are laid out anew for each block, at one depth
 under it: as few levels as there's room for them, in the order they were given.
@@ -233,13 +233,19 @@ fetches blocks and the state (`src/fetch.rs`) and sent by what serves them
 - **From any peers that have it.** Many pieces are asked for at once (16 of a block's
   leaves, 32 of a file), each of one peer. One that answers `NO_BLOCK` isn't asked for
   more of that block or file, until all are asked again.
+- **A few at a time.** A file, or all of a block's leaves, is sent to 8 peers at once
+  (`--serve-peers`), and the others that ask wait their turn **[agreed, 2026-12-31]**. So
+  a few have it whole early and send it on, as with blocks; otherwise everyone would have
+  it late, and together.
 - **What the chain needs goes first.** A node asks for blocks, headers and the state
   before pieces. A node serving sends a peer what it asked for of those before its
   pieces. Peers that ask for different things don't wait for each other.
 
 Each is given up on only when every peer connected has said it hasn't it, or nothing
 came for 20 seconds, so many rounds in a row, 10 seconds apart (8 when the operator
-asked; 3 for files a rule names; 2 for stamps looked back for).
+asked, and for a block's leaves under the rules; 3 for files a rule names; 2 for stamps
+looked back for). What a rule fetches is asked of a few peers, more each time, and is on
+the side between: see [Followed by default](#followed-by-default).
 
 In the simulator, over a way of 100 Mbit/s and a round trip of 100 ms with one
 packet in a hundred lost, from one peer (`leaves_and_files_come_as_fast_as_blocks`):
@@ -299,8 +305,9 @@ As built:
 - **Under a rule with `files`**, each leaf of a block under it, up to 32, is
   taken as a file's hash, once the block's leaves are fetched. One held already
   is held for the rule too (to the latest block's keep); the rest are fetched
-  one at a time in what's left of the block's budget. Many leaves name no file:
-  a file no peer has is given up on after 3 rounds, quietly.
+  one at a time in what's left of the rule's budget for the block. Many leaves name no
+  file: one of zeros isn't looked for, and a file no peer has is given up on after 3
+  rounds, quietly, with others fetched in between.
 - **Never fetched twice:** a file held isn't fetched again, whatever block
   names it. Nor is a subtree of leaves: what's held is found by its position
   and hash too, so a subtree a block has as another did (a standing leaf, say)
@@ -342,19 +349,25 @@ that don't advertise and for blocks from before the rule was made.
 
 As built:
 
-- A node has at most 4 rules of its operator's and the one for stamps, none
-  overlapping another: a `FOLLOWS` carries them all. A rule at the position of one it has replaces it. Rules given with
-  `--follow` hold for the run, over any kept one they overlap; `aux unfollow`
-  of one of them is for the run too.
-- A block is queued for each rule as it becomes the tip, unless the blocks of a
-  longer chain are coming. When a rule is made, or the node starts, the last 8 blocks
-  (`aux_node::BACK`) are looked at too: anything from before is for
+- A node has the 16 defaults, and at most 4 rules of its operator's besides those at the
+  defaults' positions **[agreed, 2026-12-31]**, at any depth. None of the operator's
+  overlaps another; one takes the place of the defaults it overlaps. A `FOLLOWS` carries
+  them all, so 20 at most. A rule at the position of one it has replaces it. Rules given
+  with `--follow` hold for the run, over any kept one they overlap, and so long as they're
+  given: `unfollow` of one of them is for the run.
+- A block is queued for all the rules as it becomes the tip, unless the blocks of a
+  longer chain are coming, and the 7 before it with it. When a rule is made, or the node
+  starts or was off, those from before are looked at too, one by one down from there:
+  the last 100, or as many as the rule keeps if that's fewer; anything from before is for
   `aux get`. Each block's subtree is fetched once (a fetch given up on can be
-  had again, by a `HAVE_LEAVES`); at most 64 wait, the oldest let go of.
-- Rule fetches go one block at a time, beside the operator's `aux get`. What's held already, by mining or another fetch, or as the same
+  had again, by a `HAVE_LEAVES`); at most 64 blocks wait, and 1,024 files, those that
+  would be fetched last let go of. While half as many wait, no more are looked back for.
+- Rule fetches go one block at a time, for all the rules at once, beside the operator's
+  `aux get`. What's held already, by mining or another fetch, or as the same
   leaves of another block, isn't asked for again: it's held for the rule too.
-- For stamps, a node that starts, or was behind, looks back over all the blocks it
-  keeps them of, once there's nothing newer to fetch.
+- For stamps it looks back over all the blocks it keeps them of.
+- Peers are told of what's held of a block when it's new, or once some of it was fetched:
+  a node that starts again, with all of it held, looks at 100 blocks and says nothing.
 - What's held of a block, mined, fetched or followed, is one file, `leaves/ID.leaves`
   (`src/aux_kept.rs`): its answers, found and served with one read each.
 - A rule's fetch that finds leaves logs it; one that finds none says nothing.
@@ -362,14 +375,169 @@ As built:
 
 Examples:
 
-- **Onion routing:** `aux follow 4 0 files`. The node fetches each block's
-  leaf, the consensus file it names, and advertises both. What the file says is
-  for the onion layer to read.
-- **Every block's stamps:** followed by every node, at most 1 MiB a block, each
+- **Onion routing:** the file at (4, 0), which nodes follow by default. The node fetches
+  each block's leaf, the consensus file it names, and advertises both. What the file says
+  is for the onion layer to read.
+- **Every block's stamps:** followed by default too, at most 1 MiB a block, each
   kept 1,008 blocks. `follow 4 15 keep=BLOCKS max=SIZE` changes that, and
   `unfollow 4 15` stops it; both are kept over a restart.
+- **Two places at once:** `follow 3 3` takes all that's under (4, 6) and (4, 7), as one
+  rule with one budget, in place of the two.
 
-With no rule, a node fetches nothing and advertises nothing **[agreed]**.
+With no rule (`--no-default-follow`), a node fetches nothing and advertises nothing
+**[agreed]**.
+
+### Followed by default
+
+**[agreed, 2026-12-31]**, and **[built]** but for `file refuse`. If each operator had to
+choose what to follow, few would, and what's published wouldn't spread. So the network has
+defaults, and an operator can opt out.
+
+| Slot | What's fetched | At most, a block | Kept |
+|---|---|---|---|
+| (4, 0) to (4, 14) | the leaves there, and the files they name | 1 MiB each | 100 blocks after the last that names it |
+| (4, 15) | the leaves (stamps), as now | 1 MiB | 1,008 blocks |
+
+It's still no rule of the chain, and the node still gives no slot a meaning: it doesn't
+read the files, and holds whatever miners name. Of a slot's 1 MiB, each file's leaf takes
+37 bytes, and at most 32 files of it are fetched for a block.
+
+**What it costs a node, at the worst:** every block with 15 MiB of new files.
+
+| | |
+|---|---|
+| Disk | 1.6 GB: 15 MiB for each of 101 blocks |
+| Fetched | 2.3 GB a day, 8 times what full blocks are; about as much sent, on average |
+| A new node, as it joins | up to 1.6 GB, after the chain |
+
+Only who mines a block can put anything there. With a hundredth of the network's work
+that's 23 MB a day at each node. A file that's named again in each block is fetched once.
+
+**Most slots will be empty,** and an empty one costs nothing. A block with few leaves has
+them all in its first answer; one with many has the 16 slots' hashes there, and a slot
+whose hash is zero isn't asked for. A miner's software may fill the slots it doesn't use
+with leaves of zeros instead: a leaf of 32 zero bytes names no file, and none is looked
+for. **[built]**
+
+**Only a block's miner can put anything in (4, 0) to (4, 14) [agreed, 2026-12-31].** That's
+what makes it dear to fill every node with junk.
+
+**Opting out:**
+
+- `unfollow 4 N` stops one slot, and `follow 4 N` takes it up again: both kept over a
+  restart.
+- `--no-default-follow` at startup (or in the config file) stops all 16. The node then
+  follows only the operator's own rules, and serves only what it mined, added or asked
+  for. `--follow` adds some back **[agreed]**:
+
+      --no-default-follow
+      --follow 4:0
+      --follow 4:15
+      --follow 3:3:files:keep=100
+
+  A slot with nothing after it, `4:0`, is that slot's default. With anything after it, it's
+  as it says: `4:0:keep=0` is its leaves alone, kept for good. What was followed at the
+  prompt is followed still.
+- An operator's rule takes the place of the defaults it overlaps: `follow 4 0 max=4MiB`;
+  two slots as one, `follow 3 3`; or half of one, `follow 5 0`, and then the other half
+  isn't followed. That's said, and when such a rule goes, what it took the place of is
+  followed again.
+- `follow` lists the operator's rules, then the defaults, then those that were stopped.
+- **`file refuse HASH`** lets go of a file at once, and never fetches or serves it again.
+  Operators hold what strangers publish, so they need a way to say no to one file without
+  giving up the slot. `file refused` lists them, and `file allow HASH` takes it back.
+
+**Two things had to change first [built].** They were bearable with one or two rules, but
+not with 16:
+
+1. **A block is asked for once, for all the slots.** Each rule went down from the block's
+   root by itself, one after another. If a miner named leaves that nobody was given, each
+   was asked for 8 times, 10 seconds apart: over a minute for each of 16, with everything
+   else waiting. Now one fetch is for all of them. The root's answer has all 16 slots'
+   hashes, so one ask shows which have anything, and which have what's held already. Each
+   slot is done as soon as what's of it is here, or its own limit is reached.
+2. **Nothing waits for what's missing.** Files are fetched one at a time, and one that
+   nobody had took 20 seconds or more to give up on. A block may name 32 in each slot, so
+   a miner could name 480 that don't exist, and hold up every real file for hours. Now
+   what no peer has goes to the side, and the next is begun at once. A peer that's
+   silent, asked, counts as one that hasn't it.
+
+**The order things are fetched in,** leaves and files alike: what wasn't asked for yet
+first, then the newest block's, and in a block the first file of each slot before any
+slot's second. What's on the side is asked for again after 10 seconds: leaves 8 times in
+all, files 3 times. While no peer is there to ask, that doesn't count. What came of a
+block's leaves before they were given up is kept, and gone on from.
+
+**Each slot's limit is its own.** (A file fetched for one slot was taken off what the
+others could fetch for the block.) If a file begins to come and then doesn't, what came
+counts too. So a miner can't have every node fetch the same megabyte over and over.
+
+**How a file spreads [built].** A node told its peers when a block's leaves were here, but
+not when the files were. Those further away found them only by asking again, 10 seconds
+later, and gave up after 3 times. So `HAVE_LEAVES` says whether the files are here too,
+and is sent again once they are:
+
+- **It says that none is still to come,** not that each is here: a file that no peer had
+  holds back no others. If one comes after all, it's said again.
+- **For each slot by itself,** so that a slot with much in it holds back no other. Slots
+  that are done together are told of in one message: most often all of them, as most are
+  empty.
+- **Who says it has them is asked first,** at most 8 of them (`--fetch-peers`), and at
+  once, in place of a peer that was asked and gave nothing yet.
+- **Who only has the leaves will say when it has the files,** so they aren't asked for
+  before, or for 10 seconds at most. If nobody said anything of the block, as for one from
+  before we connected, 8 peers are asked at once: first those that follow the slot. Each
+  time it's asked for again, it's of 8 more.
+- **Given up after 3 times,** a file is still asked for if a peer says it has it, for as
+  long as it would be kept. Then only those that say so are asked. That's no more than
+  what the slot's limit leaves, as before.
+
+A miner says it has a block's leaves and files as soon as it has made the block, so that
+often comes before the block itself. It's remembered, the last 64 things each peer said:
+or some other peer would be asked first, and if that's silent, waited for.
+
+**What comes first stays as it is:** blocks, headers and the state before any of this, for
+who asks and for who serves. A node that starts, or was off, looks back over the last 100
+blocks for files, the newest first, once there's nothing newer to fetch. What it has is
+let go of only after that, as one of those blocks may name it again. Most of them are held
+when it starts again, so that's only reading: 8 blocks at a time, as the network thread
+does it.
+
+**A full disk** stops the fetching of files under the rules for 10 minutes, with a line in
+the log, and nothing else. Old ones are let go of meanwhile. The file that couldn't be
+written, and the others, are then asked for again.
+
+**In the messages,** `FOLLOWS` has room for 20 (the 16 and 4 of the
+operator's), and `HAVE_LEAVES` says whether the files are here. With nearly every node
+following these, a node seldom has to look for followers.
+
+**`publish`** says so when what we publish in a slot is more than 1 MiB a block, or when
+it's published above the slots, as at (3, 3): nodes that follow by default won't take it.
+It publishes it all the same, as followers can agree on more (`max=`), or on another place.
+
+**Order of work,** each step with its tests:
+
+1. **[built]** One fetch a block for all rules, what's missing on the side, and no file
+   looked for under a leaf of zeros. *Tested with a miner that keeps its leaves to
+   itself, and one that names 480 files that don't exist: a real file in the next block
+   isn't held up. And with a block that names one file, its other slots empty or zeros:
+   only that one is asked for.*
+2. **[built]** `HAVE_LEAVES` with the files, asking those that have them, and remembering
+   who said so before the block was here. And all of a block's leaves sent to 8 peers at a
+   time, as a file is, with `--serve-peers` to set that. *Tested over a line of nodes, each
+   connected only to the next: a file reaches the last without a timer, each asking for it
+   only once the one before has it; also beside one that nobody has, and once that's had
+   after all.*
+3. **[built]** The defaults, `unfollow`, `--no-default-follow`, looking back, a full disk,
+   and what `publish` and `follow` say. *Tested over a line of nodes where nobody typed
+   anything: a file in any slot reaches the last, a block with one file costs one ask for
+   its leaves, and one with none nothing; a node told to follow nothing is told nothing.
+   And with a node that was off for 134 blocks: it has the files of the last 100, the newest
+   first, and none from before; started again, it asks for nothing.*
+4. `file refuse`.
+5. **Measured:** 15 MiB of new files in each block beside full blocks and 30 payments a
+   second, with the [load test](load-test.md). Requests are to be answered as fast as
+   without, and blocks applied as fast.
 
 ### Finding a protocol's nodes
 
@@ -386,17 +554,16 @@ dozen.
   peers sent it.
 
 A node that follows uses this to find others that do **[agreed]**, as a node only
-fetches from its peers: while fewer than 2 of them follow a subtree it does, it
-asks one of them for followers, another each 5 seconds, then all again a minute
-later, then two, and so on up to an hour. It tries 2 of the addresses in each
-answer it asked for, others each time. They're dialed as any address is
-(`Peers::suggest`): only within the room for outbound connections, and never two
-in one /16 network, so a peer that lies about who follows gains no more than by
-lying in `PEERS`. A node that follows nothing never asks. It answers each peer at
-most once a second, with its other connected peers' addresses, as it reaches
-them; addresses on its own network only to an asker on it, as for `PEERS`. The
-request is padded to the largest packet, so the answer is never larger. Each peer's follows sit
-in fixed slots in the peer table, 5 a peer **[agreed]**, so nothing is
+fetches from its peers: while fewer than 2 of them follow a subtree it does, it asks one
+of them for followers, another each 5 seconds, then all again a minute later, then two,
+and so on up to an hour. It tries 2 of the addresses in each answer it asked for, others
+each time. They're dialed as any address is (`Peers::suggest`): only within the room for
+outbound connections, and never two in one /16 network, so a peer that lies about who
+follows gains no more than by lying in `PEERS`. A node that follows nothing never asks.
+It answers each peer at most once a second, with its other connected peers' addresses,
+as it reaches them; addresses on its own network only to an asker on it, as for `PEERS`.
+The request is padded to the largest packet, so the answer is never larger. Each peer's
+follows sit in fixed slots in the peer table, 20 a peer **[agreed]**, so nothing is
 allocated.
 
 ## Keeping
@@ -438,7 +605,7 @@ At the prompt **[agreed]**:
 | `publish DEPTH INDEX PATH` | share a file: our blocks name it there |
 | `publish` | what's published, and how many of our last 100 blocks named each |
 | `unpublish DEPTH INDEX` | stop |
-| `follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]` | fetch the file named there whenever it changes (keep 100, max 1 MiB a block) |
+| `follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]` | fetch the files named there whenever they change (keep 100, max 1 MiB a block): 4 0 to 4 14 are followed by default, as are stamps, 4 15 |
 | `follow` / `unfollow DEPTH INDEX` | what's followed / stop |
 | `show DEPTH INDEX` | what the last 100 blocks name there, and where each file is |
 | `stamp FILE` / `stamp HASH` | put a document's hash in a block, with a payment |
@@ -471,7 +638,8 @@ And for developers, the parts these are made of:
 that aren't prefix-free are refused.
 
 Follow rules can also be given at startup, repeatably:
-`--follow 4:0:files:max=2MiB:keep=1008` **[agreed]**. Rules and leaves set at the prompt are kept in the data dir.
+`--follow 4:0:files:max=2MiB:keep=1008` **[agreed]**; and the defaults left out, with
+`--no-default-follow`. Rules and leaves set at the prompt are kept in the data dir.
 
 ## Messages
 
@@ -486,12 +654,12 @@ packets.
 | `FOLLOWS` | the sender's rules: up to 5, each depth, index and whether files |
 | `GET_FOLLOWERS` | depth, index |
 | `FOLLOWERS` | depth, index, then up to about 200 addresses (6 bytes each) |
-| `HAVE_LEAVES` | block id, depth, index |
+| `HAVE_LEAVES` | block id, depth, index, and whether none of the files they name is still to come (1) |
 | `GET_FILE` | as `GET_BLOCK`: file hash (32), and in place of the height, the part of its tree: first chunk (8), count (8; 0 for the root) |
 | `FILE` | a part of the answer: chaining values, or up to 64 KiB of the file; for the root, after its length (8), and with what proves it |
 
-A `HAVE_LEAVES` for a block we don't know, or a subtree we don't follow, is
-dropped.
+A `HAVE_LEAVES` for a subtree we don't follow is dropped. One for a block we don't know
+is remembered, as the block may be on its way.
 
 ## Order of work
 

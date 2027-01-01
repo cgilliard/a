@@ -812,7 +812,7 @@ pub(crate) mod tests {
 	fn a_leaf_or_a_file_that_can_t_be_read_isn_t_there() {
 		// It's told of, but it's not the chain's: so it doesn't stop it.
 		let served = Served::new("serving-aux", 1, Texts::of([5; 32], &[6; 9]));
-		let mut aux = crate::aux_node::Aux::open(&served.dir, 2, &[]).unwrap();
+		let mut aux = crate::aux_node::Aux::open(&served.dir, 2, (&[], true)).unwrap();
 		let leaves = [crate::aux_tree::Leaf {
 			at: crate::aux_tree::Position::new(4, 3).unwrap(),
 			value: [1; 32],

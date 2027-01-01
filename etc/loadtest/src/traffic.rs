@@ -343,7 +343,7 @@ impl Reading<'_> {
 				}
 			}
 			Type::HaveLeaves => {
-				if let Some((block, _)) = packet::read_have_leaves(&line.bytes) {
+				if let Some((block, ..)) = packet::read_have_leaves(&line.bytes) {
 					self.told.entry(Told::Leaves(block)).or_insert(at);
 				}
 			}

@@ -1,3 +1,4 @@
+use crate::aux_follow;
 use crate::error::{Code, Error};
 use crate::logger::{LogConfig, LogName};
 use crate::peers::Limits;
@@ -144,6 +145,10 @@ pub struct NodeConfig {
 	/// `--fetch-peers`: the most peers a block is asked of at once. `None`
 	/// means the default: 8, or `max_peers` if that's smaller.
 	pub fetch_peers: Option<usize>,
+	/// `--serve-peers`: how many hosts one block, file, or block's leaves is sent to
+	/// at once: the others that ask for it wait their turn, as those that have it by
+	/// then send it on.
+	pub serve_peers: usize,
 	/// `--serve-rate`: the most bytes a second sent of blocks and headers,
 	/// in all; `None` for no limit.
 	pub serve_rate: Option<u64>,
@@ -156,7 +161,9 @@ pub struct NodeConfig {
 	pub mine_leaves: usize,
 	/// `--follow` (repeatable): aux follow rules for the run, over any kept
 	/// one they overlap.
-	pub follow: Vec<crate::aux_follow::Rule>,
+	pub follow: Vec<aux_follow::Rule>,
+	/// `--no-default-follow`: what nodes follow by default isn't, in this run.
+	pub no_default_follow: bool,
 	/// `--help` was given; the caller should print `USAGE` and exit.
 	pub help: bool,
 	/// `--version` was given; the caller should print `VERSION` and exit.
@@ -199,11 +206,13 @@ impl Default for NodeConfig {
 			max_addresses: crate::wallet::DEFAULT_ADDRESSES,
 			fetch_rooms: Self::DEFAULT_FETCH_ROOMS,
 			fetch_peers: None,
+			serve_peers: Self::DEFAULT_SERVE_PEERS,
 			serve_rate: None,
 			pool_size: crate::pool::DEFAULT_SIZE,
 			relay: crate::pool::Rules::DEFAULT,
 			mine_leaves: Self::DEFAULT_MINE_LEAVES,
 			follow: Vec::new(),
+			no_default_follow: false,
 			help: false,
 			version: false,
 			config_files: Vec::new(),
@@ -240,6 +249,7 @@ enum Opt {
 	NoMine,
 	FetchRooms,
 	FetchPeers,
+	ServePeers,
 	ServeRate,
 	PoolSize,
 	MaxTx,
@@ -248,6 +258,7 @@ enum Opt {
 	MineLeaves,
 	Follow,
 	NoWallet,
+	NoDefaultFollow,
 	Restore,
 	PasswordFile,
 	MaxAddresses,
@@ -272,6 +283,7 @@ impl Opt {
 				| Opt::VerboseRequestLog
 				| Opt::NoMine
 				| Opt::NoWallet
+				| Opt::NoDefaultFollow
 				| Opt::Restore
 		)
 	}
@@ -287,7 +299,7 @@ enum LogOption {
 
 /// Every option: its long name (which errors use), its short name if it has
 /// one, and what it sets. The same on the command line and in config files.
-const OPTIONS: [(&str, Option<&str>, Opt); 43] = [
+const OPTIONS: [(&str, Option<&str>, Opt); 45] = [
 	("--help", Some("-h"), Opt::Help),
 	("--version", Some("-V"), Opt::Version),
 	("--debug", Some("-d"), Opt::Debug),
@@ -348,6 +360,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 43] = [
 	("--no-mine", None, Opt::NoMine),
 	("--fetch-rooms", None, Opt::FetchRooms),
 	("--fetch-peers", None, Opt::FetchPeers),
+	("--serve-peers", None, Opt::ServePeers),
 	("--serve-rate", None, Opt::ServeRate),
 	("--pool-size", None, Opt::PoolSize),
 	("--max-tx", None, Opt::MaxTx),
@@ -355,6 +368,7 @@ const OPTIONS: [(&str, Option<&str>, Opt); 43] = [
 	("--dust", None, Opt::Dust),
 	("--mine-leaves", None, Opt::MineLeaves),
 	("--follow", None, Opt::Follow),
+	("--no-default-follow", None, Opt::NoDefaultFollow),
 	("--no-wallet", None, Opt::NoWallet),
 	("--restore", None, Opt::Restore),
 	("--password-file", None, Opt::PasswordFile),
@@ -499,6 +513,8 @@ options:
                                   default 4)
       --fetch-peers <n>           most peers a block is asked of at once, at most
                                   --max-peers (default 8, or --max-peers if less)
+      --serve-peers <n>           most peers one block or file is sent to at once,
+                                  the others then being next (1 to 64, default 8)
       --serve-rate <size>         most bytes a second sent of blocks and headers,
                                   e.g. 512K or 10M (default: no limit)
       --pool-size <size>          bytes of transactions kept for a block, 1M to 64G
@@ -510,12 +526,18 @@ options:
       --dust <units>              least value of an output relayed (default 160000)
       --mine-leaves <n>           most leaves of a block's proof mined, each some
                                   seconds to prove (1 to 16, default 3)
-      --follow <rule>             fetch, keep and serve each block's aux leaves
-                                  under a subtree: DEPTH:INDEX[:files][:max=SIZE]
-                                  [:keep=BLOCKS], e.g. 4:15:keep=1008 (repeatable,
-                                  up to 4; max default 1M a block, keep 0 = for
-                                  good, needed with files). Stamps, 4:15, are
-                                  followed anyway: 1M a block, kept 1008
+      --no-default-follow         don't follow what nodes do by default: the files
+                                  blocks name at 4:0 to 4:14, each kept 100 blocks,
+                                  and their stamps, 4:15, kept 1008; 1M a block of
+                                  each. --follow adds some back
+      --follow <rule>             fetch, keep and serve what each block has under a
+                                  position: DEPTH:INDEX[:files][:max=SIZE]
+                                  [:keep=BLOCKS], e.g. 4:0:files:keep=100 or
+                                  3:3:files:max=2M:keep=1008 (max default 1M a
+                                  block; keep 0 = for good, needed with files). One
+                                  of the defaults' by itself, 4:0, is that default.
+                                  It takes the place of the defaults it overlaps.
+                                  Repeatable: up to 4, besides the defaults'
       --no-wallet                 run with no wallet: no keys, no prompt commands
                                   of the wallet's
       --restore                   make the wallet again from its 12 words, asked
@@ -577,6 +599,14 @@ options:
 	pub const MAX_FETCH_ROOMS: usize = 64;
 
 	pub const DEFAULT_FETCH_PEERS: usize = 8;
+
+	/// A few have a new block or file soon, and send it on, where all would else have it
+	/// late and together.
+	pub const DEFAULT_SERVE_PEERS: usize = 8;
+
+	/// The largest `--serve-peers`: there's room for as many blocks at once, of 2 MB each,
+	/// and for some small things more.
+	pub const MAX_SERVE_PEERS: usize = 64;
 
 	/// Name and version from Cargo.toml, e.g. "tabminer 0.1.0".
 	pub const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
@@ -816,6 +846,7 @@ options:
 			}
 			Opt::NoMine => self.no_mine = true,
 			Opt::NoWallet => self.no_wallet = true,
+			Opt::NoDefaultFollow => self.no_default_follow = true,
 			Opt::Restore => self.restore = true,
 			Opt::PasswordFile => self.password_file = Some(PathBuf::from(value)),
 			Opt::MaxAddresses => {
@@ -831,6 +862,12 @@ options:
 				};
 			}
 			Opt::FetchPeers => self.fetch_peers = Some(count(value, 1, Code::InvalidFetchPeers)?),
+			Opt::ServePeers => {
+				self.serve_peers = match value.parse::<usize>() {
+					Ok(n) if (1..=Self::MAX_SERVE_PEERS).contains(&n) => n,
+					_ => return Err(Error::new(Code::InvalidServePeers)),
+				};
+			}
 			Opt::ServeRate => {
 				let rate = parse_size(value).filter(|&rate| rate > 0);
 				self.serve_rate = Some(rate.ok_or_else(|| Error::new(Code::InvalidSize(flag)))?);
@@ -841,17 +878,11 @@ options:
 			}
 			Opt::Follow => {
 				let invalid = || Error::new(Code::InvalidFollow);
-				let rule =
-					crate::aux_follow::Rule::parse(value.split(':')).map_err(|_| invalid())?;
-				let overlaps = self.follow.iter().any(|other| other.at.overlaps(rule.at));
-				// (One for stamps, that every node follows, is besides.)
-				let stamps = crate::stamp::BRANCH;
-				let own = self.follow.iter().filter(|other| other.at != stamps);
-				let full = rule.at != stamps && own.count() == crate::aux_follow::RULES;
-				if overlaps || full {
+				let rule = aux_follow::Rule::given(value.split(':')).map_err(|_| invalid())?;
+				self.follow.push(rule);
+				if !aux_follow::can_be_had(&self.follow) {
 					return Err(invalid());
 				}
-				self.follow.push(rule);
 			}
 			Opt::MaxTx => {
 				let smallest = crate::pool::PAYMENT as u64;
@@ -1680,6 +1711,14 @@ mod tests {
 		for bad in ["0", "65536", "x"] {
 			assert_eq!(parse_err(&["--fetch-peers", bad]), Code::InvalidFetchPeers);
 		}
+		assert_eq!(c.serve_peers, 8);
+		for n in [1, 64] {
+			let given = parse(&["--serve-peers", &n.to_string()]);
+			assert_eq!(given.unwrap().serve_peers, n);
+		}
+		for bad in ["0", "65", "-1", "x"] {
+			assert_eq!(parse_err(&["--serve-peers", bad]), Code::InvalidServePeers);
+		}
 		for bad in ["0", "x", "-5"] {
 			assert_eq!(
 				parse_err(&["--serve-rate", bad]),
@@ -1710,27 +1749,60 @@ mod tests {
 		])
 		.unwrap();
 		assert_eq!(c.follow.len(), 2);
-		assert_eq!(
-			c.follow[0].at,
-			crate::aux_tree::Position::new(4, 15).unwrap()
-		);
+		assert_eq!(c.follow[0], aux_follow::DEFAULTS[15]);
 		assert_eq!(
 			(c.follow[1].files, c.follow[1].max, c.follow[1].keep),
 			(true, 2 << 20, 1008)
 		);
-		assert!(parse(&[]).unwrap().follow.is_empty());
+		let c = parse(&[]).unwrap();
+		assert!(c.follow.is_empty() && !c.no_default_follow);
 		for bad in [
 			&["--follow", "4:0:files"][..],
 			&["--follow", "4:16"],
 			&["--follow", "4:0", "--follow", "8:1"],
+			&["--follow", "3:3", "--follow", "4:7"],
 		] {
 			assert_eq!(parse_err(bad), Code::InvalidFollow, "{bad:?}");
 		}
-		let five: Vec<String> = (0..5)
-			.flat_map(|k| ["--follow".to_string(), format!("4:{k}")])
-			.collect();
-		let five: Vec<&str> = five.iter().map(String::as_str).collect();
-		assert_eq!(parse_err(&five), Code::InvalidFollow);
+		let some = |depth: u8, many: u32| -> Vec<String> {
+			(1..=many)
+				.flat_map(|k| ["--follow".to_string(), format!("{depth}:{k}")])
+				.collect()
+		};
+		let parsed = |words: &[String]| {
+			let words: Vec<&str> = words.iter().map(String::as_str).collect();
+			parse(&words).map(|c| c.follow.len())
+		};
+		// Four, and one more; and any of the defaults' besides.
+		assert_eq!(parsed(&some(7, 4)).unwrap(), 4);
+		assert!(parsed(&some(7, 5)).is_err());
+		assert_eq!(parsed(&[some(7, 4), some(4, 15)].concat()).unwrap(), 19);
+	}
+
+	/// The defaults off, and some of them back: on the command line or in a file.
+	#[test]
+	fn what_nodes_follow_by_default_can_be_left_out() {
+		let words = [
+			"--no-default-follow",
+			"--follow",
+			"4:0",
+			"--follow",
+			"3:3:files:keep=5",
+		];
+		let c = parse(&words).unwrap();
+		assert!(c.no_default_follow);
+		assert_eq!(c.follow[0], aux_follow::DEFAULTS[0]);
+		assert_eq!((c.follow[1].at.depth, c.follow[1].keep), (3, 5));
+		let dir = crate::test_support::temp_dir("config-no-default-follow");
+		let file = dir.join("node.conf");
+		let lines = "--no-default-follow\n--follow 4:0\n--follow 3:3:files:keep=5\n";
+		fs::write(&file, lines).unwrap();
+		let of_file = parse(&[&format!("@{}", file.display())]).unwrap();
+		assert_eq!(
+			(of_file.follow, of_file.no_default_follow),
+			(c.follow, true)
+		);
+		fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -1754,6 +1826,7 @@ mod tests {
 			"--external",
 			"--fetch-rooms",
 			"--fetch-peers",
+			"--serve-peers",
 			"--serve-rate",
 			"--pool-size",
 			"--max-tx",

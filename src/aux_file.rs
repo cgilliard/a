@@ -885,6 +885,19 @@ impl FileGet {
 		}
 	}
 
+	/// Given up as soon as none of `most` peers has it ([`Pieces::brief`]), if nothing
+	/// of it came: it's for whoever began it to begin it again. Once some has, it's
+	/// waited for as any is.
+	pub fn brief(mut self, most: usize) -> Self {
+		self.pieces.brief(Some(most));
+		self
+	}
+
+	/// `peer` says it has it: it's asked, at once.
+	pub fn hint(&mut self, peer: usize, fetch: &mut Fetch) {
+		self.pieces.hint(peer, fetch);
+	}
+
 	/// The parts being fetched.
 	#[cfg(test)]
 	fn out(&self) -> Vec<Part> {
@@ -944,6 +957,7 @@ impl FileGet {
 				return Ok(Some(false));
 			};
 			self.pieces.took(asked);
+			self.pieces.brief(None);
 			if len > self.max {
 				self.too_big = Some(len);
 				return Ok(Some(true));
@@ -1397,6 +1411,16 @@ mod tests {
 		assert_eq!(get.next(0, &mut none), Next::Wait(crate::aux_get::LATER));
 		let later = crate::aux_get::LATER;
 		assert_eq!(get.next(later, &mut none), Next::GivenUp);
+		// A rule's at once, for it to go to the side; but not once it began to come.
+		let mut get = FileGet::new(&other, &hash, u64::MAX, 3).brief(8);
+		assert_eq!(get.next(0, &mut none), Next::GivenUp);
+		let mut get = FileGet::new(&other, &hash, u64::MAX, 3).brief(8);
+		get.next(0, &mut fetch);
+		assert_eq!(get.came(Part::ROOT, &first).unwrap(), Some(true));
+		assert_eq!(get.next(1, &mut none), Next::Wait(1 + later));
+		assert_eq!(get.next(1 + later, &mut none), Next::Wait(1 + 2 * later));
+		assert_eq!(get.next(1 + 2 * later, &mut none), Next::GivenUp);
+		drop(get);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

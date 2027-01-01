@@ -114,6 +114,19 @@ impl Position {
 		}
 	}
 
+	/// `all`, but that the one above two beside each other is in their place. They
+	/// don't overlap.
+	pub fn joined(mut all: Vec<Self>) -> Vec<Self> {
+		loop {
+			let has_both = |at: &&Self| at.depth > 0 && all.contains(&at.sibling());
+			let Some(&one) = all.iter().find(has_both) else {
+				return all;
+			};
+			all.retain(|&at| at != one && at != one.sibling());
+			all.push(one.above(one.depth - 1));
+		}
+	}
+
 	/// Whether answers are given for it: its depth is a multiple of
 	/// [`STEP`].
 	pub fn is_asked(self) -> bool {
@@ -443,6 +456,24 @@ mod tests {
 		for len in [0, 1, 3] {
 			assert_eq!(root_of(&[9; 32], at, &beside[..len]), None);
 		}
+	}
+
+	#[test]
+	fn two_beside_each_other_are_joined_to_the_one_above() {
+		let at = |depth, index| Position::new(depth, index).unwrap();
+		let slots = |without: &[u32]| {
+			let slots = (0..16).filter(|k| !without.contains(k));
+			let mut joined = Position::joined(slots.map(|k| at(4, k)).collect());
+			joined.sort_by_key(|&at| order(at));
+			joined
+		};
+		assert_eq!(slots(&[]), [Position::ROOT]);
+		assert_eq!(slots(&[15]), [at(1, 0), at(2, 2), at(3, 6), at(4, 14)]);
+		assert_eq!(slots(&[3, 4]).len(), 5);
+		// Beside each other, but not under one: as they were.
+		assert_eq!(Position::joined(vec![at(4, 1), at(4, 2)]).len(), 2);
+		assert_eq!(Position::joined(vec![Position::ROOT]), [Position::ROOT]);
+		assert!(Position::joined(Vec::new()).is_empty());
 	}
 
 	#[test]

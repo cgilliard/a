@@ -1825,7 +1825,6 @@ pub fn open<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>>(
 			let more = Keys::<H>::of(&entropy, network, has..count).addresses();
 			wallet.addresses.extend(more);
 			wallet.reindex();
-			wallet.page.change();
 			wallet.save()?;
 		}
 		return Ok((wallet, None));
@@ -2377,9 +2376,10 @@ mod tests {
 			more.addresses(),
 			&Keys::<Quick>::new(&entropy, &DEV, 5).addresses()[..]
 		);
-		assert_eq!(*asked.borrow(), [Ask::New, Ask::Unlock]);
 		let (kept, _) = open::<Quick>(&path, &DEV, 5, &mut password, &mut rng).unwrap();
 		assert_eq!(kept.addresses().len(), 5);
+		// (Once: they're in the file.)
+		assert_eq!(*asked.borrow(), [Ask::New, Ask::Unlock]);
 		let mut wrong = |_| Ok(String::from("another"));
 		let told = open::<Quick>(&path, &DEV, 6, &mut wrong, &mut rng)
 			.err()
@@ -2695,7 +2695,8 @@ mod tests {
 			&RULES,
 		);
 		let (_, row) = kept(&mut world, &plan.unwrap());
-		assert_eq!(world.wallet.row(row).unwrap().memo[0], name::UPDATE);
+		let done: Memo = std::array::from_fn(|at| if at == 0 { name::UPDATE } else { 0 });
+		assert_eq!(world.wallet.row(row).unwrap().memo, done);
 		// Too little to pay the fee and leave dust.
 		let mut poor = World::new("wallet-names-poor");
 		let short = poor.wallet.plan_names(commit, 30, &RULES);

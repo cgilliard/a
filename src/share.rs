@@ -3,12 +3,12 @@
 //! `show`), and timestamps (`stamp`, `verify`, `verify-proof`). `aux` and `file` are the
 //! parts these are made of ([`crate::aux_console`]).
 
-use crate::aux_console::{self, block, file_place, hex, place, position, rule_text};
-use crate::aux_file::Why as FileWhy;
-use crate::aux_follow::Rule;
+use crate::aux_console::{self, block, file_place, hex, place, position};
+use crate::aux_file::{Files, Why as FileWhy};
+use crate::aux_follow::{DEFAULTS, FILES_KEEP, MAX, Rule};
 use crate::aux_kept::Why;
-use crate::aux_own::{self, Kind, Own, Place, Which};
-use crate::aux_tree::Position;
+use crate::aux_own::{self, Kind, Mine, Own, Place, Which};
+use crate::aux_tree::{LEAF_BYTES, Position};
 use crate::console::{Reply, Request, StampToPay};
 use crate::domain::Hash;
 use crate::keeper::Keeper;
@@ -24,6 +24,7 @@ use std::time::{Duration, UNIX_EPOCH};
 const LAST: u32 = 100;
 /// The blocks a followed file is kept, unless told.
 const KEEP: &str = "keep=100";
+const _: () = assert!(FILES_KEEP == 100);
 /// And blocks' stamps.
 const KEEP_STAMPS: &str = "keep=1008";
 const _: () = assert!(crate::state::MAX_REORG == 1008);
@@ -230,6 +231,10 @@ fn publish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 	if was.is_some_and(|was| was != *hash) {
 		said.push_str(", in place of the one before");
 	}
+	let aux = keeper.aux().expect("kept");
+	if let Some(why) = not_by_default(&aux.mine, &aux.files, at) {
+		let _ = write!(said, "\n{why}");
+	}
 	if !keeper.aux().expect("kept").mines {
 		let _ = write!(
 			said,
@@ -237,6 +242,40 @@ fn publish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
 		);
 	}
 	Ok(said)
+}
+
+/// Why nodes that follow by default won't fetch what we publish at `at`, if they won't:
+/// it's published all the same, as followers can agree on more, or elsewhere.
+fn not_by_default(mine: &Mine, files: &Files, at: Position) -> Option<String> {
+	let Some(rule) = DEFAULTS.iter().find(|rule| rule.at.contains(at)) else {
+		return Some(format!(
+			"Nodes don't follow {} by default, but what's at or under {} to {}: so only those told to ('follow {} {}') will fetch it",
+			place(at),
+			place(DEFAULTS[0].at),
+			place(DEFAULTS[DEFAULTS.len() - 2].at),
+			at.depth,
+			at.index
+		));
+	};
+	// (The leaves that name them come out of the same budget.)
+	let ours = (mine.leaves().iter())
+		.filter(|own| own.on && matches!(own.place, Place::At(of) if rule.at.contains(of)));
+	let (mut count, mut bytes) = (0, 0);
+	for own in ours {
+		count += 1;
+		bytes += LEAF_BYTES as u64 + files.get(&own.value).map_or(0, |held| held.len);
+	}
+	let with = match count {
+		_ if bytes <= MAX => return None,
+		1 => "",
+		_ => "With what else we publish there, ",
+	};
+	Some(format!(
+		"{with}{bytes} bytes a block is more than nodes fetch by default, {MAX} for all there is at {} (and {LEAF_BYTES} of them go to each file's place): only those told to take more ('follow {} {} max=SIZE') will have it all",
+		place(rule.at),
+		rule.at.depth,
+		rule.at.index
+	))
 }
 
 fn unpublish<P: FnMut(&[u8], &Hash, &Hash) -> bool>(
@@ -319,13 +358,7 @@ fn unreadable(e: crate::error::Error) -> String {
 }
 
 fn following<P: FnMut(&[u8], &Hash, &Hash) -> bool>(keeper: &Keeper<P>) -> String {
-	let rules: Vec<String> = (keeper.aux().expect("kept").rules.all())
-		.map(rule_text)
-		.collect();
-	match rules.is_empty() {
-		true => String::from("Following nothing: follow DEPTH INDEX [keep=BLOCKS] [max=SIZE]"),
-		false => format!("Following:\n{}", rules.join("\n")),
-	}
+	aux_console::rules_text(&keeper.aux().expect("kept").rules)
 }
 
 fn follow<P: FnMut(&[u8], &Hash, &Hash) -> bool>(

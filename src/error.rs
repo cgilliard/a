@@ -173,6 +173,7 @@ pub enum Code {
 	InvalidRequestLogQueue,
 	InvalidFetchRooms,
 	InvalidFetchPeers,
+	InvalidServePeers,
 	/// `--fetch-peers` is more than `--max-peers`.
 	FetchPeersOverMaxPeers,
 	/// `--network` isn't `main` or `dev` (dev builds only).
@@ -434,6 +435,7 @@ impl fmt::Display for Code {
 				f.write_str("--request-log-queue expects a number from 1 to 1048576")
 			}
 			Code::InvalidFetchRooms => f.write_str("--fetch-rooms expects a number from 1 to 64"),
+			Code::InvalidServePeers => f.write_str("--serve-peers expects a number from 1 to 64"),
 			Code::InvalidFetchPeers => {
 				f.write_str("--fetch-peers expects a number from 1 to 65535")
 			}
@@ -473,7 +475,7 @@ impl fmt::Display for Code {
 			Code::InvalidPoolSize => f.write_str("--pool-size expects a size from 1M to 64G"),
 			Code::InvalidMaxTx => f.write_str("--max-tx expects a size from 6344 to 128K"),
 			Code::InvalidFollow => f.write_str(
-				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4, none overlapping another",
+				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4 besides 4:0 to 4:15, none overlapping another",
 			),
 			Code::InvalidUnits(option) => write!(f, "{option} expects a whole number of units"),
 			Code::InvalidMineLeaves => f.write_str("--mine-leaves expects a number from 1 to 16"),
@@ -800,6 +802,10 @@ mod tests {
 				"--fetch-rooms expects a number from 1 to 64",
 			),
 			(
+				Code::InvalidServePeers,
+				"--serve-peers expects a number from 1 to 64",
+			),
+			(
 				Code::InvalidFetchPeers,
 				"--fetch-peers expects a number from 1 to 65535",
 			),
@@ -862,7 +868,7 @@ mod tests {
 			),
 			(
 				Code::InvalidFollow,
-				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4, none overlapping another",
+				"--follow expects DEPTH:INDEX[:files][:max=SIZE][:keep=BLOCKS] (with files, a keep), at most 4 besides 4:0 to 4:15, none overlapping another",
 			),
 			(
 				Code::InvalidUnits("--dust"),
@@ -1207,6 +1213,7 @@ mod tests {
 				| Code::InvalidRequestLogQueue
 				| Code::InvalidFetchRooms
 				| Code::InvalidFetchPeers
+				| Code::InvalidServePeers
 				| Code::FetchPeersOverMaxPeers
 				| Code::InvalidNetwork
 				| Code::NotDevNetwork(_)

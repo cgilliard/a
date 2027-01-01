@@ -212,8 +212,8 @@ as it comes, and once more if the chain has moved on since.
 
 ### Serving
 
-**[agreed]** What's served is a **resource**: a block, a whole file, or a block's
-leaves under one position; each batch of headers and piece of the state is one of
+**[agreed]** What's served is a **resource**: a block, a whole file, or all of a
+block's leaves; each batch of headers and piece of the state is one of
 its own.
 
 - **[built] Eight peers at a time for each resource,** not in all. With 256 peers
