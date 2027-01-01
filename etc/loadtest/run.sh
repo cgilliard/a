@@ -12,7 +12,8 @@
 #     changed since or it has faults of its own, it says so and doesn't compare.
 #   --for <time>                            so long instead, such as 30s
 #   --full-blocks                           blocks as full as they may be, on a state
-#     of 2 million outputs, instead of nearly empty ones
+#     of 2 million outputs, instead of nearly empty ones; and with each as many
+#     files and stamps as nodes take by default
 #
 # What it made and measured is in etc/loadtest/target/run/, and what there is to
 # read in summary.txt there. The payments' signatures are kept in
@@ -26,20 +27,24 @@ cd "$(dirname "$0")"
 # tightened as the node gets better. (A few asks are lost on the way, when the
 # system's buffers are full: the tool doesn't ask again, as a node would.)
 scenario=mempool
+has=()
 limits=(--longest-wait 3s --block-told 2s --tx-told 2s --lost 0 --ended 0 --unanswered 50)
 
 # With full blocks, 24 hosts take 2 MB each, 8 at a time, a second or two each. The
 # node tells of one as soon as it has it, about 0.15 s, not once it has applied it, two
 # seconds and more later: so that would fail. Payments don't wait for either; but
 # packets are lost as a block comes in, and the node asks again for a payment that
-# doesn't come only after 2 s.
-full_limits=(--longest-wait 15s --block-told 2s --tx-told 4s "${limits[@]:6}")
+# doesn't come only after 2 s. Files and stamps are fetched once their block is
+# applied, and have to be told of before the next one comes.
+full_has=(--files 15 --stamps 28326)
+full_limits=(--longest-wait 15s --block-told 2s --tx-told 4s --file-told 10s
+	"${limits[@]:6}")
 
 against="" length=""
 while [ $# -gt 0 ]; do
 	case "$1 ${2:-}" in
 		"--full-blocks "*)
-			scenario=blocks limits=("${full_limits[@]}")
+			scenario=blocks has=("${full_has[@]}") limits=("${full_limits[@]}")
 			shift
 			continue
 			;;
@@ -112,7 +117,8 @@ build ../.. target/node
 today=target/node/release/tabminer
 
 log=$out/$scenario.log
-target/release/make "$scenario" --for "$length" --signatures target/signatures "$log"
+target/release/make "$scenario" "${has[@]}" --for "$length" \
+	--signatures target/signatures "$log"
 # What the node is started with is the log's first line: "# tabminer --network ..."
 read -r _ _ first < "$log"
 read -ra options <<< "$first"

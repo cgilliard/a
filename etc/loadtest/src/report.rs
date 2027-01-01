@@ -1,6 +1,6 @@
 //! What came of it, beside what the log says of the node that wrote it.
 
-use crate::measure::{Kind, Measured, Times};
+use crate::measure::{Kind, Times};
 use crate::play::Played;
 use crate::traffic::Traffic;
 use std::collections::BTreeMap;
@@ -16,7 +16,9 @@ pub struct Limits {
 	pub block_told: Option<Duration>,
 	/// How long until a transaction is.
 	pub transaction_told: Option<Duration>,
-	/// How many transactions the node may not pass on that the log's did. (With
+	/// How long until a file is, or some leaves.
+	pub file_told: Option<Duration>,
+	/// How many transactions, and files or parts of leaves, the node may not pass on that the log's did. (With
 	/// one host telling of it, a transaction is lost if a packet of it is.)
 	pub lost: usize,
 	pub unanswered: Option<usize>,
@@ -30,6 +32,7 @@ impl Limits {
 			longest_wait: None,
 			block_told: None,
 			transaction_told: None,
+			file_told: None,
 			..*self
 		}
 	}
@@ -151,8 +154,7 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 	};
 	line(format!("Blocks given to the node: {}.", blocks(&mine)));
 	line(format!("  in the log: {}.", blocks(&theirs)));
-	let transactions = |measured: &Measured| {
-		let (offered, told) = measured.transactions();
+	let passed = |(offered, told): (usize, Times)| {
 		format!(
 			"{offered} told of; the node passed on {}, half of them within {}, \
 			 99 of 100 within {} and all within {}",
@@ -162,9 +164,20 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 			said(told.longest())
 		)
 	};
-	let logged = &traffic.measured;
-	line(format!("Transactions: {}.", transactions(&played.measured)));
-	line(format!("  in the log: {}.", transactions(logged)));
+	let (now, logged) = (&played.measured, &traffic.measured);
+	line(format!("Transactions: {}.", passed(now.transactions())));
+	line(format!("  in the log: {}.", passed(logged.transactions())));
+	if logged.files().0 > 0 {
+		line(format!("Files: {}.", passed(now.files())));
+		line(format!("  in the log: {}.", passed(logged.files())));
+	}
+	if logged.leaves().0 > 0 {
+		line(format!(
+			"Blocks' leaves, by the part: {}.",
+			passed(now.leaves())
+		));
+		line(format!("  in the log: {}.", passed(logged.leaves())));
+	}
 	if let Some((missing, going, extra)) = pool(traffic, played) {
 		let going = match going {
 			0 => String::new(),
@@ -259,6 +272,13 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 			limits.lost
 		));
 	}
+	let lost = traffic.measured.lost_files(&played.measured);
+	if lost > limits.lost {
+		faults.push(format!(
+			"{lost} files or parts of leaves weren't passed on, over {}",
+			limits.lost
+		));
+	}
 	if let Some((missing, _, extra)) = pool(traffic, played)
 		&& (missing, extra) != (0, 0)
 	{
@@ -280,6 +300,10 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 	over("telling of a block", told, limits.block_told);
 	let told = played.measured.transactions().1.longest();
 	over("telling of a transaction", told, limits.transaction_told);
+	let told = played.measured.files().1.longest();
+	over("telling of a file", told, limits.file_told);
+	let told = played.measured.leaves().1.longest();
+	over("telling of leaves", told, limits.file_told);
 	let unanswered = kinds
 		.values()
 		.map(|kind| kind.unanswered + kind.partly)
@@ -300,7 +324,7 @@ mod tests {
 	use super::*;
 	use crate::made::{Block, Made};
 	use crate::memory::Memory;
-	use crate::traffic::Pool;
+	use crate::traffic::{Pool, Told};
 	use tabminer::packet::{Header, Type};
 
 	#[test]
@@ -323,14 +347,17 @@ mod tests {
 		played.measured.asked(0, ms(50), (&ping, &[]));
 		played.measured.gave(block.id(), ms(50), (0, 1));
 		played.measured.told(block.id(), ms(1550));
-		played.measured.offered([1; 32], ms(50));
-		played.measured.passed_on([1; 32], ms(300));
+		played.measured.offered(Told::Tx([1; 32]), ms(50));
+		played.measured.passed_on(Told::Tx([1; 32]), ms(300));
+		played.measured.offered(Told::File([1; 32]), ms(50));
+		played.measured.passed_on(Told::File([1; 32]), ms(450));
 		let mut limits = Limits::default();
 		assert_eq!(faults(&traffic, &played, &limits), [""; 0]);
 		limits = Limits {
 			longest_wait: Some(ms(30)),
 			block_told: Some(ms(1500)),
 			transaction_told: Some(ms(250)),
+			file_told: Some(ms(400)),
 			lost: 0,
 			unanswered: Some(1),
 			ended: Some(2),
@@ -340,20 +367,23 @@ mod tests {
 			longest_wait: Some(ms(29)),
 			block_told: Some(ms(1499)),
 			transaction_told: Some(ms(249)),
+			file_told: Some(ms(399)),
 			lost: 0,
 			unanswered: Some(0),
 			ended: Some(1),
 		};
 		limits.unanswered = Some(1);
 		limits.ended = Some(2);
-		assert_eq!(faults(&traffic, &played, &limits).len(), 3);
+		assert_eq!(faults(&traffic, &played, &limits).len(), 4);
 		assert_eq!(faults(&traffic, &played, &limits.untimed()), [""; 0]);
 		limits.unanswered = Some(0);
 		limits.ended = Some(1);
 		assert_eq!(faults(&traffic, &played, &limits.untimed()).len(), 2);
 		played.tip = None;
-		traffic.measured.offered([2; 32], ms(0));
-		traffic.measured.passed_on([2; 32], ms(9));
+		for what in [Told::Tx([2; 32]), Told::File([3; 32]), Told::File([4; 32])] {
+			traffic.measured.offered(what, ms(0));
+			traffic.measured.passed_on(what, ms(9));
+		}
 		traffic.pool = Some(Pool {
 			host: 0,
 			ids: [[1; 32], [2; 32]].into(),
@@ -368,15 +398,17 @@ mod tests {
 				"parts were wrong: 3 HEADERS",
 				"the node didn't come to the tip the log ends with",
 				"1 transactions weren't passed on, over 0",
+				"2 files or parts of leaves weren't passed on, over 0",
 				"the node's transactions at the end weren't the log's: 1 missing, 2 others",
 				"an answer took 30.00 ms, over 29.00 ms",
 				"telling of a block took 1.50 s, over 1.50 s",
 				"telling of a transaction took 250.00 ms, over 249.00 ms",
+				"telling of a file took 400.00 ms, over 399.00 ms",
 				"1 asks weren't answered whole, over 0",
 				"2 connections were ended, over 1",
 			]
 		);
-		limits.lost = 1;
+		limits.lost = 2;
 		let few = faults(&traffic, &played, &limits);
 		assert!(!few.iter().any(|fault| fault.contains("passed on")));
 		assert!(!report(&traffic, &played).contains("memory"));

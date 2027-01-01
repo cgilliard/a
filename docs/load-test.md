@@ -188,6 +188,7 @@ answers (a made one doesn't):
 - **the longest wait of all**, which is how long the node was busy with something else;
 - how long from a transaction first being told of to the node passing it on, and how many
   it didn't pass on;
+- the same of files, from when a host first told of having one;
 - if the log ends with a host that connects after the last transaction, what the node then
   had, by what it told that host, and what it was to have;
 - requests never answered, those answered only in part, and answers that weren't right;
@@ -212,7 +213,8 @@ limit that's given:
 | `--longest-wait 50ms` | an answer took longer to begin |
 | `--block-told 2s` | a block took longer to be passed on |
 | `--tx-told 1s` | a transaction did |
-| `--lost 0` | more transactions than this weren't passed on (0 if not given) |
+| `--file-told 5s` | a file did, or a part of a block's leaves |
+| `--lost 0` | more transactions than this weren't passed on, or more files and parts of leaves (0 if not given) |
 | `--unanswered 0` | more requests than this weren't answered whole |
 | `--ended 0` | the node ended more connections |
 
@@ -222,6 +224,9 @@ tell.
 
 With `--save numbers`, how long things took and the most memory it had are also written
 to a file, for `compare`: if nothing was wrong, but that it may have been slow.
+
+With `--waits file`, how long each request waited is, a line each, with when it was sent:
+to see whether the slow ones came together, and what the node did then.
 
 It's over when the node has the last tip and all is answered and passed on, or when
 nothing new has come for 10 s.
@@ -269,6 +274,8 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 | `--mined 8` | payments in each block; 0 is a reward alone |
 | `--outputs 0` | how many outputs the chain begins with: the size of the state |
 | `--hosts 240` | how many are connected |
+| `--files 0` | new files of 1 MiB that each block names, up to 15 |
+| `--stamps 0` | new stamps that each block has, up to 28,326 |
 | `--seed 1` | another one makes another log |
 | `--signatures kept.sigs` | signatures are kept in this file, and used again |
 
@@ -301,6 +308,30 @@ target/release/make blocks --for 3m --signatures kept.sigs blocks.log
 - **Not shown:** a state too large for the system's memory. 180 million outputs take
   `--outputs 180000000`, and 13 GB of disk for the node and as much to make the log.
 
+### Files and stamps with the blocks
+
+**[done]** `--files 15` and `--stamps 28326`, with either of the two: what nodes [fetch by
+default](aux-leaves.md#followed-by-default), all of it new in each block. These are the
+most nodes take, and so the worst a miner can do.
+
+```
+target/release/make blocks --files 15 --stamps 28326 --signatures kept.sigs files.log
+```
+
+- **Files** are 1 MiB each, one at each of the places from (4, 0) to (4, 14).
+- **Stamps** are under (4, 15), laid out as the node's own miner does. 28,326 of them and
+  the hashes above them are 1 MiB. With both, a block's leaves are asked for in 31 parts:
+  the first, one for each file's place, and 15 for the stamps.
+
+- **Every host follows what nodes do by default,** so the node tells each of them what it
+  has.
+- **8 hosts have a block's files and stamps** as it comes, and tell the node so. It takes
+  them from those once it has applied the block.
+- **Each part of each file, and of the stamps, is asked for by 24 hosts,** as each block
+  is, once the node has told them of it. So for each block it sends 384 MiB of those.
+- All else is as in the log without, so the two can be compared. Each block adds 37 MB to
+  the log.
+
 ### Others
 
 **[proposed]** Each is for one thing:
@@ -308,7 +339,7 @@ target/release/make blocks --for 3m --signatures kept.sigs blocks.log
 | Scenario | Has |
 |---|---|
 | Reorgs | Full blocks, with a reorg of 3, 10 or 100 of them |
-| Files | 1 MiB of stamps a block, and files of 1 to 20 MB |
+| Larger files | More than 1 MiB each, as an operator may ask for |
 | Peers | Hosts coming, going, and vanishing |
 | Sync | Two new nodes taking the headers and the state |
 | Abuse | Floods, garbage, false blocks and transactions |
@@ -325,7 +356,7 @@ what fails there can be run here.
 | When | What | Fails if |
 |---|---|---|
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
-| Every push (`ci.yml`, "full blocks") | two minutes of `make blocks`, on a state of 2 million outputs (`run.sh --full-blocks`) | the same, with limits of its own |
+| Every push (`ci.yml`, "full blocks") | two minutes of `make blocks`, on a state of 2 million outputs, each block with 15 files and a full slot of stamps (`run.sh --full-blocks`) | the same, with limits of its own |
 | Every night (`scale.yml`, the same name) | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
 
 - **The limits** are in `run.sh`, above what's measured now: 3 s for the longest wait,
@@ -334,7 +365,8 @@ what fails there can be run here.
 - **With full blocks** a node has to tell of a block within 2 s: it does in 0.15 s, and
   took over 2 s when it applied a block first. A payment has to be passed on within 4 s,
   as one that's lost on the way is asked for again only after 2 s. The longest wait may
-  be 15 s: that's a host waiting for its turn at a new block, 8 at a time.
+  be 15 s: that's a host waiting for its turn at a new block or a file, 8 at a time. A
+  file or a part of the stamps has to be passed on within 10 s of a host having it.
 - **Clearly slower** is half as long again, and a tenth of a second longer. Both nodes run
   on the same machine, and of each one's two runs the better counts. `replay --save` keeps
   the numbers and `compare` compares them.
@@ -412,6 +444,71 @@ What's left: the packets lost, while a block's parts come from many peers at onc
 run with the 2.07 s, an answer the node waited for never reached it, most likely one of
 those, and it asks again only after 2 s.
 
+**[2026-12-31] Nothing waits for files either, now.** Two minutes of payments at 30 a
+second, with full blocks that each name 15 new files of 1 MiB, the most there can be,
+beside the same without files. And both with a block every 10 s instead of 30, which is
+three times as much. (A laptop; two runs of each, but for the third, one.)
+
+| | Every 30 s | With files | Every 10 s | With files |
+|---|---|---|---|---|
+| A payment asked for, 99 of 100 within | 5 ms | 5 ms | 5 ms | 5 ms |
+| The longest, of 54,000 | 12 to 13 ms | 12 to 30 ms | 16 ms | 16 ms |
+| A payment sent to the node and passed on, all within | 0.25 s | 0.25 s | 0.25 s | 0.26 to 0.29 s |
+| A block sent to the node and told of, all within | 12 to 16 ms | 12 to 13 ms | 12 ms | 11 to 12 ms |
+| A full block applied, half within | 0.35 to 0.50 s | 0.39 to 0.50 s | 0.39 s | 0.38 s |
+| The longest | 0.49 to 0.66 s | 0.52 to 0.66 s | 0.46 s | 0.47 to 0.49 s |
+| A file that a host has, passed on, all within | | 1.3 to 1.4 s | | 1.3 s |
+| The node's time on a processor | 13 to 14 s | 21 to 22 s | 23 s | 45 to 46 s |
+| The node's memory at its peak | 292 MB | 292 MB | 292 MB | 293 MB |
+
+At first it wasn't so: in four of nine runs with files, some payments asked for waited
+85 ms and more, up to 235 ms. The serving thread sent all that was due before it
+looked at what was asked meanwhile. With 15 files for 8 hosts each, that was up to 50 ms of
+sending, and two or three of those in a row. Now it
+[sends only so much at a time](protocol.md#serving). With a block and its files every 5 s,
+the longest wait was 11 to 13 ms in all four runs, where it was 114 and 78 ms in two of
+four.
+
+A file waits for its turn as a block does, 8 hosts at a time: half of what was asked of
+files began to come within 1.6 s, and all within 7.2 s. A real node would ask the others
+that have it too.
+
+**[2026-12-31] Nor for stamps.** One minute, with a full block every 10 s, without and with
+15 files and 28,326 stamps in each. (A laptop; two runs of each.)
+
+| | Without | With both |
+|---|---|---|
+| A payment asked for, 99 of 100 within | 5 ms | 5 ms |
+| The longest, of 27,000 | 11 ms | 12 to 14 ms |
+| A payment sent to the node and passed on, all within | 0.25 s | 0.25 s |
+| A block sent to the node and told of, all within | 12 ms | 12 to 16 ms |
+| A full block applied, half within | 0.37 to 0.40 s | 0.39 to 0.40 s |
+| The longest | 0.39 to 0.46 s | 0.42 to 0.45 s |
+| All of a block's stamps here, after it's applied | | 0.16 to 0.23 s |
+| A file that a host has, passed on, all within | | 1.1 to 1.2 s |
+| A part of the stamps, the same | | 0.9 s |
+| The node's time on a processor | 12 s | 25 to 26 s |
+| The node's memory at its peak | 280 MB | 283 MB |
+
+It showed a fault, now mended: with stamps beside them, the node took none of the files.
+Once a block has more than 2,048 leaves, the first answer of them is 16 hashes, and each
+place's 1 MiB was charged for those 512 bytes. So a file that just fitted was skipped
+for what others had put in the block. Now a place pays only for what's in it.
+
+**[2027-01-01] A block a little too slow for its turn.** The made hosts ask for a block at
+1 MiB a second, so a full one takes 1.9 s of a [turn](protocol.md#serving)'s 2 s. At a
+million bytes a second it takes just over 2 s: the first 16 of 24 hosts were cut off with
+the last bit missing, and had that only once all had had their turn. Now a host that's
+nearly done finishes. (One minute each, a full block every 10 s, in a copy of the tool with
+that pace.)
+
+| | Before | Now |
+|---|---|---|
+| The first host to ask has the block whole, half of the time within | 6.5 s | 2.5 s |
+| A host has it whole, from its first ask, half within | 6.0 s | 4.0 s |
+| The longest | 6.0 s | 6.0 s |
+| Cut off with the last bit missing, of 144 | 96 | none |
+
 ## Order of work
 
 1. **[done]** `--verbose-request-log`, with the measurements that it costs nothing when
@@ -426,4 +523,5 @@ those, and it asks again only after 2 s.
 5. **[done]** The scenario [in CI](#in-ci).
 6. **[done]** `make blocks`. It shows the node [stopping](#what-it-found) for each full
    block: that's the target for [threads](threads.md).
-7. **[proposed]** The others, one at a time.
+7. **[done]** Files and stamps with the blocks.
+8. **[proposed]** The others, one at a time.

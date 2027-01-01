@@ -70,15 +70,32 @@ pub struct Chain {
 	/// Whom the rewards go to.
 	to: Address,
 	time: u64,
+	/// The root of the next block's aux leaves: zeros, if it has none.
+	pub aux: Hash,
 	/// The outputs it began with, for full blocks to spend.
 	old: dev::Spends,
 }
 
-fn said(error: impl std::fmt::Display) -> String {
+pub(crate) fn said(error: impl std::fmt::Display) -> String {
 	error.to_string()
 }
 
-struct TempDir(PathBuf);
+/// A directory that's removed in the end.
+pub(crate) struct TempDir(pub PathBuf);
+
+impl TempDir {
+	pub fn new() -> Result<Self, String> {
+		static MADE: AtomicU32 = AtomicU32::new(0);
+		let name = format!(
+			"tabminer-make-{}-{}",
+			std::process::id(),
+			MADE.fetch_add(1, Relaxed)
+		);
+		let dir = Self(std::env::temp_dir().join(name));
+		fs::create_dir_all(&dir.0).map_err(said)?;
+		Ok(dir)
+	}
+}
 
 impl Drop for TempDir {
 	fn drop(&mut self) {
@@ -91,14 +108,7 @@ impl Chain {
 	/// whose rewards go to `to`. No block of it is to spend and make more than
 	/// `changes` outputs, but for the full ones.
 	pub fn new(to: Address, changes: usize, first: u64) -> Result<Self, String> {
-		static MADE: AtomicU32 = AtomicU32::new(0);
-		let name = format!(
-			"tabminer-make-{}-{}",
-			std::process::id(),
-			MADE.fetch_add(1, Relaxed)
-		);
-		let dir = TempDir(std::env::temp_dir().join(name));
-		fs::create_dir_all(&dir.0).map_err(said)?;
+		let dir = TempDir::new()?;
 		let genesis = dev::of(first);
 		let rules = genesis.rules();
 		let mut chained = Chained::of(&main_nodes());
@@ -113,6 +123,7 @@ impl Chain {
 			chained,
 			to,
 			time: genesis.began + YEAR,
+			aux: [0; 32],
 			old: dev::Spends::new(first, 0),
 		})
 	}
@@ -142,7 +153,7 @@ impl Chain {
 			to: self.to,
 			memo: [0; 16],
 			time: self.time,
-			aux: [0; 32],
+			aux: self.aux,
 		};
 		let state = self.store.state();
 		let made = self.miner.header(&tip, state, transactions, &making);
@@ -190,6 +201,7 @@ impl Chain {
 
 		self.time += APART;
 		let mut header = dev::header_of(&mut self.store, &changes, self.time).map_err(said)?;
+		header.aux = self.aux;
 		self.work(&mut header);
 		let mut bytes = Vec::with_capacity(block_bytes::MOST);
 		block_bytes::write(&header, &changes, &self.chained, &mut bytes);

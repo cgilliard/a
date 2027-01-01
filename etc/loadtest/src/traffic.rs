@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::time::Duration;
+use tabminer::aux_tree::{Answer, Leaf, Position};
 use tabminer::blake3;
 use tabminer::block_bytes;
 use tabminer::domain::Hash;
@@ -42,8 +43,10 @@ pub enum Told {
 	/// This block, or one after it.
 	Block(Hash),
 	Tx(Hash),
-	/// The leaves of this block.
-	Leaves(Hash),
+	/// What there is to ask for of this block's leaves here.
+	Leaves(Hash, Position),
+	/// The file whose hash this is.
+	File(Hash),
 }
 
 /// What a host does.
@@ -227,6 +230,7 @@ impl Traffic {
 			tips: Vec::new(),
 			parts: HashMap::new(),
 			pool: None,
+			shared: Vec::new(),
 		};
 		let mut length = Duration::ZERO;
 		for line in &log.lines {
@@ -243,8 +247,14 @@ impl Traffic {
 			tips,
 			told,
 			pool,
+			shared,
 			..
 		} = reading;
+		for (said, at) in shared {
+			for what in self.store.shared(&said) {
+				self.measured.offered(what, at);
+			}
+		}
 		// (Of two logs with transactions, neither says what a node with both has.)
 		self.pool = match others {
 			true => None,
@@ -309,6 +319,8 @@ struct Reading<'a> {
 	parts: HashMap<Vec<u8>, Parts>,
 	/// Of the last host to connect: none once a transaction's told of after.
 	pool: Option<Pool>,
+	/// What the hosts told of having of blocks' leaves and files, and when.
+	shared: Vec<(Said, Duration)>,
 }
 
 impl Reading<'_> {
@@ -337,14 +349,17 @@ impl Reading<'_> {
 				let have = packet::read_have(&line.bytes);
 				for (id, _) in have.into_iter().flatten() {
 					self.told.entry(Told::Tx(id)).or_insert(at);
-					self.traffic.measured.passed_on(id, at);
+					self.traffic.measured.passed_on(Told::Tx(id), at);
 					let pool = self.pool.as_mut().filter(|pool| pool.host == host.n);
 					pool.map(|pool| pool.ids.insert(id));
 				}
 			}
 			Type::HaveLeaves => {
-				if let Some((block, ..)) = packet::read_have_leaves(&line.bytes) {
-					self.told.entry(Told::Leaves(block)).or_insert(at);
+				let said = packet::read_have_leaves(&line.bytes);
+				let what = said.map(|said| self.traffic.store.shared(&said));
+				for what in what.into_iter().flatten() {
+					self.told.entry(what).or_insert(at);
+					self.traffic.measured.passed_on(what, at);
 				}
 			}
 			Type::Reset | Type::Goodbye => {
@@ -423,8 +438,12 @@ impl Reading<'_> {
 					self.pool = None;
 					let have = packet::read_have(&line.bytes);
 					for (id, _) in have.into_iter().flatten() {
-						self.traffic.measured.offered(id, at);
+						self.traffic.measured.offered(Told::Tx(id), at);
 					}
+				}
+				Type::HaveLeaves if number.is_some() => {
+					let said = packet::read_have_leaves(&line.bytes);
+					self.shared.extend(said.map(|said| (said, at)));
 				}
 				_ if asks_parts(kind) => {
 					asks = number.is_some();
@@ -464,8 +483,8 @@ impl Reading<'_> {
 		let either = match ask.asked {
 			Asked::Block | Asked::Headers | Asked::State(_) => [Some(block), None],
 			Asked::Tx => [Some(Told::Tx(ask.block)), None],
-			Asked::Leaves(_) => [Some(Told::Leaves(ask.block)), Some(block)],
-			Asked::File(_) => [None, None],
+			Asked::Leaves(at) => [Some(Told::Leaves(ask.block, at)), Some(block)],
+			Asked::File(_) => [Some(Told::File(ask.block)), None],
 		};
 		let mut either = either.into_iter().flatten();
 		either.find_map(|needs| Some((needs, at.saturating_sub(*self.told.get(&needs)?))))
@@ -493,6 +512,18 @@ impl Reading<'_> {
 		let parts = self.parts.entry(name(ask)).or_default();
 		parts.resize(usize::from(header.count).max(parts.len()), None);
 		parts[usize::from(header.seq)] = Some(bytes.to_vec());
+		if header.kind == Type::Leaves
+			&& let Some(ask) = packet::read_get_block(ask)
+			&& let Asked::Leaves(at) = ask.asked
+			&& let Some(whole) = parts.iter().cloned().collect::<Option<Vec<_>>>()
+		{
+			self.traffic.store.leaves(ask.block, at, &whole.concat());
+		}
+		if header.kind == Type::File
+			&& let Some(ask) = packet::read_get_block(ask)
+		{
+			self.traffic.store.files.insert(ask.block);
+		}
 		true
 	}
 }
@@ -512,7 +543,15 @@ pub struct Store {
 	/// files, by [`name`].
 	things: HashMap<Vec<u8>, Arc<Vec<u8>>>,
 	headers: HashMap<Hash, BlockHeader>,
+	/// The leaves of blocks, as far as they're known: what there was to ask for of
+	/// them, and they.
+	leaves: HashMap<Hash, (Vec<Position>, Vec<Leaf>)>,
+	/// The files there's any of.
+	files: HashSet<Hash>,
 }
+
+/// What a `HAVE_LEAVES` says ([`packet::read_have_leaves`]).
+pub type Said = (Hash, Position, bool);
 
 impl Store {
 	/// A header there is.
@@ -524,6 +563,35 @@ impl Store {
 	/// The block `id`, and those before it, as far down as they're known.
 	pub fn back(&self, id: Hash) -> impl Iterator<Item = Hash> {
 		std::iter::successors(Some(id), |id| Some(self.headers.get(id)?.before))
+	}
+
+	/// What the hosts answer of the leaves of `block` at `at`: those in it are known.
+	fn leaves(&mut self, block: Hash, at: Position, answer: &[u8]) {
+		let Some(answer) = Answer::read(answer) else {
+			return;
+		};
+		let (asked, all) = self.leaves.entry(block).or_default();
+		if !asked.contains(&at) {
+			asked.push(at);
+			all.extend_from_slice(answer.leaves());
+		}
+	}
+
+	/// What whoever says so has, of what's known here: what there is to ask for of the
+	/// block's leaves under that place, and above it; and the files they name, if it says
+	/// so.
+	pub fn shared(&self, (block, under, files): &Said) -> Vec<Told> {
+		let Some((asked, leaves)) = self.leaves.get(block) else {
+			return Vec::new();
+		};
+		let asked = asked.iter().filter(|at| at.overlaps(*under));
+		let asked = asked.map(|at| Told::Leaves(*block, *at));
+		let named = leaves
+			.iter()
+			.filter(|leaf| *files && under.contains(leaf.at) && self.files.contains(&leaf.value));
+		asked
+			.chain(named.map(|leaf| Told::File(leaf.value)))
+			.collect()
 	}
 
 	/// The parts that came for the ask named `name`: kept, if all did.

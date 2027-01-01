@@ -255,8 +255,9 @@ pub struct Under {
 	pub at: Position,
 	/// The leaves found in it.
 	pub leaves: usize,
-	/// The bytes of the answers taken: 37 a leaf in it, 32 a hash; and the
-	/// most that are.
+	/// The bytes of it that were taken: 37 a leaf, and 32 a hash between them; and the
+	/// most that are. (The hashes above it aren't its: how many there are is up to what
+	/// else the block has, which is others'.)
 	pub spent: u64,
 	budget: u64,
 	/// It stopped at the budget, with more to fetch: what came is kept.
@@ -264,8 +265,8 @@ pub struct Under {
 }
 
 impl Under {
-	/// The subtree `at`; once `budget` bytes of answers are taken, no more of
-	/// it is fetched.
+	/// The subtree `at`; once `budget` bytes of it are taken, no more of it is
+	/// fetched.
 	pub fn new(at: Position, budget: u64) -> Self {
 		Self {
 			at,
@@ -416,6 +417,7 @@ impl Get {
 				.filter(|leaf| leaf.at.overlaps(under.at))
 				.count();
 			under.leaves += leaves;
+			let hashes = if under.at.contains(at) { hashes } else { 0 };
 			under.spent += (hashes + leaves * LEAF_BYTES) as u64;
 		}
 		for (pos, hash) in answer.below(at) {
@@ -700,6 +702,39 @@ mod tests {
 		let done = get.ended();
 		assert_eq!((done.len(), done[0].at, done[0].over), (1, at(3), true));
 		assert!(done[0].spent >= 3_000 && get.left().is_empty());
+	}
+
+	/// What a subtree's budget has left is up to what's in it alone: with so much else in
+	/// the block that the root's answer is hashes, it's as much as without.
+	#[test]
+	fn what_else_a_block_has_costs_a_subtree_nothing() {
+		let at = |index| Position::new(4, index).unwrap();
+		let leaf = |at, n: u32| Leaf {
+			at,
+			value: crate::blake3::hash(&n.to_le_bytes()),
+		};
+		let few = vec![leaf(at(0), 0), leaf(at(1), 1)];
+		let many = (0..3_000).map(|n| leaf(Position::new(16, (15 << 12) | n).unwrap(), n));
+		let many: Vec<Leaf> = few.iter().copied().chain(many).collect();
+		for leaves in [few, many] {
+			let mut fetch = fetch(1);
+			let unders = [0, 1, 15].map(|index| Under::new(at(index), 1 << 20));
+			let aux = aux_tree::root(&leaves);
+			let mut get = Get::under((ID, 5), aux, unders.to_vec(), 8);
+			while get.next(0, &mut fetch) != Next::Done {
+				for at in out(&get) {
+					get.came(at, &Answer::of(&leaves, at));
+				}
+			}
+			let mut done = get.ended();
+			done.sort_by_key(|under| under.at);
+			let spent = done.iter().map(|under| under.spent as usize);
+			let stamps = match leaves.len() {
+				2 => 0,
+				_ => HASHES * 32 + 3_000 * LEAF_BYTES,
+			};
+			assert!(spent.eq([LEAF_BYTES, LEAF_BYTES, stamps]));
+		}
 	}
 
 	/// What no peer has of a rule's is passed over, and the rest fetched: then it's

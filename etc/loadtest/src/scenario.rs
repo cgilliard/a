@@ -4,6 +4,7 @@
 //! give the node blocks and transactions, and take them from it.
 
 use crate::chain::{Block, Chain};
+use crate::files::{self, Files, Named};
 use crate::log::Log;
 use crate::payments::{Signer, read};
 use crate::stage::{Dice, Stage};
@@ -12,6 +13,7 @@ use tabminer::block_body::SPEND;
 use tabminer::coins::{COIN, new_coins};
 use tabminer::domain::Hash;
 use tabminer::network::MAIN;
+use tabminer::packet::Asked;
 use tabminer::pool::Rules;
 use tabminer::state::MAX_BODY;
 use tabminer::state_tree::{OUTPUT, Output};
@@ -24,6 +26,10 @@ use tabminer::transaction::{Draft, Input, output};
 const TELL: usize = 3;
 const TAKE_TX: usize = 15;
 const TAKE_BLOCK: usize = 24;
+/// The same of a block's files. More tell of them: a node asks several for the parts of
+/// each, and hosts have them before it does, as it applies the block first.
+const TELL_FILES: usize = 8;
+const TAKE_FILES: usize = TAKE_BLOCK;
 
 /// The most coins a block splits a reward into: it has room for them, and for what it
 /// spends and its own reward.
@@ -54,6 +60,10 @@ pub struct Load {
 	/// Whether each block is as full as one may be: with payments besides that
 	/// the node wasn't told of.
 	pub full: bool,
+	/// How many files each block names, of [`files::BYTES`], all of them new.
+	pub files: usize,
+	/// How many stamps each block has.
+	pub stamps: usize,
 	/// How many outputs the chain begins with: the size of the state.
 	pub outputs: u64,
 	pub seed: u64,
@@ -69,6 +79,8 @@ impl Load {
 			blocks_every: 15_000,
 			mined: 8,
 			full: false,
+			files: 0,
+			stamps: 0,
 			outputs: 0,
 			seed: 1,
 		}
@@ -92,7 +104,7 @@ impl Load {
 	/// What it is, in a line.
 	pub fn about(&self) -> String {
 		format!(
-			"{}: {} payments, {} a second; a block every {} s, with {} of them{}; \
+			"{}: {} payments, {} a second; a block every {} s, with {} of them{}{}{}; \
 			 {} hosts; {} outputs before; seed {}",
 			if self.full { "blocks" } else { "mempool" },
 			self.payments(),
@@ -100,6 +112,14 @@ impl Load {
 			self.blocks_every as f64 / 1000.0,
 			self.mined,
 			if self.full { ", and full" } else { "" },
+			match self.files {
+				0 => String::new(),
+				files => format!(", and {files} files of {} bytes", files::BYTES),
+			},
+			match self.stamps {
+				0 => String::new(),
+				stamps => format!(", and {stamps} stamps"),
+			},
 			self.hosts,
 			self.outputs,
 			self.seed
@@ -113,6 +133,9 @@ impl Load {
 	/// 3. The payments, given and taken at their rate, and blocks meanwhile,
 	///    each with a few of those that wait.
 	/// 4. A host that connects at the end, and is told of all that still wait.
+	///
+	/// And the files that the blocks meanwhile name, and their stamps, given and taken
+	/// after each.
 	pub fn log(&self, signer: &mut Signer) -> Result<Log, String> {
 		let mut stage = Stage::new(self.seed);
 		for _ in 0..self.hosts {
@@ -140,6 +163,12 @@ impl Load {
 		let drafts = drafts.collect::<Result<Vec<_>, _>>()?;
 		let payments = signer.sign(drafts).map_err(|error| error.to_string())?;
 
+		// Of their own too, as they're made.
+		let mut shares = Shares {
+			made: Files::new()?,
+			dice: Dice::new(self.seed.rotate_left(32) ^ !self.seed),
+			given: Vec::new(),
+		};
 		let begins = now + 3_000;
 		let mut block_at = begins + self.blocks_every;
 		// Those no block has yet, and when each was given.
@@ -149,7 +178,12 @@ impl Load {
 			let jitter = stage.dice.of(0..=apart as u64);
 			let at = begins + (n as f64 * apart) as u64 + jitter;
 			while block_at <= at {
-				self.block(&mut stage, &mut chain, block_at, &mut waiting)?;
+				self.block(
+					(&mut stage, &mut chain),
+					block_at,
+					&mut waiting,
+					&mut shares,
+				)?;
 				block_at += self.blocks_every;
 			}
 			let id = read(tx).commitment(&MAIN);
@@ -161,7 +195,12 @@ impl Load {
 		}
 		let ends = begins + self.length;
 		while block_at <= ends {
-			self.block(&mut stage, &mut chain, block_at, &mut waiting)?;
+			self.block(
+				(&mut stage, &mut chain),
+				block_at,
+				&mut waiting,
+				&mut shares,
+			)?;
 			block_at += self.blocks_every;
 		}
 
@@ -169,6 +208,21 @@ impl Load {
 		let held = waiting.iter().map(|(_, id, tx)| (*id, tx.len() as u32));
 		let held: Vec<_> = held.collect();
 		let told = stage.tells_txs(ends + 2_500, last, &held);
+		// (Last, so a log without files and stamps is the same but for them.)
+		if self.files + self.stamps > 0 {
+			(0..self.hosts).for_each(|host| stage.follows(5_000, host));
+		}
+		for (when, id, named) in &shares.given {
+			let tell = stage.dice.some(TELL_FILES, self.hosts);
+			let (leaves, had) = stage.gives_named(*when, &tell, *id, named);
+			let (take, parts) = ((TAKE_FILES, self.hosts), named.parts());
+			let parts = parts.iter().map(|(at, _)| Asked::Leaves(*at));
+			stage.takes_parts(leaves, take, *id, parts);
+			for (file, had) in named.files.iter().zip(had) {
+				let parts = file.parts.iter().map(|(part, _)| Asked::File(*part));
+				stage.takes_parts(had, take, file.hash, parts);
+			}
+		}
 		Ok(stage.ends(told + 1_000))
 	}
 
@@ -206,14 +260,19 @@ impl Load {
 		Ok(coins)
 	}
 
-	/// The next block, at `at`, with the first of the payments `waiting`.
+	/// The next block, at `at`, with the first of the payments `waiting`, files and stamps.
 	fn block(
 		&self,
-		stage: &mut Stage,
-		chain: &mut Chain,
+		(stage, chain): (&mut Stage, &mut Chain),
 		at: u64,
 		waiting: &mut VecDeque<(u64, Hash, &[u8])>,
+		shares: &mut Shares,
 	) -> Result<(), String> {
+		let make = |_| shares.made.make(&mut shares.dice, files::BYTES);
+		let files = (0..self.files).map(make).collect::<Result<_, _>>()?;
+		let stamps: Vec<Hash> = (0..self.stamps).map(|_| shares.dice.bytes()).collect();
+		let named = Named::new(files, &stamps);
+		chain.aux = named.root();
 		let heard = waiting.iter().take(self.mined);
 		let heard = heard.take_while(|(given, ..)| given + HEARD <= at).count();
 		let mined: Vec<_> = waiting.drain(..heard).collect();
@@ -223,17 +282,29 @@ impl Load {
 			true => chain.full_block(&signed, &mut stage.dice)?,
 			false => chain.block(&signed)?,
 		};
-		self.pass_on(stage, at, &block);
+		let told = self.pass_on(stage, at, &block);
+		if !named.leaves.is_empty() {
+			shares.given.push(((at, told), block.id(), named));
+		}
 		Ok(())
 	}
 
-	/// Some hosts give the node `block` at `at`, and others take it.
-	fn pass_on(&self, stage: &mut Stage, at: u64, block: &Block) {
+	/// Some hosts give the node `block` at `at`, and others take it. When it told of it.
+	fn pass_on(&self, stage: &mut Stage, at: u64, block: &Block) -> u64 {
 		let some = stage.dice.some(TELL + TAKE_BLOCK, self.hosts);
 		let (tell, take) = some.split_at(TELL.min(some.len()));
 		let told = stage.gives_block(at, tell, block);
 		stage.takes_block(told, take, block);
+		told
 	}
+}
+
+/// The files and stamps of a log: of each block, when it came and when the node told of
+/// it, its id, and them.
+struct Shares {
+	made: Files,
+	dice: Dice,
+	given: Vec<((u64, u64), Hash, Named)>,
 }
 
 /// A payment that spends `coin`, of `signer`'s: part of it to someone, the rest
@@ -253,11 +324,12 @@ fn payment(dice: &mut Dice, signer: &Signer, coin: &Input) -> Result<Draft, Stri
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::log::Way;
+	use crate::log::{Line, Way};
 	use crate::measure::Measured;
-	use crate::traffic::{Do, Traffic};
+	use crate::traffic::{Do, Event, Told, Traffic};
 	use std::collections::HashSet;
 	use std::time::Duration;
+	use tabminer::aux_file;
 	use tabminer::packet::{self, Header, Type};
 
 	const SMALL: Load = Load {
@@ -267,6 +339,8 @@ mod tests {
 		blocks_every: 5_000,
 		mined: 3,
 		full: false,
+		files: 0,
+		stamps: 0,
 		outputs: 0,
 		seed: 3,
 	};
@@ -381,6 +455,70 @@ mod tests {
 		traffic.add(&log);
 		assert_eq!(traffic.tip.map(|tip| tip.height), Some(2));
 		assert_eq!(traffic.pool.unwrap().ids.len(), 2);
+	}
+
+	#[test]
+	fn the_files_and_stamps_of_blocks_are_given_and_taken() {
+		let mut signer = Signer::new(SMALL.seed, 8);
+		let without = SMALL.log(&mut signer).unwrap();
+		let stamps = 3_000;
+		let some = Load {
+			files: 2,
+			stamps,
+			..SMALL
+		};
+		let log = some.log(&mut signer).unwrap();
+		let files = [
+			Type::Follows,
+			Type::HaveLeaves,
+			Type::GetLeaves,
+			Type::Leaves,
+			Type::GetFile,
+			Type::File,
+		];
+		let of_files = |line: &&Line| files.contains(&line.kind().unwrap());
+		let others = log.lines.iter().filter(|line| !of_files(line));
+		// All else is as it was, but for the blocks' ids.
+		let kinds = |line: &Line| (line.at, line.host, line.way, line.kind());
+		assert!(others.map(kinds).eq(without.lines.iter().map(kinds)));
+
+		let mut traffic = Traffic::default();
+		traffic.add(&log);
+		// Each block has others.
+		let (given, told) = traffic.measured.files();
+		assert_eq!((given, told.0.len()), (2 * 2, 2 * 2));
+		let asks = |kind| {
+			let hosts = log.lines.iter().filter(|line| line.way == Way::Came);
+			hosts.filter(|line| line.kind() == Some(kind)).count()
+		};
+		let parts = 1 + files::BYTES.div_ceil(aux_file::SECTION_BYTES);
+		assert_eq!(asks(Type::GetFile), 2 * 2 * parts * TAKE_FILES);
+		// What's asked for of the leaves: the top, and below it where each file is named,
+		// and the stamps; and then so many lists of those, 256 each.
+		let parts = 2 * (1 + 2 + 1 + stamps.div_ceil(256));
+		assert_eq!(asks(Type::GetLeaves), parts * TAKE_FILES);
+		let (given, told) = traffic.measured.leaves();
+		assert_eq!((given, told.0.len()), (parts, parts));
+		// The host that shows what the node has still comes last, and each comes once.
+		let connects = |event: &&Event| matches!(event.what, Do::Connect(_));
+		let came = traffic.events.iter().filter(connects);
+		assert_eq!(came.count(), SMALL.hosts + 1);
+		let pool = traffic.pool.as_ref().unwrap();
+		assert_eq!((pool.host, pool.ids.len()), (SMALL.hosts, 24 - 3));
+		// Each waits for the node to have it.
+		let mut waits = traffic.events.iter().filter_map(|event| match &event.what {
+			Do::Send { packet, needs, .. } => {
+				let kind = Header::parse(packet).unwrap().kind;
+				matches!(kind, Type::GetFile | Type::GetLeaves).then_some(*needs)
+			}
+			_ => None,
+		});
+		let is =
+			|needs: Option<(Told, _)>| matches!(needs, Some((Told::File(_) | Told::Leaves(..), _)));
+		assert!(waits.all(is));
+		let follow = log.lines.iter();
+		let follow = follow.filter(|line| line.kind() == Some(Type::Follows));
+		assert_eq!(follow.count(), SMALL.hosts);
 	}
 
 	#[test]

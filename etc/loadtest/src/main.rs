@@ -21,12 +21,16 @@ to nobody: --no-mine --no-wallet --seed none --max-outbound-peers 0
       --speed <n>            send it <n> times as fast as it was logged (default 1)
       --save <file>          write how long things took there, for compare: if
                              nothing was wrong, but that it may have been slow
+      --waits <file>         write how long each ask waited there, a line each: when
+                             it was sent (ms), its kind, the host's number, and how
+                             long until the first part came and the last (us)
   It fails if the node answers wrongly, or doesn't come to the logs' last tip, or:
       --longest-wait <time>  an answer took longer than this to begin, e.g. 50ms
       --block-told <time>    a block took longer than this to be passed on
       --tx-told <time>       a transaction did
+      --file-told <time>     a file or some leaves did, from when a host had them
       --lost <n>             more transactions than this weren't passed on that
-                             were in the log (0 if not given)
+                             were in the log, or more files and leaves (0 if not given)
       --unanswered <n>       more asks than this weren't answered whole
       --ended <n>            the node ended more connections than this
 ";
@@ -36,13 +40,14 @@ struct Options {
 	logs: Vec<String>,
 	speed: f64,
 	save: Option<String>,
+	waits: Option<String>,
 	limits: Limits,
 }
 
 fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 	let mut args = args.into_iter();
 	let (mut speed, mut limits, mut rest) = (1.0, Limits::default(), Vec::new());
-	let mut save = None;
+	let (mut save, mut waits) = (None, None);
 	while let Some(arg) = args.next() {
 		if !arg.starts_with("--") {
 			rest.push(arg);
@@ -58,11 +63,13 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 				speed = given.ok_or_else(wrong)?;
 			}
 			"--save" if !value.is_empty() => save = Some(value),
+			"--waits" if !value.is_empty() => waits = Some(value),
 			"--longest-wait" => limits.longest_wait = Some(time(&value).ok_or_else(wrong)?),
 			"--block-told" => limits.block_told = Some(time(&value).ok_or_else(wrong)?),
 			"--tx-told" => {
 				limits.transaction_told = Some(time(&value).ok_or_else(wrong)?);
 			}
+			"--file-told" => limits.file_told = Some(time(&value).ok_or_else(wrong)?),
 			"--lost" => limits.lost = count()?,
 			"--unanswered" => limits.unanswered = Some(count()?),
 			"--ended" => limits.ended = Some(count()?),
@@ -83,6 +90,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 		logs,
 		speed,
 		save,
+		waits,
 		limits,
 	})
 }
@@ -107,6 +115,10 @@ fn run(options: &Options) -> Result<bool, String> {
 	}
 	let played = play(&traffic, options.node, options.speed)?;
 	print!("{}", report(&traffic, &played));
+	if let Some(path) = &options.waits {
+		let written = std::fs::write(path, played.measured.waits());
+		written.map_err(|error| format!("{path}: {error}"))?;
+	}
 	let wrong = faults(&traffic, &played, &options.limits.untimed());
 	if let Some(path) = options.save.as_ref().filter(|_| wrong.is_empty()) {
 		let written = std::fs::write(path, Numbers::of(&played).write());
@@ -147,16 +159,18 @@ mod tests {
 	#[test]
 	fn options_are_read() {
 		let line = "--speed 2.5 --save c 127.0.0.1:5 a.log --longest-wait 50ms --block-told 1.5s --tx-told 1m \
-		            b.log --lost 2 --unanswered 0 --ended 3";
+		            b.log --lost 2 --unanswered 0 --ended 3 --file-told 20s --waits d";
 		let options = read(line).unwrap();
 		assert_eq!(options.node.port(), 5);
 		assert_eq!(options.logs, ["a.log", "b.log"]);
 		assert_eq!(options.speed, 2.5);
 		assert_eq!(options.save.as_deref(), Some("c"));
+		assert_eq!(options.waits.as_deref(), Some("d"));
 		let limits = Limits {
 			longest_wait: Some(Duration::from_millis(50)),
 			block_told: Some(Duration::from_millis(1500)),
 			transaction_told: Some(Duration::from_secs(60)),
+			file_told: Some(Duration::from_secs(20)),
 			lost: 2,
 			unanswered: Some(0),
 			ended: Some(3),

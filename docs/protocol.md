@@ -1477,6 +1477,11 @@ answered `NO_BLOCK` at once.
   seconds (`TURN`) while others wait, and then it goes to the back; or until it
   has nothing more of that resource. (With only the share, a few hosts asking a
   part a second, as slow as a node asks, held every turn for 24 minutes each.)
+- **Nearly done, it finishes:** a host that would be sent all it has asked for within
+  half a second more (`FINISH`), at its pace, goes on until then. Nobody has a place
+  for longer than the two and a half seconds. (A full block at 1 MiB a second takes
+  1.9 s. Hosts a little slower than that went to the back with the last of it missing:
+  of 24, none had the block to pass on for six seconds.)
 - **Back soon, first in line:** a host may ask for more of a block once it has
   what it was sent. If that's within a second (`BACK`), it goes on with the turn
   it had, before those that wait. No place is kept for it meanwhile. (With its
@@ -1492,7 +1497,13 @@ answered `NO_BLOCK` at once.
   job's rate, a burst at a time. Sending that falls behind (a thread woken
   late) catches up 50 ms at the most, so it never bursts into a way after
   a pause. With `--serve-rate`, what's sent in all is held to it too, the
-  hosts served sending in turn.
+  hosts served sending in turn: those sent transactions and those sent anything
+  else have half each, if both want it.
+- **Only so much at a time:** the thread sends about 64 packets of transactions
+  and 64 of all else (`AT_ONCE`), takes what was asked meanwhile, and goes on
+  from there. (When it sent all that was due, 15 files of a new block for 8
+  hosts each made one round of it 50 ms long, and a payment waited for two or
+  three of those.)
 - **Bounded:** 67 jobs a line, as many asks as a peer has out at once
   (3 for blocks and 64 for units: `fetch::ASKS_EACH`); an ask past that
   isn't answered, and is asked again as lost parts are. (With fewer, a

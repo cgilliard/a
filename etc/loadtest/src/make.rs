@@ -1,5 +1,6 @@
 //! `make`: writes a log for `replay`, of load that no network of ours has yet.
 
+use loadtest::files;
 use loadtest::options::time;
 use loadtest::payments::Signer;
 use loadtest::scenario::{Load, OUTPUTS};
@@ -25,6 +26,10 @@ all over the state, which has many.
       --for <time>           how long they come for (default 3m)
       --blocks-every <time>  a block this often (default 15s, or 30s for blocks)
       --mined <n>            payments in each block, besides its reward (default 8)
+      --files <n>            new files of 1 MiB that each block names, up to 15, for the
+                             nodes that fetch them by default (default 0)
+      --stamps <n>           stamps in each block, up to 28326: as many as nodes take
+                             by default (default 0)
       --outputs <n>          the state's size: how many outputs the chain begins with
                              (default 0, or 2000000 for blocks). 180000000 is about
                              what Bitcoin has, and takes 13 GB of disk here too
@@ -85,6 +90,8 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 			"--for" => load.length = millis(Duration::from_secs(12 * 3600))?,
 			"--blocks-every" => load.blocks_every = millis(Duration::from_secs(24 * 3600))?,
 			"--mined" => load.mined = number(0, 5000)?,
+			"--files" => load.files = number(0, files::MOST)?,
+			"--stamps" => load.stamps = number(0, files::STAMPS)?,
 			"--outputs" => load.outputs = number(0, OUTPUTS as usize)? as u64,
 			// (A node has room for 256, and one more comes at the end.)
 			"--hosts" => load.hosts = number(1, 255)?,
@@ -159,7 +166,7 @@ mod tests {
 	#[test]
 	fn options_are_read() {
 		let line = "mempool --rate 45.5 --for 2m --blocks-every 500ms --mined 0 a.log --hosts 9 \
-		            --seed 77 --signatures b --threads 3 --outputs 1000";
+		            --seed 77 --signatures b --threads 3 --outputs 1000 --files 2 --stamps 28326";
 		let options = read(line).unwrap();
 		let load = Load {
 			hosts: 9,
@@ -168,6 +175,8 @@ mod tests {
 			blocks_every: 500,
 			mined: 0,
 			full: false,
+			files: 2,
+			stamps: 28_326,
 			outputs: 1000,
 			seed: 77,
 		};
@@ -193,6 +202,8 @@ mod tests {
 			("mempool --rate 0 a.log", "--rate 0"),
 			("mempool --hosts 256 a.log", "--hosts 256"),
 			("mempool --for 13h a.log", "--for 13h"),
+			("mempool --files 16 a.log", "--files 16"),
+			("mempool --stamps 28327 a.log", "--stamps 28327"),
 			("mempool --blocks-every 0s a.log", "--blocks-every 0s"),
 			("mempool a.log --seed", "--seed"),
 			("blocks a.log --outputs 1000000001", "--outputs 1000000001"),

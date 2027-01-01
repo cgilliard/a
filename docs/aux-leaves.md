@@ -334,8 +334,10 @@ Following a subtree means:
 - **Serve** what we fetched.
 
 `max` is **one byte budget per block** for all the rule fetches **[agreed]**:
-the leaves (37 bytes each) and the hashes on the way down, and with `files`, the
-files too. A file is fetched only if it fits what's left; it's skipped and
+the leaves (37 bytes each) and the hashes between them, and with `files`, the
+files too. The hashes above the subtree aren't counted: how many there are depends on
+what else the block has, and nobody's file is to be skipped for what others put there.
+A file is fetched only if it fits what's left; it's skipped and
 logged otherwise. The default is 1 MiB, the reference's file limit: room for a
 consensus file, or about 28,000 leaves. It's a node setting, not a chain rule: a
 protocol whose users agree on 2 MiB files has them follow with `max=2MiB`.
@@ -547,9 +549,15 @@ It publishes it all the same, as followers can agree on more (`max=`), or on ano
    the next block names it, nor after a restart, while the others beside it go through. And
    refused as it's waited for, as it comes and as it's put in its place: nothing's left of
    it on the disk.*
-5. **Measured:** 15 MiB of new files in each block beside full blocks and 30 payments a
-   second, with the [load test](load-test.md). Requests are to be answered as fast as
-   without, and blocks applied as fast.
+5. **[done]** **Measured:** 15 MiB of new files in each block beside full blocks and 30
+   payments a second, with the [load test](load-test.md#what-it-found). *Requests are
+   answered as fast as without, and blocks applied as fast. All 15 files are passed on
+   within 1.4 s of a peer having them, which is mostly the block being fetched and applied.
+   It showed one fault, now mended: with so much to send at once, some payments asked for
+   waited 0.1 s, and once 0.24 s. And the same with a full slot of stamps too, 28,326 in
+   each block: they're here 0.2 s after the block is applied. That showed another, mended
+   too: a slot was charged for hashes that other slots' leaves were the cause of, so files
+   that just fitted were skipped. CI does this on every push.*
 
 ### Finding a protocol's nodes
 

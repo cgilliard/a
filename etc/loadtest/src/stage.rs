@@ -7,13 +7,17 @@
 //! isn't in the log.
 
 use crate::chain::Block;
+use crate::files::Named;
 use crate::log::{Line, Log, Way};
 use crate::traffic::Id;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ops::RangeInclusive;
+use tabminer::aux_follow::{DEFAULTS, Follows};
+use tabminer::aux_tree::Position;
 use tabminer::domain::Hash;
 use tabminer::packet::{
-	self, Asked, GetBlock, HAVE_MOST, MAX_ASKED, MAX_PACKET_SIZE, MAX_RUNS, NO_ECHO, Run, TX_PARTS,
+	self, Asked, GetBlock, HAVE_MOST, MAX_ASKED, MAX_PACKET_SIZE, MAX_RUNS, NO_ECHO, Run,
+	STATE_PARTS, TX_PARTS,
 };
 
 /// How far hosts are away: so many milliseconds each way.
@@ -27,6 +31,7 @@ const TELLS_AT_ONCE: usize = 8;
 /// many packets back to back.
 const BLOCK_PACE: (u32, u16) = (1 << 20, 4);
 const TX_PACE: (u32, u16) = (1 << 20, 8);
+const FILE_PACE: (u32, u16) = BLOCK_PACE;
 
 /// Numbers that look random, the same each time.
 pub struct Dice(u64);
@@ -173,6 +178,107 @@ impl Stage {
 				self.came(at, host, &ask(id, to, Asked::Block, of, BLOCK_PACE, runs));
 			}
 		}
+	}
+
+	/// `host` follows what nodes do by default, and tells the node so at `at`: so it's told
+	/// what the node has of that.
+	pub fn follows(&mut self, at: u64, host: usize) {
+		let mut follows: Follows = [None; _];
+		for (slot, rule) in follows.iter_mut().zip(&DEFAULTS) {
+			*slot = Some(rule.follow());
+		}
+		let mut out = [0; MAX_PACKET_SIZE];
+		let len = packet::follows(self.hosts[host].node, &follows, &mut out);
+		self.came(at, host, &out[..len]);
+	}
+
+	/// The `tellers` tell the node at `at` that they have what the block `id` commits to,
+	/// `named`. It takes the leaves and the files from the first of them, all at once, when
+	/// it has the block, at `has`, and tells of them: when of the leaves, and of each file.
+	pub fn gives_named(
+		&mut self,
+		(at, has): (u64, u64),
+		tellers: &[usize],
+		id: Hash,
+		named: &Named,
+	) -> (u64, Vec<u64>) {
+		let mut out = [0; MAX_PACKET_SIZE];
+		for (n, &host) in tellers.iter().enumerate() {
+			let has = (&id, Position::ROOT, true);
+			let len = packet::have_leaves(self.hosts[host].node, has, &mut out);
+			let after = if n == 0 { 0 } else { self.dice.of(0..=500) };
+			self.came(at + after, host, &out[..len]);
+		}
+		let host = tellers[0];
+		let ours = self.hosts[host].ours;
+		let mut told = has;
+		for (at, answer) in &named.parts() {
+			told = self.gives_piece(has, host, (Asked::Leaves(*at), id), answer);
+		}
+		let len = packet::have_leaves(ours, (&id, Position::ROOT, false), &mut out);
+		self.sent(told, host, &out[..len]);
+		let mut had = Vec::new();
+		for (file, leaf) in named.files.iter().zip(&named.leaves) {
+			let mut now = told;
+			for (part, answer) in &file.parts {
+				now = self.gives_piece(told, host, (Asked::File(*part), file.hash), answer);
+			}
+			let len = packet::have_leaves(ours, (&id, leaf.at, true), &mut out);
+			self.sent(now, host, &out[..len]);
+			had.push(now);
+		}
+		(told, had)
+	}
+
+	/// The node asks `host` for a piece of leaves or a file at `at`, which is `answer`. When
+	/// it has it.
+	fn gives_piece(
+		&mut self,
+		at: u64,
+		host: usize,
+		(asked, of): (Asked, Hash),
+		answer: &[u8],
+	) -> u64 {
+		let (id, to) = (self.dice.bytes(), self.hosts[host].ours);
+		let count = packet::parts_of(answer.len());
+		let run = Run { first: 0, count };
+		self.sent(at, host, &ask(id, to, asked, (of, 0), FILE_PACE, run));
+		let has = at + 2 * self.hosts[host].away;
+		let mut out = [0; MAX_PACKET_SIZE];
+		for seq in 0..count {
+			let len = packet::piece_fragment((asked.parts(), id), answer, seq, &mut out);
+			self.came(has, host, &out[..len]);
+		}
+		has + 1
+	}
+
+	/// So many of the first `hosts` as `takes` ask for each of `parts`, all there are of
+	/// `of`, a block's leaves or a file, which the node told of at `told`: for each part
+	/// others, as a node takes either from several at once.
+	pub fn takes_parts(
+		&mut self,
+		told: u64,
+		(takes, hosts): (usize, usize),
+		of: Hash,
+		parts: impl Iterator<Item = Asked>,
+	) {
+		for (n, asked) in parts.enumerate() {
+			for host in self.dice.some(takes, hosts) {
+				// (What's below the first part is asked for once that's here.)
+				let after = if n == 0 { 0 } else { self.dice.of(0..=400) };
+				self.takes_piece(told + after, host, (asked, of));
+			}
+		}
+	}
+
+	fn takes_piece(&mut self, told: u64, host: usize, (asked, of): (Asked, Hash)) {
+		let (id, to) = (self.dice.bytes(), self.hosts[host].node);
+		let at = told + 2 * self.hosts[host].away + self.dice.of(0..=20);
+		let run = Run {
+			first: 0,
+			count: STATE_PARTS,
+		};
+		self.came(at, host, &ask(id, to, asked, (of, 0), FILE_PACE, run));
 	}
 
 	/// The `tellers` tell the node of the transaction `tx`, whose id is `id`. It

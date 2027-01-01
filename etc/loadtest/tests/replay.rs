@@ -199,7 +199,7 @@ fn a_node_takes_payments_and_blocks_that_were_made() {
 }
 
 /// Blocks as full as they may be, which spend from all over a state that's
-/// filled before.
+/// filled before, and have files and stamps that the node takes and passes on.
 #[test]
 fn a_node_takes_full_blocks_that_were_made() {
 	let program = program();
@@ -220,6 +220,7 @@ fn a_node_takes_full_blocks_that_were_made() {
 			"10s",
 		])
 		.args(["--blocks-every", "5s", "--mined", "1", "--hosts", "12"])
+		.args(["--files", "2", "--stamps", "3000"])
 		.arg(&log)
 		.status();
 	assert!(made.unwrap().success());
@@ -229,6 +230,10 @@ fn a_node_takes_full_blocks_that_were_made() {
 	assert!(first.ends_with(&args[2..].join(" ")), "{first}");
 	let said = replay(&log, port, &["--ended", "0"]);
 	assert!(said.contains("20 told of; the node passed on 20,"));
+	// All that a node asks for to have a file is in the log.
+	assert!(said.contains("Files: 4 told of; the node passed on 4,"));
+	assert!(said.contains("leaves, by the part: 32 told of; the node passed on 32,"));
+	assert!(said.contains("It asked for what isn't in the log: none."));
 	// (The first came too soon to have any of them.)
 	assert!(said.contains("19 transactions. Of the log's 19, 0 missing; and 0 others."));
 	assert!(node.tip().starts_with("Block 4 "));

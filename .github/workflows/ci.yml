@@ -357,7 +357,7 @@ jobs:
   # blocks. It fails on a lost payment, a wrong answer, a connection ended, or a
   # wait past the limits in run.sh. (scale.yml has a longer one every night, beside
   # an older node.) What it measured is in the run's summary. Once with nearly empty
-  # blocks, and once with full ones.
+  # blocks, and once with full ones that have all the files and stamps nodes take.
   full-pool:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest

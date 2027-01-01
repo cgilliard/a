@@ -2,6 +2,7 @@
 //! `docs/load-test.md`.
 
 pub mod chain;
+pub mod files;
 pub mod log;
 #[cfg(test)]
 mod made;

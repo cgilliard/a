@@ -7,7 +7,7 @@
 
 use crate::measure::Measured;
 use crate::memory::{Memory, Process};
-use crate::traffic::{Do, Id, Store, Tip, Told, Traffic, batch};
+use crate::traffic::{Do, Id, Said, Store, Tip, Told, Traffic, batch};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -229,6 +229,8 @@ struct Play<'a> {
 	jobs: BinaryHeap<Reverse<(Instant, Job)>>,
 	/// What the node has told of, and when it first did.
 	told: HashMap<Told, Instant>,
+	/// What it has said it has of leaves and files.
+	shared: HashSet<Said>,
 	/// The asks that wait for the node to tell of what they're for.
 	held: Vec<(Told, Held)>,
 	/// What each host's asks are to be answered, by their IDs, if the logs
@@ -263,6 +265,7 @@ impl<'a> Play<'a> {
 			hosts: sockets.iter().map(host).collect(),
 			jobs: BinaryHeap::new(),
 			told: HashMap::new(),
+			shared: HashSet::new(),
 			held: Vec::new(),
 			expected: HashMap::new(),
 			below: Some(below),
@@ -333,6 +336,7 @@ impl<'a> Play<'a> {
 			&& !self.jobs.iter().any(asks)
 			&& self.so_far.measured.is_done()
 			&& self.traffic.measured.lost(&self.so_far.measured) == 0
+			&& self.traffic.measured.lost_files(&self.so_far.measured) == 0
 			&& (self.traffic.pool.as_ref())
 				.is_none_or(|pool| pool.ids.is_subset(&self.so_far.pool))
 			&& self.hosts.iter().all(idle)
@@ -421,7 +425,15 @@ impl<'a> Play<'a> {
 			.flatten()
 		{
 			let at = self.at(now);
-			self.so_far.measured.offered(id, at);
+			self.so_far.measured.offered(Told::Tx(id), at);
+		}
+		if let (Some(Type::HaveLeaves), true) = (Type::from_u8(packet[1]), number.is_some())
+			&& let Some(said) = packet::read_have_leaves(&packet)
+		{
+			let at = self.at(now);
+			for what in self.traffic.store.shared(&said) {
+				self.so_far.measured.offered(what, at);
+			}
 		}
 		self.say(event.host, &packet);
 	}
@@ -571,15 +583,22 @@ impl<'a> Play<'a> {
 				let shows = pool.is_some_and(|pool| pool.host == host);
 				for (id, _) in have.into_iter().flatten() {
 					self.told(Told::Tx(id), now);
-					self.so_far.measured.passed_on(id, at);
+					self.so_far.measured.passed_on(Told::Tx(id), at);
 					if shows {
 						self.so_far.pool.insert(id);
 					}
 				}
 			}
 			Type::HaveLeaves if header.id == ours => {
-				if let Some((block, ..)) = packet::read_have_leaves(bytes) {
-					self.told(Told::Leaves(block), now);
+				// (It says so to each that follows: once is enough, as it's the first that
+				// counts.)
+				let said = packet::read_have_leaves(bytes);
+				let at = self.at(now);
+				if let Some(said) = said.filter(|said| self.shared.insert(*said)) {
+					for what in self.traffic.store.shared(&said) {
+						self.told(what, now);
+						self.so_far.measured.passed_on(what, at);
+					}
 				}
 			}
 			_ => match packet::read_get_block(bytes) {

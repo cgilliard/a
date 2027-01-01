@@ -27,7 +27,7 @@ pub struct Numbers {
 
 impl Numbers {
 	/// Those of `played`: until the first part of each kind of ask's answer, and
-	/// until blocks and transactions were passed on.
+	/// until blocks, transactions, files and leaves were passed on.
 	pub fn of(played: &Played) -> Self {
 		let mut numbers = Self {
 			peak: played.memory.map(|memory| memory.peak),
@@ -38,6 +38,8 @@ impl Numbers {
 		}
 		numbers.add("a block passed on", &played.measured.blocks().0);
 		numbers.add("a payment passed on", &played.measured.transactions().1);
+		numbers.add("a file passed on", &played.measured.files().1);
+		numbers.add("leaves passed on", &played.measured.leaves().1);
 		numbers
 	}
 
@@ -131,6 +133,7 @@ mod tests {
 	use super::*;
 	use crate::measure::Measured;
 	use crate::memory::Memory;
+	use crate::traffic::Told;
 	use tabminer::packet::{self, Header};
 
 	fn numbers(times: &[(&str, u64)]) -> Numbers {
@@ -151,8 +154,8 @@ mod tests {
 		measured.asked(0, ms(10), ask);
 		measured.answered(0, ms(17), &pong);
 		for (id, took) in [(1, 100), (2, 300), (3, 200)] {
-			measured.offered([id; 32], ms(0));
-			measured.passed_on([id; 32], ms(took));
+			measured.offered(Told::Tx([id; 32]), ms(0));
+			measured.passed_on(Told::Tx([id; 32]), ms(took));
 		}
 		let played = Played {
 			measured,

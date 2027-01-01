@@ -1,7 +1,7 @@
 //! What's measured, the same way of a log and of its replay: how long the
 //! node took to answer each thing it was asked, and to pass each block on.
 
-use crate::traffic::{Id, blocks_id};
+use crate::traffic::{Id, Told, blocks_id};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tabminer::domain::Hash;
@@ -46,11 +46,12 @@ pub struct Measured {
 	/// repeats.
 	open: HashMap<(usize, u8, Id), usize>,
 	blocks: HashMap<Hash, Block>,
-	transactions: HashMap<Hash, Passed>,
+	/// Transactions, files, and what there is to ask for of blocks' leaves.
+	passed: HashMap<Told, Passed>,
 }
 
-/// A transaction: when a host first told the node of it, and when the node
-/// first told of it.
+/// A transaction, a file or some leaves: when a host first told the node of it, and when the
+/// node first told of it.
 #[derive(Debug, Default)]
 struct Passed {
 	offered: Option<Duration>,
@@ -130,30 +131,39 @@ impl Measured {
 		self.blocks.entry(block).or_default().told.get_or_insert(at);
 	}
 
-	/// A host told the node of the transaction `id`.
-	pub fn offered(&mut self, id: Hash, at: Duration) {
-		let passed = self.transactions.entry(id).or_default();
+	/// A host told the node of `what`, anything but a block.
+	pub fn offered(&mut self, what: Told, at: Duration) {
+		let passed = self.passed.entry(what).or_default();
 		passed.offered.get_or_insert(at);
 	}
 
-	/// The node told a host of the transaction `id`.
-	pub fn passed_on(&mut self, id: Hash, at: Duration) {
-		let passed = self.transactions.entry(id).or_default();
+	/// The node told a host of `what`, anything but a block.
+	pub fn passed_on(&mut self, what: Told, at: Duration) {
+		let passed = self.passed.entry(what).or_default();
 		passed.told.get_or_insert(at);
-	}
-
-	/// Whether the node told of the transaction `id`.
-	fn has_passed_on(&self, id: &Hash) -> bool {
-		self.transactions
-			.get(id)
-			.is_some_and(|tx| tx.told.is_some())
 	}
 
 	/// How many transactions the hosts told of, and of each that the node
 	/// passed on, how long until it did.
 	pub fn transactions(&self) -> (usize, Times) {
-		let offered = self.transactions.values().filter(|tx| tx.offered.is_some());
-		let took = |tx: &Passed| Some(tx.told?.saturating_sub(tx.offered?));
+		self.all_passed(|what| matches!(what, Told::Tx(_)))
+	}
+
+	/// The same of files. (A node takes one only once it has applied the block that
+	/// names it: so that's in how long it took.)
+	pub fn files(&self) -> (usize, Times) {
+		self.all_passed(|what| matches!(what, Told::File(_)))
+	}
+
+	/// The same of blocks' leaves, by what there is to ask for of them.
+	pub fn leaves(&self) -> (usize, Times) {
+		self.all_passed(|what| matches!(what, Told::Leaves(..)))
+	}
+
+	fn all_passed(&self, is: impl Fn(&Told) -> bool) -> (usize, Times) {
+		let these = self.passed.iter().filter(|(what, _)| is(what));
+		let offered = these.filter_map(|(_, passed)| passed.offered.is_some().then_some(passed));
+		let took = |passed: &Passed| Some(passed.told?.saturating_sub(passed.offered?));
 		let mut told = Times(offered.clone().filter_map(took).collect());
 		told.0.sort_unstable();
 		(offered.count(), told)
@@ -162,11 +172,37 @@ impl Measured {
 	/// How many transactions of the hosts' this node passed on that `other`
 	/// didn't.
 	pub fn lost(&self, other: &Self) -> usize {
-		let ours = self.transactions.iter();
-		ours.filter(|(id, tx)| {
-			tx.offered.is_some() && tx.told.is_some() && !other.has_passed_on(id)
+		self.all_lost(other, |what| matches!(what, Told::Tx(_)))
+	}
+
+	/// The same of files, and of what there is to ask for of leaves.
+	pub fn lost_files(&self, other: &Self) -> usize {
+		self.all_lost(other, |what| {
+			matches!(what, Told::File(_) | Told::Leaves(..))
 		})
-		.count()
+	}
+
+	fn all_lost(&self, other: &Self, is: impl Fn(&Told) -> bool) -> usize {
+		let told = |passed: &Passed| passed.told.is_some();
+		let ours = self.passed.iter().filter(|(what, _)| is(what));
+		ours.filter(|(_, passed)| passed.offered.is_some() && told(passed))
+			.filter(|(what, _)| !other.passed.get(what).is_some_and(told))
+			.count()
+	}
+
+	/// Every ask, a line each: when it was sent, in milliseconds, its kind, which host's
+	/// it was, and how long until the first part came and until the last, in
+	/// microseconds: `-`, if it didn't.
+	pub fn waits(&self) -> String {
+		let asks = self.asks.iter().map(|ask| {
+			let took = |at: Option<Duration>| match at {
+				Some(at) => at.saturating_sub(ask.at).as_micros().to_string(),
+				None => "-".to_string(),
+			};
+			let (at, first, last) = (ask.at.as_millis(), took(ask.first), took(ask.last));
+			format!("{at} {} {} {first} {last}\n", ask.kind, ask.host)
+		});
+		asks.collect()
 	}
 
 	/// Of each kind of ask: how they went.
@@ -298,6 +334,8 @@ mod tests {
 		ask(&mut measured, 0, 10, 1, (1, 9));
 		ask(&mut measured, 1, 10, 1, (0, 2));
 		measured.answered(0, ms(13), &part(1, 1, 3));
+		let waits = "10 GET_BLOCK 0 3000 -\n10 GET_BLOCK 1 - -\n";
+		assert_eq!(measured.waits(), waits);
 		measured.answered(0, ms(14), &part(1, 1, 3));
 		measured.answered(0, ms(17), &part(1, 2, 3));
 		measured.answered(1, ms(20), &part(1, 0, 3));
@@ -340,17 +378,24 @@ mod tests {
 	fn a_transaction_is_passed_on_or_lost() {
 		let (mut log, mut now) = (Measured::default(), Measured::default());
 		for (id, at) in [(1, 100), (2, 100), (3, 100), (1, 150)] {
-			log.offered([id; 32], ms(at));
-			now.offered([id; 32], ms(at));
+			for what in [Told::Tx([id; 32]), Told::File([id; 32])] {
+				log.offered(what, ms(at));
+				now.offered(what, ms(at));
+			}
 		}
 		// The third isn't by either, and the fourth was the node's own.
 		for (id, at) in [(1, 300), (2, 200), (4, 200), (1, 400)] {
-			log.passed_on([id; 32], ms(at));
+			log.passed_on(Told::Tx([id; 32]), ms(at));
+			log.passed_on(Told::File([id; 32]), ms(at + 5));
 		}
-		now.passed_on([2; 32], ms(130));
+		now.passed_on(Told::Tx([2; 32]), ms(130));
 		assert_eq!(log.transactions(), (3, Times(vec![ms(100), ms(200)])));
 		assert_eq!(now.transactions(), (3, Times(vec![ms(30)])));
 		assert_eq!((log.lost(&now), now.lost(&log)), (1, 0));
+		// Files by themselves, though one be named as a transaction is.
+		assert_eq!(log.files(), (3, Times(vec![ms(105), ms(205)])));
+		assert_eq!(now.files(), (3, Times::default()));
+		assert_eq!((log.lost_files(&now), now.lost_files(&log)), (2, 0));
 	}
 
 	#[test]
