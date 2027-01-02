@@ -192,7 +192,7 @@ pub enum Code {
 	FillBlocksWithProofs,
 	/// `--debug-fill-blocks` with `--debug-genesis-outputs`.
 	FillBlocksWithoutState,
-	/// `--debug-full-blocks` without `--debug-fill-blocks`, or enough outputs to spend.
+	/// `--debug-full-blocks` with no such block to make, or too few outputs to spend.
 	FullBlocksWithoutOutputs,
 	/// The dev network's first state was left half made, as the node was
 	/// stopped while making it.
@@ -465,7 +465,7 @@ impl fmt::Display for Code {
 				"--debug-fill-blocks needs the state: not with --debug-genesis-outputs",
 			),
 			Code::FullBlocksWithoutOutputs => f.write_str(
-				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 25402",
+				"--debug-full-blocks needs --debug-fill-outputs of 25402 at least, and --debug-fill-blocks, or mining with --no-proofs",
 			),
 			Code::VerboseWithoutRequestLog => {
 				f.write_str("--verbose-request-log is of the request log: not with --disable-request-log")
@@ -850,7 +850,7 @@ mod tests {
 			),
 			(
 				Code::FullBlocksWithoutOutputs,
-				"--debug-full-blocks needs --debug-fill-blocks, and --debug-fill-outputs for each to spend 25402",
+				"--debug-full-blocks needs --debug-fill-outputs of 25402 at least, and --debug-fill-blocks, or mining with --no-proofs",
 			),
 			(
 				Code::VerboseWithoutRequestLog,

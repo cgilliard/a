@@ -1686,6 +1686,16 @@ payment never waits for a block being applied; all its memory made at startup.
      block's height, and of how old its outputs are in it. What's refused
      for the state isn't kept as seen, as a block may change it: see what
      comes early, below.
+
+     **A few at a time [proposed, built 2027-01-02].** One of 128 KiB may spend 4,158
+     outputs, all of them its maker's but for the last, which isn't there. It's refused
+     only once all are looked up, which takes 0.15 s; and as that's not for good, and costs
+     its maker nothing, it can be given again and again. So whatever spends more than 32, and
+     all that comes from a peer that isn't [trusted](#relaying), is held to the state 32
+     lookups at a time, in turn with the others that are, and with other peers' packets
+     between. There are at most 10,000 such lookups a second, whoever sends what: 31 to
+     43 µs each, so less than half of the thread's time. A trusted peer's payment never
+     waits for them. If a block comes meanwhile, it's begun again.
 - **No chains of unconfirmed transactions:** a block can't spend what it
   makes, so the pool doesn't keep what spends what's in it.
 - **A block taken:** what spent any of the block's inputs goes, to a shelf
@@ -1777,14 +1787,30 @@ new to it. **Proposed:**
   the peer it's from, so nobody else is to be able to make one. (If they were a count,
   anyone could learn it by telling a node of an id and reading the ask that comes, and
   then have it ban another of its peers with one forged packet.)
-- **Asking:** an id told of is asked of the first peer that told it (eight
-  are kept), all its parts at once, at 1 MiB/s; if that peer sends nothing
-  for 2 s, or answers `NO_BLOCK`, or goes, it's asked of the next, and
-  begun again: a transaction's parts all come from one peer. At most 32
+- **Asking:** an id told of is asked of one peer that told it, all its parts at
+  once, at 1 MiB/s. If that peer sends nothing for 2 s (half a second, if there's
+  another to ask), hasn't sent all of it in 10, answers `NO_BLOCK` or goes, it's asked of
+  another, and begun again: a transaction's parts all come from one peer. At most 32
   transactions are being fetched at once, 4 from any one peer: rooms of
   96 parts, 4.2 MB in all. At most 4,096 ids wait to be asked for, 64
   first told of by any one peer. Of a length below the smallest
   transaction (190 bytes), or above `--max-tx`, an id isn't asked for.
+- **Who's asked [proposed, built 2027-01-02].** Anyone can be the first to tell of a
+  payment, and then not give it. So peers that have given payments come first:
+  - A peer is **trusted** once it has given one that the pool took. It's asked for as
+    many at once as it has given, up to 4. Each time it doesn't give what it's asked for,
+    or gives one that the state is against, that's halved, down to none.
+  - What a trusted peer tells of is asked of it at once, whoever told of it before.
+  - **The others** are asked only for what no trusted peer has told of, one payment at a
+    time each. One that failed since it last gave anything is asked only for what nobody
+    else has told of within a second. Together they have half of the 32 rooms at most,
+    and half of the places to wait, an equal part each: 8 with 256 peers.
+  - All that told of a payment are remembered, a bit for each, and asked in turn. So
+    however many don't give it, whoever does is asked in the end.
+
+  Until then the first 8 that told of a payment were remembered, and asked in the order
+  they told. Ten connections that told of each payment first and gave none all but
+  stopped them: [what the load test found](load-test.md#what-it-found).
 - **The queue:** transactions' messages (`HAVE`, `TX_FRAGMENT`) go to the
   [mempool thread](#mempool-thread) by a queue of its own (1,024 packets), so they
   never crowd out blocks', nor wait for them. `GET_TX` is answered by the
@@ -1801,7 +1827,8 @@ a fee or an output below our rules (other nodes may set theirs lower), an
 input that isn't there (it may have been spent in a block we haven't seen),
 a full pool, a replacement that loses, or one already known. The cheap
 checks come before the state and the signatures, so a refused transaction
-costs little.
+costs little. But a peer that gives one that the state is against, or doesn't give one that
+it told of, isn't [trusted](#relaying) as much after that, and is asked later than others.
 
 ### Mining from the pool
 
@@ -2314,9 +2341,12 @@ otherwise.
   only the headers, whose work is for the chain's proof to state, so it isn't
   done. Nor does each wait for the disk. So a year of them takes about a minute
   to make.
-- `--debug-full-blocks` (with `--debug-fill-blocks`, and `--debug-fill-outputs` for
-  enough of them): each of those blocks is as full as one may be. It spends 25,402 of
-  the first outputs, from all over the state and each once, and makes as many.
+- `--debug-full-blocks` (with `--no-proofs`, and `--debug-fill-outputs`): each of those
+  blocks is as full as one may be, and so is each that the node mines, for as long as it
+  runs. It spends 25,402 of the first outputs, from all over the state and each once, and
+  makes as many. Once all of those are spent, it's the turn of the ones those blocks made,
+  and so on: so the state stays as large as it was. Those mined have a full slot of stamps
+  too.
 
 **The full sync test** (`tests/scale.rs`, `a_fresh_node_takes_a_large_state`)
 runs two nodes, each its own process, at 127.0.0.1: one writes the first
@@ -2342,6 +2372,17 @@ runs it at 2 million outputs for every push, and
 every night on every platform at 180 million. (The storage benchmark,
 `tests/store_bench.rs`, times the state alone, with blocks of other kinds too, and
 undoing them.)
+
+**The long run** (`tests/long_run.rs`) is of nodes that run on, for as many hours as it's
+told: to see that nothing grows, and nothing gets slower. One node mines a full block
+every 10 seconds, and another follows it. Now and then that's killed, and started again a
+few blocks later; and now and then a new node comes, takes the state and the blocks from
+it, follows for a while, and goes. It fails if one of them stops, has another block than
+the miner, or falls more than 5 behind; if the memory of one that follows grows by more
+than 8 MB, or passes what we say one needs; if its files still grow once it has the 1,008
+blocks it keeps; or if a block takes three times as long to apply in the end as it did at
+first. CI runs it for 5 minutes for every push, and for 5 hours every week (`long.yml`),
+which is some 1,500 blocks.
 
 **The header sync test** (`tests/scale.rs`, `a_new_node_syncs_a_year_of_headers`)
 runs two nodes likewise, without proofs: one makes a chain of a year of blocks
@@ -2898,9 +2939,10 @@ transactions to the state as it was just before that block.
 - **It follows the chain by itself.** It looks which block the state is after, and
   goes there from the last one it followed: down to where the two chains part, if they
   do, and up through the blocks. Being woken only makes it look sooner.
-- **A block's payments go a few at a time:** 128, about a millisecond, and then it
-  looks for packets again. What comes meanwhile was held to the state after the block,
-  so it isn't touched by what's left to do.
+- **Long work is done a few at a time:** a block's payments go 128 at once, about a
+  millisecond; what spends much is [held to the state](#the-pool) 32 lookups at once; and
+  so is what waits for a block. Then it looks for packets again. What comes meanwhile was
+  held to the state after the block, so it isn't touched by what's left to do.
 - **For that moment** the pool still has what the block took, which may stand in the
   way of what comes: an update of a name, when the block has the one before; or
   anything, if the pool is full. Those wait, in the room for what comes early, till
@@ -3831,6 +3873,7 @@ and correctness comes from always being able to recover from that.
 | Storage tests at full size (`slow_store_…`), in a CI job of their own; `cargo test` does a little of each | done |
 | The dev network (`dev`, the `dev` feature): a first header of many outputs, written or only their root, sync points closer, mining to a height, blocks without proofs (`--no-proofs`); and the full sync test (`tests/scale.rs`), a new node taking a state from another by the real proof, in CI at 2 million outputs and every night at 180 million on every platform | done |
 | The full blocks test (`tests/scale.rs`): a node with a large state takes full blocks from another that made them as it started (`--debug-full-blocks`), and says how long each took to apply, in CI at 2 million outputs and every night at 180 million on every platform | done |
+| The long run (`tests/long_run.rs`): a node that mines full blocks for as long as it runs (`--debug-full-blocks`), one that follows it and is killed now and then, and new ones that come; for 5 minutes in CI, and for 5 hours every week | done |
 | The header sync test (`tests/scale.rs`): a new node syncs a year of headers from another that made them as it started (`--debug-fill-blocks`), in CI and every night on every platform | done |
 | Payment channels between three nodes of the dev network, made of policies as other wallets would (`tests/channels.rs`), with blocks proven and not, in a CI job of their own: see [Policies](policies.md) | done |
 | Reading pages ahead (`read_ahead`) | done, used by `state` |

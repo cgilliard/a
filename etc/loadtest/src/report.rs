@@ -249,6 +249,17 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 			 {node} of the node's, {hosts} of the hosts'."
 		));
 	}
+	for did in &played.hostile {
+		line(format!(
+			"Hostile, {}: {} connections, {} of them ended by the node; {} packets sent; and \
+			 it sent them {}.",
+			did.name(),
+			did.connected,
+			did.ended,
+			did.sent,
+			counts(&did.got)
+		));
+	}
 	if let Some(memory) = &played.memory {
 		line(format!(
 			"The node's memory: {} at its peak; {} as this began, and {} at its end.",
@@ -290,6 +301,10 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 	}
 	if traffic.tip.is_some() && played.tip.map(|tip| tip.id) != traffic.tip.map(|tip| tip.id) {
 		faults.push("the node didn't come to the tip the log ends with".to_string());
+	}
+	for did in played.hostile.iter().filter(|did| did.in_vain()) {
+		let name = did.name();
+		faults.push(format!("hostile hosts ({name}) did nothing to the node"));
 	}
 	let lost = traffic.measured.lost(&played.measured);
 	if lost > limits.lost {

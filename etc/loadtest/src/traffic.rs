@@ -95,6 +95,8 @@ pub struct Traffic {
 	pub length: Duration,
 	/// The transactions a node had at the end, if there's a host that shows it.
 	pub pool: Option<Pool>,
+	/// Those that are for hostile hosts to give.
+	pub costly: Vec<Vec<u8>>,
 }
 
 /// All the transactions a node has, as it tells a host that connects.
@@ -194,6 +196,7 @@ impl Traffic {
 			return;
 		};
 		let others = self.measured.transactions().0 > 0;
+		self.costly.extend_from_slice(&log.costly);
 		let mut hosts: HashMap<SocketAddrV4, Host> = HashMap::new();
 		// Which numbers connections were made with.
 		let mut shook: HashSet<(SocketAddrV4, Id)> = HashSet::new();

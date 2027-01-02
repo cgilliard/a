@@ -52,6 +52,9 @@ const SPLIT: usize = 28_000;
 const _: () = assert!(SPEND + (SPLIT + 1) * OUTPUT <= MAX_BODY);
 /// How many bytes a payment of one coin and two outputs is.
 const PAYMENT: usize = 6_400;
+/// How many coins a costly transaction ([`Load::costly`]) lists: as many as fit in the longest
+/// that nodes relay.
+const LISTED: usize = 4_158;
 /// How long after its transactions were given a block may have them, in
 /// milliseconds: whoever mined it had to hear of them too.
 const HEARD: u64 = 5_000;
@@ -85,6 +88,11 @@ pub struct Load {
 	pub reorg: usize,
 	/// How many outputs the chain begins with: the size of the state.
 	pub outputs: u64,
+	/// How many transactions it has for hostile hosts to give (`hostile::Kind::Costly`): as
+	/// long as any may be, signed, and each spends the same [`LISTED`] coins, of which the last
+	/// isn't what it says. So a node that holds one to the state looks all of them up, and
+	/// then refuses it.
+	pub costly: usize,
 	pub seed: u64,
 }
 
@@ -102,6 +110,7 @@ impl Load {
 			stamps: 0,
 			reorg: 0,
 			outputs: 0,
+			costly: 0,
 			seed: 1,
 		}
 	}
@@ -125,7 +134,7 @@ impl Load {
 	pub fn about(&self) -> String {
 		format!(
 			"{}: {} payments, {} a second; a block every {} s, with {} of them{}{}{}{}; \
-			 {} hosts; {} outputs before; seed {}",
+			 {} hosts; {} outputs before{}; seed {}",
 			if self.full { "blocks" } else { "mempool" },
 			self.payments(),
 			self.rate,
@@ -149,8 +158,17 @@ impl Load {
 			},
 			self.hosts,
 			self.outputs,
+			match self.costly {
+				0 => String::new(),
+				costly => format!("; {costly} costly transactions"),
+			},
 			self.seed
 		)
+	}
+
+	/// How many coins it needs: one for each payment, and then those the costly ones list.
+	fn coins(&self) -> usize {
+		self.payments() + if self.costly > 0 { LISTED } else { 0 }
 	}
 
 	/// How many hosts tell of each transaction: half of them, as of two that are connected
@@ -204,10 +222,11 @@ impl Load {
 				"{blocks} full blocks spend {least} outputs, and there are {outputs}"
 			));
 		}
-		let changes = count.min(SPLIT) + 2 + 2 * self.mined;
+		let changes = self.coins().min(SPLIT) + 2 + 2 * self.mined;
 		let mut chain = Chain::new(signer.address, changes, self.outputs)?;
 		let mut now = 6_000;
-		let coins = self.split(&mut stage, &mut chain, signer, &mut now)?;
+		let mut coins = self.split(&mut stage, &mut chain, signer, &mut now)?;
+		let listed = coins.split_off(count);
 
 		// By dice of their own: so a log with other hosts or more payments begins
 		// with the same ones, and their signatures are used again.
@@ -215,6 +234,9 @@ impl Load {
 		let drafts = coins.iter().map(|coin| payment(&mut dice, signer, coin));
 		let drafts = drafts.collect::<Result<Vec<_>, _>>()?;
 		let payments = signer.sign(drafts).map_err(|error| error.to_string())?;
+		let costly = (0..self.costly as u64).map(|n| costly(signer, &listed, n));
+		let costly = costly.collect::<Result<Vec<_>, _>>()?;
+		let costly = signer.sign(costly).map_err(|error| error.to_string())?;
 
 		// Of their own too, as they're made.
 		let shares = Shares {
@@ -267,10 +289,13 @@ impl Load {
 				stage.takes_parts(had, take, file.hash, parts);
 			}
 		}
-		Ok(stage.ends(told + 1_000))
+		Ok(Log {
+			costly,
+			..stage.ends(told + 1_000)
+		})
 	}
 
-	/// Blocks that give `signer` a coin for each payment: the outputs, and where
+	/// Blocks that give `signer` the coins it needs: the outputs, and where
 	/// they are. `now` is when the first comes, and then when all have.
 	fn split(
 		&self,
@@ -280,14 +305,14 @@ impl Load {
 		now: &mut u64,
 	) -> Result<Vec<Input>, String> {
 		let mut coins = Vec::new();
-		while coins.len() < self.payments() {
+		while coins.len() < self.coins() {
 			let reward_at = chain.next();
 			let block = chain.block(&[])?;
 			self.pass_on(stage, *now, &block);
 			let new = new_coins(chain.height()).expect("a block that makes coins");
 			let reward = Input::of(reward_at, &output(&signer.address, new, &[0; 16]));
 			// (What's left is the next miner's: no less than the fee it owes.)
-			let count = SPLIT.min(self.payments() - coins.len());
+			let count = SPLIT.min(self.coins() - coins.len());
 			let coin = output(&signer.address, (new - COIN) / SPLIT as u64, &[0; 16]);
 			let draft = Draft::new(&[(signer.address, reward)], &vec![coin; count]);
 			let draft = draft.map_err(|error| error.to_string())?;
@@ -461,6 +486,25 @@ fn payment(dice: &mut Dice, signer: &Signer, coin: &Input) -> Result<Draft, Stri
 	Ok(draft)
 }
 
+/// The `n`th costly transaction ([`Load::costly`]), which spends `coins`, of `signer`'s.
+fn costly(signer: &Signer, coins: &[Input], n: u64) -> Result<Draft, String> {
+	let mut coins: Vec<_> = coins.iter().map(|coin| (signer.address, *coin)).collect();
+	let (_, last) = coins.last_mut().expect("coins to list");
+	last.value -= 1;
+	let all: u64 = coins.iter().map(|(_, coin)| coin.value).sum();
+	let rules = Rules::DEFAULT;
+	let pays = output(
+		&signer.address,
+		all - 2 * rules.min_fee * rules.max_tx as u64 - n,
+		&[0; 16],
+	);
+	let draft = Draft::new(&coins, &[pays]).map_err(|error| error.to_string())?;
+	let left = rules.max_tx - draft.as_bytes().len();
+	// (A position, a value and a memo each.)
+	assert!(left < 6 + 8 + 16, "room for more: {left}");
+	Ok(draft)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -483,6 +527,7 @@ mod tests {
 		stamps: 0,
 		reorg: 0,
 		outputs: 0,
+		costly: 0,
 		seed: 3,
 	};
 
@@ -585,6 +630,44 @@ mod tests {
 		let ids = traffic.store.transactions();
 		assert_eq!(ids.len(), 24);
 		assert!(pool.ids.iter().all(|id| ids.contains(id)));
+	}
+
+	/// The costly ones are as long as any may be, signed, and each another; and what they
+	/// spend is there, but for the last, which isn't what they say. The payments are the same
+	/// as without them.
+	#[test]
+	fn costly_transactions_list_all_they_can() {
+		let mut signer = Signer::new(SMALL.seed, 8);
+		SMALL.log(&mut signer).unwrap();
+		let made = signer.made;
+		let load = Load { costly: 2, ..SMALL };
+		let log = load.log(&mut signer).unwrap();
+		// (The split, which is another's, and they.)
+		assert_eq!(signer.made, made + 1 + 2);
+		let coins = {
+			let mut chain = Chain::new(signer.address, load.coins() + 8, 0).unwrap();
+			let (mut stage, mut now) = (Stage::new(load.seed), 0);
+			(0..load.hosts).for_each(|_| _ = stage.joins(0));
+			load.split(&mut stage, &mut chain, &mut signer, &mut now)
+				.unwrap()
+		};
+		let ids = log.costly.iter().map(|bytes| {
+			assert!(bytes.len() <= Rules::DEFAULT.max_tx);
+			let tx = read(bytes);
+			assert!(tx.verify(&MAIN).is_ok());
+			let fee = Rules::DEFAULT.min_fee * bytes.len() as u64;
+			assert!(tx.fee().unwrap() >= fee);
+			let spends: Vec<_> = tx.spends().collect();
+			assert_eq!(spends.len(), LISTED);
+			let there = |(at, spent): &(u64, Output)| {
+				let coin = coins.iter().find(|coin| coin.position == *at).unwrap();
+				*spent == output(&signer.address, coin.value, &coin.memo)
+			};
+			assert!(spends[..LISTED - 1].iter().all(there));
+			assert!(!there(&spends[LISTED - 1]));
+			tx.commitment(&MAIN)
+		});
+		assert_eq!(ids.collect::<HashSet<_>>().len(), 2);
 	}
 
 	/// Two blocks come at once, and then three that go on from before them; and one more

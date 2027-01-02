@@ -290,6 +290,8 @@ jobs:
   # each with all the files and stamps nodes take, and of 30 payments a second. It fails
   # as CI's "full blocks" does, past the limits in run.sh.
   #
+  # The same beside hostile hosts, which aren't to be noticed.
+  #
   # And one that undoes 30 full blocks for 45 others under the same load, while two new
   # nodes take the state and the chain from it.
   large-load:
@@ -303,6 +305,9 @@ jobs:
           - name: full blocks, a large state
             file: large-load
             args: --full-blocks --outputs 180000000 --memory ${{ inputs.memory || '3G' }} --for 10m
+          - name: hostile hosts, a large state
+            file: hostile-hosts
+            args: --hostile --outputs 180000000 --memory ${{ inputs.memory || '3G' }} --for 10m
           - name: a long reorg
             file: long-reorg
             args: --reorg 30 --outputs 10000000

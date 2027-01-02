@@ -31,6 +31,8 @@ use crate::block_check::Rules;
 use crate::chain::{self, Done, Order};
 use crate::chained::{self, Chained, Checking, main_nodes};
 use crate::console;
+#[cfg(any(test, feature = "dev"))]
+use crate::dev::Filler;
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::Micros;
@@ -191,6 +193,8 @@ pub struct NetworkThread {
 	verbose: Option<PacketLog>,
 	#[cfg(any(test, feature = "dev"))]
 	no_proofs: bool,
+	#[cfg(any(test, feature = "dev"))]
+	filler: Option<Filler>,
 	exchange: Option<Arc<Exchange>>,
 	mining: Option<(Mining, usize)>,
 	wallet: Option<Wallet>,
@@ -216,6 +220,9 @@ pub struct Parts {
 	/// builds only: see `dev`).
 	#[cfg(any(test, feature = "dev"))]
 	pub no_proofs: bool,
+	/// `--debug-full-blocks` of one that mines: what makes the blocks that `mining` hands in.
+	#[cfg(any(test, feature = "dev"))]
+	pub filler: Option<Filler>,
 	/// When the node mines: where the miner is told what to mine on, and hands in
 	/// its blocks.
 	pub exchange: Option<Arc<Exchange>>,
@@ -251,6 +258,8 @@ impl NetworkThread {
 			verbose: parts.verbose,
 			#[cfg(any(test, feature = "dev"))]
 			no_proofs: parts.no_proofs,
+			#[cfg(any(test, feature = "dev"))]
+			filler: parts.filler,
 			exchange: parts.exchange,
 			mining: parts.mining,
 			wallet: parts.wallet,
@@ -308,12 +317,15 @@ impl NetworkThread {
 			checking.received(proof, begin, end, &mut into)
 		};
 		let (peers, rules) = (self.sizes.peers, self.rules);
-		let mut keeper = Keeper::new(
-			(self.store, self.sync),
-			(rules, proof),
-			self.sizes,
-			self.key,
-		)?;
+		#[cfg(any(test, feature = "dev"))]
+		let (mut store, mut filler) = (self.store, self.filler);
+		#[cfg(any(test, feature = "dev"))]
+		if let Some(filler) = &mut filler {
+			filler.look(&mut store)?;
+		}
+		#[cfg(not(any(test, feature = "dev")))]
+		let store = self.store;
+		let mut keeper = Keeper::new((store, self.sync), (rules, proof), self.sizes, self.key)?;
 		if let Some(mut aux) = self.aux {
 			(aux.mines, aux.pays) = (self.exchange.is_some(), self.wallet.is_some());
 			keeper.with_aux(aux);
@@ -369,10 +381,22 @@ impl NetworkThread {
 			let _ = failed.send(Message::Failed(error));
 		}));
 		let (orders, from_orders) = sync_channel(1);
-		others.push(chain::spawn(rules, from_orders, move |done| {
+		#[cfg(any(test, feature = "dev"))]
+		let back = move |mut done: chain::Done| {
+			let filled = filler.as_mut().map(|filler| filler.look(&mut done.store));
+			let message = match filled {
+				Some(Err(error)) => Message::Failed(error),
+				_ => Message::Done(done),
+			};
+			let network = back.upgrade();
+			network.is_some_and(|network| network.send(message).is_ok())
+		};
+		#[cfg(not(any(test, feature = "dev")))]
+		let back = move |done| {
 			let network = back.upgrade();
 			network.is_some_and(|network| network.send(Message::Done(done)).is_ok())
-		}));
+		};
+		others.push(chain::spawn(rules, from_orders, back));
 		let (jobs, from_jobs) = sync_channel(filing::QUEUE);
 		others.push(filing::spawn(from_jobs, move |filed| {
 			if let Some(network) = from_files.upgrade() {
@@ -853,6 +877,7 @@ mod tests {
 			logger: Logger::without_stderr(config).unwrap(),
 			verbose: None,
 			no_proofs,
+			filler: None,
 			exchange: Some(Arc::clone(&exchange)),
 			mining: None,
 			wallet: None,
@@ -929,6 +954,7 @@ mod tests {
 			logger: Logger::without_stderr(config).unwrap(),
 			verbose: None,
 			no_proofs: true,
+			filler: None,
 			exchange: Some(Arc::clone(&exchange)),
 			mining: None,
 			wallet: None,
@@ -1023,6 +1049,7 @@ mod tests {
 			logger: Logger::without_stderr(config).unwrap(),
 			verbose: None,
 			no_proofs: false,
+			filler: None,
 			exchange: None,
 			mining: None,
 			wallet: Some(wallet),
@@ -1084,6 +1111,7 @@ mod tests {
 			logger,
 			verbose: None,
 			no_proofs: true,
+			filler: None,
 			exchange: Some(Arc::clone(&exchange)),
 			mining: Some((miner, 1)),
 			wallet: None,
@@ -1134,6 +1162,7 @@ mod tests {
 				logger: Logger::without_stderr(config).unwrap(),
 				verbose: None,
 				no_proofs: false,
+				filler: None,
 				exchange: mines.then(|| Arc::new(Exchange::new())),
 				mining: None,
 				wallet: None,

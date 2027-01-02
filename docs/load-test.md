@@ -288,6 +288,7 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 | `--hosts 240` | how many are connected |
 | `--files 0` | new files of 1 MiB that each block names, up to 15 |
 | `--stamps 0` | new stamps that each block has, up to 28,326 |
+| `--costly 0` | transactions that cost a node much to refuse, for [hostile hosts](#hostile-hosts) |
 | `--seed 1` | another one makes another log |
 | `--signatures kept.sigs` | signatures are kept in this file, and used again |
 
@@ -375,6 +376,42 @@ can't be closer: a node that's two of them behind takes a state and not the bloc
 one under load is to take the blocks. So the new nodes take the state once the chain has 50,
 which is soon after the reorg, and the load goes on meanwhile.
 
+### Hostile hosts
+
+**[done, 2027-01-02]** `replay --hostile all`, with any log: beside the log's hosts come
+others that cost the node as much as they can. They have nothing to do with the log's, so
+the report shows what honest peers notice of them. The limits are the same as without.
+
+```
+target/release/make blocks --hosts 200 --costly 64 --signatures kept.sigs blocks.log
+target/release/replay --hostile all 127.0.0.1:62095 blocks.log
+```
+
+The log's hosts are 200 then, not 240, as a node has room for 256. Each kind has hosts of
+its own (`--hostile costly,slow` has only those):
+
+| Kind | Hosts | Does |
+|---|---|---|
+| `strangers` | 4 | never connects: introductions, asks and garbage, 5,000 packets a second together (`--flood`) |
+| `flood` | 4 | connects, and sends every kind of message that it has no use for, as many |
+| `costly` | 4 | gives transactions of 128 KiB that are signed, and spend 4,158 outputs, the last of which isn't what it says: so the node looks them all up, and then refuses it. Again and again |
+| `unsigned` | 2 | gives the same with a false signature; it's banned, and comes again as another |
+| `withheld` | 10 | is the first to tell of each payment, and never gives one |
+| `blocks` | 4 | is the first to tell of each block: half of them give false parts of it, are banned and come again; the others give nothing |
+| `leaves` | 4 | the same with each block's leaves and files |
+| `greedy` | 4 | asks for as much as a host may, five times a second: blocks, leaves and the state |
+| `slow` | 2 | asks for as much, to be sent a byte a second |
+
+- **They have the log,** so they know of each block and payment before the node does. They
+  tell of it 50 ms before the first of the log's hosts.
+- **The costly transactions** are made and signed with the log (`make --costly 64`), as
+  only their owner can have the node look them up.
+- **If a kind did nothing to the node, it fails:** if it never asked them for anything, say.
+  Then nothing was tested.
+- **For those that ask for the state,** `run.sh` has the node keep one every 3 blocks.
+
+`run.sh --hostile` is full blocks with all of them.
+
 ### Others
 
 **[proposed]** Each is for one thing:
@@ -383,7 +420,6 @@ which is soon after the reorg, and the load goes on meanwhile.
 |---|---|
 | Larger files | More than 1 MiB each, as an operator may ask for |
 | Peers | Hosts coming, going, and vanishing |
-| Abuse | Floods, garbage, false blocks and transactions |
 | Steady | Three hosts that each ask for one small part, 50 times a second: their longest wait is anyone's |
 
 At capacity is all of them at once. To find what's to blame, one is left out.
@@ -398,7 +434,9 @@ what fails there can be run here.
 |---|---|---|
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
 | Every push (`ci.yml`, "full blocks") | two minutes of `make blocks`, on a state of 2 million outputs, each block with 15 files and a full slot of stamps (`run.sh --full-blocks`) | the same, with limits of its own |
+| Every push (`ci.yml`, "hostile hosts") | a minute of that, beside [hostile hosts](#hostile-hosts) of every kind (`run.sh --hostile --for 1m`) | the same; or a kind did nothing to the node |
 | Every night (`scale.yml`, "full blocks, a large state") | ten minutes of the same on a state of 180 million outputs, by a node with 3 GB of memory (`run.sh --full-blocks --outputs 180000000 --memory 3G --for 10m`) | the same |
+| Every night (`scale.yml`, "hostile hosts, a large state") | ten minutes of the same, beside hostile hosts (`run.sh --hostile --outputs 180000000 --memory 3G --for 10m`) | the same |
 | Every night (`scale.yml`, "a long reorg") | a reorg that undoes 30 full blocks for 45 others, on a state of 10 million outputs, with two new nodes that sync meanwhile (`run.sh --reorg 30 --outputs 10000000`) | the same; or the reorg takes over 5 minutes, or didn't undo 30 blocks; or a new node doesn't come to the same tip |
 | Every night (`scale.yml`, "full pool") | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
 
@@ -575,6 +613,38 @@ memory. (A laptop with an SSD; one run of each.)
 Not shown: payments that spend outputs from all over the state, so the mempool thread has
 to wait for the disk. These spend what the log's first blocks made.
 
+**[2027-01-02] Three things a few hostile hosts could do to all others.** A minute of full
+blocks and 30 payments a second from 200 hosts, with [hostile hosts](#hostile-hosts) of one
+kind beside them, or of all nine. (A laptop; one run of each.)
+
+| What the others saw | With none | Before | Now |
+|---|---|---|---|
+| `costly`: a payment passed on, half within | 0.13 s | 2.0 s | 0.13 s |
+| all within | 0.25 s | 5.8 s | 0.27 s |
+| `withheld`: payments never passed on, of 1,800 | none | 274 | none |
+| the others, half within | 0.13 s | 120 s | 0.13 s |
+| all within | 0.25 s | 315 s | 0.68 s |
+| `leaves`: a file passed on, all within | 2.1 s | 10.8 s | not measured alone |
+| All nine: a payment passed on, 99 of 100 within | 0.25 s | | 0.27 s |
+| all within | 0.25 s | | 1.0 s |
+| A file passed on, all within | 2.1 s | 50 s | 2.8 s |
+| A payment asked for, the longest | 15 ms | | 20 ms |
+
+- **Transactions that are slow to refuse.** One of 128 KiB that spends 4,158 outputs takes
+  0.15 s to look up. Each was looked up at once, and everybody's payments waited. Now that's
+  done [a few at a time](protocol.md#mempool-thread), with other payments between, and no
+  more than 10,000 outputs a second.
+- **Payments told of, and never given.** Who told first was asked, for 2 s, and again for
+  the next one; and as many as there's room for at once. Now those that gave something are
+  asked first, and one that gives nothing is soon [passed over](protocol.md#relaying).
+- **Files and stamps the same,** and worse: each of the up to 12 things such a host was
+  asked for was waited for by itself. It's mended
+  [the same way](aux-leaves.md#followed-by-default). (The 50 s are with the first two
+  mended.)
+- **The rest changed nothing** that the others could see: floods, strangers, false
+  signatures, false blocks, and hosts that ask for all they may or take it a byte a second.
+  The node had 390 MB of memory throughout, and ended no connection of the others.
+
 ## Order of work
 
 1. **[done]** `--verbose-request-log`, with the measurements that it costs nothing when
@@ -592,4 +662,5 @@ to wait for the disk. These spend what the log's first blocks made.
 7. **[done]** Files and stamps with the blocks.
 8. **[done]** A long reorg, with new nodes that sync meanwhile. A test makes a small one,
    of 2 blocks for 3, in CI.
-9. **[proposed]** The others, one at a time.
+9. **[done]** [Hostile hosts](#hostile-hosts), beside full blocks.
+10. **[proposed]** The others, one at a time.

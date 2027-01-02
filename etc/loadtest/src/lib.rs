@@ -3,6 +3,7 @@
 
 pub mod chain;
 pub mod files;
+pub mod hostile;
 pub mod log;
 #[cfg(test)]
 mod made;

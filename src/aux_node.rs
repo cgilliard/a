@@ -716,7 +716,7 @@ impl Aux {
 		files: bool,
 		(tries, fetch): (&mut Tries, &mut Fetch),
 	) -> usize {
-		let mut told = 0;
+		let mut told = false;
 		for (peer, follows) in self.follows.iter().enumerate() {
 			let says = |&at: &Position| match files {
 				true => self.files_of(peer, block, at) == Some(true),
@@ -726,15 +726,14 @@ impl Aux {
 				let mut all = follows.iter().flatten();
 				all.any(|follow| follow.at.overlaps(at) && (follow.files || !files))
 			};
-			// (More needn't be told of than are asked at once.)
-			if told < fetch.crew() && (tries.by.has(peer)).unwrap_or_else(|| ats.iter().any(says)) {
+			if (tries.by.has(peer)).unwrap_or_else(|| ats.iter().any(says)) {
 				fetch.has_pieces(of, peer);
-				told += 1;
+				told = true;
 			} else if ats.iter().any(follows) {
 				fetch.may_have_pieces(of, peer);
 			}
 		}
-		tries.told |= told > 0 && tries.made == 0;
+		tries.told |= told && tries.made == 0;
 		tries.of_how_many(fetch.crew())
 	}
 
@@ -839,10 +838,15 @@ mod tests {
 
 	/// A node's aux leaves, in a directory of their own, for `test` to try.
 	fn with_aux(name: &str, test: impl FnOnce(&mut Aux)) {
+		with_aux_of(name, 2, test);
+	}
+
+	/// The same, of a node with room for `peers`.
+	fn with_aux_of(name: &str, peers: usize, test: impl FnOnce(&mut Aux)) {
 		let dir = std::env::temp_dir().join(format!("tabminer-{name}-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
-		test(&mut Aux::open(&dir, 2, (&[], true)).unwrap());
+		test(&mut Aux::open(&dir, peers, (&[], true)).unwrap());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -1126,6 +1130,38 @@ mod tests {
 			assert_eq!(aux.next_file(5), None);
 			aux.file_queue[0].tries.next = 9;
 			assert_eq!(aux.due_next(5), [None, Some(9)]);
+		});
+	}
+
+	/// All that say they have a file are told of, in whatever place they are, and more of them
+	/// than are asked at once: which of those, it's for the fetching to say. And if any does,
+	/// only those are asked.
+	#[test]
+	fn all_that_say_they_have_it_are_told_of() {
+		let sizes = crate::fetch::Sizes {
+			rooms: 4,
+			peers: 10,
+			crew: 2,
+			wants: 8,
+		};
+		with_aux_of("aux-told-of", sizes.peers, |aux| {
+			let (id, block) = ([1; 32], [2; 32]);
+			let told_of = |having: std::ops::Range<usize>| {
+				let mut fetch = Fetch::new(sizes, [5; 32]);
+				let mut tries = Tries::default();
+				having.for_each(|peer| tries.by.add(peer));
+				if tries.by == Tellers::default() {
+					// (Some did, and none of these.)
+					tries.by.add(99);
+				}
+				let who = (&mut tries, &mut fetch);
+				let most = aux.point_out(&id, (&block, &[at(0)]), true, who);
+				let said = |peer: &usize| fetch.said_it_has(&id, *peer);
+				(most, (0..sizes.peers).filter(said).collect::<Vec<_>>())
+			};
+			assert_eq!(told_of(0..0), (2, vec![]));
+			assert_eq!(told_of(0..1), (1, vec![0]));
+			assert_eq!(told_of(5..9), (1, vec![5, 6, 7, 8]));
 		});
 	}
 

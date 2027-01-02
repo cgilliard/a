@@ -37,6 +37,8 @@ all over the state, which has many.
       --outputs <n>          the state's size: how many outputs the chain begins with
                              (default 0, or 2000000 for blocks). 180000000 is about
                              what Bitcoin has, and takes 13 GB of disk here too
+      --costly <n>           n transactions for hostile hosts to give (see replay's
+                             --hostile), each as long as any may be (default 0)
       --hosts <n>            how many are connected (default 240)
       --seed <n>             another one makes another log (default 1)
       --signatures <file>    keep signatures there, and use those that are: each
@@ -99,6 +101,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 			// (It can't go back further than 1,008.)
 			"--reorg" => load.reorg = number(0, 1_000)?,
 			"--outputs" => load.outputs = number(0, OUTPUTS as usize)? as u64,
+			"--costly" => load.costly = number(0, 10_000)?,
 			// (A node has room for 256, and one more comes at the end.)
 			"--hosts" => load.hosts = number(1, 255)?,
 			"--seed" => load.seed = value.parse().map_err(|_| wrong())?,
@@ -173,7 +176,7 @@ mod tests {
 	fn options_are_read() {
 		let line = "mempool --rate 45.5 --for 2m --blocks-every 500ms --mined 0 a.log --hosts 9 \
 		            --seed 77 --signatures b --threads 3 --outputs 1000 --files 2 --stamps 28326 \
-		            --reorg 30";
+		            --reorg 30 --costly 7";
 		let options = read(line).unwrap();
 		let load = Load {
 			hosts: 9,
@@ -186,6 +189,7 @@ mod tests {
 			stamps: 28_326,
 			reorg: 30,
 			outputs: 1000,
+			costly: 7,
 			seed: 77,
 		};
 		let expected = Options {

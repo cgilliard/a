@@ -66,7 +66,7 @@
 //! here. So what's refused for one that's held, or for want of room, waits with
 //! those that came early until the pool is done ([`Pool::may_pass`]).
 
-use crate::block_body::{View, changes, names_hold, policies_hold};
+use crate::block_body::{View, changes, names_hold, needs};
 use crate::domain::Hash;
 use crate::error::Code;
 use crate::error::Error;
@@ -516,6 +516,7 @@ pub struct Pool<H = sphincs::Blake3> {
 	state: u64,
 	/// The last state that all was done for ([`Pool::follows`]).
 	done: u64,
+	looked_up: u64,
 	/// Whether it may still hold what the tip's block took ([`Pool::ready`]).
 	behind: bool,
 	entries: Vec<Entry>,
@@ -773,22 +774,116 @@ impl<P: Pages> View for AtTip<'_, P> {
 	}
 }
 
-/// Whether what `transaction` spends may be there for a later block, if the
-/// state is as `unspent` has it now: each output there as it says, or still to
-/// come. (One that was there and is spent comes back only if a block is
-/// undone.)
-fn may_come(transaction: &Transaction, unspent: Unspent<'_>) -> Result<bool, Error> {
-	let next = unspent.next_position();
-	for (position, output) in transaction.spends() {
-		if position < next && unspent.unspent(position)? != Some(output) {
-			return Ok(false);
-		}
-	}
-	Ok(true)
+/// The state a transaction's held to.
+pub type Unspent<'a> = &'a mut dyn View;
+
+/// How a transaction comes out against a state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+	Holds,
+	/// It doesn't, but may for a later block: what it spends is there as it says, or still
+	/// to come.
+	Waits(Refusal),
+	/// It doesn't, and no block to come changes that. (An output that was there and is
+	/// spent comes back only if a block is undone.)
+	Not(Refusal),
 }
 
-/// How a transaction comes out against the state.
-pub type Unspent<'a> = &'a mut dyn View;
+/// How far a transaction has been held to a state, which may be done some at a time:
+/// [`Holding::go_on`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Holding {
+	/// How many of its needs ([`needs`]) were looked at, and of its spends.
+	needs: usize,
+	spends: usize,
+	/// What's against it that a later block may change.
+	refused: Option<Refusal>,
+}
+
+impl Holding {
+	/// How much of it was looked up.
+	pub fn looked_up(&self) -> usize {
+		self.needs + self.spends
+	}
+
+	/// Holds `transaction` to the state that `view` has, from where this is on, by
+	/// `most` things of it looked up: how it comes out, if that's known by then. An
+	/// `Err` only if the state can't be read.
+	pub fn go_on(
+		&mut self,
+		transaction: &Transaction,
+		view: Unspent<'_>,
+		mut most: usize,
+	) -> Result<Option<Held>, Error> {
+		for need in needs(transaction).skip(self.needs) {
+			if self.refused.is_some() {
+				break;
+			}
+			if most == 0 {
+				return Ok(None);
+			}
+			(most, self.needs) = (most - 1, self.needs + 1);
+			self.refused = match need.holds(view)? {
+				Ok(()) => None,
+				Err(Code::NameTaken) => Some(Refusal::NameTaken),
+				Err(Code::CommitmentMissing) => Some(Refusal::NoCommitment),
+				Err(Code::NameNotRegistered) => Some(Refusal::NotRegistered),
+				Err(Code::PolicyTooEarly(_)) => Some(Refusal::TooEarly),
+				Err(Code::OutputTooYoung(_)) => Some(Refusal::TooYoung),
+				Err(_) => Some(Refusal::NotOwner),
+			};
+		}
+		for (position, output) in transaction.spends().skip(self.spends) {
+			if most == 0 {
+				return Ok(None);
+			}
+			(most, self.spends) = (most - 1, self.spends + 1);
+			let against = match view.unspent(position)? {
+				Some(there) if there == output => continue,
+				Some(_) => Refusal::Mismatch,
+				None => Refusal::Missing,
+			};
+			let refused = *self.refused.get_or_insert(against);
+			if position < view.next_position() {
+				return Ok(Some(Held::Not(refused)));
+			}
+		}
+		Ok(Some(self.refused.map_or(Held::Holds, Held::Waits)))
+	}
+}
+
+/// What's known of a transaction that's offered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+	/// Nothing.
+	New,
+	/// Nothing; and it isn't to be held to the state yet.
+	Later,
+	/// It was offered so before, and since then held to the state there is.
+	Held(Held),
+	/// It was taken before, or held to a state before, so it's signed.
+	Again,
+}
+
+/// What came of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Took {
+	In(Hash),
+	/// Refused for the state: a later one may take it, or none will.
+	Waits(Refusal),
+	Not(Refusal),
+	/// Only how it comes out against the state isn't known ([`Known::Later`]).
+	Later,
+}
+
+/// What came of one, to whoever offered it, if that's known.
+fn result(took: Took) -> Option<Result<Hash, Refusal>> {
+	match took {
+		Took::In(id) => Some(Ok(id)),
+		Took::Waits(refused) | Took::Not(refused) => Some(Err(refused)),
+		Took::Later => None,
+	}
+}
 
 impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	/// Room for `size` bytes of transactions, of `network`, held to `rules`.
@@ -816,6 +911,7 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			tip: [0; 32],
 			state: 0,
 			done: 0,
+			looked_up: 0,
 			behind: false,
 			entries: vec![Entry::FREE; most],
 			free: (0..most as u32).rev().collect(),
@@ -855,6 +951,11 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	/// Whether blocks have nothing to take from it, or to give back.
 	pub fn is_untouched(&self) -> bool {
 		self.is_empty() && self.shelf.kept.is_empty()
+	}
+
+	/// How much it has looked up of the state, to hold transactions to it.
+	pub fn looked_up(&self) -> u64 {
+		self.looked_up
 	}
 
 	/// What it holds transactions to.
@@ -939,7 +1040,35 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		now: u64,
 		unspent: Unspent<'_>,
 	) -> Result<Result<Hash, Refusal>, Error> {
-		self.take(bytes, asked, now, unspent, false)
+		let took = self.take(bytes, asked, now, unspent, Known::New)?;
+		Ok(result(took).expect("held to the state"))
+	}
+
+	/// The first part of [`Pool::offer`]: all but to hold it to the state, which takes long
+	/// if it spends much. What came of it, if that's known already. Else it's for
+	/// [`Holding::go_on`], and then [`Pool::offer_held`].
+	pub fn begin(
+		&mut self,
+		bytes: &[u8],
+		asked: (&Hash, Host),
+		now: u64,
+	) -> Result<Option<Result<Hash, Refusal>>, Error> {
+		let mut nothing = |_| unreachable!("it isn't held to the state");
+		let took = self.take(bytes, Some(asked), now, &mut nothing, Known::Later)?;
+		Ok(result(took))
+	}
+
+	/// The last part: it came out as `held` against the state there is.
+	pub fn offer_held(
+		&mut self,
+		bytes: &[u8],
+		asked: (&Hash, Host),
+		now: u64,
+		held: Held,
+	) -> Result<Result<Hash, Refusal>, Error> {
+		let mut nothing = |_| unreachable!("it was held to the state");
+		let took = self.take(bytes, Some(asked), now, &mut nothing, Known::Held(held))?;
+		Ok(result(took).expect("held to the state"))
 	}
 
 	fn take(
@@ -948,54 +1077,56 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		asked: Option<(&Hash, Host)>,
 		now: u64,
 		unspent: Unspent<'_>,
-		again: bool,
-	) -> Result<Result<Hash, Refusal>, Error> {
+		known: Known,
+	) -> Result<Took, Error> {
+		let again = known == Known::Again;
 		if asked.is_some_and(|(id, _)| self.knows(id)) {
-			return Ok(Err(Refusal::Known));
+			return Ok(Took::Not(Refusal::Known));
 		}
 		if bytes.len() > self.rules.max_tx {
-			return Ok(Err(Refusal::TooLong));
+			return Ok(Took::Not(Refusal::TooLong));
 		}
 		let Ok(transaction) = Transaction::read(bytes) else {
-			return Ok(Err(Refusal::Unreadable));
+			return Ok(Took::Not(Refusal::Unreadable));
 		};
 		let id = transaction.commitment(&self.network);
 		if asked.is_some_and(|(asked, _)| *asked != id) {
-			return Ok(Err(Refusal::NotAsked));
+			return Ok(Took::Not(Refusal::NotAsked));
 		}
 		if self.texts.has(&id) || (!again && self.seen.has(&id)) {
-			return Ok(Err(Refusal::Known));
+			return Ok(Took::Not(Refusal::Known));
 		}
-		let refused = match self.check(&transaction, bytes.len(), &mut *unspent, again)? {
-			Ok(fee) => {
+		let checked = self.check(&transaction, bytes.len(), unspent, known)?;
+		let refused = match checked {
+			Ok(Some((fee, Held::Holds))) => {
 				self.put(id, bytes, fee, &transaction, now);
-				return Ok(Ok(id));
+				return Ok(Took::In(id));
 			}
+			Ok(None) => return Ok(Took::Later),
+			// What's refused for the state isn't kept as seen, as the state may
+			// change: what's missing may come in a block, and a reorg may move
+			// what's there. A peer's waits here for that. (Its signatures hold, as
+			// they're checked before: so whoever sends a false copy doesn't keep a
+			// true one out.)
+			Ok(Some((_, Held::Waits(refused)))) => {
+				if let Some((_, from)) = asked {
+					self.early.put(id, from, bytes, self.state);
+				}
+				return Ok(Took::Waits(refused));
+			}
+			Ok(Some((_, Held::Not(refused)))) => return Ok(Took::Not(refused)),
 			Err(refused) => refused,
 		};
 		// What's to pass waits till what the block took is gone. (That it's
 		// signed wasn't looked at yet.)
 		if self.may_pass(refused) {
 			if transaction.verify_with::<H>(&self.network).is_err() {
-				return Ok(Err(Refusal::Unsigned));
+				return Ok(Took::Not(Refusal::Unsigned));
 			}
 			if let Some((_, from)) = asked {
 				self.early.put(id, from, bytes, self.state - 1);
 			}
-			return Ok(Err(refused));
-		}
-		// What's refused for the state isn't kept as seen, as the state may
-		// change: what's missing may come in a block, and a reorg may move
-		// what's there. A peer's waits here for that. (Its signatures hold, as
-		// they're checked before: so whoever sends a false copy doesn't keep a
-		// true one out.)
-		if refused.is_for_the_state() {
-			if let Some((_, from)) = asked
-				&& may_come(&transaction, unspent)?
-			{
-				self.early.put(id, from, bytes, self.state);
-			}
-			return Ok(Err(refused));
+			return Ok(Took::Not(refused));
 		}
 		// What another copy might pass is forgotten, as the ID doesn't
 		// cover the signatures, nor a stamp: so one that pays too little for
@@ -1004,19 +1135,21 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		if !refused.is_of_this_copy(transaction.stamp().is_some()) {
 			self.seen.add(id);
 		}
-		Ok(Err(refused))
+		Ok(Took::Not(refused))
 	}
 
-	/// The fee, if `transaction`, of `len` bytes, may be taken; and then
-	/// those it takes the place of, and those to go for room, are out of the
-	/// heap, in `replaced` and `evicted`. Otherwise all is as it was.
+	/// The fee of `transaction`, of `len` bytes, and how it comes out against the
+	/// state, if that's to be known yet; or why the rules refuse it, or the
+	/// pool. If it holds, those it takes the place of, and those to go for
+	/// room, are out of the heap, in `replaced` and `evicted`. Otherwise all is
+	/// as it was.
 	fn check(
 		&mut self,
 		transaction: &Transaction,
 		len: usize,
 		unspent: Unspent<'_>,
-		signed: bool,
-	) -> Result<Result<u64, Refusal>, Error> {
+		known: Known,
+	) -> Result<Result<Option<(u64, Held)>, Refusal>, Error> {
 		let rules = self.rules;
 		let inputs = transaction.positions().len();
 		let names = transaction
@@ -1103,45 +1236,25 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		// spend takes far longer than they do. So nobody has it done but with
 		// outputs that are theirs. (Those on the shelf, and those that came early,
 		// are `signed`: it was seen before they were put there.)
+		let signed = matches!(known, Known::Again | Known::Held(_));
 		if !signed && transaction.verify_with::<H>(&self.network).is_err() {
 			self.restore();
 			return Ok(Err(Refusal::Unsigned));
 		}
-		let holds = match names_hold(transaction, unspent) {
-			Ok(Ok(())) => policies_hold(transaction, unspent),
-			refused => refused,
-		};
-		let refused = match holds {
-			Ok(Ok(())) => None,
-			Ok(Err(Code::NameTaken)) => Some(Refusal::NameTaken),
-			Ok(Err(Code::CommitmentMissing)) => Some(Refusal::NoCommitment),
-			Ok(Err(Code::NameNotRegistered)) => Some(Refusal::NotRegistered),
-			Ok(Err(Code::PolicyTooEarly(_))) => Some(Refusal::TooEarly),
-			Ok(Err(Code::OutputTooYoung(_))) => Some(Refusal::TooYoung),
-			Ok(Err(_)) => Some(Refusal::NotOwner),
-			Err(e) => {
-				self.restore();
-				return Err(e);
+		let held = match known {
+			Known::Later => Ok(None),
+			Known::Held(held) => Ok(Some(held)),
+			_ => {
+				let mut holding = Holding::default();
+				let held = holding.go_on(transaction, unspent, usize::MAX);
+				self.looked_up += holding.looked_up() as u64;
+				held
 			}
 		};
-		if let Some(refused) = refused {
+		if !matches!(held, Ok(Some(Held::Holds))) {
 			self.restore();
-			return Ok(Err(refused));
 		}
-		for (position, output) in transaction.spends() {
-			let refused = match unspent.unspent(position) {
-				Ok(Some(there)) if there == output => continue,
-				Ok(Some(_)) => Refusal::Mismatch,
-				Ok(None) => Refusal::Missing,
-				Err(e) => {
-					self.restore();
-					return Err(e);
-				}
-			};
-			self.restore();
-			return Ok(Err(refused));
-		}
-		Ok(Ok(fee))
+		Ok(Ok(held?.map(|held| (fee, held))))
 	}
 
 	/// Puts back in the heap those taken out of it for a transaction that
@@ -1330,9 +1443,9 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 		let mut shelf = std::mem::take(&mut self.shelf);
 		let kept = &mut shelf.kept[at];
 		let bytes = &shelf.bytes[kept.at..kept.at + kept.len];
-		let taken = self.take(bytes, None, now, unspent, true);
+		let taken = self.take(bytes, None, now, unspent, Known::Again);
 		match taken {
-			Ok(Ok(_)) => kept.len = 0,
+			Ok(Took::In(_)) => kept.len = 0,
 			_ => kept.state = self.state,
 		}
 		self.shelf = shelf;
@@ -1378,16 +1491,11 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 	) -> Result<bool, Error> {
 		let Shelved { at, len, .. } = early.kept[at].shelved;
 		let bytes = &early.bytes[at..at + len];
-		match self.take(bytes, None, now, &mut *unspent, true)? {
-			Ok(id) => {
-				taken(&id, len as u32);
-				Ok(false)
-			}
-			Err(refused) => {
-				let transaction = Transaction::read(bytes).expect("read when taken");
-				Ok(refused.is_for_the_state() && may_come(&transaction, unspent)?)
-			}
+		let took = self.take(bytes, None, now, unspent, Known::Again)?;
+		if let Took::In(id) = took {
+			taken(&id, len as u32);
 		}
+		Ok(matches!(took, Took::Waits(_)))
 	}
 
 	/// Lets go of all that's held, and what blocks took: for a state taken in
@@ -1516,6 +1624,8 @@ mod tests {
 		coming: Option<u64>,
 		/// How many times the tip has moved.
 		moves: u64,
+		/// How many peers have sent.
+		sent: usize,
 	}
 
 	/// The state of a world, as the pool sees it.
@@ -1561,6 +1671,7 @@ mod tests {
 				next: 0,
 				coming: None,
 				moves: 0,
+				sent: 0,
 			}
 		}
 
@@ -1654,13 +1765,45 @@ mod tests {
 			self.sent_by(1, bytes)
 		}
 
-		/// The same, by the host `n`.
+		/// The same, by the host `n`. Every other one is held to the state by itself, as one
+		/// is that spends much.
 		fn sent_by(&mut self, n: u8, bytes: &[u8]) -> Result<Hash, Refusal> {
-			let id = Transaction::read(bytes).unwrap().commitment(&DEV);
+			let transaction = Transaction::read(bytes).unwrap();
+			let (id, held) = (transaction.commitment(&DEV), self.held(&transaction));
+			let asked = (&id, host(n));
 			let mut pool = std::mem::replace(&mut self.pool, Pool::new(DEV, Rules::DEFAULT, 1));
-			let offered = pool.offer(bytes, Some((&id, host(n))), 1000, &mut Ahead(self));
+			self.sent += 1;
+			let offered = match self.sent % 2 {
+				0 => pool.offer(bytes, Some(asked), 1000, &mut Ahead(self)),
+				_ => match pool.begin(bytes, asked, 1000).unwrap() {
+					Some(offered) => Ok(offered),
+					None => pool.offer_held(bytes, asked, 1000, held),
+				},
+			};
 			self.pool = pool;
 			offered.unwrap()
+		}
+
+		/// How `transaction` comes out against the state: the same, however much of it is
+		/// looked up at once.
+		fn held(&self, transaction: &Transaction) -> Held {
+			let mut all = Holding::default();
+			let held = all.go_on(transaction, &mut Ahead(self), usize::MAX);
+			let held = held.unwrap().expect("all of it");
+			for most in 1..4 {
+				let mut some = Holding::default();
+				let came = loop {
+					let before = some.looked_up();
+					let came = some.go_on(transaction, &mut Ahead(self), most).unwrap();
+					let looked_up = some.looked_up() - before;
+					assert!(looked_up <= most && (came.is_some() || looked_up == most));
+					if let Some(came) = came {
+						break came;
+					}
+				};
+				assert_eq!((came, some.looked_up()), (held, all.looked_up()));
+			}
+			held
 		}
 
 		/// The chain's tip moves: which state is the one there.
@@ -2517,6 +2660,22 @@ mod tests {
 			assert!(!refused.bans());
 		}
 		world.check();
+	}
+
+	/// The signatures are checked before it's held to the state, and not once more after.
+	#[test]
+	fn what_was_held_to_the_state_is_not_checked_again() {
+		let mut world = world();
+		let mut bytes = world.paying(COIN / 2);
+		let id = Transaction::read(&bytes).unwrap().commitment(&DEV);
+		let asked = (&id, host(1));
+		assert_eq!(world.pool.begin(&bytes, asked, 1000).unwrap(), None);
+		// (So nobody would know, if this weren't the same one.)
+		*bytes.last_mut().unwrap() ^= 1;
+		let refused = world.pool.begin(&bytes, asked, 1000).unwrap();
+		assert_eq!(refused, Some(Err(Refusal::Unsigned)));
+		let offered = world.pool.offer_held(&bytes, asked, 1000, Held::Holds);
+		assert_eq!(offered.unwrap(), Ok(id));
 	}
 
 	#[test]

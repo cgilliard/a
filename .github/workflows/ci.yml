@@ -291,6 +291,35 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Nodes that run on, a full block every few seconds: one mines, one follows and is
+  # killed now and then, and new ones come (docs/protocol.md, "The long run"). For a few
+  # minutes, to see that it works: long.yml has five hours of it every week.
+  long-run:
+    name: long run, a few minutes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TABMINER_LONG_MINUTES: 5
+      TABMINER_LONG_EVERY: 3
+      TABMINER_LONG_KILL: 8
+      TABMINER_LONG_JOIN: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - shell: bash
+        run: |
+          cargo test --release --locked --features dev --test long_run -- \
+            --ignored --nocapture | tee long.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep '^LONG ' long.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # Payment channels, made of policies as other wallets would make them
   # (docs/policies.md), between three nodes of the dev network, each its own
   # process: once with blocks that aren't proven, and once with every block
@@ -374,7 +403,8 @@ jobs:
   # blocks. It fails on a lost payment, a wrong answer, a connection ended, or a
   # wait past the limits in run.sh. (scale.yml has a longer one every night, beside
   # an older node.) What it measured is in the run's summary. Once with nearly empty
-  # blocks, and once with full ones that have all the files and stamps nodes take.
+  # blocks, and once with full ones that have all the files and stamps nodes take. And a
+  # minute of those beside hostile hosts, which aren't to be noticed.
   full-pool:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -385,12 +415,13 @@ jobs:
         include:
           - { name: full pool, artifact: full-pool, args: "" }
           - { name: full blocks, artifact: full-blocks, args: --full-blocks }
+          - { name: hostile hosts, artifact: hostile-hosts, args: --hostile --for 1m }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
       # Signing the payments takes about 15 minutes of one processor, so the
       # signatures are kept from run to run, by what's in the file. (They're the
-      # same ones for both.)
+      # same ones for all, but for a few that hostile hosts give.)
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: signatures
         with:

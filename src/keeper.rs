@@ -6735,10 +6735,11 @@ mod tests {
 			net.nodes[1].logged(&line)
 		});
 		assert!(first == Some(0) && took < SECOND, "{took}");
-		// Only what was missing was asked for more than once.
+		// Only what was missing was asked for more than once. (Much of the rest was here
+		// before the rule for the other leaf was.)
 		assert!(asked.remove(&withheld).unwrap() > 2);
 		assert!(
-			asked.len() > 8 && asked.values().all(|&times| times == 1),
+			asked.contains_key(&at(4, 1)) && asked.values().all(|&times| times == 1),
 			"{asked:?}"
 		);
 		let lines = net.nodes[1].sent.lines.iter();
@@ -9705,6 +9706,8 @@ mod tests {
 				a.packet(peer, &part[..len], at);
 			}
 		}
+		// (Of one that gave nothing before, it's held to the state after the rest.)
+		a.poll(at);
 		assert_eq!(a.pool_at_tip().get(&id).as_deref(), Some(&paying[..]));
 		assert!(a.sent.bans.is_empty());
 	}

@@ -5,6 +5,7 @@
 //! it, with the time it came: one that did more would be late for the next,
 //! and the system drops what isn't taken in.
 
+use crate::hostile::{self, Did, Plan, attack};
 use crate::measure::Measured;
 use crate::memory::{Memory, Process};
 use crate::traffic::{Do, Id, Said, Store, Tip, Told, Traffic, batch};
@@ -87,6 +88,8 @@ pub struct Played {
 	pub lost: Option<(u64, u64)>,
 	/// The node's memory: if it's on this machine, which says.
 	pub memory: Option<Memory>,
+	/// What hostile hosts did meanwhile, each kind.
+	pub hostile: Vec<Did>,
 }
 
 /// How many packets have been dropped at each port of this machine, as Linux
@@ -105,8 +108,13 @@ fn drops(text: &str) -> HashMap<u16, u64> {
 }
 
 /// Sends `traffic` to the node at `node`, `speed` times as fast as it was
-/// logged.
-pub fn play(traffic: &Traffic, node: SocketAddrV4, speed: f64) -> Result<Played, String> {
+/// logged; and has the hostile hosts of `plan` there meanwhile.
+pub fn play(
+	traffic: &Traffic,
+	node: SocketAddrV4,
+	speed: f64,
+	plan: Option<&Plan>,
+) -> Result<Played, String> {
 	if !is_local(*node.ip()) {
 		return Err(format!("{node} isn't on this machine or its network"));
 	}
@@ -136,9 +144,20 @@ pub fn play(traffic: &Traffic, node: SocketAddrV4, speed: f64) -> Result<Played,
 			let (hears, over) = (hears.clone(), &over);
 			scope.spawn(move || hear(host, socket, &hears, over));
 		}
-		let played = Play::new(traffic, &sockets, speed, below).run(&heard);
+		let play = Play::new(traffic, &sockets, speed, below);
+		let (began, over) = (play.began, &over);
+		let hostile = plan.map(|plan| {
+			let due = move |at: Duration| began + at.div_f64(speed);
+			scope.spawn(move || attack(plan, node, traffic, due, over))
+		});
+		let played = play.run(&heard);
 		over.store(true, Relaxed);
-		played
+		let mut played = played?;
+		if let Some(hostile) = hostile {
+			let did = hostile.join().expect("no panic");
+			played.hostile = did.map_err(|error| format!("a hostile host's socket: {error}"))?;
+		}
+		Ok::<_, String>(played)
 	})?;
 	if let Some((before, after)) = before.zip(dropped()) {
 		let ports = sockets.iter().filter_map(|socket| socket.local_addr().ok());
@@ -822,15 +841,7 @@ impl<'a> Play<'a> {
 				break;
 			};
 			let mut out = [0; MAX_PACKET_SIZE];
-			let len = match answer.kind {
-				Type::BlockFragment => {
-					packet::block_fragment(answer.id, &answer.bytes, seq, &mut out)
-				}
-				Type::Headers => packet::headers_fragment(answer.id, &answer.bytes, seq, &mut out),
-				Type::State => packet::state_fragment(answer.id, &answer.bytes, seq, &mut out),
-				Type::TxFragment => packet::tx_fragment(answer.id, &answer.bytes, seq, &mut out),
-				kind => packet::piece_fragment((kind, answer.id), &answer.bytes, seq, &mut out),
-			};
+			let len = hostile::part((answer.kind, answer.id), &answer.bytes, seq, &mut out);
 			packets.push((seq, out, len));
 		}
 		let (block, count) = (answer.block, answer.bytes.len().div_ceil(packet::PART_SIZE));
@@ -1004,7 +1015,7 @@ mod tests {
 
 		let (mut node, at) = Fake::new();
 		let played = thread::scope(|scope| {
-			let played = scope.spawn(|| play(&traffic, at, 2.0));
+			let played = scope.spawn(|| play(&traffic, at, 2.0, None));
 			node.connects(2);
 			let (tip, bytes) = node.expect(5, Type::Tip);
 			assert_eq!((tip.id, &bytes), (Fake::number(5), &block.tip(tip.id)));
@@ -1087,7 +1098,7 @@ mod tests {
 		};
 		let (mut node, at) = Fake::new();
 		thread::scope(|scope| {
-			let played = scope.spawn(|| play(&traffic, at, 1.0));
+			let played = scope.spawn(|| play(&traffic, at, 1.0, None));
 			node.expect(5, Type::Tip);
 			node.send(5, &blocks[2].tip([5; 16]));
 			let (asked, bytes) = node.expect(5, Type::GetHeaders);
@@ -1247,11 +1258,11 @@ mod tests {
 		log.shakes(0, 1, 5, 200);
 		let mut traffic = Traffic::default();
 		traffic.add(&log.0);
-		let far = play(&traffic, "8.8.8.8:3737".parse().unwrap(), 1.0);
+		let far = play(&traffic, "8.8.8.8:3737".parse().unwrap(), 1.0, None);
 		assert!(far.unwrap_err().contains("isn't on this machine"));
 		let (nobody, at) = Fake::new();
 		assert!(
-			play(&traffic, at, 1.0)
+			play(&traffic, at, 1.0, None)
 				.unwrap_err()
 				.contains("nothing answers")
 		);

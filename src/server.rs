@@ -4,6 +4,8 @@ use crate::aux_node::Aux;
 use crate::config::{DataDirLock, NodeConfig, Paths};
 use crate::console::{self, Terminal};
 use crate::cookie::Cookies;
+#[cfg(any(test, feature = "dev"))]
+use crate::dev::Filler;
 use crate::error::{Code, Error};
 use crate::keeper::{Signing, Sizes};
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle, UtcTime};
@@ -362,6 +364,14 @@ impl Server {
 			}
 			None => None,
 		};
+		#[cfg(any(test, feature = "dev"))]
+		let (mining, filler) = match mining {
+			Some((mining, leaves)) if config.dev.full_blocks => {
+				let (filler, filled) = Filler::new(&config.dev, &genesis);
+				(Some((mining.filled(filled), leaves)), Some(filler))
+			}
+			mining => (mining, None),
+		};
 		let (network_thread, chain) = NetworkThread::new(Parts {
 			store: chain_store,
 			sync,
@@ -379,6 +389,8 @@ impl Server {
 			verbose: verbose.as_ref().map(PacketLog::another),
 			#[cfg(any(test, feature = "dev"))]
 			no_proofs: config.dev.no_proofs,
+			#[cfg(any(test, feature = "dev"))]
+			filler,
 			exchange: mining.is_some().then(|| Arc::new(Exchange::new())),
 			mining,
 			wallet,
@@ -2807,12 +2819,24 @@ mod tests {
 
 	#[test]
 	fn a_node_told_no_proofs_mines_and_a_peer_told_so_takes_its_blocks() {
-		let dirs = ["no_proofs_mines", "no_proofs_takes"].map(temp_dir);
+		mines_and_a_peer_takes(["no_proofs_mines", "no_proofs_takes"], false);
+	}
+
+	#[test]
+	fn a_node_told_full_blocks_mines_them_and_a_peer_takes_them() {
+		mines_and_a_peer_takes(["full_mines", "full_takes"], true);
+	}
+
+	/// Two nodes of the dev network, without proofs: one mines two blocks, `full` ones or
+	/// not, and the other takes them.
+	fn mines_and_a_peer_takes(names: [&str; 2], full: bool) {
+		let dirs = names.map(temp_dir);
 		let told = |dir: &Path| {
 			let mut config = test_config(dir, false);
 			config.dev = crate::dev::Dev {
 				network: true,
 				no_proofs: true,
+				fill: full.then_some(crate::dev::FULL),
 				..crate::dev::Dev::default()
 			};
 			config
@@ -2825,6 +2849,7 @@ mod tests {
 		(config.no_mine, config.no_wallet) = (false, false);
 		config.dev.blocks = Some(2);
 		config.dev.block_every = Some(Duration::from_millis(1));
+		config.dev.full_blocks = full;
 		let miner = spawn(Server::bind(&config).unwrap());
 		// Its own blocks are taken as any are.
 		wait_until("mined", || logged(&dirs[0], "] Mined block 2 "));
@@ -2832,6 +2857,15 @@ mod tests {
 		config.peers = vec![miner.addr.to_string()];
 		let peer = spawn(Server::bind(&config).unwrap());
 		wait_until("taken", || logged(&dirs[1], "] Took block 2 "));
+		let log = fs::read_to_string(dirs[1].join("main.log")).unwrap();
+		let took = log.lines().filter(|line| line.contains("] Took block "));
+		for line in took {
+			let bytes = line.split_once('(').unwrap().1.split(' ').next().unwrap();
+			let bytes: usize = bytes.parse().unwrap();
+			assert_eq!(bytes > crate::state::MAX_BODY, full, "{line}");
+		}
+		// (Nor does it go on past the last it's told to.)
+		assert!(!logged(&dirs[0], "] Mined block 3 "));
 		peer.stop();
 		miner.stop();
 		for dir in dirs {

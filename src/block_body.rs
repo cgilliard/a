@@ -12,12 +12,13 @@ use crate::coins::new_coins;
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::name::{self, Op, Ops};
+use crate::policy::Shown;
 use crate::slots::{self, Slot};
 use crate::state::{MAX_BODY, MAX_CHANGES};
 use crate::state_tree::{OUTPUT, Output};
 use crate::table::Table;
 use crate::touch;
-use crate::transaction::{self, Address, Input, Signed, Transaction, value};
+use crate::transaction::{self, Address, INPUT, Input, Signed, Transaction, value};
 
 /// The bytes a block has for each output it spends: its position.
 pub const SPEND: usize = 6;
@@ -72,6 +73,96 @@ impl<F: FnMut(u64) -> Result<Option<Output>, Error>> View for F {
 	}
 }
 
+/// Something a transaction asks of the state, but for the outputs it spends.
+pub enum Need<'a> {
+	/// A commit, or a reveal: its commitment is kept, in its time, and the name's free.
+	Op(Op),
+	/// An update: the name is registered to the signer it's under.
+	Update(Address, Op),
+	/// A spend from a policy: of the block's height, and of how old the outputs are. (The
+	/// rest is seen from the transaction alone: that all it shows comes to the address
+	/// those outputs are paid to is for [`View::unspent`].)
+	Policy(Shown<'a>, &'a [[u8; INPUT]]),
+}
+
+impl Need<'_> {
+	/// Whether it holds for the state `view` has. Why not, if not; an `Err` only if the
+	/// state can't be read.
+	pub fn holds(&self, view: &mut (impl View + ?Sized)) -> Result<Result<(), Code>, Error> {
+		let height = view.height();
+		match self {
+			Self::Op(Op::Reveal {
+				record,
+				salt,
+				height: at,
+			}) => {
+				let kept = view.slot_of(*at)?.map(|slot| slot.commitment);
+				if kept != Some(record.commit(salt)) || !name::in_time(*at, height) {
+					return Ok(Err(Code::CommitmentMissing));
+				}
+				if view.owner(record.name.place())?.is_some() {
+					return Ok(Err(Code::NameTaken));
+				}
+			}
+			Self::Op(_) => {}
+			Self::Update(signer, op) => {
+				let Some(place) = changes(op) else {
+					unreachable!("an update")
+				};
+				match view.owner(place)? {
+					None => return Ok(Err(Code::NameNotRegistered)),
+					Some(owner) if owner == *signer => {}
+					Some(_) => return Ok(Err(Code::NameNotOwned)),
+				}
+			}
+			Self::Policy(shown, inputs) => {
+				let way = shown.way;
+				if height < way.after {
+					return Ok(Err(Code::PolicyTooEarly(way.after)));
+				}
+				if way.older <= 1 {
+					return Ok(Ok(()));
+				}
+				let below = match way.aged(height) {
+					Some(before) => view.slot_of(before)?.map_or(0, |slot| slot.first),
+					None => 0,
+				};
+				let mut positions = inputs.iter().map(|input| Input::from_bytes(input).position);
+				if let Some(young) = positions.find(|position| *position >= below) {
+					return Ok(Err(Code::OutputTooYoung(young)));
+				}
+			}
+		}
+		Ok(Ok(()))
+	}
+}
+
+fn of_names<'a>(transaction: &Transaction<'a>) -> impl Iterator<Item = Need<'a>> + use<'a> {
+	let named = transaction.named().iter().map(Need::Op);
+	named.chain((transaction.updates()).map(|(signer, op)| Need::Update(signer, op)))
+}
+
+fn of_policies<'a>(transaction: &Transaction<'a>) -> impl Iterator<Item = Need<'a>> + use<'a> {
+	(transaction.policies()).map(|(shown, inputs)| Need::Policy(shown, inputs))
+}
+
+/// All that `transaction` asks of the state, but for the outputs it spends: of names first.
+pub fn needs<'a>(transaction: &Transaction<'a>) -> impl Iterator<Item = Need<'a>> + use<'a> {
+	of_names(transaction).chain(of_policies(transaction))
+}
+
+fn all_hold<'a>(
+	mut needs: impl Iterator<Item = Need<'a>>,
+	view: &mut (impl View + ?Sized),
+) -> Result<Result<(), Code>, Error> {
+	needs
+		.find_map(|need| match need.holds(view) {
+			Ok(Ok(())) => None,
+			against => Some(against),
+		})
+		.unwrap_or(Ok(Ok(())))
+}
+
 /// Whether `transaction`'s operations on names hold against the state
 /// `view` has: each reveal is of a commitment kept, in its time, of a name
 /// free; and each name updated is registered to the signer it's under. Why
@@ -80,65 +171,17 @@ pub fn names_hold(
 	transaction: &Transaction,
 	view: &mut (impl View + ?Sized),
 ) -> Result<Result<(), Code>, Error> {
-	let height = view.height();
-	for op in transaction.named().iter() {
-		let Op::Reveal {
-			record,
-			salt,
-			height: at,
-		} = op
-		else {
-			continue;
-		};
-		let kept = view.slot_of(at)?.map(|slot| slot.commitment);
-		if kept != Some(record.commit(&salt)) || !name::in_time(at, height) {
-			return Ok(Err(Code::CommitmentMissing));
-		}
-		if view.owner(record.name.place())?.is_some() {
-			return Ok(Err(Code::NameTaken));
-		}
-	}
-	for (signer, op) in transaction.updates() {
-		let Some(place) = changes(&op) else {
-			unreachable!("an update")
-		};
-		match view.owner(place)? {
-			None => return Ok(Err(Code::NameNotRegistered)),
-			Some(owner) if owner == signer => {}
-			Some(_) => return Ok(Err(Code::NameNotOwned)),
-		}
-	}
-	Ok(Ok(()))
+	all_hold(of_names(transaction), view)
 }
 
 /// Whether what `transaction`'s policies ask of the block holds, for the
 /// state `view` has: its height, and how old the outputs are that they spend.
-/// (The rest is seen from the transaction alone: that all they show comes to
-/// the address those outputs are paid to is for [`View::unspent`].) Why not,
-/// if not; an `Err` only if the state can't be read.
+/// Why not, if not; an `Err` only if the state can't be read.
 pub fn policies_hold(
 	transaction: &Transaction,
 	view: &mut (impl View + ?Sized),
 ) -> Result<Result<(), Code>, Error> {
-	let height = view.height();
-	for (shown, inputs) in transaction.policies() {
-		let way = shown.way;
-		if height < way.after {
-			return Ok(Err(Code::PolicyTooEarly(way.after)));
-		}
-		if way.older <= 1 {
-			continue;
-		}
-		let below = match way.aged(height) {
-			Some(before) => view.slot_of(before)?.map_or(0, |slot| slot.first),
-			None => 0,
-		};
-		let mut positions = inputs.iter().map(|input| Input::from_bytes(input).position);
-		if let Some(young) = positions.find(|position| *position >= below) {
-			return Ok(Err(Code::OutputTooYoung(young)));
-		}
-	}
-	Ok(Ok(()))
+	all_hold(of_policies(transaction), view)
 }
 
 /// The secrets `transaction` shows, in the order of its policies.

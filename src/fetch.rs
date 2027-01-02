@@ -174,6 +174,9 @@ pub const FIRST_RTT: Micros = SECOND;
 /// The least an ask is waited for with nothing coming, and the most.
 const LEAST_SILENCE: Micros = 100 * MILLI;
 const MOST_SILENCE: Micros = 10 * SECOND;
+/// The most it is for a piece that another says it has, with nothing of any kind coming
+/// from who was asked.
+const SOON: Micros = 500 * MILLI;
 /// The most parts of the first ask to a peer: doubled for each ask that
 /// came while starting, so a slow way isn't flooded before it's known.
 const FIRST_ASK: usize = 16;
@@ -468,6 +471,10 @@ struct Peer {
 	/// How often another was asked in its place, as what it was asked alone came too
 	/// slowly: since the last that came whole.
 	slow: u8,
+	/// Whether it ever gave its share of anything that held. And whether it was asked for a
+	/// piece, and waited for in vain: since the last it gave.
+	gave: bool,
+	failed: bool,
 }
 
 impl Peer {
@@ -486,6 +493,8 @@ impl Peer {
 		height: 0,
 		ours: false,
 		slow: 0,
+		gave: false,
+		failed: false,
 	};
 
 	fn who(&self, peer: usize) -> Who {
@@ -494,6 +503,17 @@ impl Peer {
 
 	fn asks_out(&self) -> usize {
 		self.asks.iter().filter(|&&a| a != NOBODY).count()
+	}
+
+	/// How it stands for a piece it says it has, the best first: anyone can say so. One that
+	/// was waited for in vain is last, and one that never gave anything after who did.
+	fn standing(&self) -> (bool, bool) {
+		(self.fails(), !self.gave)
+	}
+
+	/// Whether it gave nothing when it was last asked for a piece, or is silent.
+	fn fails(&self) -> bool {
+		self.failed || self.backoff > 0
 	}
 
 	/// How likely it has what `want` is, by the tip it told of, the likeliest first: that's
@@ -1252,7 +1272,8 @@ impl Fetch {
 
 	/// Whether it's no use waiting for the piece `asked` of `id` at `now`: each
 	/// peer there is has said it hasn't it, or is silent; or as many as `most` were asked,
-	/// and none is left that says it has it.
+	/// and none is left that says it has it. (Who said so before, and gave nothing, isn't
+	/// counted as one.)
 	pub fn is_unanswered(&self, asked: Asked, id: &Hash, now: Micros, most: usize) -> bool {
 		let Some(w) = self.find_want(asked, id, 0) else {
 			return false;
@@ -1265,7 +1286,7 @@ impl Fetch {
 				asked += 1;
 			} else if now >= self.peers[p].quiet_until {
 				left = true;
-				told |= said.is_some_and(|said| said[p] == TOLD);
+				told |= said.is_some_and(|said| said[p] == TOLD) && !self.peers[p].fails();
 			}
 		}
 		want.went_round || !left || (asked >= most && !told)
@@ -1306,9 +1327,17 @@ impl Fetch {
 		}
 	}
 
+	/// Whether `peer` said that it has pieces of `id`.
+	#[cfg(test)]
+	pub fn said_it_has(&self, id: &Hash, peer: usize) -> bool {
+		let source = self.sources.iter().find(|source| source.id == *id);
+		source.is_some_and(|source| matches!(source.said[peer], TOLD | HAS))
+	}
+
 	/// `peer` says it has pieces of `id`: it's asked for them before all others, if no more
-	/// say so than [`Sizes::crew`]; and at once, in place of one that gave nothing yet and
-	/// doesn't say so. To be told before they're wanted, or after.
+	/// say so than [`Sizes::crew`], or it stands better than one of those that do
+	/// ([`Peer::standing`]); and at once, in place of one that gave nothing yet and doesn't
+	/// say so. To be told before they're wanted, or after.
 	pub fn has_pieces(&mut self, id: &Hash, peer: usize) {
 		let words = self.sizes.peers.div_ceil(64);
 		for (w, want) in self.wants.iter_mut().enumerate() {
@@ -1321,10 +1350,19 @@ impl Fetch {
 		let Some(s) = self.source_for(id) else {
 			return;
 		};
-		let said = &mut self.sources[s].said;
-		let told = said.iter().filter(|&&said| said == TOLD).count();
+		let (said, peers) = (&mut self.sources[s].said, &self.peers);
 		if said[peer] != TOLD {
-			said[peer] = if told < self.sizes.crew { TOLD } else { HAS };
+			let told = (0..said.len()).filter(|&other| said[other] == TOLD);
+			let worst = told.clone().max_by_key(|&other| peers[other].standing());
+			let worst = worst.filter(|&it| peers[it].standing() > peers[peer].standing());
+			let place = match told.count() < self.sizes.crew {
+				true => None,
+				false => Some(worst.unwrap_or(peer)),
+			};
+			said[peer] = TOLD;
+			if let Some(other) = place {
+				said[other] = HAS;
+			}
 		}
 		for r in 0..self.rooms.len() {
 			let room = &self.rooms[r];
@@ -1671,9 +1709,15 @@ impl Fetch {
 
 	/// When the ask `ask` is over if nothing comes for it. Never while an
 	/// ask to the same peer before it is out: the peer sends them in turn,
-	/// and one lost is over when a part of the next comes.
+	/// and one lost is over when a part of the next comes. But one for a piece that another
+	/// says it has, soon after anything last came from the peer.
 	fn due(&self, ask: &Ask) -> Micros {
 		let p = &self.peers[usize::from(ask.peer)];
+		let w = usize::from(self.rooms[usize::from(ask.room)].want);
+		let soon = match ask.first_at.is_none() && self.another_has(w, usize::from(ask.peer)) {
+			true => p.heard_at.max(ask.sent) + SOON,
+			false => Micros::MAX,
+		};
 		let behind = p.asks.iter().filter(|&&a| a != NOBODY).any(|&a| {
 			let other = &self.asks[usize::from(a)];
 			match (other.last, ask.last) {
@@ -1684,7 +1728,7 @@ impl Fetch {
 			}
 		});
 		if behind {
-			return Micros::MAX;
+			return soon;
 		}
 		let link = &p.link;
 		match ask.first_at {
@@ -1696,7 +1740,7 @@ impl Fetch {
 			None => {
 				let after = ask.since + link.time_for(8) + LEAST_SILENCE;
 				let rtt = ask.sent + 2 * link.rtt.max(link.least_rtt);
-				after.max(rtt).min(ask.since + MOST_SILENCE)
+				after.max(rtt).min(ask.since + MOST_SILENCE).min(soon)
 			}
 		}
 	}
@@ -1858,18 +1902,37 @@ impl Fetch {
 			return;
 		}
 		if ask.got == 0 {
+			self.asks[a].silent = end == End::Silent;
 			// Lost on the way, if the peer had been heard from lately as it was
-			// asked; otherwise it's asked again after longer each time.
-			if end == End::Done || ask.sent < p.heard_at + p.link.silence() {
-				self.asks[a].silent = end == End::Silent;
+			// asked; otherwise it's asked again after longer each time. (What another says
+			// it has is asked of that one, whatever it was.)
+			let lost = end == End::Done || ask.sent < p.heard_at + p.link.silence();
+			let w = usize::from(self.rooms[r].want);
+			if end == End::Done || (lost && !self.another_has(w, peer)) {
 				return;
 			}
-			p.backoff = (p.backoff * 2).clamp(FIRST_BACKOFF, MOST_BACKOFF);
-			p.quiet_until = now + p.backoff;
-			self.asks[a].silent = true;
 			if self.rooms[r].solo == ask.peer {
 				self.rooms[r].solo = NOBODY;
-				self.had_turn(usize::from(self.rooms[r].want), peer);
+				self.had_turn(w, peer);
+			}
+			let is_piece = kind_of(self.wants[w].asked) == 2;
+			if is_piece {
+				self.gives_none(peer);
+			}
+			let p = &mut self.peers[peer];
+			if !lost && now >= p.quiet_until {
+				p.backoff = (p.backoff * 2).clamp(FIRST_BACKOFF, MOST_BACKOFF);
+				p.quiet_until = now + p.backoff;
+			}
+			// Nor is it waited for for the other pieces it was asked for, one after another.
+			if !lost && is_piece {
+				for a in p.asks.map(usize::from) {
+					if (self.asks.get(a)).is_some_and(|ask| ask.live && ask.got == 0)
+						&& kind_of(self.asked_by(a)) == 2
+					{
+						self.end_ask(a, now, End::Silent);
+					}
+				}
 			}
 			return;
 		}
@@ -1883,6 +1946,48 @@ impl Fetch {
 			};
 			p.link.delivered(came, ask.rate);
 		}
+	}
+
+	/// What the ask `a` is for.
+	fn asked_by(&self, a: usize) -> Asked {
+		let room = &self.rooms[usize::from(self.asks[a].room)];
+		self.wants[usize::from(room.want)].asked
+	}
+
+	/// `peer` gave nothing of a piece it was asked for: it's the last to be asked for any,
+	/// till it gives one. Another that says it has one has its place before the rest.
+	fn gives_none(&mut self, peer: usize) {
+		self.peers[peer].failed = true;
+		for source in &mut self.sources {
+			if source.said[peer] != TOLD {
+				continue;
+			}
+			let others = self.online.iter().map(|&other| usize::from(other));
+			let mut others = others.filter(|&other| source.said[other] == HAS);
+			if let Some(other) = others.find(|&other| !self.peers[other].fails()) {
+				(source.said[other], source.said[peer]) = (TOLD, HAS);
+			}
+		}
+	}
+
+	/// Whether another than `peer` is there to be asked for `w`, a piece, that says it has
+	/// it, and that gave what it was last asked for, if anything.
+	fn another_has(&self, w: usize, peer: usize) -> bool {
+		let want = &self.wants[w];
+		if kind_of(want.asked) != 2 {
+			return false;
+		}
+		let Some(s) = self.source(&want.id) else {
+			return false;
+		};
+		let mut online = self.online.iter().map(|&other| usize::from(other));
+		online.any(|other| {
+			other != peer
+				&& self.sources[s].said[other] == TOLD
+				&& !self.peers[other].fails()
+				&& !self.refused(w, other)
+				&& !self.tried(w, other)
+		})
 	}
 
 	/// The rooms of the block or batch `w`.
@@ -1986,6 +2091,9 @@ impl Fetch {
 		let w = usize::from(self.rooms[r].want);
 		self.had_turn(w, solo);
 		self.wants[w].slow = true;
+		if kind_of(self.wants[w].asked) == 2 {
+			self.gives_none(solo);
+		}
 		let p = &mut self.peers[solo];
 		p.slow = p.slow.saturating_add(1);
 		if self.rooms[r].count == 0 {
@@ -2436,6 +2544,7 @@ impl Fetch {
 	/// `self.crew`. None of those is slow.
 	fn gave_share(&mut self, r: usize) {
 		let room = &self.rooms[r];
+		let is_piece = kind_of(self.wants[usize::from(room.want)].asked) == 2;
 		let from = &room.from[..usize::from(room.count)];
 		self.gave.fill(0);
 		for who in from {
@@ -2448,7 +2557,9 @@ impl Fetch {
 		for &peer in &self.online {
 			let gave = usize::from(self.gave[usize::from(peer)]);
 			if gave > 0 && gave * 2 * self.sizes.crew >= from.len() {
-				self.peers[usize::from(peer)].slow = 0;
+				let p = &mut self.peers[usize::from(peer)];
+				(p.slow, p.gave) = (0, true);
+				p.failed &= !is_piece;
 				self.crew.push(peer);
 			}
 		}
@@ -2749,13 +2860,15 @@ impl Fetch {
 		// One that gave way isn't asked again before each has had its turn.
 		self.end_round(w, now);
 		// Of one gone quiet last. A piece, of one that said it hasn't another of the same
-		// thing only if there's nobody else. Then of those whose tip it's of; a piece
-		// first of those that say they have it, then of those that are to, then of one that
-		// gave one. Then of the least busy, so blocks are spread over them all.
+		// thing only if there's nobody else, and before that of one that failed to give one.
+		// Then of those whose tip it's of; a piece first of those that say they have it, then
+		// of those that are to or gave one; and before who never gave anything, of who did.
+		// Then of the least busy, so blocks are spread over them all.
 		let (peers, want) = (&self.peers, &self.wants[w]);
-		let source = match kind_of(want.asked) {
-			2 => self.source(&want.id),
-			_ => None,
+		let is_piece = kind_of(want.asked) == 2;
+		let source = match is_piece {
+			true => self.source(&want.id),
+			false => None,
 		};
 		let said = source.map(|s| &self.sources[s].said);
 		let pick = self.crew.iter().copied().min_by_key(|&p| {
@@ -2766,9 +2879,9 @@ impl Fetch {
 				now < p.quiet_until,
 				tried,
 				said == LACKS,
+				is_piece && p.fails(),
 				(said != TOLD, !matches!(said, TOLD | MAY | HAS)),
-				p.rank(want),
-				p.slow,
+				(is_piece && !p.gave, p.rank(want), p.slow),
 				p.asks_out() == ASKS_EACH,
 				p.asks_out(),
 				said != HAS,
@@ -4092,6 +4205,246 @@ mod tests {
 		let said = &sim.fetch.sources[s].said;
 		assert_eq!(said.iter().filter(told).count(), SIZES.crew);
 		assert_eq!(said[peers - 1], HAS);
+	}
+
+	/// A sim of `liars` that answer nothing and then `honest` that have `pieces`, 16 to a
+	/// thing, each of which says it has all of them, in this order.
+	fn all_say_so(liars: usize, honest: usize, pieces: &[(Hash, Asked, Vec<u8>)]) -> Sim {
+		let way = Way::new(mbit(100), 50 * MILLI, 0);
+		let having: Vec<usize> = (liars..liars + honest).collect();
+		let mut sim = pieces_from(liars + honest, &having, &way, pieces);
+		for node in &mut sim.nodes[..liars] {
+			node.to = Way::new(mbit(100), 50 * MILLI, 1_000_000);
+		}
+		for (id, ..) in pieces.iter().step_by(16) {
+			(0..liars + honest).for_each(|peer| sim.fetch.has_pieces(id, peer));
+		}
+		sim
+	}
+
+	fn of_things(things: u8) -> Vec<(Hash, Asked, Vec<u8>)> {
+		let thing = |n: u8| {
+			let all = pieces(&[65_536; 16]).into_iter();
+			all.map(move |(_, asked, bytes)| ([7 + n; 32], asked, bytes))
+		};
+		(0..things).flat_map(thing).collect()
+	}
+
+	/// Anyone can say it has a piece, and give nothing. Each that does is waited for once,
+	/// half a second, if another says so too, however many pieces it was asked for; and from
+	/// then on it's the last to be asked, whatever it says it has.
+	#[test]
+	fn who_says_it_has_a_piece_and_gives_none_holds_up_little() {
+		let liars = SIZES.crew - 1;
+		let truth = of_things(2);
+		let mut sim = all_say_so(liars, 1, &truth[..16]);
+		let held = pieces_held(&mut sim, 16, 10 * SECOND).expect("they came");
+		// (All of them are asked at once, so that's once in all; and then it takes as long as
+		// with nobody else there.)
+		let mut alone = all_say_so(0, 1, &truth[..16]);
+		let least = pieces_held(&mut alone, 16, 10 * SECOND).expect("they came");
+		assert!(held < SOON + least + 100 * MILLI, "{held}, {least}");
+		let asks = |sim: &Sim| -> Vec<usize> {
+			let nodes = sim.nodes[..liars].iter();
+			nodes.map(|node| node.asks_got).collect()
+		};
+		assert_eq!(asks(&sim), vec![0; liars], "what's sent to them is lost");
+		for peer in &sim.fetch.peers[..liars] {
+			assert!(peer.fails());
+		}
+		// The next thing is asked of the one that gave, all of them saying they have it,
+		// though those are to be asked again by now.
+		let begun = held + 60 * SECOND;
+		assert!(pieces_held(&mut sim, 17, begun).is_none());
+		sim.world.true_pieces = std::rc::Rc::new(truth.clone());
+		sim.nodes[liars].pieces = sim.world.true_pieces.clone();
+		for node in &mut sim.nodes[..liars] {
+			node.to = Way::new(mbit(100), 50 * MILLI, 0);
+		}
+		for (id, asked, _) in &truth[16..] {
+			assert!(sim.fetch.want_piece(*asked, id, 0));
+		}
+		(0..=liars).for_each(|peer| sim.fetch.has_pieces(&[8; 32], peer));
+		let held = pieces_held(&mut sim, 32, begun + 10 * SECOND).expect("they came");
+		assert!(held - begun < 600 * MILLI, "{}", held - begun);
+		assert_eq!(asks(&sim), vec![0; liars]);
+	}
+
+	/// However many say they have a piece before one that gave something does, it has its
+	/// place among those asked first, and is.
+	#[test]
+	fn who_gave_something_is_asked_before_who_only_says_so() {
+		let truth = of_things(1);
+		let liars = SIZES.crew + 2;
+		let mut sim = all_say_so(liars, 1, &truth);
+		let s = sim.fetch.source(&[7; 32]).unwrap();
+		assert_eq!(sim.fetch.sources[s].said[liars], HAS);
+		sim.fetch.peers[liars].gave = true;
+		sim.fetch.has_pieces(&[7; 32], liars);
+		let said = &sim.fetch.sources[s].said;
+		assert_eq!(said[liars], TOLD);
+		assert_eq!(
+			said.iter().filter(|&&said| said == TOLD).count(),
+			SIZES.crew
+		);
+		// It takes no longer than with nobody else there.
+		let held = pieces_held(&mut sim, 16, 10 * SECOND).expect("they came");
+		let mut alone = all_say_so(0, 1, &truth);
+		let least = pieces_held(&mut alone, 16, 10 * SECOND).expect("they came");
+		assert!(held <= least + 20 * MILLI, "{held}, {least}");
+		assert!(sim.fetch.peers.iter().all(|peer| !peer.failed));
+		// Nobody's place is taken by one that stands no better, or worse.
+		let mut sim = all_say_so(liars, 1, &truth);
+		sim.fetch.peers[0].gave = true;
+		sim.fetch.peers[1].failed = true;
+		for (peer, place) in [(0, TOLD), (liars, TOLD), (liars - 1, HAS), (1, HAS)] {
+			sim.fetch.has_pieces(&[7; 32], peer);
+			assert_eq!(sim.fetch.sources[s].said[peer], place, "{peer}");
+		}
+	}
+
+	/// One that gave nothing makes way for another that says it has it, if there were too
+	/// many at first. And none that gave nothing is counted as one left to ask.
+	#[test]
+	fn who_gave_nothing_has_no_place() {
+		let truth = of_things(1);
+		let crew = SIZES.crew;
+		let mut sim = all_say_so(crew, 2, &truth);
+		let s = sim.fetch.source(&[7; 32]).unwrap();
+		let said = |sim: &Sim| sim.fetch.sources[s].said[..crew + 2].to_vec();
+		assert_eq!(said(&sim)[crew..], [HAS, HAS]);
+		sim.fetch.gives_none(1);
+		assert_eq!(said(&sim)[1], HAS);
+		assert_eq!(said(&sim)[crew..], [TOLD, HAS]);
+		sim.fetch.gives_none(0);
+		assert_eq!(said(&sim)[crew..], [TOLD, TOLD]);
+		// (None is left that could have it.)
+		sim.fetch.gives_none(crew);
+		assert_eq!(said(&sim)[crew], TOLD);
+		// Nobody but one that failed says so: as many are asked as are to be, no more.
+		let mut sim = all_say_so(1, 1, &truth[..1]);
+		let (id, asked, _) = truth[0];
+		let w = sim.fetch.find_want(asked, &id, 0).unwrap();
+		sim.fetch.refuse(w, 1);
+		assert!(!sim.fetch.is_unanswered(asked, &id, 0, 1));
+		sim.fetch.peers[0].failed = true;
+		assert!(sim.fetch.is_unanswered(asked, &id, 0, 1));
+		assert!(!sim.fetch.is_unanswered(asked, &id, 0, 2));
+	}
+
+	/// The only one that says it has a piece is waited for as long as its way takes; and so
+	/// is one that's giving others, whatever else there is.
+	#[test]
+	fn who_may_well_give_a_piece_is_waited_for() {
+		let truth = of_things(1);
+		// (Over a second there and back.)
+		let way = Way::new(mbit(100), 700 * MILLI, 0);
+		let mut sim = pieces_from(2, &[1], &way, &truth[..1]);
+		sim.fetch.has_pieces(&[7; 32], 1);
+		assert!(pieces_held(&mut sim, 1, 3 * SECOND).is_some());
+		assert_eq!(sim.nodes[0].asks_got, 0);
+		assert!(!sim.fetch.peers[1].failed);
+		// Each of the 16 takes a tenth of a second and more, one after another.
+		let way = Way::new(mbit(4), 20 * MILLI, 0);
+		let mut sim = pieces_from(2, &[0, 1], &way, &truth);
+		sim.fetch.peers[0].gave = true;
+		(0..2).for_each(|peer| sim.fetch.has_pieces(&[7; 32], peer));
+		assert!(pieces_held(&mut sim, 16, 10 * SECOND).is_some());
+		assert!(sim.fetch.peers.iter().all(|peer| !peer.failed));
+		let sent: usize = sim.nodes.iter().map(|node| node.parts_sent).sum();
+		assert!(sent <= 16 * 65_536usize.div_ceil(PART_SIZE), "{sent}");
+		// And so is one if only another says it has it that failed to give any.
+		let way = Way::new(mbit(100), 700 * MILLI, 0);
+		let mut sim = pieces_from(2, &[1], &way, &truth[..1]);
+		sim.fetch.peers[0].failed = true;
+		(0..2).for_each(|peer| sim.fetch.has_pieces(&[7; 32], peer));
+		assert!(pieces_held(&mut sim, 1, 3 * SECOND).is_some());
+		assert_eq!(sim.nodes[0].asks_got, 0);
+		assert!(!sim.fetch.peers[1].failed);
+	}
+
+	/// What's asked of one is waited for since anything last came of it, not since it was
+	/// asked: it gives one piece after another.
+	#[test]
+	fn who_gives_one_piece_is_waited_for_with_the_next() {
+		let truth = of_things(1);
+		// (As many parts as are asked for at first take longer than one that gives nothing is
+		// waited for.)
+		let way = Way::new(mbit(1) / 5, 20 * MILLI, 0);
+		let mut sim = pieces_from(2, &[0, 1], &way, &truth[..4]);
+		(0..2).for_each(|peer| sim.fetch.has_pieces(&[7; 32], peer));
+		assert!(pieces_held(&mut sim, 4, 30 * SECOND).is_some());
+		assert!(sim.fetch.peers.iter().all(|peer| !peer.failed));
+		let sent: usize = sim.nodes.iter().map(|node| node.parts_sent).sum();
+		assert_eq!(sent, 4 * 65_536usize.div_ceil(PART_SIZE));
+	}
+
+	/// One that gave something, and then nothing of a piece it was asked for, is asked after
+	/// one that never was: till it gives a piece. To give a block is none.
+	#[test]
+	fn who_failed_to_give_a_piece_is_asked_last_till_it_gives_one() {
+		let truth = of_things(1);
+		let mut sim = all_say_so(0, 2, &truth[..1]);
+		let peer = &mut sim.fetch.peers[0];
+		(peer.gave, peer.failed) = (true, true);
+		assert!(pieces_held(&mut sim, 1, SECOND).is_some());
+		assert!(sim.nodes[0].asks_got == 0 && sim.nodes[1].asks_got > 0);
+		assert!(sim.fetch.peers[0].failed && sim.fetch.peers[1].gave);
+		let mut sim = all_say_so(0, 1, &truth[..1]);
+		sim.fetch.peers[0].failed = true;
+		assert!(pieces_held(&mut sim, 1, SECOND).is_some());
+		assert!(!sim.fetch.peers[0].failed);
+		let truth = block(100_000, 1);
+		let mut sim = Sim::new(SIZES);
+		sim.world.truth.push((id_of(&truth), truth.clone()));
+		sim.peers(1, &Way::new(mbit(100), 50 * MILLI, 0), &truth);
+		sim.fetch.peers[0].failed = true;
+		sim.tips();
+		assert!(sim.run(&[id_of(&truth)], SECOND).is_some());
+		assert!(sim.fetch.peers[0].gave && sim.fetch.peers[0].failed);
+	}
+
+	/// How long it takes to have `truth`, of which peer 0 says it has each, and peer 1 those
+	/// of the `known` first; who has them all. Peer 0 gave something once, so it's asked
+	/// first: but it gives nothing now, and wasn't heard from for long. Its round trip isn't
+	/// known yet, so what it's asked for is waited for for two seconds, if nobody else says
+	/// so.
+	fn from_who_gives_none(truth: &[(Hash, Asked, Vec<u8>)], known: usize) -> Micros {
+		let way = Way::new(mbit(100), 50 * MILLI, 0);
+		let mut sim = pieces_from(2, &[], &way, &[]);
+		sim.nodes[0].to = Way::new(mbit(100), 50 * MILLI, 1_000_000);
+		sim.fetch.connect(0, [1; 16], true, FIRST_RTT);
+		sim.fetch.peers[0].gave = true;
+		let begun = 2 * MOST_SILENCE;
+		assert!(pieces_held(&mut sim, 1, begun).is_none());
+		sim.world.true_pieces = std::rc::Rc::new(truth.to_vec());
+		sim.nodes[1].pieces = sim.world.true_pieces.clone();
+		for (n, (id, asked, _)) in truth.iter().enumerate() {
+			assert!(sim.fetch.want_piece(*asked, id, 0));
+			sim.fetch.has_pieces(id, 0);
+			match n < known {
+				true => sim.fetch.has_pieces(id, 1),
+				false => sim.fetch.may_have_pieces(id, 1),
+			}
+		}
+		let held = pieces_held(&mut sim, truth.len(), begun + 20 * SECOND);
+		assert!(sim.fetch.peers[0].failed);
+		held.expect("they came") - begun
+	}
+
+	/// What another says it has is waited for for half a second, of one that gives nothing.
+	/// Nor is that one waited for any longer for what else it was asked for, though nobody
+	/// else says it has that.
+	#[test]
+	fn who_gives_none_is_waited_for_once_and_not_for_long() {
+		let truth = of_things(2);
+		let truth = [truth[0].clone(), truth[16].clone()];
+		for pieces in [&truth[..1], &truth] {
+			let took = from_who_gives_none(pieces, 1);
+			assert!((SOON..SECOND).contains(&took), "{took}");
+		}
+		let took = from_who_gives_none(&truth[..1], 0);
+		assert!(took > 2 * SECOND, "{took}");
 	}
 
 	/// It's known that nobody has a piece once as many were asked as are to be, and each

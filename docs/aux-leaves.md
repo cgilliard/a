@@ -494,6 +494,20 @@ and is sent again once they are:
   empty.
 - **Who says it has them is asked first,** at most 8 of them (`--fetch-peers`), and at
   once, in place of a peer that was asked and gave nothing yet.
+- **But anyone can say so, and give nothing [built 2027-01-02].** So how a peer stands
+  counts first, for a block's leaves and for files alike:
+  - One that gave its share of anything that held, a block or a file, comes before one that
+    never gave anything. It has one of the 8 places however many said so before it.
+  - One that was waited for in vain is asked only once nobody else is left, whatever it
+    says it has, till it gives a piece. Another that says so gets its place.
+  - If another has what a peer was asked for, and nothing at all comes from that peer for
+    half a second, it's asked of the other, and so is all else it was asked for. If nobody
+    else says so, it's waited for as long as its round trip takes, and for 10 s at the most.
+
+  So each such peer costs half a second, once. It was 2 s for each thing it was asked for,
+  one after another, and then the same again: with [hostile
+  hosts](load-test.md#what-it-found) beside the others, files took up to 50 s to be passed
+  on.
 - **Who only has the leaves will say when it has the files,** so they aren't asked for
   before, or for 10 seconds at most. If nobody said anything of the block, as for one from
   before we connected, 8 peers are asked at once: first those that follow the slot. Each

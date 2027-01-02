@@ -14,6 +14,9 @@
 #   --full-blocks                           blocks as full as they may be, on a state
 #     of 2 million outputs, instead of nearly empty ones; and with each as many
 #     files and stamps as nodes take by default
+#   --hostile                               full blocks, and beside the 200 hosts that
+#     send them others that cost the node as much as they can, each kind in its own way
+#     (docs/load-test.md, "Hostile hosts"): the 200 are to be served as ever
 #   --reorg <n>                             full blocks, and a reorg that undoes n of
 #     them while payments come, for a chain half as long again. Two new nodes, which
 #     have only the first state's root, take the state and the chain from the node
@@ -63,11 +66,23 @@ full_limits=(--longest-wait 15s --block-told 2s --tx-told 4s --file-told 10s
 # answered as ever.
 reorg_limits=(--longest-wait 60s --block-told 5m --tx-told 4s --file-told 5m
 	"${all_limits[@]}")
-against="" length="" memory="" reorg=""
+
+# A node has room for 256. The hostile ones take 34 of it, and one host comes at the end. The
+# node has a state for those to ask for that ask for all they may, every 3 blocks.
+hostile_has=(--hosts 200 --costly 64)
+hostile_options=(--debug-sync-every 3)
+
+against="" length="" memory="" reorg="" hostile=""
 while [ $# -gt 0 ]; do
 	case "$1 ${2:-}" in
 		"--full-blocks "*)
 			scenario=blocks has+=("${full_has[@]}") limits=("${full_limits[@]}")
+			shift
+			continue
+			;;
+		"--hostile "*)
+			scenario=blocks hostile=1 limits=("${full_limits[@]}" --hostile all)
+			has+=("${full_has[@]}" "${hostile_has[@]}")
 			shift
 			continue
 			;;
@@ -80,7 +95,7 @@ while [ $# -gt 0 ]; do
 		"--outputs "?*) has+=(--outputs "$2") ;;
 		"--memory "?*) memory=$2 ;;
 		*)
-			echo "usage: run.sh [--full-blocks | --reorg <n>] [--against <commit>]" \
+			echo "usage: run.sh [--full-blocks | --hostile | --reorg <n>] [--against <commit>]" \
 				"[--for <time>] [--outputs <n>] [--memory <size>]" >&2
 			exit 1
 			;;
@@ -216,6 +231,7 @@ target/release/make "$scenario" "${has[@]}" --for "$length" \
 # What the node is started with is the log's first line: "# tabminer --network ..."
 read -r _ _ first < "$log"
 read -ra options <<< "$first"
+[ -z "$hostile" ] || options+=("${hostile_options[@]}")
 if [ -n "$reorg" ]; then
 	# How far apart sync points are, so that the new nodes have one to take the state at. A
 	# node that's two of those behind takes a state, and not the blocks. So two are a

@@ -31,6 +31,8 @@ use crate::block_check::{Rules, Tip};
 use crate::block_proof::{Circuits, OUR_ROOMS, Proving};
 use crate::chained::{Chain, Chained, Chaining, MAIN as MAIN_NAMES, OURS, main_nodes};
 use crate::choosing::Choosing;
+#[cfg(any(test, feature = "dev"))]
+use crate::dev::Filled;
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::genesis::Genesis;
@@ -54,6 +56,8 @@ use crate::touch;
 use crate::transaction::{Address, Signed, Transaction};
 use std::fmt;
 use std::fs::File;
+#[cfg(any(test, feature = "dev"))]
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -663,6 +667,10 @@ pub struct Mining {
 	how: How,
 	logger: Logger,
 	rng: Rng,
+	/// Where the blocks it hands in come from, if it makes none itself (see
+	/// [`crate::dev::Filler`]).
+	#[cfg(any(test, feature = "dev"))]
+	filled: Option<Receiver<Filled>>,
 }
 
 /// What the miner's thread works by: where it's told what to mine on, what it
@@ -692,7 +700,16 @@ impl Mining {
 			how,
 			logger,
 			rng,
+			#[cfg(any(test, feature = "dev"))]
+			filled: None,
 		}
+	}
+
+	/// It hands in those that `filled` has, and makes none.
+	#[cfg(any(test, feature = "dev"))]
+	pub fn filled(self, filled: Receiver<Filled>) -> Self {
+		let filled = Some(filled);
+		Self { filled, ..self }
 	}
 
 	/// Starts its thread: it's told what to mine on by `exchange`, chooses by
@@ -723,6 +740,13 @@ impl Mining {
 	}
 
 	fn mine(&mut self, bench: Bench) -> Result<(), Stopped> {
+		#[cfg(any(test, feature = "dev"))]
+		if let Some(filled) = self.filled.take() {
+			self.logger
+				.log(format_args!("Mining: ready; each block is full"));
+			hand_in_filled(&filled, self.how, bench);
+			return Ok(());
+		}
 		#[cfg(any(test, feature = "dev"))]
 		if self.how.unproven {
 			self.logger.log(format_args!(
@@ -811,6 +835,46 @@ impl Mining {
 			}
 		}
 		Ok(())
+	}
+}
+
+/// Hands in the blocks of `filled`, each as long after the tip it's on was posted as `how`
+/// says, till no more are.
+#[cfg(any(test, feature = "dev"))]
+fn hand_in_filled(filled: &Receiver<Filled>, how: How, bench: Bench) {
+	let Bench {
+		exchange,
+		mut handed_in,
+		..
+	} = bench;
+	let mut pace = Pace::new(how.every);
+	let mut next: Option<Filled> = None;
+	while let Some(post) = exchange.take() {
+		if !to_mine(&post, how.last) {
+			continue;
+		}
+		let tip = (post.header.height, post.header.id());
+		let on = |next: &Filled| (next.header.height - 1, next.header.before);
+		// (One is made for each tip there is, before that's posted; and not each is.)
+		while (next.as_ref()).is_none_or(|next| on(next).0 <= tip.0 && on(next) != tip) {
+			let Ok(made) = filled.recv() else {
+				return;
+			};
+			next = Some(made);
+		}
+		let due = pace.due(&post.header, Instant::now());
+		if due.is_some_and(|due| exchange.fresh_by(due)) {
+			continue;
+		}
+		let made = Made {
+			proven: Duration::ZERO,
+			worked: Duration::ZERO,
+		};
+		if let Some(next) = next.as_ref().filter(|next| on(next) == tip)
+			&& exchange.hand_in(&next.block, &next.leaves, made)
+		{
+			handed_in();
+		}
 	}
 }
 

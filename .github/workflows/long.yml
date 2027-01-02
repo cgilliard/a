@@ -1,0 +1,82 @@
+name: Long run
+
+# Nodes that run on for hours (tests/long_run.rs; docs/protocol.md, "The long run"): one
+# mines a full block every ten seconds, one follows it and is killed now and then, and new
+# ones come and sync. Once a week, as what it's to show is only to be seen after hours: that
+# memory and files stop growing, that the blocks beyond the last 1,008 go, and that the
+# 1,500th full block takes no longer than the first. CI has a few minutes of it for every
+# push.
+on:
+  schedule:
+    # Sundays, not on the hour, when GitHub is busiest and may skip runs. UTC: before the
+    # nightly ones (scale.yml), and over by then.
+    - cron: "41 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "How long it runs. A job may have six hours in all"
+        default: "300"
+      every:
+        description: "How many seconds after a block the next comes"
+        default: "10"
+      outputs:
+        description: "Unspent outputs in the state, at about 75 bytes of disk each for each of three nodes"
+        default: "10160800"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# Actions are pinned to exact commits, see ci.yml.
+jobs:
+  long-run:
+    name: long run
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      TABMINER_LONG_MINUTES: ${{ inputs.minutes || '300' }}
+      TABMINER_LONG_EVERY: ${{ inputs.every || '10' }}
+      TABMINER_LONG_OUTPUTS: ${{ inputs.outputs || '10160800' }}
+      # As on the main network, so a new node has up to 288 blocks to take after its state.
+      TABMINER_LONG_SYNC_EVERY: 144
+      TABMINER_LONG_KILL: 50
+      TABMINER_LONG_JOIN: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Three nodes of about 4.5 GB each: on whichever disk has the most room.
+      - name: Room
+        run: |
+          room() { df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+          if [ "$(room /mnt || echo 0)" -gt "$(room "${RUNNER_TEMP}")" ]; then
+            sudo mkdir -p /mnt/long && sudo chown "$USER" /mnt/long
+            echo "TMPDIR=/mnt/long" >> "$GITHUB_ENV"
+          else
+            echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+          fi
+          df -h / /mnt || true
+          nproc
+      - shell: bash
+        run: |
+          cargo test --release --locked --features dev --test long_run -- \
+            --ignored --nocapture | tee long.txt
+      - name: Room left
+        if: always()
+        run: df -h "${TMPDIR:-.}" || true
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep '^LONG ' long.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: long-run
+          path: long.txt

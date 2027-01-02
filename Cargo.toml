@@ -15,6 +15,11 @@ dev = []
 name = "scale"
 required-features = ["dev"]
 
+# Nodes that run on for hours (tests/long_run.rs): of the dev network too.
+[[test]]
+name = "long_run"
+required-features = ["dev"]
+
 # Payment channels between nodes (tests/channels.rs): of the dev network too.
 [[test]]
 name = "channels"

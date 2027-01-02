@@ -333,7 +333,7 @@ sent of each block and each transaction.
 | **Files and leaves** | Gives the node each block's leaves and the files it follows; asks for them | Up to 1 MiB of stamps a block, sent on 15 times; a file of 1 MB now and then | 1 MiB for each block, sent on 24 times; three files of 1 to 20 MB at once |
 | **Sync** | New nodes take the headers and the state from the node | One at a time: 8 GB each | Two at a time |
 | **Operator** | Uses the prompt: `status`, `balance`, `send`, a wallet restored | Now and then | Always one of them going |
-| **Abuse** | False parts, asks never finished, floods, garbage, false blocks and transactions | Little | Some always, on top of the rest |
+| **Abuse** | False parts, asks never finished, floods, garbage, false blocks and transactions | Little | [Hostile hosts](load-test.md#hostile-hosts) of nine kinds at once, on top of full blocks |
 
 **The margin [agreed]** is about half as much again as expected: 15 to 20
 transactions a second are expected, so 30 have to work. (Full blocks hold 28 a
@@ -434,7 +434,8 @@ hold.
 | The same | 180 million outputs, 3 GB of memory, ten minutes | every night |
 | A node syncing from the tool | 2 million; 180 million | every push; every night |
 | Three real nodes | about a minute and a half | every push |
-| A day at full blocks | 180 million outputs | before each release |
+| Nodes that run on, a full block every few seconds ([the long run](protocol.md#the-dev-network-for-trying-the-node-at-scale)) | 2.5 million outputs; 10 million | 5 minutes, every push; 5 hours, every week |
+| The same for a day | as large as there's room for | before each release |
 
 Ten minutes a night and not an hour, as each payment sent has to be signed first: 18,000
 of them for ten minutes. CI keeps the signatures for the nights after.

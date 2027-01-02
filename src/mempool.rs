@@ -41,12 +41,13 @@ use crate::packet::{self, Type};
 use crate::page_file::Disk;
 use crate::panic_log::named_thread;
 use crate::peers::{Gave, Link, Peers};
-use crate::pool::{AtTip, Pool, Refusal, Unspent};
-use crate::relay::{Came, Relay};
+use crate::pool::{AtTip, Holding, Pool, Refusal, Unspent};
+use crate::relay::{self, Came, Relay};
 use crate::serve::{self, Host, host_of};
 use crate::state::{self, MAX_CHANGES, MAX_NAMED};
 use crate::touch;
 use crate::transaction::Transaction;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::sync::mpsc::{
@@ -66,9 +67,16 @@ const BATCH: usize = 64;
 const AT_ONCE: usize = if cfg!(test) { 2 } else { 128 };
 /// How many of the outputs a block spent are looked for in the pool at once.
 const LOOKED_FOR: usize = if cfg!(test) { 5 } else { 1 << 14 };
-/// How many that wait are held to the state again at once: each looks up what it
-/// spends.
+/// How many that wait are held to the state again at once, if they come to no more than
+/// [`LOOKS`] with the last.
 const AGAIN: usize = if cfg!(test) { 2 } else { 32 };
+/// How much of what a peer's transaction needs of the state is looked up at once: 1 to 2 ms
+/// of it, if the system has that in memory. One of 128 KiB may spend over 4,000 outputs. (A
+/// few in the tests.)
+const LOOKS: usize = if cfg!(test) { 4 } else { 32 };
+/// How long each of those takes to look up, as they're counted: no more of them are in a
+/// second than this lets, whoever sends what. (They take a third to a half of it.)
+const LOOK_TIME: Micros = 100;
 
 /// What it does to the world: sends, as serving does; and bans.
 pub trait Out: serve::Out {
@@ -103,6 +111,22 @@ pub struct Mempool<D: Disk> {
 	block: Vec<u8>,
 	/// The second the pool was last let expire.
 	expired: u64,
+	/// Those being held to the state some at a time, each in turn; and when the next is.
+	looks: VecDeque<Look>,
+	look_at: Micros,
+}
+
+/// A peer's transaction that's whole, and being held to the state.
+#[derive(Clone, Copy)]
+struct Look {
+	/// Its room in the relay, and who gave it.
+	room: usize,
+	peer: usize,
+	host: Host,
+	/// How many it spends and needs besides: whatever is left.
+	holding: Holding,
+	/// Which state it's held to ([`Pool::now_at`]).
+	state: u64,
 }
 
 /// How far the pool has followed the chain.
@@ -181,6 +205,8 @@ impl<D: Disk> Mempool<D> {
 			},
 			block: touch::zeros(block_bytes::MOST),
 			expired: 0,
+			looks: VecDeque::with_capacity(relay::ROOMS),
+			look_at: 0,
 		};
 		// It begins at the tip, as it holds nothing.
 		let (tip, _) = tip_of(&mut mempool.state)?;
@@ -215,6 +241,7 @@ impl<D: Disk> Mempool<D> {
 	/// The peer `peer` is gone.
 	pub fn disconnect(&mut self, peer: usize) {
 		if self.peers[peer].take().is_some() {
+			self.looks.retain(|look| look.peer != peer);
 			self.relay.disconnect(peer);
 		}
 	}
@@ -240,7 +267,7 @@ impl<D: Disk> Mempool<D> {
 				{
 					let pool = &self.pool;
 					let max_tx = pool.rules().max_tx;
-					self.relay.have(peer, entries, |id| pool.knows(id), max_tx);
+					(self.relay).have(peer, entries, |id| pool.knows(id), max_tx, now);
 				}
 			}
 			Type::TxFragment => match self.relay.fragment(peer, &header, bytes, now) {
@@ -258,6 +285,12 @@ impl<D: Disk> Mempool<D> {
 
 	/// The transaction in `room` came whole from `peer`: it's the pool's, if it
 	/// holds.
+	///
+	/// Whether the state has what it spends is soon seen of a payment. But anyone can make
+	/// one that spends thousands of outputs, of which the last isn't there; and give it
+	/// again and again, as what's refused for the state isn't for good. So that's done some
+	/// at a time, and with the packets of others between ([`Mempool::look`]); and so is
+	/// all that comes from a peer that isn't trusted, as many small ones come to as much.
 	fn whole(
 		&mut self,
 		room: usize,
@@ -266,24 +299,90 @@ impl<D: Disk> Mempool<D> {
 		out: &mut impl Out,
 	) -> Result<(), Error> {
 		let (id, bytes) = self.relay.whole(room);
-		let asked = Some((id, host));
-		let offered = offer(&mut self.pool, &mut self.state, bytes, asked, secs)?;
+		let asked = (id, host);
+		let spends = Transaction::read(bytes).map_or(0, |tx| tx.positions().len());
+		if self.relay.trusts(peer) && spends <= LOOKS {
+			let offered = offer(&mut self.pool, &mut self.state, bytes, Some(asked), secs)?;
+			self.came_of(offered, room, peer, out);
+			return Ok(());
+		}
+		let state = self.pool.now_at(&tip_of(&mut self.state)?.0.1);
+		match self.pool.begin(bytes, asked, secs)? {
+			Some(offered) => self.came_of(offered, room, peer, out),
+			None => self.looks.push_back(Look {
+				room,
+				peer,
+				host,
+				holding: Holding::default(),
+				state,
+			}),
+		}
+		Ok(())
+	}
+
+	/// Holds the next of those that are to be to some more of the state, if it's time at
+	/// `now`: when there's more to do.
+	fn look(&mut self, (now, secs): (Micros, u64), out: &mut impl Out) -> Result<Micros, Error> {
+		if now >= self.look_at
+			&& let Some(mut look) = self.looks.pop_front()
+		{
+			let (id, bytes) = self.relay.whole(look.room);
+			let held = {
+				let view = self.state.view()?;
+				let at = view.reading();
+				let state = self.pool.now_at(&at.tip());
+				if look.state != state {
+					(look.state, look.holding) = (state, Holding::default());
+				}
+				let before = look.holding.looked_up();
+				let transaction = Transaction::read(bytes).expect("read as it came");
+				let held = (look.holding).go_on(&transaction, &mut AtTip(at), LOOKS)?;
+				let looked_up = look.holding.looked_up() - before;
+				self.look_at = now + looked_up as Micros * LOOK_TIME;
+				held
+			};
+			match held {
+				None => self.looks.push_back(look),
+				Some(held) => {
+					let offered = self.pool.offer_held(bytes, (id, look.host), secs, held)?;
+					self.came_of(offered, look.room, look.peer, out);
+				}
+			}
+		}
+		Ok(match self.looks.is_empty() {
+			true => Micros::MAX,
+			false => self.look_at,
+		})
+	}
+
+	/// What came of the one in `room`, which `peer` gave: it's told, or `peer` is let go
+	/// for it; and the room is free.
+	fn came_of(
+		&mut self,
+		offered: Result<Hash, Refusal>,
+		room: usize,
+		peer: usize,
+		out: &mut impl Out,
+	) {
+		let (_, bytes) = self.relay.whole(room);
 		let len = bytes.len() as u32;
 		let stamped = Transaction::read(bytes).is_ok_and(|tx| tx.stamp().is_some());
 		let another = offered.is_err_and(|refused| refused.is_of_this_copy(stamped));
 		match offered {
 			Ok(id) => {
 				self.relay.taken(&id, len);
+				self.relay.gave(peer);
 				out.gave(peer, Gave::Payment);
 			}
 			Err(refused) if refused.bans() => self.ban(peer, out),
+			// (Honest ones have it happen too, as a block comes. They give another soon.)
+			Err(refused) if refused.is_for_the_state() => self.relay.failed(peer),
 			Err(_) => {}
 		}
 		match another {
 			true => self.relay.ask_another(room),
 			false => self.relay.offered(room),
 		}
-		Ok(())
 	}
 
 	fn ban(&mut self, peer: usize, out: &mut impl Out) {
@@ -320,7 +419,8 @@ impl<D: Disk> Mempool<D> {
 			self.expired = secs;
 			self.pool.expire(secs);
 		}
-		let wake = self.relay.poll(now, &self.pool, out);
+		let looks = self.look((now, secs), out)?;
+		let wake = self.relay.poll(now, &self.pool, out).min(looks);
 		Ok(if more { now } else { wake })
 	}
 
@@ -503,9 +603,13 @@ fn again<D: Disk>(
 	if pool.now_at(&view.reading().tip()) != at {
 		return Ok(None);
 	}
+	let before = pool.looked_up();
 	for _ in 0..AGAIN {
 		if !next(pool, &mut AtTip(view.reading()))? {
 			return Ok(Some(false));
+		}
+		if pool.looked_up() - before >= LOOKS as u64 {
+			break;
 		}
 	}
 	Ok(Some(true))
@@ -1078,19 +1182,173 @@ mod tests {
 		}
 	}
 
+	/// The connection of a peer.
+	fn link(peer: u8) -> Link {
+		Link {
+			addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9),
+			ours: [peer + 1; 16],
+			theirs: [peer + 101; 16],
+			outbound: false,
+			rtt: None,
+		}
+	}
+
+	/// `peer` tells of `payment` at `now`, and gives all of it, if it's asked for it then:
+	/// whether it was.
+	fn given(
+		mempool: &mut Mempool<File>,
+		peer: usize,
+		payment: &[u8],
+		now: Micros,
+		told: &mut Told,
+	) -> bool {
+		let (id, len) = (id_of(payment), payment.len());
+		let mut packet = [0; packet::MAX_PACKET_SIZE];
+		let have = packet::have(link(peer as u8).ours, &[(id, len as u32)], &mut packet);
+		mempool
+			.packet(peer, &packet[..have], (now, 0), told)
+			.unwrap();
+		mempool.relay.poll(now, &mempool.pool, told);
+		let asked = told.asked(&id);
+		for (peer, ask) in &asked {
+			for seq in 0..packet::parts_of(len) {
+				let len = packet::tx_fragment(*ask, payment, seq, &mut packet);
+				mempool
+					.packet(*peer, &packet[..len], (now, 0), told)
+					.unwrap();
+			}
+		}
+		!asked.is_empty()
+	}
+
+	/// When the peers of [`trusting`] are.
+	const TRUSTED: Micros = 10 * crate::fetch::SECOND;
+
+	/// A world in which two peers have given a payment each, of the coins 46 and 47: so
+	/// they're trusted from [`TRUSTED`] on.
+	fn trusting(name: &str) -> (World, Told) {
+		let (mut world, mut told) = (World::new(name, 1 << 20), Told::default());
+		for peer in 0..2 {
+			let payment = paying(&[world.coin(46 + peer as u64)], FEE);
+			let mempool = &mut world.mempool;
+			mempool.connect(peer, &link(peer as u8), HOST);
+			assert!(!mempool.relay.trusts(peer));
+			let now = peer as Micros * crate::fetch::SECOND;
+			assert!(given(mempool, peer, &payment, now, &mut told));
+			// Until it is, even one that small waits for its turn.
+			assert_eq!((mempool.pool.len(), mempool.looks.len()), (peer, 1));
+			mempool.poll((now, 0), &mut told).unwrap();
+			assert_eq!((mempool.pool.len(), mempool.looks.len()), (peer + 1, 0));
+			assert!(mempool.relay.trusts(peer));
+		}
+		(world, Told::default())
+	}
+
+	/// Anyone may have a transaction of thousands of outputs, all of them theirs but for
+	/// the last, which isn't there: and give it again and again. It's looked at a few at a
+	/// time, and payments go on meanwhile; then its giver is trusted no more.
+	#[test]
+	fn what_takes_long_to_refuse_holds_up_nobody() {
+		let (mut world, mut told) = trusting("mempool-long");
+		let mut coins: Vec<_> = (0..40).map(|at| world.coin(at)).collect();
+		let (_, last) = coins.last_mut().unwrap();
+		*last = output(&OPEN.address(), value(last) + 1, &[0; 16]);
+		let (long, payment) = (paying(&coins, FEE), paying(&[world.coin(41)], FEE));
+		let mempool = &mut world.mempool;
+		assert!(given(mempool, 0, &long, TRUSTED, &mut told));
+		let looked_up = |mempool: &Mempool<File>| {
+			let looks = mempool.looks.iter();
+			looks
+				.map(|look| look.holding.looked_up())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(looked_up(mempool), [0]);
+		let held = mempool.pool.len();
+		let mut at = TRUSTED;
+		// (Its 40 outputs, and its policy.)
+		for n in 1..=10 {
+			let mut next = 0;
+			let allocated = allocations_during(|| {
+				next = mempool.poll((at, 0), &mut told).unwrap();
+			});
+			assert_eq!(allocated, 0);
+			assert_eq!(looked_up(mempool), [n * LOOKS]);
+			// (Not before its time, however often it's polled.)
+			assert_eq!(next, at + LOOKS as Micros * LOOK_TIME);
+			mempool.poll((next - 1, 0), &mut told).unwrap();
+			assert_eq!(looked_up(mempool), [n * LOOKS]);
+			if n == 5 {
+				assert!(given(mempool, 1, &payment, at, &mut told));
+				assert_eq!(mempool.pool.len(), held + 1);
+			}
+			at = next;
+		}
+		mempool.poll((at, 0), &mut told).unwrap();
+		assert_eq!(looked_up(mempool), [0; 0]);
+		assert_eq!(mempool.pool.len(), held + 1);
+		assert!(!mempool.pool.knows(&id_of(&long)) && told.bans.is_empty());
+		assert_eq!(mempool.relay.waiting(), 0);
+		assert!(!mempool.relay.trusts(0) && mempool.relay.trusts(1));
+		// It may give it again, but is asked for it only if nobody else has it.
+		assert!(!given(mempool, 0, &long, at, &mut told));
+		assert!(given(mempool, 0, &long, at + relay::GRACE, &mut told));
+	}
+
+	/// One that holds is taken once all of it is seen, and two are looked at in turn. If a
+	/// block comes meanwhile, it's held to the state after it. And it goes with its giver.
+	#[test]
+	fn what_takes_long_is_taken_if_it_holds() {
+		let (mut world, mut told) = trusting("mempool-long-holds");
+		let coins = |world: &World, from: u64| -> Vec<_> {
+			(from..from + 10).map(|at| world.coin(at)).collect()
+		};
+		let longs = [0, 10, 20, 30].map(|from| paying(&coins(&world, from), FEE));
+		let all = |world: &mut World, told: &mut Told| {
+			for n in 1..1000 {
+				let at = TRUSTED + n * crate::fetch::SECOND;
+				world.mempool.poll((at, 0), told).unwrap();
+				if world.mempool.looks.is_empty() && world.is_there() {
+					return;
+				}
+			}
+			panic!("it goes on and on");
+		};
+		for (peer, long) in longs[..2].iter().enumerate() {
+			assert!(given(&mut world.mempool, peer, long, TRUSTED, &mut told));
+		}
+		for n in 1..=4 {
+			(world.mempool)
+				.poll((TRUSTED + n * crate::fetch::SECOND, 0), &mut told)
+				.unwrap();
+		}
+		let each = world.mempool.looks.iter();
+		let each: Vec<_> = each.map(|look| look.holding.looked_up()).collect();
+		assert_eq!(each, [2 * LOOKS; 2]);
+		// The block spends one of the second's.
+		world.block(0, &[15], 1);
+		all(&mut world, &mut told);
+		assert!(world.has(&longs[0]) && !world.has(&longs[1]));
+		assert!(world.mempool.relay.trusts(0) && !world.mempool.relay.trusts(1));
+		assert_eq!(told.gave, [(0, Gave::Payment)]);
+		// Of two, one's giver goes.
+		world.mempool.relay.gave(1);
+		for (peer, long) in longs[2..].iter().enumerate() {
+			assert!(given(&mut world.mempool, peer, long, TRUSTED, &mut told));
+		}
+		world.mempool.poll((TRUSTED, 0), &mut told).unwrap();
+		world.mempool.disconnect(0);
+		assert_eq!(world.mempool.looks.len(), 1);
+		all(&mut world, &mut told);
+		assert!(!world.has(&longs[2]) && world.has(&longs[3]));
+		assert_eq!(world.mempool.relay.waiting(), 0);
+	}
+
 	#[test]
 	fn a_peer_is_heard_till_its_banned_and_another_asked_if_it_hasnt_it() {
 		const AT: (Micros, u64) = (0, 0);
 		let mut world = World::new("mempool-peers", 1 << 20);
 		let pays = [0, 1].map(|at| paying(&[world.coin(at)], FEE));
 		let ids = pays.each_ref().map(|bytes| id_of(bytes));
-		let link = |peer: u8| Link {
-			addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9),
-			ours: [peer + 1; 16],
-			theirs: [peer + 101; 16],
-			outbound: false,
-			rtt: None,
-		};
 		let have = |challenge: [u8; 16], nth: usize| {
 			let mut packet = [0; packet::MAX_PACKET_SIZE];
 			let len = pays[nth].len() as u32;
@@ -1151,13 +1409,6 @@ mod tests {
 		let (good, cheap) = (paying(&[coin], FEE), paying(&[world.coin(1)], 1));
 		let mut told = Told::default();
 		let mempool = &mut world.mempool;
-		let link = |peer: u8| Link {
-			addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9),
-			ours: [peer + 1; 16],
-			theirs: [peer + 101; 16],
-			outbound: false,
-			rtt: None,
-		};
 		for peer in 0..2 {
 			mempool.connect(peer, &link(peer as u8), HOST);
 		}

@@ -43,7 +43,13 @@ pub struct Log {
 	pub missing: u64,
 	/// What its first line says of the node, if that's a comment.
 	pub node: Option<String>,
+	/// Transactions for hostile hosts to give (see `hostile`), if it was made with any: each
+	/// a comment too.
+	pub costly: Vec<Vec<u8>>,
 }
+
+/// What a comment begins with that is one of those.
+const COSTLY: &str = "costly ";
 
 impl Log {
 	/// The log `text`, or which of its lines isn't one, and why.
@@ -60,10 +66,13 @@ impl Log {
 			};
 			if let Some(said) = rest.strip_prefix('#') {
 				let said = said.trim();
-				match said.split_once(" packets missing") {
-					Some((count, _)) => log.missing += count.parse().unwrap_or(0),
-					None if n == 0 => log.node = Some(said.to_string()),
-					None => {}
+				if let Some(hex) = said.strip_prefix(COSTLY) {
+					let bytes = bytes(hex).ok_or_else(|| wrong("not a transaction's bytes"))?;
+					log.costly.push(bytes);
+				} else if let Some((count, _)) = said.split_once(" packets missing") {
+					log.missing += count.parse().unwrap_or(0);
+				} else if n == 0 {
+					log.node = Some(said.to_string());
 				}
 			} else if !rest.is_empty() {
 				log.lines.push(line(at, rest).map_err(wrong)?);
@@ -85,6 +94,11 @@ impl Log {
 			writeln!(out, "# {about}")?;
 		}
 		let mut hex = Vec::new();
+		for bytes in &self.costly {
+			write!(out, "# {COSTLY}")?;
+			hex_into(bytes, &mut hex);
+			out.write_all(&hex)?;
+		}
 		for line in &self.lines {
 			let kind = match line.kind() {
 				Some(kind) => format!("{kind} {}", kind as u8),
@@ -103,10 +117,7 @@ impl Log {
 				"[2026-01-01 {hour:02}:{minute:02}:{second:02}:{milli:03}] {} {said} data=",
 				line.host
 			)?;
-			hex.clear();
-			let digits = line.bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
-			hex.extend(digits.map(|digit| b"0123456789abcdef"[usize::from(digit)]));
-			hex.push(b'\n');
+			hex_into(&line.bytes, &mut hex);
 			out.write_all(&hex)?;
 		}
 		out.flush()
@@ -134,6 +145,14 @@ fn line(at: u64, text: &str) -> Result<Line, &'static str> {
 		way,
 		bytes: bytes(hex).ok_or("not the bytes of a packet")?,
 	})
+}
+
+/// `bytes` as a line of a log has them, and its end, into `hex`.
+fn hex_into(bytes: &[u8], hex: &mut Vec<u8>) {
+	hex.clear();
+	let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+	hex.extend(digits.map(|digit| b"0123456789abcdef"[usize::from(digit)]));
+	hex.push(b'\n');
 }
 
 fn bytes(hex: &str) -> Option<Vec<u8>> {
@@ -245,6 +264,7 @@ mod tests {
 				"[2026-12-28 16:35:04:303] 1.2.3.4:5 <- PING 1 data=0g",
 				"bytes",
 			),
+			("# costly 0", "a transaction's bytes"),
 		] {
 			let said = Log::read(&format!("\n{text}")).unwrap_err();
 			assert!(said.starts_with("line 2: ") && said.contains(why), "{said}");
@@ -265,6 +285,7 @@ mod tests {
 				line(5, Way::Sent, &[1, 10, 0, 9]),
 				line(3_723_004, Way::Came, &[1, 18, 0xa4]),
 			],
+			costly: vec![vec![0, 0x2f], vec![7]],
 			..Log::default()
 		};
 		let mut out = Vec::new();
@@ -275,6 +296,8 @@ mod tests {
 			text,
 			"# tabminer --network dev\n\
 			 # of nothing\n\
+			 # costly 002f\n\
+			 # costly 07\n\
 			 [2026-01-01 00:00:00:005] 10.0.0.7:3737 ? 0 -> dropped 0us data=ff\n\
 			 [2026-01-01 00:00:00:005] 10.0.0.7:3737 <- TIP 10 data=010a0009\n\
 			 [2026-01-01 01:02:03:004] 10.0.0.7:3737 HAVE 18 -> queued 0us data=0112a4\n"
@@ -283,6 +306,7 @@ mod tests {
 		let begins = read.lines[0].at - 5;
 		log.lines.iter_mut().for_each(|line| line.at += begins);
 		assert_eq!(read.lines, log.lines);
+		assert_eq!(read.costly, log.costly);
 		assert_eq!(read.node.as_deref(), Some("tabminer --network dev"));
 	}
 }

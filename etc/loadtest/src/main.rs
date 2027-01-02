@@ -1,5 +1,6 @@
 //! `replay`: sends the traffic of one or more request logs to a node.
 
+use loadtest::hostile::Plan;
 use loadtest::log::Log;
 use loadtest::numbers::Numbers;
 use loadtest::options::time;
@@ -19,6 +20,21 @@ The node is to begin with the chain that the logs' node began with, and to conne
 to nobody: --no-mine --no-wallet --seed none --max-outbound-peers 0
 
       --speed <n>            send it <n> times as fast as it was logged (default 1)
+      --hostile <kinds>      have hostile hosts there too, which cost the node as much as
+                             they can: all, or some of these, as in costly,slow
+                               strangers  never connect; introductions, asks, garbage
+                               flood      connect, and send every kind of message
+                               costly     transactions that take long to refuse, again
+                                          and again: those that make --costly put there
+                               unsigned   one of those, with a false signature
+                               withheld   tell of each payment first, and never give it
+                               blocks     tell of each block first; half of them give
+                                          false parts of it, and the others none
+                               leaves     the same with its leaves and files
+                               greedy     always ask for as much as a host may
+                               slow       the same, to be sent a byte a second
+      --flood <n>            how many packets a second strangers send, and as many flood
+                             (default 5000)
       --save <file>          write how long things took there, for compare: if
                              nothing was wrong, but that it may have been slow
       --waits <file>         write how long each ask waited there, a line each: when
@@ -43,6 +59,7 @@ struct Options {
 	node: SocketAddrV4,
 	logs: Vec<String>,
 	speed: f64,
+	hostile: Option<Plan>,
 	save: Option<String>,
 	waits: Option<String>,
 	limits: Limits,
@@ -52,6 +69,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 	let mut args = args.into_iter();
 	let (mut speed, mut limits, mut rest) = (1.0, Limits::default(), Vec::new());
 	let (mut save, mut waits) = (None, None);
+	let (mut kinds, mut flood) = (None, None);
 	while let Some(arg) = args.next() {
 		if !arg.starts_with("--") {
 			rest.push(arg);
@@ -65,6 +83,11 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 				let given = value.parse().ok();
 				let given = given.filter(|n: &f64| (0.001..=1000.0).contains(n));
 				speed = given.ok_or_else(wrong)?;
+			}
+			"--hostile" => kinds = Some(Plan::kinds(&value).ok_or_else(wrong)?),
+			"--flood" => {
+				let given = value.parse().ok().filter(|n| (1..=1_000_000).contains(n));
+				flood = Some(given.ok_or_else(wrong)?);
 			}
 			"--save" if !value.is_empty() => save = Some(value),
 			"--waits" if !value.is_empty() => waits = Some(value),
@@ -91,10 +114,15 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 	if logs.is_empty() {
 		return Err("which log?".to_string());
 	}
+	if flood.is_some() && kinds.is_none() {
+		return Err("--flood is for --hostile".to_string());
+	}
+	let flood = flood.unwrap_or(Plan::FLOOD);
 	Ok(Options {
 		node,
 		logs,
 		speed,
+		hostile: kinds.map(|kinds| Plan { kinds, flood }),
 		save,
 		waits,
 		limits,
@@ -119,7 +147,8 @@ fn run(options: &Options) -> Result<bool, String> {
 		}
 		traffic.add(&log);
 	}
-	let played = play(&traffic, options.node, options.speed)?;
+	let plan = options.hostile.as_ref();
+	let played = play(&traffic, options.node, options.speed, plan)?;
 	print!("{}", report(&traffic, &played));
 	if let Some(path) = &options.waits {
 		let written = std::fs::write(path, played.measured.waits());
@@ -156,6 +185,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use loadtest::hostile::Kind;
 	use std::time::Duration;
 
 	fn read(line: &str) -> Result<Options, String> {
@@ -184,6 +214,15 @@ mod tests {
 			grown: Some(8),
 		};
 		assert_eq!(options.limits, limits);
+		assert_eq!(options.hostile, None);
+		let plan = |line| read(line).unwrap().hostile.unwrap();
+		let some = plan("127.0.0.1:5 a.log --hostile slow,costly --flood 7");
+		assert_eq!(
+			(some.kinds, some.flood),
+			(vec![Kind::Slow, Kind::Costly], 7)
+		);
+		let all = plan("127.0.0.1:5 a.log --hostile all");
+		assert_eq!((all.kinds.len(), all.flood), (9, Plan::FLOOD));
 	}
 
 	#[test]
@@ -197,6 +236,12 @@ mod tests {
 			("--longest-wait 50 127.0.0.1:5 a.log", "--longest-wait 50"),
 			("--longest-wait -1s 127.0.0.1:5 a.log", "--longest-wait -1s"),
 			("127.0.0.1:5 a.log --ended", "--ended"),
+			(
+				"127.0.0.1:5 a.log --hostile slow,fast",
+				"--hostile slow,fast",
+			),
+			("127.0.0.1:5 a.log --flood 5", "--flood is for"),
+			("127.0.0.1:5 a.log --hostile all --flood 0", "--flood 0"),
 		] {
 			let said = read(line).err().unwrap();
 			assert!(said.contains(why), "{line}: {said}");
