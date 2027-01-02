@@ -34,7 +34,7 @@ const TELLS_AT_ONCE: usize = 8;
 const SPREADS: u64 = 2_000;
 /// How fast a block and a transaction are asked for, in bytes a second, and how
 /// many packets back to back.
-const BLOCK_PACE: (u32, u16) = (1 << 20, 4);
+pub const BLOCK_PACE: (u32, u16) = (1 << 20, 4);
 const TX_PACE: (u32, u16) = (1 << 20, 8);
 const FILE_PACE: (u32, u16) = BLOCK_PACE;
 

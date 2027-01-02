@@ -8,11 +8,13 @@
 //!
 //! **`a_fresh_node_takes_a_large_state`**: a new node takes a state of many
 //! outputs from the one node that has it, at a sync point, by the chain's real
-//! proof, and then the blocks after it. `TABMINER_SCALE_OUTPUTS` says how many outputs the state has: 2 million if
-//! not set, and 180 million nightly (`scale.yml`), about as many as Bitcoin
-//! has. Each takes about 75 bytes of disk for each node, in the temporary
-//! directory, removed after. The node that has it mines, which takes some
-//! 5 GB of memory.
+//! proof, and then the blocks after it. `TABMINER_SCALE_OUTPUTS` says how many
+//! outputs the state has: 2 million if not set, and 180 million nightly
+//! (`scale.yml`), about as many as Bitcoin has. Each takes about 75 bytes of
+//! disk for each node, in the temporary directory, removed after. The node that
+//! has it mines, which takes some 5 GB of memory. `TABMINER_SCALE_SPACING` says
+//! how many positions apart they are: 5 if not set. After 1,000 years of full
+//! blocks it's 7,500, with 180 million unspent.
 //!
 //! **`a_new_node_syncs_a_year_of_headers`**: a new node syncs the headers of a
 //! long chain from the one node that has it, then takes the state at a sync
@@ -22,9 +24,9 @@
 //! takes about 500 MB of disk.
 //!
 //! **`full_blocks_are_applied_on_a_large_state`**: a node with a state of many
-//! outputs (`TABMINER_SCALE_OUTPUTS`, as above) takes blocks as full as they
+//! outputs (`TABMINER_SCALE_OUTPUTS` and `_SPACING`, as above) takes blocks as full as they
 //! may be, from another that made them as it started, without proofs
-//! (`--debug-full-blocks`). Each spends 31,499 outputs from all over the state
+//! (`--debug-full-blocks`). Each spends 25,402 outputs from all over the state
 //! and makes as many. It's all a node does with a block: it's fetched, checked,
 //! passed on, and put in `blocks.dat` and the state (which alone is what the
 //! storage benchmark times, `tests/store_bench.rs`). `TABMINER_SCALE_BLOCKS`
@@ -125,6 +127,7 @@ fn after<'a>(line: &'a str, before: &str) -> &'a str {
 #[ignore = "slow, and needs a lot of disk and memory"]
 fn a_fresh_node_takes_a_large_state() {
 	let outputs = setting("TABMINER_SCALE_OUTPUTS", 2_000_000);
+	let spacing = setting("TABMINER_SCALE_SPACING", 5);
 	let most = setting("TABMINER_SCALE_MEMORY_MOST", 1_000);
 	let port = setting("TABMINER_SCALE_PORT", 62_090);
 	let minutes = setting("TABMINER_SCALE_MINUTES", 300);
@@ -132,6 +135,7 @@ fn a_fresh_node_takes_a_large_state() {
 	let deadline = began + Duration::from_secs(60 * minutes);
 	let dir = TestDir::new("scale");
 	report("outputs", outputs);
+	report("positions from one to the next", spacing);
 	report("sync points every", EVERY);
 	report("blocks", BLOCKS);
 	let listen = |at: u64| format!("127.0.0.1:{}", port + at);
@@ -143,6 +147,8 @@ fn a_fresh_node_takes_a_large_state() {
 		args.extend([
 			option.into(),
 			outputs.to_string(),
+			"--debug-spacing".into(),
+			spacing.to_string(),
 			every.into(),
 			EVERY.to_string(),
 		]);
@@ -318,6 +324,7 @@ fn a_new_node_syncs_a_year_of_headers() {
 #[ignore = "slow, and needs a lot of disk"]
 fn full_blocks_are_applied_on_a_large_state() {
 	let outputs = setting("TABMINER_SCALE_OUTPUTS", 2_000_000);
+	let spacing = setting("TABMINER_SCALE_SPACING", 5);
 	let blocks = setting("TABMINER_SCALE_BLOCKS", 10);
 	let most = setting("TABMINER_SCALE_MEMORY_MOST", 1_000);
 	let port = setting("TABMINER_SCALE_PORT", 62_090) + 4;
@@ -326,11 +333,12 @@ fn full_blocks_are_applied_on_a_large_state() {
 	let deadline = began + Duration::from_secs(60 * minutes);
 	let dir = TestDir::new("full");
 	report("outputs", outputs);
+	report("positions from one to the next", spacing);
 	report("full blocks", blocks);
 	let args = |at: u64, more: &str| -> Vec<String> {
 		let args = format!(
 			"--network dev --no-proofs --no-mine --no-wallet --listener 127.0.0.1:{} \
-			 --debug-fill-outputs {outputs} {more}",
+			 --debug-fill-outputs {outputs} --debug-spacing {spacing} {more}",
 			port + at
 		);
 		args.split_whitespace().map(String::from).collect()

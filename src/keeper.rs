@@ -3325,7 +3325,7 @@ mod tests {
 		/// The same, in `dir`.
 		fn first_in(dir: PathBuf, outputs: u64, written: bool) -> Self {
 			let begins = Genesis {
-				next: crate::dev::next(outputs),
+				next: crate::dev::First::from(outputs).next(),
 				state: crate::state::of_outputs(&crate::dev::root(outputs)),
 				..begins()
 			};
@@ -9067,10 +9067,10 @@ mod tests {
 		let keys = with_wallet(&mut a, 1);
 		a.mine_to(2, keys.addresses()[0]);
 		let reward = a.wallet().outputs()[0].value();
-		let at = now();
 		let path = a.dir.join(wallet::FILE);
 		let read = || Wallet::read(&path, &MAIN).unwrap().unwrap();
-		a.poll((0, at));
+		a.poll((0, now()));
+		let at = a.teller.saved().unwrap();
 		let second = a.keeper.tip().id();
 		assert_eq!(read().followed(), Some((2, second)));
 		// A block not of the wallet's: written no sooner than a minute on.
@@ -9080,17 +9080,18 @@ mod tests {
 		a.poll((0, at + wallet_thread::SAVE_EVERY));
 		assert_eq!(read().followed(), Some((3, a.keeper.tip().id())));
 		// A payment: written at once. Held by the pool as long as it may be;
-		// then let go, and dropped.
-		let at = now();
+		// then let go, and dropped. (It came between the two times: signing takes a while.)
+		let before = now();
 		let row = pay(&mut a, &keys, &[9; 32], 1_000_000_000);
-		a.poll((0, at));
+		let after = now();
+		a.poll((0, after));
 		assert_eq!(read().row(row).unwrap().stage, Stage::Pending);
-		a.poll((0, at + pool::EXPIRY - 1));
+		a.poll((0, before + pool::EXPIRY - 1));
 		assert_eq!(a.pool_at_tip().len(), 1);
-		a.poll((0, at + pool::EXPIRY + 2));
+		a.poll((0, after + pool::EXPIRY + 2));
 		assert!(a.pool_at_tip().is_empty());
 		// (The wallet looks once a second.)
-		a.poll((0, at + pool::EXPIRY + 3));
+		a.poll((0, after + pool::EXPIRY + 3));
 		let wallet = a.wallet();
 		assert_eq!(wallet.row(row).unwrap().stage, Stage::Dropped);
 		assert_eq!(wallet.balance(), (2 * reward, 2 * reward));

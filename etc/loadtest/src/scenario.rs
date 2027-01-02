@@ -7,9 +7,10 @@ use crate::chain::{Block, Chain};
 use crate::files::{self, Files, Named};
 use crate::log::Log;
 use crate::payments::{Signer, read};
-use crate::stage::{Dice, Stage};
+use crate::stage::{BLOCK_PACE, Dice, Stage};
 use std::collections::VecDeque;
 use tabminer::block_body::SPEND;
+use tabminer::block_bytes;
 use tabminer::coins::{COIN, new_coins};
 use tabminer::domain::Hash;
 use tabminer::network::MAIN;
@@ -32,10 +33,13 @@ const TELL_FILES: usize = 8;
 const TAKE_FILES: usize = TAKE_BLOCK;
 
 /// How many tell of a chain of many blocks that come at once, and how many then take it
-/// from the node: those that are behind too, each a block every so many milliseconds.
+/// from the node: those that are behind too, each a block every so many milliseconds. That's
+/// longer than one takes at the pace they ask for: a node keeps only so many asks of a
+/// host's (`serve::JOBS_EACH`), and a host that's a node never has more out.
 const TELL_CHAIN: usize = 8;
 const TAKE_CHAIN: usize = 4;
-const TAKES_EVERY: u64 = 500;
+const TAKES_EVERY: u64 = 2_000;
+const _: () = assert!(block_bytes::MOST as u64 * 1000 < TAKES_EVERY * BLOCK_PACE.0 as u64);
 /// A reorg: when the chain comes that's undone, after the first payment, in
 /// milliseconds; and how long a node has for each block it takes or undoes.
 const CHAIN_AFTER: u64 = 10_000;

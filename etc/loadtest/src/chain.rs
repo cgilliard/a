@@ -260,7 +260,7 @@ mod tests {
 		let mut chain = Chain::new([3; 32], 2, first).unwrap();
 		let mut dice = Dice::new(1);
 		let next = chain.next();
-		assert_eq!(next, dev::next(first));
+		assert_eq!(next, dev::First::from(first).next());
 		let block = chain.full_block(&[], &mut dice).unwrap();
 		let mut spent = Vec::with_capacity(state::MAX_CHANGES);
 		let read = block_bytes::read(&block.bytes, &mut spent).unwrap();

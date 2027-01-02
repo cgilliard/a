@@ -361,9 +361,10 @@ target/release/make blocks --reorg 30 --for 8m --signatures kept.sigs reorg.log
 
 **New nodes sync meanwhile** (`run.sh --reorg`): two real ones, which have only the first
 state's root. They take the headers, the state and the blocks from the node under load, and
-have to come to its tip. The node's sync points are 8 blocks apart for that, not 144. The
-chains part below the point they begin with, so each may take the state again, from the new
-chain's.
+have to come to its tip. The node's sync points are 25 blocks apart for that, not 144. They
+can't be closer: a node that's two of them behind takes a state and not the blocks, and the
+one under load is to take the blocks. So the new nodes take the state once the chain has 50,
+which is soon after the reorg, and the load goes on meanwhile.
 
 ### Others
 

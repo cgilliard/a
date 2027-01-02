@@ -27,7 +27,8 @@
 #
 # What it made and measured is in etc/loadtest/target/run/, and what there is to
 # read in summary.txt there. The payments' signatures are kept in
-# target/signatures: they take most of the time, but only once. The nodes listen
+# target/signatures: they take most of the time, but only once; and all processors,
+# unless TABMINER_LOAD_THREADS says how many at once. The nodes listen
 # on 127.0.0.1, port TABMINER_LOAD_PORT or 62075; and new ones on the 11th and 12th
 # below it.
 set -euo pipefail
@@ -60,9 +61,6 @@ full_limits=(--longest-wait 15s --block-told 2s --tx-told 4s --file-told 10s
 # answered as ever.
 reorg_limits=(--longest-wait 60s --block-told 5m --tx-told 4s --file-told 5m
 	"${all_limits[@]}")
-# How many blocks apart its sync points are: so there's one to take the state at.
-sync_every=8
-
 against="" length="" memory="" reorg=""
 while [ $# -gt 0 ]; do
 	case "$1 ${2:-}" in
@@ -210,12 +208,20 @@ build ../.. target/node
 today=target/node/release/tabminer
 
 log=$out/$scenario.log
+[ -z "${TABMINER_LOAD_THREADS:-}" ] || has+=(--threads "$TABMINER_LOAD_THREADS")
 target/release/make "$scenario" "${has[@]}" --for "$length" \
 	--signatures target/signatures "$log"
 # What the node is started with is the log's first line: "# tabminer --network ..."
 read -r _ _ first < "$log"
 read -ra options <<< "$first"
-[ -z "$reorg" ] || options+=(--debug-sync-every "$sync_every")
+if [ -n "$reorg" ]; then
+	# How far apart sync points are, so that the new nodes have one to take the state at. A
+	# node that's two of those behind takes a state, and not the blocks. So two are a
+	# little more than the chain that's gone over to, after which the node has the first
+	# two blocks only: or it would take one, and the log's hosts have none to give. The new
+	# nodes then begin with the third block that comes after that.
+	options+=(--debug-sync-every $(((reorg + (reorg + 1) / 2 + 6) / 2)))
+fi
 
 failed=0
 if [ -z "$against" ]; then

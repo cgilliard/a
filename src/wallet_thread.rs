@@ -171,6 +171,12 @@ impl<D: Disk> Teller<D> {
 		self.book.as_mut().map(|book| &mut book.wallet)
 	}
 
+	/// When the wallet's file was last written.
+	#[cfg(test)]
+	pub(crate) fn saved(&self) -> Option<u64> {
+		self.book.as_ref().map(|book| book.saved)
+	}
+
 	/// The state as it is now.
 	#[cfg(test)]
 	pub(crate) fn state_view(&mut self) -> StateView<'_, D> {

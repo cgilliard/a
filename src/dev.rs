@@ -12,14 +12,13 @@
 //! differs, and so no node of either takes a block of the other.
 //!
 //! The first outputs are made from their numbers alone ([`output`]), one every
-//! [`SPACING`] positions, the positions between as if spent: the same in every
-//! node told the same count. A node told `--debug-fill-outputs <n>` writes
-//! them to its state as it starts ([`fill`]), as the storage benchmark does.
-//! One told `--debug-genesis-outputs <n>` works out only their root
-//! ([`root`]), a piece at a time, never holding them: the network's first
-//! header has it. Its state is then taken from a peer at a sync point (see
-//! `keeper::take`), as a new node of the main network takes it, and it takes
-//! no block until then.
+//! [`SPACING`] positions, or as far apart as `--debug-spacing <n>` says, the positions
+//! between as if spent: the same in every node told the same. A node told
+//! `--debug-fill-outputs <n>` writes them to its state as it starts ([`fill`]), as the
+//! storage benchmark does. One told `--debug-genesis-outputs <n>` works out only their
+//! root ([`root`]), a piece at a time, never holding them: the network's first header has
+//! it. Its state is then taken from a peer at a sync point (see `keeper::take`), as a new
+//! node of the main network takes it, and it takes no block until then.
 //!
 //! What else a node of it may be told: `--debug-sync-every <k>`, sync points
 //! `k` blocks apart, so a state is taken after a few blocks rather than
@@ -71,9 +70,12 @@ pub const BEGAN: u64 = 1_735_689_600;
 /// What its first header holds for its miner's bytes.
 pub const NAMED: Hash = *b"tabminer: a dev network, no main";
 
-/// The first outputs are one every this many positions: as many pieces of
-/// the state as a chain with as many outputs would have, about.
+/// The first outputs are one every this many positions, if it isn't told: as many pieces
+/// of the state as a chain with as many outputs would have, about.
 pub const SPACING: u64 = 5;
+/// The farthest apart they may be: as 180 million are after 1,000 years of full blocks,
+/// and a third more.
+pub const MOST_SPACING: u64 = 10_000;
 
 /// Its work: the main network's, but in the crate's own tests, which have
 /// quicker work compiled in (its first header's would take most of a second
@@ -100,7 +102,10 @@ pub const FULL: u64 = ((MAX_BODY - OUTPUT) / (SPEND + OUTPUT)) as u64;
 /// The most first outputs: their positions are below 2^41.
 pub const MOST_OUTPUTS: u64 = 1 << 38;
 
-const _: () = assert!((MOST_OUTPUTS - 1) * SPACING < 1 << crate::state_tree::HEIGHT);
+const _: () = assert!((MOST_OUTPUTS - 1) * SPACING < PLACES);
+
+/// How many positions there are.
+const PLACES: u64 = 1 << HEIGHT;
 
 /// What `--help` says of the dev options, after the rest.
 pub const USAGE: &str = "\
@@ -109,6 +114,8 @@ Dev builds only (the dev network, for trying the node at scale):
       --debug-fill-outputs <n>    begin the dev network with <n> outputs,
                                   written to the state as the node starts
       --debug-genesis-outputs <n> the same network, its state taken from a peer
+      --debug-spacing <n>         those outputs are <n> positions apart, as if
+                                  those between were spent (default 5)
       --debug-fill-blocks <n>     begin with a chain of <n> blocks, made as the
                                   node starts, ten minutes apart by their times
                                   (with --no-proofs)
@@ -126,6 +133,7 @@ pub enum Opt {
 	Network,
 	FillOutputs,
 	GenesisOutputs,
+	Spacing,
 	FillBlocks,
 	FullBlocks,
 	SyncEvery,
@@ -142,10 +150,11 @@ impl Opt {
 }
 
 /// The dev options, as `config`'s are.
-pub const OPTIONS: [(&str, Opt); 9] = [
+pub const OPTIONS: [(&str, Opt); 10] = [
 	("--network", Opt::Network),
 	("--debug-fill-outputs", Opt::FillOutputs),
 	("--debug-genesis-outputs", Opt::GenesisOutputs),
+	("--debug-spacing", Opt::Spacing),
 	("--debug-fill-blocks", Opt::FillBlocks),
 	("--debug-full-blocks", Opt::FullBlocks),
 	("--debug-sync-every", Opt::SyncEvery),
@@ -163,6 +172,8 @@ pub struct Dev {
 	pub fill: Option<u64>,
 	/// `--debug-genesis-outputs`.
 	pub genesis: Option<u64>,
+	/// `--debug-spacing`.
+	pub spacing: Option<u64>,
 	/// `--debug-fill-blocks`.
 	pub fill_blocks: Option<u32>,
 	/// `--debug-full-blocks`.
@@ -194,6 +205,13 @@ impl Dev {
 			}
 			Opt::FillOutputs => self.fill = Some(number(MOST_OUTPUTS)?),
 			Opt::GenesisOutputs => self.genesis = Some(number(MOST_OUTPUTS)?),
+			Opt::Spacing => {
+				let apart = number(MOST_SPACING)?;
+				if apart == 0 {
+					return Err(Error::new(Code::InvalidDevNumber(flag)));
+				}
+				self.spacing = Some(apart);
+			}
 			Opt::FillBlocks => {
 				self.fill_blocks = Some(number(u64::from(MOST_BLOCKS))? as u32);
 			}
@@ -220,6 +238,7 @@ impl Dev {
 		let told = [
 			(self.fill.is_some(), "--debug-fill-outputs"),
 			(self.genesis.is_some(), "--debug-genesis-outputs"),
+			(self.spacing.is_some(), "--debug-spacing"),
 			(self.fill_blocks.is_some(), "--debug-fill-blocks"),
 			(self.full_blocks, "--debug-full-blocks"),
 			(self.sync_every.is_some(), "--debug-sync-every"),
@@ -232,6 +251,10 @@ impl Dev {
 		}
 		if self.fill.is_some() && self.genesis.is_some() {
 			return Err(Error::new(Code::FillAndGenesisOutputs));
+		}
+		// (There are only so many positions.)
+		if self.first().next() > PLACES {
+			return Err(Error::new(Code::InvalidDevNumber("--debug-spacing")));
 		}
 		if self.fill_blocks.is_some() && !self.no_proofs {
 			return Err(Error::new(Code::FillBlocksWithProofs));
@@ -268,7 +291,7 @@ impl Dev {
 		if !self.network {
 			return genesis::genesis();
 		}
-		let (outputs, began) = (self.outputs(), Instant::now());
+		let (outputs, began) = (self.first().count, Instant::now());
 		logger.log_all(format_args!(
 			"Dev network: working out the root of its {outputs} first outputs..."
 		));
@@ -296,20 +319,19 @@ impl Dev {
 			None => store,
 		};
 		// (Once there are blocks, they went on the outputs: they're all there.)
-		if let Some(outputs) = self.fill
-			&& store.tip().height == 0
-		{
-			let began = Instant::now();
-			if fill(store.state_mut(), outputs)? {
+		if self.fill.is_some() && store.tip().height == 0 {
+			let (first, began) = (self.first(), Instant::now());
+			if fill(store.state_mut(), first)? {
 				logger.log_all(format_args!(
-					"Dev network: wrote its {outputs} first outputs to the state (in {:.1} s)",
+					"Dev network: wrote its {} first outputs to the state (in {:.1} s)",
+					first.count,
 					began.elapsed().as_secs_f64()
 				));
 			}
 		}
 		if let Some(blocks) = self.fill_blocks {
 			let began = Instant::now();
-			let full = self.full_blocks.then_some(self.outputs());
+			let full = self.full_blocks.then(|| self.first());
 			if fill_blocks(&mut store, genesis, (blocks, MAX_REORG as u32), full)? {
 				logger.log_all(format_args!(
 					"Dev network: made a chain of {blocks} blocks, to {} (in {:.1} s)",
@@ -321,44 +343,67 @@ impl Dev {
 		Ok(store)
 	}
 
-	/// How many outputs the network begins with.
-	pub fn outputs(&self) -> u64 {
-		self.fill.or(self.genesis).unwrap_or(0)
+	/// The outputs the network begins with.
+	pub fn first(&self) -> First {
+		First {
+			count: self.fill.or(self.genesis).unwrap_or(0),
+			apart: self.spacing.unwrap_or(SPACING),
+		}
 	}
 
-	/// The network the node is of: the main one, or the dev network of as
-	/// many first outputs as it was told, whose root this works out.
+	/// The network the node is of: the main one, or the dev network of the first
+	/// outputs it was told, whose root this works out.
 	pub fn genesis(&self) -> Genesis {
 		match self.network {
-			true => of(self.outputs()),
+			true => of(self.first()),
 			false => genesis::genesis(),
 		}
 	}
 }
 
-/// The dev network that begins with `outputs` outputs.
-pub fn of(outputs: u64) -> Genesis {
+/// The outputs the dev network begins with: how many, and how many positions apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct First {
+	pub count: u64,
+	pub apart: u64,
+}
+
+/// So many, [`SPACING`] apart.
+impl From<u64> for First {
+	fn from(count: u64) -> Self {
+		Self {
+			count,
+			apart: SPACING,
+		}
+	}
+}
+
+impl First {
+	/// Where the `i`th is.
+	pub fn position(&self, i: u64) -> u64 {
+		i * self.apart
+	}
+
+	/// The position the first new output takes after them.
+	pub fn next(&self) -> u64 {
+		match self.count {
+			0 => 0,
+			n => self.position(n - 1) + 1,
+		}
+	}
+}
+
+/// The dev network that begins with the outputs `first`.
+pub fn of(first: impl Into<First>) -> Genesis {
+	let first = first.into();
 	Genesis {
 		began: BEGAN,
 		named: NAMED,
 		schedule: Schedule::main(Target::MOST, Target::MOST),
 		work: WORK,
-		next: next(outputs),
-		state: crate::state::of_outputs(&root(outputs)),
+		next: first.next(),
+		state: crate::state::of_outputs(&root(first)),
 		..genesis::genesis()
-	}
-}
-
-/// Where the `i`th first output is.
-pub fn position(i: u64) -> u64 {
-	i * SPACING
-}
-
-/// The position the first new output takes after `outputs` first ones.
-pub fn next(outputs: u64) -> u64 {
-	match outputs {
-		0 => 0,
-		n => position(n - 1) + 1,
 	}
 }
 
@@ -369,13 +414,13 @@ pub fn output(i: u64) -> Output {
 	output
 }
 
-/// The hash of the state of `outputs` first outputs, worked out a piece at
+/// The hash of the state of the outputs `first`, worked out a piece at
 /// a time as the state is sent (see `state_unit`): each piece's hash, then
 /// each list's of those below it, to the top's. Holds a list of each height
 /// at most, never the outputs.
-pub fn root(outputs: u64) -> Hash {
-	let tree = StateTree::new();
-	let pieces = next(outputs).div_ceil(PIECE_OUTPUTS as u64);
+pub fn root(first: impl Into<First>) -> Hash {
+	let (first, tree) = (first.into(), StateTree::new());
+	let pieces = first.next().div_ceil(PIECE_OUTPUTS as u64);
 	// The heights of parts, from the lowest; and the hashes of parts of
 	// each, but the whole tree's, as lists of the one above them have them.
 	let heights: [u32; 6] = std::array::from_fn(|at| LEVELS.get(at).copied().unwrap_or(HEIGHT));
@@ -387,8 +432,8 @@ pub fn root(outputs: u64) -> Hash {
 		let base = piece << lowest;
 		let end = base + PIECE_OUTPUTS as u64;
 		records.clear();
-		while i < outputs && position(i) < end {
-			records.push((position(i), output(i)));
+		while i < first.count && first.position(i) < end {
+			records.push((first.position(i), output(i)));
 			i += 1;
 		}
 		lists[0].push(tree.records_hash(base, lowest, &records));
@@ -413,16 +458,18 @@ pub fn root(outputs: u64) -> Hash {
 
 /// Which of the first outputs full blocks spend: from all over the state, and each once.
 pub struct Spends {
-	outputs: u64,
-	/// How far apart those spent one after another are: with nothing in common with
-	/// `outputs`, so none comes again until all have.
+	first: First,
+	/// How far apart those spent one after another are: with nothing in common with how
+	/// many there are, so none comes again until all have.
 	step: u64,
 	gone: u64,
 }
 
 impl Spends {
-	/// Of `outputs`, the first `gone` of which were spent before.
-	pub fn new(outputs: u64, gone: u64) -> Self {
+	/// Of the outputs `first`, so many of which are `gone`, spent before.
+	pub fn new(first: impl Into<First>, gone: u64) -> Self {
+		let first = first.into();
+		let outputs = first.count;
 		let gcd = |mut a: u64, mut b: u64| {
 			while b != 0 {
 				(a, b) = (b, a % b);
@@ -433,7 +480,7 @@ impl Spends {
 		let mut steps = golden.max(1)..;
 		let step = steps.find(|&step| gcd(step, outputs) == 1);
 		Self {
-			outputs,
+			first,
 			step: step.expect("one more than a multiple, at the latest"),
 			gone,
 		}
@@ -441,7 +488,7 @@ impl Spends {
 
 	/// How many are left.
 	pub fn left(&self) -> u64 {
-		self.outputs - self.gone
+		self.first.count - self.gone
 	}
 
 	/// The positions of the next `count`, in no order. No more than are left.
@@ -449,8 +496,9 @@ impl Spends {
 		assert!(count <= self.left(), "outputs to spend");
 		let from = self.gone;
 		self.gone += count;
-		let (step, outputs) = (u128::from(self.step), u128::from(self.outputs));
-		(from..from + count).map(move |n| position((u128::from(n) * step % outputs) as u64))
+		let (first, step) = (self.first, u128::from(self.step));
+		let nth = move |n| (u128::from(n) * step % u128::from(first.count)) as u64;
+		(from..from + count).map(move |n| first.position(nth(n)))
 	}
 }
 
@@ -493,7 +541,7 @@ pub fn header_of<D: Disk>(
 
 /// Makes the blocks of `store` after its tip, up to the height `last`, of the network
 /// `genesis`: each of its reward alone, paid to nobody, [`APART`] after the one before;
-/// or with `full`, how many first outputs there are, each with [`FULL`] of those spent
+/// or with `full`, the first outputs there are, each with [`FULL`] of those spent
 /// besides, and as many made. The same in every node, and gone on with if it was stopped
 /// before. Whether there were any to make.
 ///
@@ -506,7 +554,7 @@ pub fn fill_blocks<D: Disk>(
 	store: &mut Store<D>,
 	genesis: &Genesis,
 	(last, whole): (u32, u32),
-	full: Option<u64>,
+	full: Option<First>,
 ) -> Result<bool, Error> {
 	if store.tip().height >= last {
 		return Ok(false);
@@ -518,7 +566,7 @@ pub fn fill_blocks<D: Disk>(
 	let mut miner = Miner::new(MAIN, 1);
 	let mut bytes = Vec::with_capacity(block_bytes::MOST);
 	let gone = u64::from(store.tip().height) * FULL;
-	let mut spends = full.map(|outputs| Spends::new(outputs, gone));
+	let mut spends = full.map(|first| Spends::new(first, gone));
 	let (mut spent, mut outputs) = (Vec::new(), Vec::new());
 	while store.tip().height < last {
 		let before = *store.tip();
@@ -581,18 +629,19 @@ pub fn fill_blocks<D: Disk>(
 	Ok(true)
 }
 
-/// Writes the `outputs` first outputs to `state`, a new one, unless they're
-/// there already. Whether it wrote them. Fails if what's there is neither
+/// Writes the outputs `first` to `state`, a new one, unless they're there
+/// already. Whether it wrote them. Fails if what's there is neither
 /// nothing nor them: the node was stopped while it wrote them.
-pub fn fill<D: Disk>(state: &mut State<D>, outputs: u64) -> Result<bool, Error> {
-	let made = state.blocks() == 0 && state.next_position() == next(outputs);
-	if outputs == 0 || made {
+pub fn fill<D: Disk>(state: &mut State<D>, first: impl Into<First>) -> Result<bool, Error> {
+	let first = first.into();
+	let made = state.blocks() == 0 && state.next_position() == first.next();
+	if first.count == 0 || made {
 		return Ok(false);
 	}
 	if state.blocks() != 0 || state.next_position() != 0 {
 		return Err(Error::new(Code::DevStateHalfMade));
 	}
-	state.fill(outputs, position, output)?;
+	state.fill(first.count, |i| first.position(i), output)?;
 	Ok(true)
 }
 
@@ -622,6 +671,7 @@ mod tests {
 		let dev = told(&[
 			("--network", "dev"),
 			("--debug-genesis-outputs", "7"),
+			("--debug-spacing", "7500"),
 			("--debug-sync-every", "3"),
 			("--blocks", "12"),
 			("--debug-block-every", "2m"),
@@ -631,6 +681,7 @@ mod tests {
 		let want = Dev {
 			network: true,
 			genesis: Some(7),
+			spacing: Some(7_500),
 			sync_every: Some(3),
 			blocks: Some(12),
 			block_every: Some(Duration::from_secs(120)),
@@ -641,14 +692,15 @@ mod tests {
 		};
 		assert_eq!(dev, want);
 		dev.check(true).unwrap();
-		assert_eq!(dev.outputs(), 7);
+		let (count, apart) = (7, 7_500);
+		assert_eq!(dev.first(), First { count, apart });
 		let fill = told(&[("--network", "dev"), ("--debug-fill-outputs", "9")]).unwrap();
-		assert_eq!((fill.fill, fill.outputs()), (Some(9), 9));
+		assert_eq!((fill.fill, fill.first()), (Some(9), 9.into()));
 		let blocks = told(&[("--debug-fill-blocks", "100000")]).unwrap();
 		assert_eq!(blocks.fill_blocks, Some(MOST_BLOCKS));
 		assert!(told(&[("--debug-full-blocks", "")]).unwrap().full_blocks);
 		assert!(USAGE.contains(&format!("{FULL} a block\n")));
-		assert_eq!(Dev::default().outputs(), 0);
+		assert_eq!(Dev::default().first(), 0.into());
 		// Each in the help, as wide as the rest of it.
 		for (name, opt) in OPTIONS {
 			let shown = match opt.takes_value() {
@@ -672,6 +724,8 @@ mod tests {
 		for (flag, value) in [
 			("--debug-fill-outputs", over.as_str()),
 			("--debug-genesis-outputs", "-1"),
+			("--debug-spacing", "0"),
+			("--debug-spacing", "10001"),
 			("--debug-sync-every", "0"),
 			("--debug-sync-every", "145"),
 			("--debug-fill-blocks", "100001"),
@@ -689,6 +743,7 @@ mod tests {
 		for (flag, value) in [
 			("--debug-fill-outputs", "1"),
 			("--debug-genesis-outputs", "1"),
+			("--debug-spacing", "1"),
 			("--debug-sync-every", "1"),
 			("--blocks", "1"),
 			("--debug-block-every", "1"),
@@ -742,6 +797,18 @@ mod tests {
 		]);
 		let both = both.unwrap().check(true).unwrap_err();
 		assert_eq!(both.code(), &Code::FillAndGenesisOutputs);
+		// The last of them has a position.
+		let most = MOST_OUTPUTS.to_string();
+		for (apart, fit) in [("8", true), ("9", false)] {
+			let far = told(&[
+				("--network", "dev"),
+				("--debug-fill-outputs", &most),
+				("--debug-spacing", apart),
+			]);
+			let refused = far.unwrap().check(false).err().map(|e| e.code().clone());
+			let want = (!fit).then_some(Code::InvalidDevNumber("--debug-spacing"));
+			assert_eq!(refused, want, "{apart}");
+		}
 		let blocks = told(&[("--network", "dev"), ("--blocks", "3")]).unwrap();
 		assert_eq!(
 			blocks.check(false).unwrap_err().code(),
@@ -797,18 +864,26 @@ mod tests {
 		assert_eq!((some.next, some.state), (2 * SPACING + 1, state));
 		assert_eq!(some.rules().begin, some.reach().hash());
 		assert_ne!(some.reach().hash(), empty.reach().hash());
-		assert_eq!(next(1), 1);
+		assert_eq!(First::from(1).next(), 1);
+		// As far apart as told.
+		let thin = First {
+			count: 3,
+			apart: 7_500,
+		};
+		let state = crate::state::of_outputs(&root(thin));
+		assert_eq!((of(thin).next, of(thin).state), (15_001, state));
+		assert_ne!(state, some.state);
 		assert_ne!(output(0), output(1));
 	}
 
 	/// The root, as a state written with the outputs has it.
-	fn written(outputs: u64) -> Hash {
+	fn written(first: First) -> Hash {
 		let dir = temp_dir("dev-root");
 		let path = dir.join("state.dat");
 		state::create(&path).unwrap();
 		let mut state = state::open(&path).unwrap();
-		assert!(fill(&mut state, outputs).unwrap());
-		assert_eq!(state.next_position(), next(outputs));
+		assert!(fill(&mut state, first).unwrap());
+		assert_eq!(state.next_position(), first.next());
 		let hash = state.roots()[0];
 		drop(state);
 		fs::remove_dir_all(&dir).unwrap();
@@ -820,7 +895,15 @@ mod tests {
 		assert_eq!(root(0), empty_hash());
 		// Within a piece, and across pieces.
 		for outputs in [1, 2, 205, 206, 5_000] {
-			assert_eq!(root(outputs), written(outputs), "{outputs}");
+			assert_eq!(root(outputs), written(outputs.into()), "{outputs}");
+		}
+		// Each in a piece of its own, and most pieces empty.
+		for count in [2, 300] {
+			let thin = First {
+				count,
+				apart: 7_500,
+			};
+			assert_eq!(root(thin), written(thin), "{count}");
 		}
 	}
 
@@ -831,7 +914,7 @@ mod tests {
 		// A whole list of pieces, then one more piece.
 		let list = (LIST * PIECE_OUTPUTS) as u64 / SPACING;
 		for outputs in [list, list + 300] {
-			assert_eq!(root(outputs), written(outputs), "{outputs}");
+			assert_eq!(root(outputs), written(outputs.into()), "{outputs}");
 		}
 	}
 
@@ -961,8 +1044,8 @@ mod tests {
 		};
 		let (dir, mut store) = begun("dev-full");
 		for last in [1, 2] {
-			assert!(fill_blocks(&mut store, &genesis, (last, 9), Some(first)).unwrap());
-			assert!(!fill_blocks(&mut store, &genesis, (last, 9), Some(first)).unwrap());
+			assert!(fill_blocks(&mut store, &genesis, (last, 9), Some(first.into())).unwrap());
+			assert!(!fill_blocks(&mut store, &genesis, (last, 9), Some(first.into())).unwrap());
 		}
 		let (other_dir, mut other) = begun("dev-full-other");
 		let mut buf = vec![0; block_bytes::MOST];
@@ -1005,7 +1088,8 @@ mod tests {
 			all.extend(rest.next(outputs - third));
 			assert_eq!(rest.left(), 0);
 			all.sort_unstable();
-			assert!(all.into_iter().eq((0..outputs).map(position)), "{outputs}");
+			let each = (0..outputs).map(|i| First::from(outputs).position(i));
+			assert!(all.into_iter().eq(each), "{outputs}");
 		}
 	}
 
