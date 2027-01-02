@@ -68,9 +68,10 @@ processor.) Asking a peer for shorter bursts, of 64, 32 or 16 packets rather tha
   ones, as it counts about 1 KB for each packet besides. It doubles what it's asked
   for, to make up for that.
 - **There's a limit.** Linux's is `net.core.rmem_max`: 4 MB in new kernels (it's so in the
-  documentation of 6.18), 212,992 bytes in older ones. If the OS keeps fewer than it
-  was asked to, the node says so in its log as it starts, and what to raise. It works
-  as before then, but loses more.
+  documentation of 6.18), 212,992 bytes in older ones. With less than it asks for, a
+  node works as well, but loses more when much comes at once, and asks for that again.
+  That does for a node at home, so nothing is said of it. How to raise the limit for a
+  busier one is in [busy nodes](busy-nodes.md).
 - A reader that never pauses keeps up with about **330,000 packets/s**.
 - On Linux, what a socket lost is in `/proc/net/udp`.
 
@@ -997,8 +998,9 @@ others can reach it.
   reconnect to it, instead of within a day. An address can only be vouched
   for by a node at it, so made-up addresses still never get into a `PEERS`.
 - **The main log** says when our address becomes known or changes:
-  `our address: 203.0.113.5:3737, advertised`, or, if a NAT rewrote the
-  port (the second value is the port we listen on),
+  `our address: 203.0.113.5:3737, advertised`. If a NAT rewrote the port, as
+  most home routers do, it's not advertised, which is said only with `--debug`
+  (the second value is the port we listen on):
   `port mismatch: [203.0.113.5:33812, 3737]. Not Advertising.`
 - **Known gap:** a NAT that keeps the port but drops unsolicited packets
   passes the check, so its address is advertised though strangers can't

@@ -83,7 +83,9 @@ const RECV_BUFFER_SIZE: usize = 65_536;
 /// How many bytes of packets the OS is asked to keep till the reader comes to them
 /// (`platform::keep_unread`): what comes in 8 ms at 1 Gbit/s. Linux keeps 212,992
 /// if not asked, which is 92 full packets, and a new node syncing from a fast peer
-/// then lost some in nearly every run; asked for half of this, in none.
+/// then lost some in nearly every run; asked for half of this, in none. If its limit is
+/// lower it keeps what it may, and nothing is said: that does for most nodes, and
+/// docs/busy-nodes.md says how to raise it for the others.
 const UNREAD: usize = 1 << 20;
 
 /// The separator line around the startup configuration.
@@ -249,7 +251,7 @@ impl Server {
 		}
 		let mut rng = Rng::new()?;
 		let socket = UdpSocket::bind(config.listener).map_err(|e| bind_error(&e))?;
-		let unread = platform::keep_unread(&socket, UNREAD).ok();
+		let _ = platform::keep_unread(&socket, UNREAD);
 		let local_addr = match socket.local_addr().map_err(|e| unknown_io_error(&e))? {
 			SocketAddr::V4(addr) => addr,
 			// An IPv4 socket only has IPv4 addresses.
@@ -412,8 +414,6 @@ impl Server {
 		};
 		let startup = Startup {
 			started_at,
-			// (In unit tests it isn't said: it's by the machine's settings.)
-			unread: FewUnread::of(unread).filter(|_| !cfg!(test)),
 			mine_to,
 			addresses_loaded,
 			peer_names: &peer_names,
@@ -515,9 +515,6 @@ impl Server {
 		#[cfg(any(test, feature = "dev"))]
 		if config.dev.no_proofs {
 			log.log_all_warning("--no-proofs set: blocks are taken whether or not they're proven.");
-		}
-		if let Some(few) = startup.unread {
-			log.log_all_warning(few);
 		}
 		for (name, problem) in startup.peer_problems {
 			log.log_all_warning(format_args!("peer {name} not used: {problem}"));
@@ -901,8 +898,10 @@ impl Server {
 				Addresses(taken.added)
 			));
 		}
-		// Rare: once, and whenever our address changes. The main log only.
-		if let Some(ours) = taken.our_address {
+		// Rare: once, and whenever our address changes. The main log only. Most nodes at
+		// home aren't advertised, so that's said only with `--debug`.
+		let told = |ours: &OurAddress| ours.advertised || self.debug;
+		if let Some(ours) = taken.our_address.filter(told) {
 			self.logger.log(OurAddressLine {
 				ours,
 				listen_port: self.local_addr.port(),
@@ -1081,8 +1080,8 @@ impl fmt::Display for Quoted<'_> {
 }
 
 /// The log line when our address becomes known or changes:
-/// `our address: 203.0.113.5:3737, advertised`, or, if a NAT rewrote the
-/// port (here, we listen on 3737),
+/// `our address: 203.0.113.5:3737, advertised`, or, only with `--debug`, if a NAT
+/// rewrote the port (here, we listen on 3737),
 /// `port mismatch: [203.0.113.5:33812, 3737]. Not Advertising.`
 struct OurAddressLine {
 	ours: OurAddress,
@@ -1107,8 +1106,6 @@ impl fmt::Display for OurAddressLine {
 /// What `bind` found at startup, for the startup log.
 struct Startup<'a> {
 	started_at: SystemTime,
-	/// If the OS keeps fewer unread bytes than it was asked to.
-	unread: Option<FewUnread>,
 	/// Where what's mined goes, if the node mines.
 	mine_to: Option<Address>,
 	addresses_loaded: usize,
@@ -1118,29 +1115,6 @@ struct Startup<'a> {
 	seed_names: &'a [&'a str],
 	seed_addrs: &'a [SocketAddrV4],
 	seed_problems: &'a [(&'a str, LookupProblem)],
-}
-
-/// That the OS keeps only so many bytes of packets not read yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FewUnread(usize);
-
-impl FewUnread {
-	/// If `kept`, as the OS says, is fewer than [`UNREAD`].
-	fn of(kept: Option<usize>) -> Option<Self> {
-		kept.filter(|&kept| kept < UNREAD).map(Self)
-	}
-}
-
-impl fmt::Display for FewUnread {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(
-			f,
-			"the system keeps {} bytes of packets that wait to be read, not the {UNREAD} \
-			 asked for: when many come at once, some are lost, and syncing is slower. Its \
-			 limit can be raised (on Linux: sysctl -w net.core.rmem_max={UNREAD}).",
-			self.0
-		)
-	}
 }
 
 /// Names separated by commas, or `none`.
@@ -1849,21 +1823,6 @@ mod tests {
 	}
 
 	#[test]
-	fn few_unread_bytes_are_warned_of() {
-		let of = |kept| FewUnread::of(kept);
-		assert_eq!(
-			(of(None), of(Some(UNREAD)), of(Some(UNREAD + 1))),
-			(None, None, None)
-		);
-		assert_eq!(
-			of(Some(212_992)).unwrap().to_string(),
-			"the system keeps 212992 bytes of packets that wait to be read, not the 1048576 \
-			 asked for: when many come at once, some are lost, and syncing is slower. Its \
-			 limit can be raised (on Linux: sysctl -w net.core.rmem_max=1048576)."
-		);
-	}
-
-	#[test]
 	fn a_loopback_listener_reaches_only_this_machine() {
 		let at = |ip: [u8; 4], port| SocketAddrV4::new(ip.into(), port);
 		let (local, any) = (at([127, 0, 0, 1], 62001), at([0, 0, 0, 0], 62001));
@@ -2123,14 +2082,27 @@ mod tests {
 
 	#[test]
 	fn our_address_is_logged_once_two_peers_agree_on_it() {
+		// As advertised, always. As one that a NAT gave another port, if asked for.
+		for (off, debug, told) in [
+			(0, false, true),
+			(0, true, true),
+			(1, false, false),
+			(1, true, true),
+		] {
+			our_address_is_logged(off, debug, told);
+		}
+	}
+
+	/// Two peers see a server's packets come from its own port, or another if `off`
+	/// isn't 0: whether it says so in its log is to be as `told`.
+	fn our_address_is_logged(off: u16, debug: bool, told: bool) {
 		let dir = temp_dir("server_our_address");
 		let (p1, p2) = (client(), client());
 		let fixed = [address_of(&p1), address_of(&p2)];
 		let now = Instant::now();
-		// Not --debug: this is logged regardless.
 		let config = NodeConfig {
 			peers: fixed.iter().map(ToString::to_string).collect(),
-			..test_config(&dir, false)
+			..test_config(&dir, debug)
 		};
 		let mut server = Server::bind(&config).unwrap();
 		// Both answer the server's introductions, and are asked for addresses.
@@ -2153,16 +2125,23 @@ mod tests {
 			.unwrap()
 			.due(now, &mut due, &mut Vec::new());
 		assert_eq!(due.len(), 2, "{due:?}");
-		// Both see the server at the same address, on its port.
-		let ours = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), server.local_addr.port());
+		// Both see the server at the same address.
+		let port = server.local_addr.port();
+		let ours = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), port ^ off);
 		let mut answer = [0u8; MAX_PACKET_SIZE];
 		let len = packet::peers(HIGH_ID, ours, &[], &mut answer);
 		server.on_packet(&answer[..len], fixed[0], now);
-		let line = format!("our address: {ours}, advertised");
+		let line = match off {
+			0 => format!("our address: {ours}, advertised"),
+			_ => format!("port mismatch: [{ours}, {port}]. Not Advertising."),
+		};
 		assert!(!logged(&dir).contains(&line));
 		server.on_packet(&answer[..len], fixed[1], now);
 		let log = logged(&dir);
-		assert!(log.contains(&line), "{log:?}");
+		assert_eq!(log.contains(&line), told, "{off} {debug}: {log:?}");
+		let of_it = |line: &String| line.contains("our address: ") || line.contains("mismatch");
+		let said = log.iter().any(of_it);
+		assert_eq!(said, told, "{off} {debug}: {log:?}");
 		let _ = fs::remove_dir_all(dir);
 	}
 
