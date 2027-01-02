@@ -395,6 +395,70 @@ fn status_memory(status: &str) -> Option<(u64, Option<u64>)> {
 	Some((field("VmRSS:")?, Some(field("VmHWM:")?)))
 }
 
+/// Where the memory of the process `pid` is, a line for each kind, if the OS says: Linux
+/// does. It's for the tests that measure nodes, to tell why one has more on some machine.
+/// Allocates.
+pub fn memory_by_kind(pid: u32) -> Vec<String> {
+	// (There's no such file elsewhere.)
+	let maps = std::fs::read_to_string(format!("/proc/{pid}/smaps"));
+	maps.map_or_else(|_| Vec::new(), |maps| kinds_of_memory(&maps))
+}
+
+/// Of Linux's `/proc/<pid>/smaps`: what's resident, by what it's of. That's a file or what
+/// the system names, such as `[heap]`; and the rest, rooms and threads' stacks, by how long
+/// it is, as the stacks are all as long. The most first, but for what's under 1 MB in all.
+fn kinds_of_memory(maps: &str) -> Vec<String> {
+	#[derive(Default)]
+	struct Kind {
+		count: u64,
+		resident: u64,
+		huge: u64,
+		page: u64,
+	}
+	let mut kinds = std::collections::BTreeMap::<String, Kind>::new();
+	let mut name = String::new();
+	for line in maps.lines() {
+		let mut words = line.split_whitespace();
+		let Some(first) = words.next() else {
+			continue;
+		};
+		let value = || kilobytes(line.strip_prefix(first)?.strip_suffix("kB")?);
+		if let Some((begin, end)) = first.split_once('-') {
+			let at = |hex| u64::from_str_radix(hex, 16).unwrap_or(0);
+			let long = at(end).saturating_sub(at(begin)) >> 10;
+			// After its rights, offset, device and inode.
+			name = match words.nth(4) {
+				Some(path) if path.starts_with('/') => "files".to_string(),
+				Some(named) => named.to_string(),
+				None => format!("{long} KiB long"),
+			};
+			kinds.entry(name.clone()).or_default().count += 1;
+			continue;
+		}
+		let kind = kinds.entry(name.clone()).or_default();
+		match first {
+			"Rss:" => kind.resident += value().unwrap_or(0),
+			"AnonHugePages:" => kind.huge += value().unwrap_or(0),
+			"KernelPageSize:" => kind.page = value().unwrap_or(0),
+			_ => {}
+		}
+	}
+	let mut kinds: Vec<_> = kinds.into_iter().collect();
+	kinds.retain(|(_, kind)| kind.resident >= 1 << 20);
+	kinds.sort_by_key(|(_, kind)| std::cmp::Reverse(kind.resident));
+	let line = |(name, kind): &(String, Kind)| {
+		let mb = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+		format!(
+			"{:.1} MB in {} {name}, {:.1} of it in huge pages, else in those of {} KiB",
+			mb(kind.resident),
+			kind.count,
+			mb(kind.huge),
+			kind.page >> 10
+		)
+	};
+	kinds.iter().map(line).collect()
+}
+
 /// Kilobytes, as a number of them written: in bytes.
 // Windows says it otherwise; tested everywhere all the same.
 #[cfg_attr(windows, allow(dead_code))]
@@ -1007,6 +1071,37 @@ mod tests {
 			),
 			(None, None, None)
 		);
+	}
+
+	#[test]
+	fn where_a_processes_memory_is_is_told() {
+		let map = |at: &str, name: &str, resident: u32, huge: u32| {
+			format!(
+				"{at} rw-p 00000000 00:00 0 {name}\nSize: 9 kB\nKernelPageSize: 4 kB\n\
+				 Rss: {resident} kB\nAnonHugePages: {huge} kB\nVmFlags: rd wr\n"
+			)
+		};
+		let maps = [
+			map("10000-20000", "/a/program", 1024, 0),
+			map("20000-30000", "/a/library (deleted)", 512, 0),
+			map("30000-40000", "[heap]", 1023, 0),
+			map("7f0000000000-7f0000200000", "", 2048, 2048),
+			map("7f0000400000-7f0000600000", "", 1024, 0),
+			map("7f0000600000-7f0000601000", "", 4, 0),
+		];
+		assert_eq!(
+			kinds_of_memory(&maps.concat()),
+			[
+				"3.0 MB in 2 2048 KiB long, 2.0 of it in huge pages, else in those of 4 KiB",
+				"1.5 MB in 2 files, 0.0 of it in huge pages, else in those of 4 KiB",
+			]
+		);
+		assert!(kinds_of_memory("").is_empty());
+		assert!(kinds_of_memory("no-map\n\nRss: x kB\n").is_empty());
+		// This one's, where the OS says.
+		let own = memory_by_kind(std::process::id());
+		assert!(own.iter().all(|line| line.contains(" MB in ")), "{own:?}");
+		assert!(memory_by_kind(u32::MAX).is_empty());
 	}
 
 	#[test]

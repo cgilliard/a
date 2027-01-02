@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use tabminer::platform::memory_of;
+use tabminer::platform::{memory_by_kind, memory_of};
 use tabminer::state::MAX_BODY;
 
 /// The most a node may take after its start, in MB: its threads' stacks, as they go deeper.
@@ -99,6 +99,13 @@ fn watch(nodes: &[(&Node, &Most)], stop: Arc<AtomicBool>) -> thread::JoinHandle<
 	})
 }
 
+/// Where the memory of `node` is, where the OS says: it differs from one machine to another.
+fn report_kinds(node: &Node) {
+	for kind in memory_by_kind(node.child.id()) {
+		report("of its memory", kind);
+	}
+}
+
 /// What a node has, in bytes, that nobody connects to, once it takes no more: it does
 /// nothing, so all it has is what it takes as it starts.
 fn alone(dir: &Path, listener: String, deadline: Instant) -> u64 {
@@ -113,6 +120,7 @@ fn alone(dir: &Path, listener: String, deadline: Instant) -> u64 {
 			node.fail("its memory can't be told");
 		};
 		if now < had + (1 << 20) {
+			report_kinds(&node);
 			return now;
 		}
 		had = now;
@@ -343,6 +351,7 @@ fn a_new_node_syncs_a_year_of_headers() {
 	report("new node's disk in MB", size_of_dir(&new.dir) >> 20);
 	report("server's most memory in MB", server_most.mb());
 	report("new node's most memory in MB", new_most.mb());
+	report_kinds(&new);
 	report("in all, in s", secs(began.elapsed()));
 
 	// Of the blocks, only those after the point: the rest is headers, and the
