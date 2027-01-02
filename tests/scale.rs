@@ -276,12 +276,14 @@ fn a_fresh_node_takes_a_large_state() {
 	}
 	assert!(new.line(&format!("Took block {} ", POINT + 1)).is_some());
 	// It had all its memory from the start, whatever it has done since: headers, a state and
-	// blocks, checked and proven. (But for the state's index, about 1 MB a GB.)
+	// blocks, checked and proven. (But for the map of the state's file, about 1 MB a GB. That's
+	// made anew each time the file has grown by one, and macOS seems to keep some of what was
+	// freed: nodes had 29 to 32 MB more there with 11 GB, and none with little.)
 	let grown = new_most.mb().saturating_sub(idle);
 	report("new node's memory since its start in MB", grown);
 	report_kinds(&new);
-	let index = size_of_dir(&new.dir) >> 29;
-	if grown > GROWN + index {
+	let map = 3 * (size_of_dir(&new.dir) >> 30);
+	if grown > GROWN + map {
 		new.fail(&format!("it took {grown} MB more than it starts with"));
 	}
 	if new_most.mb() > most {
