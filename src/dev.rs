@@ -1320,7 +1320,8 @@ mod tests {
 				next: store.state().next_position(),
 			};
 			let any = |_: &[u8], _: &Hash, _: &Hash| true;
-			let now = mining::now() + BLOCK_EVERY.as_secs();
+			// (Later than the one before by a second at least, however soon it's made.)
+			let now = (mining::now() + BLOCK_EVERY.as_secs()).max(was.0.time + 1);
 			assert!(made.header.time <= now);
 			let checked =
 				crate::block_check::check(&rules, &tip, now, &made.block, &mut spent, any);

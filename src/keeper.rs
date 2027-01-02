@@ -3270,14 +3270,16 @@ mod tests {
 	/// serves is by what its serving thread does, read from the same files; its pool
 	/// is what its mempool thread's is, which follows its chain; and so does its wallet,
 	/// if it has one.
+	// (Its large parts are boxed: a test has several nodes on its stack, which would be
+	// 100 KB each, and is given 2 MiB in all.)
 	struct Node {
-		keeper: Keeper<Proof>,
+		keeper: Box<Keeper<Proof>>,
 		/// What its wallet thread does: as soon as the chain moves, unless it's `behind`.
 		teller: Box<Teller<File>>,
 		behind: bool,
 		/// What its chain thread does; how long that takes it, if it isn't done at
 		/// once; and when what it's doing will be done.
-		applier: Applier,
+		applier: Box<Applier>,
 		slow: Option<Micros>,
 		applied: Option<Micros>,
 		/// What it did, if that's to be known: a letter each.
@@ -3285,14 +3287,15 @@ mod tests {
 		/// The time there, in a [`Net`].
 		clock: Micros,
 		serving: Serving,
-		reads: AtOnce,
+		reads: Box<AtOnce>,
 		/// What its miner chooses by.
-		choosing: Choosing<File>,
+		choosing: Box<Choosing<File>>,
 		sent: Sent,
 		dir: PathBuf,
 		wake: Micros,
 		rules: Rules,
 	}
+	const _: () = assert!(size_of::<Node>() <= 2048);
 
 	impl Node {
 		fn new(name: &str) -> Self {
@@ -3379,17 +3382,17 @@ mod tests {
 			let mut sent = Sent::new();
 			sent.mempool = Some(Box::new(keeper.mempool(&[7; 32]).unwrap()));
 			Self {
-				reads: AtOnce::new(keeper.reads().unwrap()),
+				reads: Box::new(AtOnce::new(keeper.reads().unwrap())),
 				serving: Serving::new(SIZES.peers, &sizes),
-				choosing: keeper.choosing(4).unwrap(),
+				choosing: Box::new(keeper.choosing(4).unwrap()),
 				teller: Box::new(keeper.teller(None, 3).unwrap()),
 				behind: false,
-				applier: Applier::new(rules),
+				applier: Box::new(Applier::new(rules)),
 				slow: None,
 				applied: None,
 				did: None,
 				clock: 0,
-				keeper,
+				keeper: Box::new(keeper),
 				sent,
 				dir,
 				wake: 0,
@@ -3505,7 +3508,7 @@ mod tests {
 		fn packet(&mut self, peer: usize, bytes: &[u8], at: (Micros, u64)) -> bool {
 			let kind = packet::Header::parse(bytes).map(|header| header.kind);
 			if kind.is_ok_and(serving::Queue::takes) {
-				let (reads, sent) = (&mut self.reads, &mut self.sent);
+				let (reads, sent) = (&mut *self.reads, &mut self.sent);
 				(self.serving.packet(peer, bytes, at.0, reads, sent)).unwrap();
 				return true;
 			}
@@ -3562,7 +3565,7 @@ mod tests {
 		/// What's due at `at` in taking a state, the chain thread's part too: when it's to be
 		/// looked at again, if nothing comes.
 		fn take(&mut self, at: Micros) -> Option<Micros> {
-			let Keeper { world, fetch } = &mut self.keeper;
+			let Keeper { world, fetch } = &mut *self.keeper;
 			world.now = at;
 			let wake = world.take_state(fetch, &mut self.sent);
 			self.apply((at, now()));
@@ -3592,7 +3595,7 @@ mod tests {
 			let wake = wake.min(self.apply(at));
 			// (It looks at the tip each time it's woken.)
 			let wake = wake.min(self.mempool(|mempool, sent| mempool.poll(at, sent).unwrap()));
-			let (reads, sent) = (&mut self.reads, &mut self.sent);
+			let (reads, sent) = (&mut *self.reads, &mut self.sent);
 			let serves = self.serving.poll(at.0, reads, sent).unwrap();
 			if let Some(e) = reads.trouble.take() {
 				Out::log(sent, format_args!("{}", serving::Trouble(e)));
@@ -4247,7 +4250,7 @@ mod tests {
 		assert_eq!(waiting(node), (0, begun + 2 + most));
 		// What waits goes with what's taken, if that stops.
 		put(node, 9);
-		let Keeper { world, fetch } = &mut node.keeper;
+		let Keeper { world, fetch } = &mut *node.keeper;
 		world.taking.stop(fetch);
 		assert_eq!(waiting(node), (0, 0));
 	}
@@ -4260,7 +4263,7 @@ mod tests {
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let since = net.now;
 		let node = &mut net.nodes[1];
-		let Keeper { world, fetch } = &mut node.keeper;
+		let Keeper { world, fetch } = &mut *node.keeper;
 		let point = world.taking.point().unwrap().id();
 		fetch.forget_units(&point);
 		world.taking.forget_asked();
@@ -4320,7 +4323,7 @@ mod tests {
 		});
 		let now = net.now;
 		let node = &mut net.nodes[1];
-		let Keeper { world, fetch } = &mut node.keeper;
+		let Keeper { world, fetch } = &mut *node.keeper;
 		let point = world.taking.point().unwrap().id();
 		// (With nothing else to fetch.)
 		fetch.forget_units(&point);
@@ -4344,7 +4347,7 @@ mod tests {
 			assert_eq!(*world.taking.todo(), [(piece, [3; 32])]);
 			assert_eq!(node.sent.bans, banned);
 			node.take(now);
-			let Keeper { world, fetch } = &mut node.keeper;
+			let Keeper { world, fetch } = &mut *node.keeper;
 			assert!(world.taking.todo().is_empty());
 			assert_eq!(world.taking.asked(), [(piece, [3; 32])]);
 			assert!(fetch.wanted_unit(&point, piece));
@@ -4403,7 +4406,7 @@ mod tests {
 			state.put_piece(piece, &records).unwrap();
 		}
 		// (With nothing else to do.)
-		let Keeper { world, fetch } = &mut node.keeper;
+		let Keeper { world, fetch } = &mut *node.keeper;
 		fetch.forget_units(&world.taking.point().unwrap().id());
 		world.taking.forget_asked();
 		world.taking.todo().clear();
@@ -4445,7 +4448,7 @@ mod tests {
 		net.run(|net| net.nodes[1].keeper.store().state().taking().is_some());
 		let now = net.now;
 		let node = &mut net.nodes[1];
-		let Keeper { world, fetch } = &mut node.keeper;
+		let Keeper { world, fetch } = &mut *node.keeper;
 		let point = world.taking.point().unwrap().id();
 		fetch.forget_units(&point);
 		world.taking.forget_asked();
@@ -5143,7 +5146,7 @@ mod tests {
 		let mut aux = crate::aux_node::Aux::open(&node.dir, 8, given).unwrap();
 		aux.pays = node.teller.wallet().is_some();
 		node.keeper.with_aux(aux);
-		node.reads = AtOnce::new(node.keeper.reads().unwrap());
+		*node.reads = AtOnce::new(node.keeper.reads().unwrap());
 	}
 
 	#[test]
@@ -5567,7 +5570,7 @@ mod tests {
 			max: 1000,
 			tries: aux_node::Tries::default(),
 		});
-		let Keeper { fetch, world } = &mut a.keeper;
+		let Keeper { fetch, world } = &mut *a.keeper;
 		let aux = world.aux.as_mut().unwrap();
 		drive_files(aux, 0, fetch, &mut a.sent);
 		assert!(aux.file_queue.is_empty());

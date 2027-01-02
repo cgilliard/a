@@ -393,12 +393,36 @@ fn status_memory(status: &str) -> Option<(u64, Option<u64>)> {
 }
 
 /// Where the memory of the process `pid` is, a line for each kind, if the OS says: Linux
-/// does. It's for the tests that measure nodes, to tell why one has more on some machine.
-/// Allocates.
+/// does, and macOS as its own tool has it. It's for the tests that measure nodes, to tell why
+/// one has more on some machine. Allocates.
 pub fn memory_by_kind(pid: u32) -> Vec<String> {
+	if cfg!(target_os = "macos") {
+		let vmmap = std::process::Command::new("vmmap");
+		let out = { vmmap }.args(["--summary", &pid.to_string()]).output();
+		return out.map_or_else(|_| Vec::new(), |out| own_kinds(&out.stdout));
+	}
 	// (There's no such file elsewhere.)
 	let maps = std::fs::read_to_string(format!("/proc/{pid}/smaps"));
 	maps.map_or_else(|_| Vec::new(), |maps| kinds_of_memory(&maps))
+}
+
+/// Of what macOS's `vmmap --summary` says: the lines of what a process takes for itself, and
+/// of what its allocator keeps of what was freed (`MALLOC_LARGE (empty)`).
+fn own_kinds(said: &[u8]) -> Vec<String> {
+	let said = String::from_utf8_lossy(said);
+	let begins = |line: &str| {
+		let kinds = [
+			"Physical footprint",
+			"REGION TYPE",
+			"MALLOC",
+			"Stack",
+			"VM_ALLOCATE",
+			"TOTAL",
+		];
+		kinds.iter().any(|kind| line.starts_with(kind))
+	};
+	let lines = said.lines().filter(|line| begins(line));
+	lines.map(|line| line.trim_end().to_string()).collect()
 }
 
 /// Of Linux's `/proc/<pid>/smaps`: what's resident, by what it's of. That's a file or what
@@ -1132,9 +1156,22 @@ mod tests {
 		);
 		assert!(kinds_of_memory("").is_empty());
 		assert!(kinds_of_memory("no-map\n\nRss: x kB\n").is_empty());
+		// What macOS says, but for what isn't the process's own.
+		let said = "Process:  x [1]\nPhysical footprint:         9.1M\n\nREGION TYPE  SIZE  \n\
+		            __TEXT  1K\nMALLOC_LARGE (empty)  3M \nStack  2M\nTOTAL  5M\n";
+		assert_eq!(
+			own_kinds(said.as_bytes()),
+			[
+				"Physical footprint:         9.1M",
+				"REGION TYPE  SIZE",
+				"MALLOC_LARGE (empty)  3M",
+				"Stack  2M",
+				"TOTAL  5M"
+			]
+		);
 		// This one's, where the OS says.
 		let own = memory_by_kind(std::process::id());
-		assert!(own.iter().all(|line| line.contains(" MB in ")), "{own:?}");
+		assert!(own.iter().all(|line| !line.is_empty()), "{own:?}");
 		assert!(memory_by_kind(u32::MAX).is_empty());
 	}
 

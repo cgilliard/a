@@ -279,6 +279,7 @@ fn a_fresh_node_takes_a_large_state() {
 	// blocks, checked and proven. (But for the state's index, about 1 MB a GB.)
 	let grown = new_most.mb().saturating_sub(idle);
 	report("new node's memory since its start in MB", grown);
+	report_kinds(&new);
 	let index = size_of_dir(&new.dir) >> 29;
 	if grown > GROWN + index {
 		new.fail(&format!("it took {grown} MB more than it starts with"));
