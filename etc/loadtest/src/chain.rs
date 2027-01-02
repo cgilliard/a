@@ -72,8 +72,11 @@ pub struct Chain {
 	time: u64,
 	/// The root of the next block's aux leaves: zeros, if it has none.
 	pub aux: Hash,
-	/// The outputs it began with, for full blocks to spend.
-	old: dev::Spends,
+	/// The outputs it began with, for full blocks to spend, in which order, and how many
+	/// they have.
+	old: dev::First,
+	order: dev::Spread,
+	gone: u64,
 }
 
 pub(crate) fn said(error: impl std::fmt::Display) -> String {
@@ -124,7 +127,9 @@ impl Chain {
 			to,
 			time: genesis.began + YEAR,
 			aux: [0; 32],
-			old: dev::Spends::new(first, 0),
+			old: first.into(),
+			order: dev::Spread::new(first),
+			gone: 0,
 		})
 	}
 
@@ -193,10 +198,13 @@ impl Chain {
 		outputs.push(output(&self.to, new, &[0; 16]));
 		let left = MAX_BODY - SPEND * spent.len() - OUTPUT * outputs.len();
 		let count = (left / (SPEND + OUTPUT)) as u64;
-		if count > self.old.left() {
-			return Err(format!("only {} outputs left", self.old.left()));
+		let old = self.gone..self.gone + count;
+		if old.end > self.old.count {
+			let left = self.old.count - self.gone;
+			return Err(format!("only {left} outputs left"));
 		}
-		spent.extend(self.old.next(count));
+		self.gone = old.end;
+		spent.extend(old.map(|n| self.old.position(self.order.nth(n))));
 		outputs.extend((0..count).map(|_| output(&dice.bytes(), 1, &dice.bytes())));
 		spent.sort_unstable();
 		let changes = Changes {

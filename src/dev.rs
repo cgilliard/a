@@ -464,6 +464,39 @@ pub fn root(first: impl Into<First>) -> Hash {
 	tree.list_hash(heights[4], HEIGHT, &lists[4])
 }
 
+/// The numbers below `count` in an order that goes all over them, each once.
+#[derive(Clone, Copy, Debug)]
+pub struct Spread {
+	count: u64,
+	/// How far apart two one after the other are: with nothing in common with how many
+	/// there are, so none comes again until all have.
+	step: u64,
+}
+
+impl Spread {
+	pub fn new(count: u64) -> Self {
+		let gcd = |mut a: u64, mut b: u64| {
+			while b != 0 {
+				(a, b) = (b, a % b);
+			}
+			a
+		};
+		let golden = (count as f64 * 0.618) as u64;
+		let mut steps = golden.max(1)..;
+		let step = steps.find(|&step| gcd(step, count) == 1);
+		Self {
+			count,
+			step: step.expect("one more than a multiple, at the latest"),
+		}
+	}
+
+	/// The `n`th of them, from 0. There's to be one.
+	pub fn nth(&self, n: u64) -> u64 {
+		assert!(n < self.count, "as many as there are");
+		(u128::from(n) * u128::from(self.step) % u128::from(self.count)) as u64
+	}
+}
+
 /// What full blocks spend ([`FULL`] each): from all over the state, and each output once.
 /// It's of a chain with no other blocks. First each of the first outputs, but for those
 /// too few for one more block; then each that those blocks made; and so on, round by
@@ -473,9 +506,7 @@ pub struct Spends {
 	first: First,
 	/// How many there are in a round.
 	round: u64,
-	/// How far apart those spent one after another are: with nothing in common with how
-	/// many there are, so none comes again until all have.
-	step: u64,
+	order: Spread,
 }
 
 impl Spends {
@@ -484,18 +515,10 @@ impl Spends {
 		let first = first.into();
 		let round = first.count - first.count % FULL;
 		assert!(round > 0, "outputs to spend");
-		let gcd = |mut a: u64, mut b: u64| {
-			while b != 0 {
-				(a, b) = (b, a % b);
-			}
-			a
-		};
-		let mut steps = (round as f64 * 0.618) as u64..;
-		let step = steps.find(|&step| gcd(step, round) == 1);
 		Self {
 			first,
 			round,
-			step: step.expect("one more than a multiple, at the latest"),
+			order: Spread::new(round),
 		}
 	}
 
@@ -509,8 +532,7 @@ impl Spends {
 	pub fn of(self, height: u32) -> impl Iterator<Item = u64> {
 		let before = u64::from(height - 1) * FULL;
 		(before..before + FULL).map(move |n| {
-			let (round, nth) = (n / self.round, u128::from(n % self.round));
-			let nth = (nth * u128::from(self.step) % u128::from(self.round)) as u64;
+			let (round, nth) = (n / self.round, self.order.nth(n % self.round));
 			match round.checked_sub(1) {
 				None => self.first.position(nth),
 				Some(last) => {
@@ -1209,6 +1231,24 @@ mod tests {
 		for dir in [dir, other_dir] {
 			fs::remove_dir_all(&dir).unwrap();
 		}
+	}
+
+	#[test]
+	fn what_is_spread_comes_once_each() {
+		for count in [1, 2, 5, 618, 1_000, 2_000] {
+			let spread = Spread::new(count);
+			let mut all: Vec<u64> = (0..count).map(|n| spread.nth(n)).collect();
+			// All over them: the first few are as far apart as the order has it.
+			if count > 100 {
+				let few = all[..10].iter();
+				let span = few.clone().max().unwrap() - few.min().unwrap();
+				assert!(span > count * 3 / 4, "{count}");
+			}
+			all.sort_unstable();
+			assert!(all.into_iter().eq(0..count), "{count}");
+		}
+		// Of none, there's none to ask for.
+		Spread::new(0);
 	}
 
 	/// Each of the first outputs is spent once, and then each that those blocks made, and

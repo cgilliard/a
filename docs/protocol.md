@@ -3364,16 +3364,16 @@ and the blocks after it, without a wallet (the full sync, `scale.yml`):
 
 | | |
 |---|---:|
-| Linux x64 | 403 MB |
-| Windows x64 | 396 MB |
-| Windows arm64 | 386 MB |
-| Linux arm64 | 465 MB |
+| Linux x64 | 384 MB |
+| Windows x64 | 382 MB |
+| Windows arm64 | 369 MB |
+| Linux arm64 | 443 MB |
 
-Linux on arm64 had some 60 MB more from the start, as it backed each thread's stack of 2 MiB
-with one page of that size, so all of it was there and not just what's used. Since then the
-stacks are a little shorter, so that no such page fits (`panic_log::STACK`); what it has now
-is to be measured. The tests print where a node's memory is, and fail if a node that doesn't
-mine has over 512 MB.
+Linux on arm64 has some 60 MB more from the start, as it backs each thread's stack of 2 MiB
+with one page of that size, so all of it is there and not just what's used. **[open]** The
+stacks were made 64 KiB shorter so that no such page fits (`panic_log::STACK`), but it still
+does: what the system adds to guard a stack is probably as long there. The tests print where
+a node's memory is, and fail if a node that doesn't mine has over 512 MB.
 
 **What needs more than that** is a state several times Bitcoin's, as it takes 1 MB for each
 GB (below).
