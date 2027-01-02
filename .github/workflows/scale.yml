@@ -43,6 +43,9 @@ on:
       older:
         description: "The commit whose node the load test compares with (none: a week ago's)"
         default: ""
+      memory:
+        description: "What the node with full blocks and a large state has for itself and for the system's cache of its files. A server of 1 GB has about 700M of it left"
+        default: "3G"
 
 permissions:
   contents: read
@@ -282,10 +285,10 @@ jobs:
             etc/loadtest/target/run/*.main.log
 
   # A node under load with a state as large as Bitcoin's, that isn't all in
-  # memory: it has 3 GB for itself and for what the system keeps of its files, and
-  # the state is 11 GB. Ten minutes of full blocks, each with all the files and
-  # stamps nodes take, and of 30 payments a second. It fails as CI's "full blocks"
-  # does, past the limits in run.sh.
+  # memory: it has 3 GB for itself and for what the system keeps of its files, or what
+  # `memory` says in a run by hand, and the state is 11 GB. Ten minutes of full blocks,
+  # each with all the files and stamps nodes take, and of 30 payments a second. It fails
+  # as CI's "full blocks" does, past the limits in run.sh.
   #
   # And one that undoes 30 full blocks for 45 others under the same load, while two new
   # nodes take the state and the chain from it.
@@ -299,7 +302,7 @@ jobs:
         include:
           - name: full blocks, a large state
             file: large-load
-            args: --full-blocks --outputs 180000000 --memory 3G --for 10m
+            args: --full-blocks --outputs 180000000 --memory ${{ inputs.memory || '3G' }} --for 10m
           - name: a long reorg
             file: long-reorg
             args: --reorg 30 --outputs 10000000

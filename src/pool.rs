@@ -294,7 +294,7 @@ struct Seen {
 impl Seen {
 	fn new(most: usize) -> Self {
 		Self {
-			table: Table::new(most),
+			table: Table::new(most, ([0; 32], ())),
 			order: touch::deque(most, [0; 32]),
 			most,
 		}
@@ -560,7 +560,7 @@ struct Room {
 }
 
 /// A transaction's first cell, and what it's worth.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Place {
 	first: u32,
 	worth: Worth,
@@ -578,7 +578,7 @@ impl Room {
 			cells: touch::zeros(cells * CELL),
 			next: (1..=cells as u32).collect(),
 			free: 0,
-			places: Table::new(most),
+			places: Table::new(most, ([0; 32], Place::default())),
 			follows: [0; 32],
 		}
 	}
@@ -819,10 +819,10 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			behind: false,
 			entries: vec![Entry::FREE; most],
 			free: (0..most as u32).rev().collect(),
-			spent: Table::new(inputs_most),
+			spent: Table::new(inputs_most, (0, 0)),
 			inputs: 0,
 			inputs_most,
-			named: Table::new(names_most),
+			named: Table::new(names_most, (0, 0)),
 			names: 0,
 			names_most,
 			heap: touch::room(most, 0),

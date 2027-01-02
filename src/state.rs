@@ -109,6 +109,9 @@ pub const MAX_REORG: usize = 1008;
 pub const MAX_BODY: usize = 1_575_000;
 /// The most outputs a block can spend or add: a spend takes 6 bytes.
 pub const MAX_CHANGES: usize = MAX_BODY / 6;
+/// How many of a block's changes are looked ahead through at once: about 50,000 are all of a
+/// full block's of payments. Only one made to be slow has more, and is taken in parts.
+const AHEAD: usize = 1 << 16;
 /// The most names a block can register or update: an update takes the
 /// fewest bytes.
 pub const MAX_NAMED: usize = MAX_BODY / name::UPDATE_BYTES;
@@ -496,7 +499,7 @@ impl<D: Disk> State<D> {
 			every: SYNC_EVERY,
 			now,
 			records: room(window, nothing),
-			ahead: Ahead::new(MAX_CHANGES),
+			ahead: Ahead::new(AHEAD),
 			edits: room(MAX_CHANGES, edit),
 			outputs: room(UNDO_OUTPUTS, [1; OUTPUT]),
 			undo: room(UNDO_PAGE, 1),

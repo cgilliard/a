@@ -148,7 +148,7 @@ impl<D: Disk> Teller<D> {
 				looked: 0,
 				told: (StampsSent::default(), 0),
 				tell: true,
-				block: vec![0; block_bytes::MOST],
+				block: touch::zeros(block_bytes::MOST),
 				spent,
 			}
 		});

@@ -1018,7 +1018,9 @@ impl<S: Shape> TreeOf<S> {
 	/// The same for a change of many leaves: what can be is done ahead, on
 	/// threads (see `ahead`), in the room of `ahead`, and the pages it needs are
 	/// read ahead. The tree may share pages with `beside` (see `BesideOf`). What
-	/// comes of it is the same, and so is what's written.
+	/// comes of it is the same, and so is what's written; but one of more edits than
+	/// there's room for is made as several, one after another, and the few nodes above
+	/// them all are written for each.
 	pub(crate) fn update_ahead<D: Disk>(
 		&self,
 		txn: &mut Transaction<'_, D>,
@@ -1027,12 +1029,18 @@ impl<S: Shape> TreeOf<S> {
 		removed: &mut RemovedOf<'_, D, S>,
 		ahead: &mut AheadOf<S>,
 	) -> Result<RootOf<S>, Error> {
-		ahead.walk(txn, root.0.as_ref(), edits)?;
-		let kind = Kind {
-			beside,
-			..Kind::HASHED
-		};
-		self.update_in(kind, txn, root, (edits, outputs), removed, Some(ahead))
+		assert!(edits.is_sorted_by(|a, b| a.position < b.position));
+		let mut root = *root;
+		for edits in edits.chunks(ahead.most()) {
+			ahead.walk(txn, root.0.as_ref(), edits)?;
+			let kind = Kind {
+				beside,
+				..Kind::HASHED
+			};
+			let edits = (edits, outputs);
+			root = self.update_in(kind, txn, &root, edits, removed, Some(&mut *ahead))?;
+		}
+		Ok(root)
 	}
 
 	/// The same for a tree that may share pages with another (see `Beside`):
@@ -3082,12 +3090,61 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// One of more edits than there's room to look ahead through is made in parts, and comes
+	/// to the same: so a block that changes as much as one can needs no more room.
+	#[test]
+	fn a_change_in_parts_is_the_same_change() {
+		let edit = |position, change| Edit { position, change };
+		let outputs = [output(1), output(2)];
+		let mut edits = Vec::new();
+		for at in 0..3000 {
+			match at % 7 {
+				0 | 3 => edits.push(edit(at, Change::Remove)),
+				5 => edits.push(edit(at, Change::Set(0))),
+				_ => {}
+			}
+		}
+		// (And as many again in leaves of their own, where there were none.)
+		let far = |n: u64| 3000 + (n << 20);
+		edits.extend((0..1300).map(|n| edit(far(n), Change::Add(1))));
+		let made = |room: usize| {
+			let mut store = Store::new(&format!("state_parts_{room}"));
+			store.change(&[], &run(0..3000));
+			let mut ahead = Ahead::new(room);
+			let mut gone = Vec::with_capacity(edits.len());
+			let allocations = allocations_during(|| {
+				let mut txn = store.file.begin().unwrap();
+				let mut keep = |_: &mut Transaction<File>, at, output: &Output| {
+					gone.push((at, *output));
+					Ok(())
+				};
+				let (live, edits) = ((&store.root, None), (edits.as_slice(), &outputs[..]));
+				let root = (store.tree).update_ahead(&mut txn, live, edits, &mut keep, &mut ahead);
+				store.root = root.unwrap();
+				txn.commit(&store.root.to_bytes()).unwrap();
+			});
+			assert_eq!(allocations, 0);
+			assert!(ahead.taken > 0);
+			store.model = records(&store.file, &store.root);
+			store.check_hash();
+			store.check();
+			let hash = store.root.0.unwrap().hash;
+			(gone, hash, store.model.clone())
+		};
+		let whole = made(edits.len());
+		assert!(whole.0.len() > 1200 && whole.2.len() > 3000);
+		for room in [edits.len() - 1, 1000, 100] {
+			assert!(made(room) == whole, "{room} at a time");
+		}
+	}
+
 	/// What can't be done ahead is found by the update, as it is without.
 	#[test]
 	fn what_is_wrong_is_found_with_leaves_made_ahead() {
 		let mut store = Store::new("state_ahead_wrong");
 		store.change(&[], &run(0..3000));
-		let mut ahead = Ahead::new(4000);
+		// (The last of these are changes in parts.)
+		let mut ahead = Ahead::new(2900);
 		let remove = |position| Edit {
 			position,
 			change: Change::Remove,

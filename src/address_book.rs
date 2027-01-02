@@ -45,10 +45,13 @@ use crate::blake3;
 use crate::error::{Code, Error, PeersFileProblem};
 use crate::ip::{is_local, slash_16};
 use crate::platform;
+use crate::table::Table;
 use crate::touch;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+use std::hash::Hash;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
@@ -188,7 +191,7 @@ pub struct AddressBook {
 	slots: Vec<(SocketAddrV4, Entry)>,
 	tried: usize,
 	/// Where each address is in `slots`.
-	index: HashMap<SocketAddrV4, u32>,
+	index: Table<SocketAddrV4, u32>,
 	capacity: usize,
 	/// Where the next eviction looks, when the book is full.
 	evict_at: usize,
@@ -201,11 +204,11 @@ pub struct AddressBook {
 	changed: bool,
 	/// Addresses that never answered, and when they were forgotten
 	/// (`DEAD_FOR`).
-	dead: HashMap<SocketAddrV4, u64>,
+	dead: Table<SocketAddrV4, u64>,
 	/// IP addresses where an untried address didn't answer, and when.
-	silent: HashMap<Ipv4Addr, u64>,
+	silent: Table<Ipv4Addr, u64>,
 	/// How many tried addresses there are at each IP, and in each /16.
-	tried_per_ip: HashMap<Ipv4Addr, u32>,
+	tried_per_ip: Table<Ipv4Addr, u32>,
 	tried_per_16: Vec<u32>,
 	/// How many times an address became tried, ever: when it grows, there
 	/// may be something new to share (see `Peers::refresh_shared`).
@@ -213,25 +216,26 @@ pub struct AddressBook {
 }
 
 impl AddressBook {
-	/// An empty book with room for `capacity` addresses, allocated now (the
-	/// index twice over, as the peer table's map is), so adding and removing
-	/// never allocates.
+	/// An empty book with room for `capacity` addresses, allocated now, so
+	/// adding and removing never allocates.
 	pub fn new(capacity: usize, now: Instant) -> Self {
 		let unix = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.map_or(0, |d| d.as_secs());
+		let ip = Ipv4Addr::UNSPECIFIED;
+		let addr = SocketAddrV4::new(ip, 0);
 		Self {
 			slots: Vec::with_capacity(capacity),
 			tried: 0,
-			index: HashMap::with_capacity(2 * capacity),
+			index: Table::new(capacity, (addr, 0)),
 			capacity,
 			evict_at: 0,
 			base: now,
 			base_unix: unix,
 			changed: false,
-			dead: HashMap::with_capacity(2 * MAX_DEAD),
-			silent: HashMap::with_capacity(2 * MAX_SILENT),
-			tried_per_ip: HashMap::with_capacity(2 * capacity),
+			dead: Table::new(MAX_DEAD, (addr, 0)),
+			silent: Table::new(MAX_SILENT, (ip, 0)),
+			tried_per_ip: Table::new(capacity, (ip, 0)),
 			tried_per_16: vec![0; 1 << 16],
 			became_tried: 0,
 		}
@@ -251,28 +255,21 @@ impl AddressBook {
 	}
 
 	pub fn get(&self, addr: &SocketAddrV4) -> Option<&Entry> {
-		let &i = self.index.get(addr)?;
+		let i = self.index.get(addr)?;
 		Some(&self.slots[i as usize].1)
 	}
 
 	fn get_mut(&mut self, addr: &SocketAddrV4) -> Option<&mut Entry> {
-		let &i = self.index.get(addr)?;
+		let i = self.index.get(addr)?;
 		Some(&mut self.slots[i as usize].1)
 	}
 
-	/// At startup, before anything's in the book: uses all its memory once
-	/// (see `touch`). Not part of `new`, since it takes tens of milliseconds
-	/// for a full-size book, and tests make many.
+	/// At startup, before anything's in the book: uses what of its memory
+	/// `new` didn't (see `touch`). Not part of it, as tests make many.
 	pub fn touch(&mut self) {
 		debug_assert!(self.slots.is_empty());
 		let nobody = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
-		let ip = Ipv4Addr::from_bits;
-		let addr = |i| SocketAddrV4::new(ip(i), 0);
 		touch::vec(&mut self.slots, (nobody, Entry::default()));
-		touch::map(&mut self.index, self.capacity, |i| (addr(i), 0));
-		touch::map(&mut self.tried_per_ip, self.capacity, |i| (ip(i), 0));
-		touch::map(&mut self.dead, MAX_DEAD, |i| (addr(i), 0));
-		touch::map(&mut self.silent, MAX_SILENT, |i| (ip(i), 0));
 		// Made as zeros, so not written yet.
 		self.tried_per_16.fill(1);
 		std::hint::black_box(&mut self.tried_per_16);
@@ -291,13 +288,14 @@ impl AddressBook {
 		assert_eq!(self.index.len(), self.slots.len());
 		let mut per_ip = HashMap::new();
 		for (i, (addr, entry)) in self.slots.iter().enumerate() {
-			assert_eq!(self.index[addr] as usize, i);
+			assert_eq!(self.index.get(addr), Some(i as u32));
 			assert_eq!(entry.tried, i < self.tried);
 			if entry.tried {
 				*per_ip.entry(*addr.ip()).or_insert(0) += 1;
 			}
 		}
-		assert_eq!(self.tried_per_ip, per_ip);
+		let there = self.tried_per_ip.iter().map(|(ip, n)| (*ip, *n));
+		assert_eq!(there.collect::<HashMap<_, _>>(), per_ip);
 	}
 
 	/// The same for the counts per /16, which takes longer.
@@ -360,17 +358,18 @@ impl AddressBook {
 		let ip = *self.slots[i].0.ip();
 		self.swap(i, self.tried);
 		self.tried += 1;
-		*self.tried_per_ip.entry(ip).or_insert(0) += 1;
+		let at_ip = self.tried_per_ip.get(&ip).unwrap_or(0);
+		self.tried_per_ip.insert(ip, at_ip + 1);
 		self.tried_per_16[net_16(ip)] += 1;
 	}
 
 	/// One fewer. A count reaching zero is removed, so there are no more of
 	/// them than addresses.
 	fn uncount_tried(&mut self, ip: Ipv4Addr) {
-		if let Some(n) = self.tried_per_ip.get_mut(&ip) {
-			*n -= 1;
-			if *n == 0 {
-				self.tried_per_ip.remove(&ip);
+		if let Some(at_ip) = self.tried_per_ip.get(&ip) {
+			match at_ip {
+				1 => _ = self.tried_per_ip.remove(&ip),
+				_ => _ = self.tried_per_ip.insert(ip, at_ip - 1),
 			}
 			self.tried_per_16[net_16(ip)] -= 1;
 		}
@@ -397,7 +396,7 @@ impl AddressBook {
 
 	/// Forgets `addr`, if it's in the book.
 	pub fn forget(&mut self, addr: &SocketAddrV4) {
-		if let Some(&i) = self.index.get(addr) {
+		if let Some(i) = self.index.get(addr) {
 			self.remove_at(i as usize);
 		}
 	}
@@ -458,7 +457,7 @@ impl AddressBook {
 	pub fn vouched(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
 		self.dead.remove(&addr);
 		let ip = *addr.ip();
-		let at_ip = self.tried_per_ip.get(&ip).copied().unwrap_or(0);
+		let at_ip = self.tried_per_ip.get(&ip).unwrap_or(0);
 		let full = !is_local(ip)
 			&& (at_ip >= MAX_VOUCHED_PER_IP || self.tried_per_16[net_16(ip)] >= MAX_VOUCHED_PER_16);
 		if full && !self.get(&addr).is_some_and(|entry| entry.tried) {
@@ -502,7 +501,7 @@ impl AddressBook {
 		};
 		if newly_tried {
 			self.became_tried += 1;
-			if !new && let Some(&i) = self.index.get(&addr) {
+			if !new && let Some(i) = self.index.get(&addr) {
 				self.count_tried(i as usize);
 			}
 		}
@@ -514,11 +513,11 @@ impl AddressBook {
 	/// replaces a terrible or untried address. Not if it's lately been given
 	/// up as dead (`DEAD_FOR`). Returns whether it was added.
 	pub fn learned(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
-		if self.index.contains_key(&addr) {
+		if self.index.contains(&addr) {
 			return false;
 		}
 		let t = self.unix(now);
-		if let Some(&since) = self.dead.get(&addr)
+		if let Some(since) = self.dead.get(&addr)
 			&& t < since + DEAD_FOR.as_secs()
 		{
 			return false;
@@ -566,12 +565,12 @@ impl AddressBook {
 	/// it terrible.
 	pub fn failed(&mut self, addr: &SocketAddrV4, now: Instant) {
 		let t = self.unix(now);
-		let Some(&i) = self.index.get(addr) else {
+		let Some(i) = self.index.get(addr) else {
 			return;
 		};
 		let entry = &mut self.slots[i as usize].1;
 		if !entry.tried {
-			remember(&mut self.silent, MAX_SILENT, *addr.ip(), t);
+			remember(&mut self.silent, *addr.ip(), t);
 		}
 		entry.attempts = entry.attempts.saturating_add(1);
 		entry.last_attempt = t;
@@ -582,7 +581,7 @@ impl AddressBook {
 		self.changed = true;
 		if terrible {
 			if entry.last_success == 0 {
-				remember(&mut self.dead, MAX_DEAD, *addr, t);
+				remember(&mut self.dead, *addr, t);
 			}
 			self.remove_at(i as usize);
 		}
@@ -611,7 +610,7 @@ impl AddressBook {
 			let tried = entry.tried;
 			self.changed = true;
 			if !tried {
-				remember(&mut self.silent, MAX_SILENT, *addr.ip(), t);
+				remember(&mut self.silent, *addr.ip(), t);
 			}
 		}
 	}
@@ -679,7 +678,7 @@ impl AddressBook {
 			&& self
 				.silent
 				.get(&ip)
-				.is_some_and(|&t| now < t + REDIAL_AFTER_FAILURE.as_secs())
+				.is_some_and(|t| now < t + REDIAL_AFTER_FAILURE.as_secs())
 	}
 
 	/// Fills `out` (emptied first) with up to `max` tried addresses that
@@ -808,7 +807,7 @@ impl AddressBook {
 				&& !ip.is_unspecified()
 				&& addr.port() != 0;
 			// An address already listed is invalid too.
-			if !valid || self.index.contains_key(&addr) {
+			if !valid || self.index.contains(&addr) {
 				return Err(BadRecord(i as u32));
 			}
 			self.push(addr, entry);
@@ -817,13 +816,13 @@ impl AddressBook {
 	}
 }
 
-/// Puts `key` in `map`, with `now`. If that would be more than `max`, the map
-/// starts over: so it never allocates, and costs next to nothing.
-fn remember<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u64>, max: usize, key: K, now: u64) {
-	if map.len() >= max {
-		map.clear();
+/// Puts `key` in `table`, with `now`. A full one starts over: that costs next
+/// to nothing.
+fn remember<K: Copy + Eq + Hash>(table: &mut Table<K, u64>, key: K, now: u64) {
+	if table.is_full() {
+		table.clear();
 	}
-	map.insert(key, now);
+	table.insert(key, now);
 }
 
 /// `ip`'s /16 network, as a number.
@@ -1219,7 +1218,7 @@ mod tests {
 			book.vouched(at(port), now);
 		}
 		let t = book.unix(now);
-		remember(&mut book.dead, MAX_DEAD, at(9), t);
+		remember(&mut book.dead, at(9), t);
 		assert!(!book.learned(at(9), now));
 		assert!(book.vouched(at(9), now));
 		assert!(!book.get(&at(9)).unwrap().tried);
@@ -1355,13 +1354,12 @@ mod tests {
 
 	#[test]
 	fn remembering_starts_over_when_full() {
-		let mut map = HashMap::with_capacity(8);
-		let room = map.capacity();
+		let mut table = Table::new(4, (0, 0));
 		for n in 0..100u32 {
-			remember(&mut map, 4, n, 7);
-			assert!(map.contains_key(&n) && map.len() <= 4);
+			remember(&mut table, n, 7);
+			assert_eq!(table.get(&n), Some(7));
+			assert_eq!(table.len() as u32, n % 4 + 1);
 		}
-		assert_eq!(map.capacity(), room);
 	}
 
 	#[test]
@@ -1451,7 +1449,7 @@ mod tests {
 		}
 		assert_eq!(book.index.len(), book.slots.len());
 		for (i, (a, _)) in book.slots.iter().enumerate() {
-			assert_eq!(book.index[a] as usize, i);
+			assert_eq!(book.index.get(a), Some(i as u32));
 		}
 	}
 

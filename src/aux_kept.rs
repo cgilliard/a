@@ -246,7 +246,7 @@ impl Index {
 			written: 0,
 		};
 		Self {
-			numbers: Table::new(BLOCKS),
+			numbers: Table::new(BLOCKS, ([0; 32], 0)),
 			blocks: touch::room(BLOCKS, none),
 			free: touch::room(BLOCKS, 0),
 			entries: touch::room(ENTRIES, Entry::NONE),
@@ -595,7 +595,7 @@ impl Kept {
 		// (Used once, so that what it takes the first time, on some systems, is there.)
 		drop((served.index(), served.renaming.lock().unwrap()));
 		let mut kept = Self {
-			like: Table::new(ENTRIES),
+			like: Table::new(ENTRIES, ((Position::ROOT, 0), 0)),
 			reader: reader(&dir, &served),
 			paths: Paths::new(&dir),
 			tmp: Paths::new(&dir),

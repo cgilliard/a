@@ -211,7 +211,7 @@ impl Relay {
 			keys: RandomState::new(),
 			waits: vec![Wait::NONE; WAITING],
 			free_waits: (0..WAITING as u16).rev().collect(),
-			index: Table::new(WAITING),
+			index: Table::new(WAITING, ([0; 32], 0)),
 			queue: touch::deque(WAITING, 0),
 			rooms: vec![None; ROOMS],
 			bytes,

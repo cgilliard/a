@@ -44,15 +44,25 @@ pub fn deque<T: Clone>(len: usize, value: T) -> VecDeque<T> {
 /// `len` bytes of zeros, written once so they're there (but in the crate's
 /// own tests, as for [`vec`]).
 pub fn zeros(len: usize) -> Vec<u8> {
-	if cfg!(test) {
-		return vec![0; len];
+	match cfg!(test) {
+		true => vec![0; len],
+		false => full(len, 0),
 	}
-	let mut bytes = Vec::with_capacity(len);
-	fill(&mut bytes, 0);
+}
+
+/// `len` times `value`, written once so they're there (but if they're very large in the
+/// crate's own tests, as for [`vec`]).
+pub fn full<T: Clone>(len: usize, value: T) -> Vec<T> {
+	let size = len * size_of::<T>();
+	if size == 0 || cfg!(test) && size > 1 << 20 {
+		return vec![value; len];
+	}
+	let mut all = Vec::with_capacity(len);
+	fill(&mut all, value);
 	// (It may have been given more room than it asked for.)
-	bytes.truncate(len);
-	black_box(bytes.as_mut_slice());
-	bytes
+	all.truncate(len);
+	black_box(all.as_mut_slice());
+	all
 }
 
 /// Fills all of `vec`'s room with `value`. By doubling: a few large copies,
@@ -117,6 +127,15 @@ mod tests {
 		assert_eq!(n, 0);
 		assert!(v.is_empty() && m.is_empty());
 		assert_eq!((v.capacity(), m.capacity()), room);
+	}
+
+	#[test]
+	fn a_full_one_is_as_long_as_asked_for() {
+		for len in [0, 1, 7, 1000, (1 << 20) + 1] {
+			let all = full(len, 7u8);
+			assert!(all.len() == len && all.iter().all(|&n| n == 7), "{len}");
+		}
+		assert_eq!(full(5, ()).len(), 5);
 	}
 
 	#[test]

@@ -88,6 +88,8 @@ pub struct AheadOf<S: Shape> {
 	/// The leaves found: by position, once they all are. (Each page has edits
 	/// of its own, so there are never more than edits.)
 	leaves: Vec<Found<S::Key>>,
+	/// The most edits there's room for.
+	most: usize,
 	/// The leaf `update` asked for last: it's past all before it.
 	past: usize,
 	/// Which of the leaves are in `made`.
@@ -103,7 +105,7 @@ pub struct AheadOf<S: Shape> {
 pub type Ahead = AheadOf<Outputs>;
 
 impl<S: Shape> AheadOf<S> {
-	/// For at most `edits` edits. Starts the threads, if they aren't yet.
+	/// For at most `edits` edits at a time. Starts the threads, if they aren't yet.
 	pub fn new(edits: usize) -> Self {
 		const { assert!(LEAF * record_size::<S>(S::HEIGHT) <= PAGE) };
 		par::start_all();
@@ -128,6 +130,7 @@ impl<S: Shape> AheadOf<S> {
 		Self {
 			nodes: nodes.into(),
 			leaves,
+			most: edits,
 			past: 0,
 			window: 0..0,
 			made: (0..WINDOW).map(|_| made()).collect(),
@@ -136,6 +139,11 @@ impl<S: Shape> AheadOf<S> {
 			#[cfg(test)]
 			windows: 0,
 		}
+	}
+
+	/// The most edits that [`Self::walk`] may be given.
+	pub(super) fn most(&self) -> usize {
+		self.most
 	}
 
 	/// Goes the way from `top` to `edits`, for the leaves it leads to, and has
@@ -147,6 +155,7 @@ impl<S: Shape> AheadOf<S> {
 		top: Option<&Entry<S::Key>>,
 		edits: &[EditOf<S::Key>],
 	) -> Result<(), Error> {
+		assert!(edits.len() <= self.most, "more edits than there's room for");
 		self.nodes.clear();
 		self.leaves.clear();
 		(self.past, self.window) = (0, 0..0);

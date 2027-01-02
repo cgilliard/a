@@ -11810,7 +11810,16 @@ mod tests {
 			keep: 2,
 			..DEFAULTS[15]
 		};
-		let rules = [rule(at(0), true), rule(at(1), true), rule(BRANCH, false)];
+		let small = Rule {
+			max: 100_000,
+			..rule(at(2), true)
+		};
+		let rules = [
+			rule(at(0), true),
+			rule(at(1), true),
+			small,
+			rule(BRANCH, false),
+		];
 		let mut nodes = Vec::new();
 		for name in ["a", "b", "c"] {
 			let mut node = Node::new(&format!("keeper-alloc-aux-{name}"));
@@ -11824,21 +11833,22 @@ mod tests {
 		net.connect(1, 2);
 		let mut files = Vec::new();
 		for block in 1..=7u8 {
-			// (Two files, one of them as the last block's; and stamps, more than one answer
-			// has.)
+			// (Two files, one of them as the last block's; one that's too large for its rule,
+			// whose fetch comes to nothing; and stamps, more than one answer has.)
 			let new = holds(
 				&mut net.nodes[0],
 				&vec![block; 300_000 + usize::from(block)],
 			);
 			files.push(new);
 			let other = files[files.len().saturating_sub(2)];
+			let large = holds(&mut net.nodes[0], &vec![100 + block; 200_000]);
 			let stamp = |k: u32| {
 				let mut value = [block; 32];
 				value[..4].copy_from_slice(&k.to_le_bytes());
 				(Position::new(16, (15 << 12) | k).unwrap(), value)
 			};
 			let stamps = (0..3_000).map(stamp);
-			let leaves: Vec<_> = [(at(0), new), (at(1), other)]
+			let leaves: Vec<_> = [(at(0), new), (at(1), other), (at(2), large)]
 				.into_iter()
 				.chain(stamps)
 				.collect();
@@ -11858,6 +11868,7 @@ mod tests {
 			let then = net.now + SECOND;
 			net.run(|net| net.now >= then);
 			assert_eq!(net.allocations, 0, "{block}");
+			assert!(!has_file(&net, 1, &large) && !has_file(&net, 2, &large));
 		}
 		// What only the first blocks named is gone, and its bytes.
 		for node in [1, 2] {

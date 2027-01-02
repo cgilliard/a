@@ -226,7 +226,7 @@ impl BlockBody {
 			ops: bytes(),
 			sorted: bytes(),
 			order,
-			named: Table::new(MAX_OPS),
+			named: Table::new(MAX_OPS, (0, ())),
 			commits: 0,
 			reveals: 0,
 			secrets,

@@ -51,6 +51,7 @@ use crate::sync_file::SyncFile;
 use crate::touch;
 use crate::wallet::{StampsSent, Wallet};
 use crate::wallet_thread;
+use crate::work;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::net::{SocketAddrV4, UdpSocket};
@@ -291,6 +292,9 @@ impl NetworkThread {
 	/// files thread, the wallet thread and the miner, which it starts, are left in
 	/// `others`.
 	fn keep(self, others: &mut Vec<thread::JoinHandle<()>>) -> Result<(), Error> {
+		// What checking a header's work takes: made now, not when the first one comes, so
+		// that the node has all its memory from the start.
+		work::cache(self.rules.work.log_cache);
 		let nodes = main_nodes();
 		let mut checking = Checking::new(&nodes, &chained::MAIN);
 		let mut into = Chained::of(&nodes);

@@ -41,7 +41,8 @@
 //! Every result is a line `SCALE <what>: <value>`. Times differ from machine
 //! to machine, so none fails a test; what does is a node that doesn't take the
 //! headers, the state at the point, or the chain after it, or the new node
-//! going over its memory.
+//! going over its memory. Or taking more of it than one does that nobody
+//! connects to: a node has all its memory from the start.
 
 mod nodes;
 
@@ -55,6 +56,8 @@ use std::time::{Duration, Instant};
 use tabminer::platform::memory_of;
 use tabminer::state::MAX_BODY;
 
+/// The most a node may take after its start, in MB: its threads' stacks, as they go deeper.
+const GROWN: u64 = 8;
 /// Sync points this many blocks apart.
 const EVERY: u32 = 2;
 /// Blocks mined: the new node takes the state at `POINT`, a spacing below,
@@ -94,6 +97,27 @@ fn watch(nodes: &[(&Node, &Most)], stop: Arc<AtomicBool>) -> thread::JoinHandle<
 			thread::sleep(Duration::from_secs(1));
 		}
 	})
+}
+
+/// What a node has, in bytes, that nobody connects to, once it takes no more: it does
+/// nothing, so all it has is what it takes as it starts.
+fn alone(dir: &Path, listener: String, deadline: Instant) -> u64 {
+	let args = "--seed none --no-mine --no-wallet --listener";
+	let mut args: Vec<String> = args.split(' ').map(String::from).collect();
+	args.push(listener);
+	let mut node = Node::start("alone", dir.join("alone"), &args);
+	node.wait("Server is ready!", deadline);
+	let mut had = 0;
+	loop {
+		let Some((now, _)) = memory_of(node.child.id()) else {
+			node.fail("its memory can't be told");
+		};
+		if now < had + (1 << 20) {
+			return now;
+		}
+		had = now;
+		thread::sleep(Duration::from_secs(1));
+	}
 }
 
 /// The bytes of the files under `dir`.
@@ -182,6 +206,9 @@ fn a_fresh_node_takes_a_large_state() {
 	stop.store(true, Ordering::Relaxed);
 	watching.join().unwrap();
 
+	let idle = alone(dir.path(), listen(1), deadline) >> 20;
+	report("memory of a node alone in MB", idle);
+
 	// The new node: it has only the first state's root, and takes the state
 	// from the other at the point.
 	let mut args = dev("--debug-genesis-outputs");
@@ -233,6 +260,14 @@ fn a_fresh_node_takes_a_large_state() {
 		}
 	}
 	assert!(new.line(&format!("Took block {} ", POINT + 1)).is_some());
+	// It had all its memory from the start, whatever it has done since: headers, a state and
+	// blocks, checked and proven. (But for the state's index, about 1 MB a GB.)
+	let grown = new_most.mb().saturating_sub(idle);
+	report("new node's memory since its start in MB", grown);
+	let index = size_of_dir(&new.dir) >> 29;
+	if grown > GROWN + index {
+		new.fail(&format!("it took {grown} MB more than it starts with"));
+	}
 	if new_most.mb() > most {
 		new.fail(&format!("it had {} MB, more than {most}", new_most.mb()));
 	}

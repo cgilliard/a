@@ -3301,15 +3301,20 @@ floods; see [Per-transfer budgets](#per-transfer-budgets)).
 
 **[agreed 2027-01-01]** A node that doesn't mine takes all its memory as it starts, and no
 more after that, whatever comes: so if a machine has enough for a node to start, it has
-enough for it to run. Measured on Linux, idle, 2 seconds and 17 seconds after the start:
+enough for it to run. Measured on Linux, idle, 3 seconds and 15 seconds after the start:
 
 | | |
 |---|---:|
-| By default | 414 MB |
-| `--pool-size 32MiB` | 259 MB |
-| A seed: `--max-peers 1024 --max-outbound-peers 64` | 473 MB |
+| By default | 394 MB |
+| `--no-wallet` | 389 MB |
+| `--pool-size 32MiB` | 256 MB |
+| A seed: `--max-peers 1024 --max-outbound-peers 64` | 455 MB |
 
-About half of it is for the payments that wait for a block: `--pool-size` is what to lower
+So **a node that doesn't mine needs 400 MB,** and 1 MB more for each GB of state (below).
+What the system keeps of the node's files in memory isn't in that: it's what's free anyway,
+and the more there is, the quicker a large state.
+
+Nearly half of it is for the payments that wait for a block: `--pool-size` is what to lower
 on a small machine.
 
 Asking the system for memory only sets addresses aside: it gives a page when something's
@@ -3317,6 +3322,9 @@ first written to it. So large rooms are written once as they're made (`src/touch
 node would grow as they fill, by 6.4 KB a payment. CI's load tests fail if a node has over
 8 MB more at its peak than as the load began (`--grown`, [load test](load-test.md)). And
 tests count what's allocated while blocks, payments, a state, files and stamps come: nothing.
+The full sync (`tests/scale.rs`) fails if a node that took headers, a state and proven blocks
+has over 8 MB more than one that nobody connects to. So nothing is to be made when it's first
+wanted, as the 16 MiB that checking a header's work takes once were.
 
 What does take more, by design:
 
@@ -3606,6 +3614,11 @@ without them, and takes each as it comes to it. So it's still one thread that wr
 the same order, and the file is the same, byte for byte (tested). A leaf that's split, or
 joined with another, or whose edits can't be made, the update does itself: so it's also
 where what's wrong is found.
+
+There's room to look ahead through 65,536 edits at a time. All of a full block's of payments
+are about 50,000. A block may have up to 262,500, if nearly all it does is spend: it's made
+as several changes, one after another in the same transaction, each by position. What comes
+of it is the same (tested), and only the few nodes above them all are written more than once.
 
 ### Applying and undoing blocks
 
