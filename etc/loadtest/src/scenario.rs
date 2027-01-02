@@ -35,7 +35,8 @@ const TAKE_FILES: usize = TAKE_BLOCK;
 /// How many tell of a chain of many blocks that come at once, and how many then take it
 /// from the node: those that are behind too, each a block every so many milliseconds. That's
 /// longer than one takes at the pace they ask for: a node keeps only so many asks of a
-/// host's (`serve::JOBS_EACH`), and a host that's a node never has more out.
+/// host's (`serve::JOBS_EACH`), and a host that's a node never has more out. And they take no
+/// other block, nor files: a node that's behind asks for none till it has the chain.
 const TELL_CHAIN: usize = 8;
 const TAKE_CHAIN: usize = 4;
 const TAKES_EVERY: u64 = 2_000;
@@ -256,9 +257,9 @@ impl Load {
 			(0..self.hosts).for_each(|host| stage.follows(5_000, host));
 		}
 		for (when, id, named) in &blocks.shares.given {
-			let tell = stage.dice.some(TELL_FILES, self.hosts);
+			let tell = stage.dice.some(TELL_FILES, self.at_the_tip());
 			let (leaves, had) = stage.gives_named(*when, &tell, *id, named);
-			let (take, parts) = ((TAKE_FILES, self.hosts), named.parts());
+			let (take, parts) = ((TAKE_FILES, self.at_the_tip()), named.parts());
 			let parts = parts.iter().map(|(at, _)| Asked::Leaves(*at));
 			stage.takes_parts(leaves, take, *id, parts);
 			for (file, had) in named.files.iter().zip(had) {
@@ -340,11 +341,11 @@ impl Load {
 			made.push(block);
 			blocks.undone.extend(mined);
 		}
-		let some = stage.dice.some(TELL_CHAIN + TAKE_CHAIN, self.hosts);
-		let (tell, take) = some.split_at(TELL_CHAIN.min(some.len()));
-		let told = stage.gives_blocks(at, tell, &made);
+		let tell = stage.dice.some(TELL_CHAIN, self.at_the_tip());
+		let take: Vec<usize> = (self.at_the_tip()..self.hosts).collect();
+		let told = stage.gives_blocks(at, &tell, &made);
 		for (n, block) in made.iter().enumerate() {
-			stage.takes_block(told + n as u64 * TAKES_EVERY, take, block);
+			stage.takes_block(told + n as u64 * TAKES_EVERY, &take, block);
 		}
 		Ok(())
 	}
@@ -402,9 +403,18 @@ impl Load {
 		Ok((block, mined))
 	}
 
+	/// How many of the hosts, the first, have the chain the node has. The rest are behind, if
+	/// there's a reorg: they take its chains.
+	fn at_the_tip(&self) -> usize {
+		match self.reorg {
+			0 => self.hosts,
+			_ => self.hosts.saturating_sub(TAKE_CHAIN).max(1),
+		}
+	}
+
 	/// Some hosts give the node `block` at `at`, and others take it. When it told of it.
 	fn pass_on(&self, stage: &mut Stage, at: u64, block: &Block) -> u64 {
-		let some = stage.dice.some(TELL + TAKE_BLOCK, self.hosts);
+		let some = stage.dice.some(TELL + TAKE_BLOCK, self.at_the_tip());
 		let (tell, take) = some.split_at(TELL.min(some.len()));
 		let told = stage.gives_block(at, tell, block);
 		stage.takes_block(told, take, block);
@@ -634,6 +644,28 @@ mod tests {
 			};
 			assert_eq!(asks(*id), 2 * takers);
 		}
+
+		// And nothing else: whoever takes other blocks, or leaves or files, is at the tip.
+		let files = Load { files: 2, ..reorg };
+		let log = files.log(&mut Signer::new(SMALL.seed, 8)).unwrap();
+		let (mut behind, mut others) = (HashSet::new(), HashSet::new());
+		let sent = log.lines.iter().filter(|line| line.way == Way::Sent);
+		let tips = sent.filter_map(|line| packet::read_tip(&line.bytes));
+		let chains: Vec<_> = (tips.skip(2).take(2)).map(|tip| tip.header.id()).collect();
+		for line in log.lines.iter().filter(|line| line.way == Way::Came) {
+			match packet::read_get_block(&line.bytes) {
+				Some(ask) if ask.asked == Asked::Tx => {}
+				Some(ask) if chains.contains(&ask.block) => {
+					behind.insert(line.host);
+				}
+				Some(ask) if ask.asked != Asked::Block || ask.height == 6 => {
+					others.insert(line.host);
+				}
+				_ => {}
+			}
+		}
+		assert_eq!(behind.len(), TAKE_CHAIN);
+		assert!(others.len() > TAKE_BLOCK && behind.is_disjoint(&others));
 
 		// It has to be over before the payments are.
 		let short = Load {

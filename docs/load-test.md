@@ -357,7 +357,9 @@ target/release/make blocks --reorg 30 --for 8m --signatures kept.sigs reorg.log
    the first while the node is still going over to it. Only these have files and stamps.
 4. **Of the payments in the 30 blocks** every other one is in the 45. The rest have to be
    among those the node has at the end: undone, they wait again.
-5. **Hosts behind:** 4 take both chains from the node, two blocks a second each.
+5. **Hosts behind:** 4 take both chains from the node, a block every 2 s each, about as
+   fast as one goes at the pace they ask for. As nodes that are behind, they ask for no
+   other block meanwhile, nor for files.
 
 **New nodes sync meanwhile** (`run.sh --reorg`): two real ones, which have only the first
 state's root. They take the headers, the state and the blocks from the node under load, and
