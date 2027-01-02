@@ -110,24 +110,27 @@ fn report_kinds(node: &Node) {
 	}
 }
 
-/// What a node has, in bytes, that nobody connects to, once it takes no more: it does
-/// nothing, so all it has is what it takes as it starts.
+/// What a node has, in bytes, that nobody connects to, once it takes no more, for five
+/// seconds: it does nothing, so all it has is what it takes as it starts. (It goes on taking
+/// it for a while after it says it's ready, and not evenly.)
 fn alone(dir: &Path, listener: String, deadline: Instant) -> u64 {
 	let args = "--seed none --no-mine --no-wallet --listener";
 	let mut args: Vec<String> = args.split(' ').map(String::from).collect();
 	args.push(listener);
 	let mut node = Node::start("alone", dir.join("alone"), &args);
 	node.wait("Server is ready!", deadline);
-	let mut had = 0;
+	let (mut had, mut same) = (0, 0);
 	loop {
 		let Some((now, _)) = memory_of(node.child.id()) else {
 			node.fail("its memory can't be told");
 		};
-		if now < had + (1 << 20) {
+		if now >= had + (1 << 20) {
+			(had, same) = (now, 0);
+		} else if same == 5 {
 			report_kinds(&node);
 			return now;
 		}
-		had = now;
+		same += 1;
 		thread::sleep(Duration::from_secs(1));
 	}
 }

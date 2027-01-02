@@ -42,10 +42,11 @@ opt-level = 1
 panic = "abort"
 
 # `unsafe` is denied everywhere but the Windows calls (`platform::windows`),
-# a socket's receive buffer (`platform::socket`), the processor's carry-less product (`field`), a prover's thread taking up
-# its part of the work (`par`) and the tests' counting allocator
-# (`test_support`), which allow it, and every unsafe block must say why it's
-# sound.
+# how much memory a process has on macOS (`platform::macos`, for the tests that
+# measure nodes), a socket's receive buffer (`platform::socket`), the processor's
+# carry-less product (`field`), a prover's thread taking up its part of the work
+# (`par`) and the tests' counting allocator (`test_support`), which allow it, and
+# every unsafe block must say why it's sound.
 [lints.rust]
 unsafe_code = "deny"
 # Set by cargo-llvm-cov: tests that `cargo test` skips aren't in its build, or

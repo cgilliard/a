@@ -360,22 +360,19 @@ pub fn exists(path: &Path) -> bool {
 
 // Another process's memory, for the tests that measure nodes.
 
-/// How much memory the process `pid` has resident now, in bytes, and the
-/// most it has had, if the OS says: macOS doesn't of another process, so
-/// whoever asks keeps the most it's seen. `None` if it can't be told, as
-/// of a process that's gone. Allocates.
+/// How much memory the process `pid` has now, in bytes, and the most it has had, if the OS
+/// says: what's resident. On macOS it's what's compressed too. The system does that to what
+/// isn't in use when memory is short, so by what's resident (as `ps` has it) a node seems to
+/// have less than it has. `None` if it can't be told, as of a process that's gone. Allocates.
 pub fn memory_of(pid: u32) -> Option<(u64, Option<u64>)> {
-	#[cfg(unix)]
+	#[cfg(target_os = "macos")]
 	{
-		if cfg!(target_os = "macos") {
-			let pid = pid.to_string();
-			let ps = std::process::Command::new("ps");
-			let out = { ps }.args(["-o", "rss=", "-p", &pid]).output().ok()?;
-			Some((kilobytes(&String::from_utf8_lossy(&out.stdout))?, None))
-		} else {
-			let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-			status_memory(&status)
-		}
+		macos::memory_of(pid)
+	}
+	#[cfg(all(unix, not(target_os = "macos")))]
+	{
+		let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+		status_memory(&status)
 	}
 	#[cfg(windows)]
 	{
@@ -385,8 +382,8 @@ pub fn memory_of(pid: u32) -> Option<(u64, Option<u64>)> {
 
 /// Of Linux's `/proc/<pid>/status`: what's resident (`VmRSS`), and the
 /// most that was (`VmHWM`).
-// Windows says it otherwise; tested everywhere all the same.
-#[cfg_attr(windows, allow(dead_code))]
+// Windows and macOS say it otherwise; tested everywhere all the same.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn status_memory(status: &str) -> Option<(u64, Option<u64>)> {
 	let field = |name: &str| {
 		let line = status.lines().find_map(|line| line.strip_prefix(name))?;
@@ -460,8 +457,8 @@ fn kinds_of_memory(maps: &str) -> Vec<String> {
 }
 
 /// Kilobytes, as a number of them written: in bytes.
-// Windows says it otherwise; tested everywhere all the same.
-#[cfg_attr(windows, allow(dead_code))]
+// Windows and macOS say it otherwise; tested everywhere all the same.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn kilobytes(written: &str) -> Option<u64> {
 	written.trim().parse::<u64>().ok()?.checked_mul(1024)
 }
@@ -610,6 +607,39 @@ mod socket {
 		// SAFETY: the socket is open while it's borrowed, and `size` is an i32,
 		// as the length says, only read.
 		unsafe { setsockopt(raw(socket), level, option, &size, INT) };
+	}
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // One of the few places: see [lints] in Cargo.toml.
+mod macos {
+	/// `rusage_info_v4` of sys/resource.h: a process's id and 35 counters, of which two are
+	/// asked for.
+	#[repr(C)]
+	#[derive(Default)]
+	struct Usage {
+		id: [u8; 16],
+		before: [u64; 7],
+		footprint: u64,
+		between: [u64; 20],
+		most_footprint: u64,
+		after: [u64; 6],
+	}
+	const _: () = assert!(size_of::<Usage>() == 16 + 35 * 8);
+	/// RUSAGE_INFO_V4.
+	const USAGE: i32 = 4;
+
+	unsafe extern "C" {
+		fn proc_pid_rusage(pid: i32, which: i32, usage: *mut Usage) -> i32;
+	}
+
+	/// What the system counts as the process's own: resident or compressed.
+	pub fn memory_of(pid: u32) -> Option<(u64, Option<u64>)> {
+		let mut usage = Usage::default();
+		// SAFETY: any process id may be asked for; it writes a `rusage_info_v4` to `usage`,
+		// which is laid out as one and lives on the stack for the call.
+		let result = unsafe { proc_pid_rusage(pid as i32, USAGE, &mut usage) };
+		(result == 0).then_some((usage.footprint, Some(usage.most_footprint)))
 	}
 }
 
@@ -1055,6 +1085,10 @@ mod tests {
 	fn a_processes_memory_is_told() {
 		let (now, peak) = memory_of(std::process::id()).unwrap();
 		assert!(now > 1 << 20, "{now}");
+		// What's written to is all there.
+		let held = std::hint::black_box(vec![1u8; 32 << 20]);
+		let (with, _) = memory_of(std::process::id()).unwrap();
+		assert!(with >= held.len() as u64, "{with}");
 		assert!(peak.is_none_or(|peak| peak >= now), "{peak:?} {now}");
 		assert_eq!(memory_of(u32::MAX), None);
 		// What each OS says, read.

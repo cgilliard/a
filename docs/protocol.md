@@ -3373,7 +3373,9 @@ Linux on arm64 has some 60 MB more from the start, as it backs each thread's sta
 with one page of that size, so all of it is there and not just what's used. **[open]** The
 stacks were made 64 KiB shorter so that no such page fits (`panic_log::STACK`), but it still
 does: what the system adds to guard a stack is probably as long there. The tests print where
-a node's memory is, and fail if a node that doesn't mine has over 512 MB.
+a node's memory is, and fail if a node that doesn't mine has over 512 MB. On macOS they ask
+for a node's footprint (`platform::memory_of`), which counts memory the system has compressed.
+What's resident doesn't, so where memory is short, a node seems to have less than it has.
 
 **What needs more than that** is a state several times Bitcoin's, as it takes 1 MB for each
 GB (below).
