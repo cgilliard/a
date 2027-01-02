@@ -228,6 +228,11 @@ pub fn report(traffic: &Traffic, played: &Played) -> String {
 		played.never
 	));
 	line(format!(
+		"{} asks waited as their host had as many out as a node may have, {} at the most.",
+		played.queued,
+		said(Some(played.longest_queued))
+	));
+	line(format!(
 		"{} tips weren't told of, as their blocks aren't in the log, and {} packets \
 		 weren't sent, as their connection had ended. The rest were no more than {} late.",
 		traffic.left_out,

@@ -159,6 +159,12 @@ them, and no more than these:
 5. **Tips it can't back.** A tip whose block the log doesn't have isn't told of, such as
    one of a branch that lost before the logged node fetched it. The node would wait a
    minute for that block, with nobody to give it. How many is reported.
+6. **No more asks at once than a node has out.** A host has at most 3 for blocks and
+   headers, and 64 for units of the state, leaves and files. Those past it wait until one
+   is answered, or given up after a minute. The node under test keeps no more of a host's.
+   A node would ask again for what's dropped, and the tool doesn't. It matters if the node
+   is slower than the one that was logged, and then tells of much at once. How many waited,
+   and the longest, is reported.
 
 A dropped or false packet is sent as it was logged: it's part of the test.
 

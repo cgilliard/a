@@ -534,7 +534,7 @@ fn store_at_scale() {
 
 	for (what, count, size) in [
 		("recent payments", 10, recent),
-		("payments", 10, payments),
+		("payments of any age", 10, payments),
 		("one output", 3, spends),
 	] {
 		blocks(&format!("full block, {what}"), count, || {
@@ -557,9 +557,11 @@ fn store_at_scale() {
 	let times = thread::scope(|scope| {
 		let reader = state.reader(File::open(path).unwrap());
 		let reads = scope.spawn(|| look_up(reader, &over));
-		blocks("full block, payments, while it's read", 5, || {
-			chain.apply(&mut state, payments)
-		});
+		blocks(
+			"full block, payments of any age, while it's read",
+			5,
+			|| chain.apply(&mut state, payments),
+		);
 		over.store(true, Relaxed);
 		reads.join().unwrap()
 	});
@@ -577,7 +579,7 @@ fn store_at_scale() {
 	let (times, longest) = thread::scope(|scope| {
 		let reader = state.reader(File::open(path).unwrap());
 		let reads = scope.spawn(|| read_through(reader, &over));
-		let what = "full block, payments, while a wallet reads the state";
+		let what = "full block, payments of any age, while a wallet reads the state";
 		blocks(what, 5, || chain.apply(&mut state, payments));
 		over.store(true, Relaxed);
 		reads.join().unwrap()
@@ -611,9 +613,11 @@ fn store_at_scale() {
 		// As after a restart. The first has to read the disk for what it
 		// writes over in part too; those after use the space the one before
 		// left.
-		blocks("first full block, payments, not cached", 1, || {
-			chain.apply(&mut state, payments)
-		});
+		blocks(
+			"first full block, payments of any age, not cached",
+			1,
+			|| chain.apply(&mut state, payments),
+		);
 		blocks("the ones after it", 5, || chain.apply(&mut state, payments));
 	}
 	let (used, length) = state.space();
@@ -640,7 +644,7 @@ fn store_at_scale() {
 	}
 	for (what, size) in [
 		("recent payments", recent),
-		("payments", payments),
+		("payments of any age", payments),
 		("one output", spends),
 	] {
 		LOGGED.store(true, Relaxed);

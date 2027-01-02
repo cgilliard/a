@@ -64,6 +64,11 @@ jobs:
         include:
           - name: linux-x64
             os: ubuntu-latest
+          # The outputs as far apart as after 1,000 years of full blocks.
+          - name: linux-x64, in 1,000 years
+            os: ubuntu-latest
+            file: linux-x64-in-1000-years
+            ever: 7500
           - name: linux-arm64
             os: ubuntu-26.04-arm # no -latest label for Linux arm64
           - name: windows-x64
@@ -73,6 +78,7 @@ jobs:
     env:
       # 7.5 GB of disk: runners are only sure to have 14 GB.
       TABMINER_BENCH_OUTPUTS: ${{ inputs.bench_outputs || '100000000' }}
+      TABMINER_BENCH_EVER: ${{ matrix.ever || '18' }}
     defaults:
       run:
         # On Windows too. Also fails a step if a command before a pipe does.
@@ -97,7 +103,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: storage-bench-${{ matrix.name }}
+          name: storage-bench-${{ matrix.file || matrix.name }}
           path: bench.txt
 
   # The full sync, and full blocks applied.

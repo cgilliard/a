@@ -371,7 +371,9 @@ impl Reading<'_> {
 			kind if asks_parts(kind) => {
 				self.asked.insert((host.n, header.id), line.bytes.clone());
 			}
-			_ => self.traffic.measured.answered(host.n, at, &header),
+			_ => {
+				self.traffic.measured.answered(host.n, at, &header);
+			}
 		}
 	}
 

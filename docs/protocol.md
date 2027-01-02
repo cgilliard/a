@@ -1455,6 +1455,23 @@ No fixed rate caps the whole node unless its operator sets one
 share of what we send, so many asking at once share our upload, and don't
 multiply it.
 
+**[agreed]** There's no limit by default, and no other rule for new nodes, each of which
+takes the whole state (about 50 bytes an output): an operator whose upload is small, or who
+pays for it, sets the rate. At 10 MB/s a node sends at most 26 TB in 30 days. Payments have
+half of it while all else wants the rest, so it has to be over twice what they take, or
+they wait ever longer. At 30 payments a second, each asked for by 15 peers, they take about
+3 MB/s. Measured with a full block every 20 s besides, on one machine, as new nodes took
+the state (2027-01-01):
+
+| Rate | New nodes | 99 of 100 payments whole within | The longest | A part of a block, the longest |
+|---|---|---|---|---|
+| 6 MB/s | none | 0.20 s | 0.42 s | 14 s |
+| 6 MB/s | 2 | 0.35 s | 0.74 s | 18 s |
+| 6 MB/s | 8 | 2.2 s | 5.3 s | 23 s |
+| 10 MB/s | 8 | 0.09 s | 0.20 s | 12 s |
+
+So 10 MB/s or more is for a node that many ask, such as a seed.
+
 ### Serving
 
 **Decided, implemented** (`src/serve.rs`, on threads of their own: see

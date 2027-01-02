@@ -122,8 +122,8 @@ pub struct NodeConfig {
 	/// at once: the others that ask for it wait their turn, as those that have it by
 	/// then send it on.
 	pub serve_peers: usize,
-	/// `--serve-rate`: the most bytes a second sent of blocks and headers,
-	/// in all; `None` for no limit.
+	/// `--serve-rate`: the most bytes a second sent of what peers ask for, in all:
+	/// blocks, headers, the state, files, leaves and transactions; `None` for no limit.
 	pub serve_rate: Option<u64>,
 	/// `--pool-size`: the bytes of transactions kept waiting for a block.
 	pub pool_size: usize,
@@ -479,8 +479,9 @@ options:
                                   --max-peers (default 8, or --max-peers if less)
       --serve-peers <n>           most peers one block or file is sent to at once,
                                   the others then being next (1 to 64, default 8)
-      --serve-rate <size>         most bytes a second sent of blocks and headers,
-                                  e.g. 512K or 10M (default: no limit)
+      --serve-rate <size>         most bytes a second sent to peers, of blocks,
+                                  the state, files and payments, e.g. 512K or
+                                  10M (default: no limit)
       --pool-size <size>          bytes of transactions kept for a block, 1M to 64G
                                   (default 128M)
       --max-tx <size>             largest transaction relayed and kept (6344 to 128K,

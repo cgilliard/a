@@ -1189,14 +1189,8 @@ impl Peers {
 		all.then_some(Full::All)
 	}
 
-	/// Lets an inbound peer go, for a stranger at `ip`: of those that count toward `full`.
-	/// It's told so with a `GOODBYE`. Who it was; `None` if none of them is to go.
-	fn make_room(&mut self, ip: Ipv4Addr, full: Full, now: Instant) -> Option<SocketAddrV4> {
-		let counts = |addr: &SocketAddrV4| match full {
-			Full::Ip => *addr.ip() == ip,
-			Full::Net => !is_local(*addr.ip()) && slash_16(*addr.ip()) == slash_16(ip),
-			Full::All => true,
-		};
+	/// Which place of `no_room` is for a stranger at `ip` that there's no room for by `full`.
+	fn no_room_at(&self, ip: Ipv4Addr, full: Full) -> usize {
 		let whose = match full {
 			Full::Ip => ip.octets(),
 			Full::Net => {
@@ -1205,7 +1199,18 @@ impl Peers {
 			}
 			Full::All => [0; 4],
 		};
-		let at = self.nets.hash_one((full, whose)) as usize % self.no_room.len();
+		self.nets.hash_one((full, whose)) as usize % self.no_room.len()
+	}
+
+	/// Lets an inbound peer go, for a stranger at `ip`: of those that count toward `full`.
+	/// It's told so with a `GOODBYE`. Who it was; `None` if none of them is to go.
+	fn make_room(&mut self, ip: Ipv4Addr, full: Full, now: Instant) -> Option<SocketAddrV4> {
+		let counts = |addr: &SocketAddrV4| match full {
+			Full::Ip => *addr.ip() == ip,
+			Full::Net => !is_local(*addr.ip()) && slash_16(*addr.ip()) == slash_16(ip),
+			Full::All => true,
+		};
+		let at = self.no_room_at(ip, full);
 		if too_soon(self.no_room[at], now, NO_ROOM_FOR) {
 			return None;
 		}
@@ -6525,7 +6530,16 @@ mod tests {
 		#[test]
 		fn who_could_go_is_looked_for_once_a_second() {
 			let now = Instant::now();
-			let mut a = node(&[], now);
+			let (ip, net) = (public(203, 0, 1, 1, 99), public(203, 0, 77, 1, 99));
+			let another = public(203, 0, 2, 1, 99);
+			// (By chance two of them may be held for one, as there are only 64 places for who
+			// was looked for. Then one waits a second more than it has to. Not here.)
+			let apart = |a: &Peers| {
+				let places = [(ip, Full::Ip), (net, Full::Net), (another, Full::Ip)];
+				let [x, y, z] = places.map(|(addr, full)| a.no_room_at(*addr.ip(), full));
+				x != y && y != z && z != x
+			};
+			let mut a = (0..1_000).map(|_| node(&[], now)).find(apart).unwrap();
 			let looked = |a: &mut Peers, addr: SocketAddrV4, now: Instant| {
 				a.rivals.clear();
 				let got = connect_stranger(a, addr, now);
@@ -6535,12 +6549,11 @@ mod tests {
 			for n in 0..8 {
 				connect_stranger(&mut a, public(203, 0, n / 2, 1, u16::from(n)), now);
 			}
-			let (ip, net) = (public(203, 0, 1, 1, 99), public(203, 0, 77, 1, 99));
 			assert!(looked(&mut a, ip, now) && looked(&mut a, net, now));
 			assert!(!looked(&mut a, ip, now + Duration::from_millis(999)));
 			assert!(!looked(&mut a, net, now + Duration::from_millis(999)));
 			assert!(looked(&mut a, ip, now + secs(1)) && looked(&mut a, net, now + secs(1)));
-			assert!(looked(&mut a, public(203, 0, 2, 1, 99), now + secs(1)));
+			assert!(looked(&mut a, another, now + secs(1)));
 			// One that came in the place of another is no reason to wait.
 			let later = now + secs(70);
 			for port in [99, 98] {

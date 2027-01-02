@@ -89,11 +89,11 @@ impl Measured {
 	}
 
 	/// The node sent `host` a packet with the header `header`: an answer to
-	/// what it asked, or nothing of ours.
-	pub fn answered(&mut self, host: usize, at: Duration, header: &Header) {
+	/// what it asked, or nothing of ours. Whether that's all of an answer.
+	pub fn answered(&mut self, host: usize, at: Duration, header: &Header) -> bool {
 		let key = (host, class(header.kind), header.id);
 		let Some(&n) = self.open.get(&key) else {
-			return;
+			return false;
 		};
 		let ask = &mut self.asks[n];
 		ask.first.get_or_insert(at);
@@ -107,10 +107,12 @@ impl Measured {
 			parts.filter(|&seq| seq < header.count).collect()
 		});
 		left.remove(&header.seq);
-		if left.is_empty() || ask.refused {
+		let over = left.is_empty() || ask.refused;
+		if over {
 			ask.last = Some(at);
 			self.open.remove(&key);
 		}
+		over
 	}
 
 	/// Whether everything asked has been answered.

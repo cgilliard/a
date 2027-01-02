@@ -77,12 +77,12 @@ const WORDS: usize = PARTS.div_ceil(64);
 const SPAN: usize = SECTION_PARTS as usize;
 /// Asks for blocks out to a peer at once: the one it's sending, and the
 /// next two, so an ask lost on the way leaves it something to send.
-const ASKS: usize = 3;
+pub const ASKS: usize = 3;
 /// Asks for units of the state out to a peer at once, besides: a unit is
 /// small (a piece about 19 KB, as the scale test's are), so it takes many
 /// to keep a long way full. How many go out is the window's to say (see
 /// `ready`); this is the most.
-const UNIT_ASKS: usize = 64;
+pub const UNIT_ASKS: usize = 64;
 /// Asks for units out at once, of all peers.
 const ALL_UNIT_ASKS: usize = 2 * UNIT_ROOMS;
 /// The most asks a peer has out of us at once: what a server keeps of a

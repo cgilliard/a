@@ -284,6 +284,28 @@ takes 44 to 89 s on one, and the worst 138 s. That's within the 10 minutes betwe
 blocks, but a reorg of a day would take hours. See
 [To decide](#to-decide).
 
+**After 1,000 years of full blocks** there have been about 7,500 outputs for each of 180
+million unspent, not 18 as now, so those are as much farther apart. The file is no bigger:
+it goes by how many there are. But a leaf's outputs have more levels of the tree to
+themselves, each a hash, so what the processor does takes up to three times as long. What
+was spent lately lies close together however old the chain is, and most payments spend
+that. At 180 million unspent, on that laptop (2027-01-01, `TABMINER_BENCH_EVER=7500`),
+with the longest in brackets, and how long the chain thread itself was on a processor,
+besides those that make leaves:
+
+| Full block | 18 for each | 7,500 for each | The chain thread's own |
+|---|---|---|---|
+| Mostly recent outputs, as payments spend | 1.3 s (1.9) | 0.8 s (0.8) | 0.4 and 0.7 s |
+| Outputs of any age, all as likely | 3.0 s (3.5) | 2.0 s (2.2) | 0.8 and 1.6 s |
+| The worst, only spends | 35.5 s (37.7) | 36.5 s (95.5) | 6 and 21 s |
+| Undoing the worst | 31 s | 50 s | 6 and 6 s |
+
+(The disk took longer in the first run, so the last column compares the two best.)
+
+**[agreed]** The worst may take this long. It spends some 260,000 outputs from all over the
+state, all of whoever makes it, and is still applied well within the 10 minutes between
+blocks; and meanwhile the node serves as ever. So no hashes are kept in the leaves for it.
+
 ## Showing that it works at scale
 
 **[agreed]** The network is simulated by its messages. Peers are only UDP packets
@@ -396,7 +418,7 @@ block again. (The balance was right.)
 | From a block's last part arriving to offering it on | 50 ms |
 | A new 2 MB block whole at the first eight peers, on a 100 Mbit/s upload | 2 s |
 | Applying a full block of payments, 180 million outputs, on an SSD | 3 s |
-| Applying the worst block, the same | 5 s (17 s today, at 100 million) |
+| Applying the worst block, the same | well under the 10 minutes between blocks |
 | Memory, over a day at full blocks | no growth after the first hour |
 | Disk, over the same | no growth beyond the state's own |
 | Transactions or files lost, peers wrongly banned | none |

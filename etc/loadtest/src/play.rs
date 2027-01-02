@@ -17,6 +17,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 use tabminer::domain::Hash;
+use tabminer::fetch::{ASKS, UNIT_ASKS};
 use tabminer::ip::is_local;
 use tabminer::packet::{
 	self, Asked, BATCH, GetBlock, Header, MAX_ASKED, MAX_PACKET_SIZE, MAX_RUNS, NO_ECHO, Run, Type,
@@ -35,6 +36,12 @@ const QUIET: Duration = Duration::from_secs(10);
 /// How much of what it's late with a host makes up for, sending what it's
 /// asked for: as the node does.
 const CATCH_UP: Duration = Duration::from_millis(50);
+/// How many asks a host has out at once at the most, as a node does: for blocks and headers,
+/// and for what's smaller, units of the state, leaves and files. Those past it wait until
+/// one is answered: the node under test keeps no more of a host's.
+const OUT: [usize; 2] = [ASKS, UNIT_ASKS];
+/// An ask that isn't answered for so long is given up: it has no place among those.
+const GIVES_UP: Duration = Duration::from_secs(60);
 /// How far below its tip a node can go over to another chain: it has the
 /// headers from there up, and may ask for them.
 const REORG: u32 = 1008;
@@ -58,6 +65,10 @@ pub struct Played {
 	pub held: usize,
 	pub longest_held: Duration,
 	pub never: usize,
+	/// Asks that waited as their host had as many out as it may ([`OUT`]), and the longest
+	/// wait.
+	pub queued: usize,
+	pub longest_queued: Duration,
 	/// Asks of the node for what no log has, of each kind.
 	pub lacking: BTreeMap<String, usize>,
 	/// Parts the node sent of what the logs have too, and those of them that
@@ -194,6 +205,21 @@ struct Host<'a> {
 	answers: VecDeque<Answer>,
 	/// When it sends more of that.
 	next: Instant,
+	/// Its asks that are out, by what they're for ([`OUT`]): their IDs, and when they were
+	/// sent, the first first.
+	out: [VecDeque<(Id, Instant)>; 2],
+	/// Those that wait to be: the events they are, and since when.
+	waits: [VecDeque<(usize, Instant)>; 2],
+}
+
+/// Which of a host's asks (see [`OUT`]) one of `asked` is among: none, if it has any number of
+/// those out, as of transactions.
+fn among(asked: Asked) -> Option<usize> {
+	match asked {
+		Asked::Tx => None,
+		Asked::Block | Asked::Headers => Some(0),
+		_ => Some(1),
+	}
 }
 
 /// Something to do at a time that isn't the log's.
@@ -207,6 +233,8 @@ enum Job {
 	Answer(usize),
 	/// Send the ask that's this event.
 	Ask(usize),
+	/// Send those of the host's asks that wait, if what's out is to be given up.
+	GiveUp(usize, usize),
 }
 
 /// An ask of something the node tells of.
@@ -257,6 +285,8 @@ impl<'a> Play<'a> {
 			queue: VecDeque::new(),
 			answers: VecDeque::new(),
 			next: now,
+			out: Default::default(),
+			waits: Default::default(),
 		};
 		Self {
 			traffic,
@@ -310,6 +340,18 @@ impl<'a> Play<'a> {
 		}
 		self.so_far.took = self.began.elapsed();
 		self.so_far.never = self.held.len();
+		// What was never sent was never answered.
+		for host in 0..self.hosts.len() {
+			let waits = std::mem::take(&mut self.hosts[host].waits);
+			for (n, since) in waits.into_iter().flatten() {
+				if let Do::Send { packet, .. } = &self.traffic.events[n].what
+					&& let Ok(header) = Header::parse(packet)
+				{
+					let at = self.at(since);
+					self.so_far.measured.asked(host, at, (&header, packet));
+				}
+			}
+		}
 		Ok(self.so_far)
 	}
 
@@ -328,7 +370,11 @@ impl<'a> Play<'a> {
 	/// Whether nothing more is to come: all is answered, and the node has the
 	/// tip the logs end with; or it isn't going to.
 	fn is_done(&self, now: Instant) -> bool {
-		let idle = |host: &Host| host.answers.is_empty() && !matches!(host.link, Link::Shaking(..));
+		let idle = |host: &Host| {
+			host.answers.is_empty()
+				&& host.waits.iter().all(VecDeque::is_empty)
+				&& !matches!(host.link, Link::Shaking(..))
+		};
 		let tip = self.so_far.tip.map(|tip| tip.id);
 		let expected = self.traffic.tip.map(|tip| tip.id);
 		let asks = |Reverse((_, job)): &_| matches!(job, Job::Ask(_));
@@ -378,8 +424,60 @@ impl<'a> Play<'a> {
 		}
 	}
 
-	/// Sends the packet of the event `n`.
+	/// Sends the packet of the event `n`; or if it's an ask and its host has as many out as it
+	/// may, once one of those is answered.
 	fn packet(&mut self, n: usize, now: Instant) {
+		let event = &self.traffic.events[n];
+		let ask = match &event.what {
+			Do::Send { packet, asks, .. } if *asks => packet::read_get_block(packet),
+			_ => None,
+		};
+		let Some(which) = ask.and_then(|ask| among(ask.asked)) else {
+			return self.send(n, now);
+		};
+		self.hosts[event.host].waits[which].push_back((n, now));
+		self.ask_more(event.host, which, now);
+		if self.hosts[event.host].waits[which].len() == 1 {
+			self.give_up_later(event.host, which);
+		}
+	}
+
+	/// Sends those of `host`'s asks that wait, as many as it may have out.
+	fn ask_more(&mut self, host: usize, which: usize, now: Instant) {
+		let old = |sent: Instant| now.saturating_duration_since(sent) >= GIVES_UP;
+		while let Some(&(_, sent)) = self.hosts[host].out[which].front()
+			&& old(sent)
+		{
+			self.hosts[host].out[which].pop_front();
+		}
+		while self.hosts[host].out[which].len() < OUT[which]
+			&& let Some((n, since)) = self.hosts[host].waits[which].pop_front()
+		{
+			if let (Link::On { .. }, Do::Send { packet, .. }) =
+				(self.hosts[host].link, &self.traffic.events[n].what)
+				&& let Ok(header) = Header::parse(packet)
+			{
+				self.hosts[host].out[which].push_back((header.id, now));
+			}
+			let waited = now.saturating_duration_since(since);
+			if !waited.is_zero() {
+				self.so_far.queued += 1;
+				self.so_far.longest_queued = self.so_far.longest_queued.max(waited);
+			}
+			self.send(n, now);
+		}
+	}
+
+	/// The first of `host`'s asks that are out is given up when its time comes, if it's
+	/// still out, for one that waits.
+	fn give_up_later(&mut self, host: usize, which: usize) {
+		if let Some(&(_, sent)) = self.hosts[host].out[which].front() {
+			self.later(sent + GIVES_UP, Job::GiveUp(host, which));
+		}
+	}
+
+	/// Sends the packet of the event `n`.
+	fn send(&mut self, n: usize, now: Instant) {
 		let event = &self.traffic.events[n];
 		let Do::Send {
 			packet,
@@ -473,6 +571,11 @@ impl<'a> Play<'a> {
 		let host = &mut self.hosts[host];
 		host.link = Link::Off;
 		host.answers.clear();
+		for (out, waits) in host.out.iter_mut().zip(&mut host.waits) {
+			out.clear();
+			self.so_far.unsent += waits.len();
+			waits.clear();
+		}
 	}
 
 	fn job(&mut self, job: Job, now: Instant) {
@@ -504,6 +607,12 @@ impl<'a> Play<'a> {
 			},
 			Job::Answer(host) => self.answer(host, now),
 			Job::Ask(event) => self.packet(event, now),
+			Job::GiveUp(host, which) => {
+				self.ask_more(host, which, now);
+				if !self.hosts[host].waits[which].is_empty() {
+					self.give_up_later(host, which);
+				}
+			}
 		}
 	}
 
@@ -633,7 +742,12 @@ impl<'a> Play<'a> {
 			}
 		}
 		let at = self.at(now);
-		self.so_far.measured.answered(host, at, header);
+		if self.so_far.measured.answered(host, at, header) {
+			for which in 0..OUT.len() {
+				self.hosts[host].out[which].retain(|(id, _)| *id != header.id);
+				self.ask_more(host, which, now);
+			}
+		}
 	}
 
 	/// The node asks `host` for something.
@@ -786,6 +900,7 @@ mod tests {
 	use super::*;
 	use crate::made::{Block, Made, ask, genesis};
 	use std::net::SocketAddr;
+	use tabminer::aux_file::Part;
 
 	/// The other side: a node that does what a test says.
 	struct Fake {
@@ -1031,6 +1146,82 @@ mod tests {
 			&garbage,
 		];
 		assert_eq!(came, expected);
+	}
+
+	/// A host asks for no more at once than a node does: the rest once it's answered, or has
+	/// waited too long. Of transactions it asks for any number.
+	#[test]
+	fn a_host_has_only_so_many_asks_out() {
+		let (files, blocks, txs) = (UNIT_ASKS + 7, ASKS + 2, 100);
+		let mut log = Made::default();
+		log.shakes(0, 1, 5, 200);
+		let all = [
+			(Asked::File(Part::ROOT), files),
+			(Asked::Block, blocks),
+			(Asked::Tx, txs),
+		];
+		let id = |kind: usize, n: usize| [kind as u8 + 1, n as u8, 7, 7].repeat(4).try_into();
+		let id = |kind, n| -> Id { id(kind, n).unwrap() };
+		for (kind, (asked, count)) in all.into_iter().enumerate() {
+			for n in 0..count {
+				let (of, run) = (([9; 32], 0), Run { first: 0, count: 1 });
+				let to = [200; 16];
+				let packet = crate::stage::ask(id(kind, n), to, asked, of, (1 << 20, 4), run);
+				log.came(1, 1, &packet);
+			}
+		}
+		let mut traffic = Traffic::default();
+		traffic.add(&log.0);
+		let (_node, at) = Fake::new();
+		let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+		socket.connect(at).unwrap();
+		let sockets = [socket];
+		let (mut play, now) = (
+			Play::new(&traffic, &sockets, 1.0, [[0; 16]; 2]),
+			Instant::now(),
+		);
+		play.event(0, now);
+		play.came(0, &packet::hello([9; 16], [5; 16]), now);
+		(1..traffic.events.len()).for_each(|n| play.event(n, now));
+		let asked = |play: &Play| {
+			let kinds = play.so_far.measured.by_kind();
+			["GET_FILE", "GET_BLOCK", "GET_TX"].map(|kind| kinds[kind].asked)
+		};
+		assert_eq!(asked(&play), [UNIT_ASKS, ASKS, txs]);
+		assert!(!play.is_done(now));
+		// Another goes for each that's answered, whole or that there's none.
+		let soon = now + Duration::from_secs(1);
+		let mut bytes = [0; MAX_PACKET_SIZE];
+		let parts = Asked::File(Part::ROOT).parts();
+		let len = packet::piece_fragment((parts, id(0, 3)), &[1; 2000], 0, &mut bytes);
+		play.came(0, &bytes[..len], soon);
+		play.came(0, &packet::no_block(id(1, 1)), soon);
+		assert_eq!(asked(&play), [UNIT_ASKS + 1, ASKS + 1, txs]);
+		assert_eq!(
+			(play.so_far.queued, play.so_far.longest_queued),
+			(2, soon - now)
+		);
+		// The same answer again is nothing.
+		play.came(0, &packet::no_block(id(1, 1)), soon);
+		assert_eq!(asked(&play), [UNIT_ASKS + 1, ASKS + 1, txs]);
+		// Those that are never answered keep the others waiting for so long only.
+		let due = |play: &Play| {
+			let jobs = play.jobs.iter().map(|Reverse(job)| *job);
+			let mut due: Vec<_> = jobs
+				.filter(|(_, job)| matches!(job, Job::GiveUp(..)))
+				.collect();
+			due.sort();
+			due
+		};
+		let gives_up = now + GIVES_UP;
+		let both = [0, 1].map(|which| (gives_up, Job::GiveUp(0, which)));
+		assert_eq!(due(&play), both);
+		play.job(both[1].1, gives_up);
+		assert_eq!(asked(&play), [files, ASKS + 1, txs]);
+		// And what waits as the connection ends is never sent.
+		let goodbye = Header::single(Type::Goodbye, [5; 16]).to_bytes();
+		play.came(0, &goodbye, gives_up);
+		assert_eq!(play.so_far.unsent, 1);
 	}
 
 	#[test]
