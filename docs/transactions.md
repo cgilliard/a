@@ -153,7 +153,8 @@ no `pay`, `receive` or `finalize`. `src/wallet.rs`, `src/console.rs`.
 - **What's spent:** an output can be spent once it's in a block. The
   fewest outputs that pay it are spent, the largest first, so the rest stay
   spendable while it waits for a block; `send all` to an own address
-  gathers them. Each key signs once, whatever it spends. Change
+  gathers them, up to 4,156 of one address at a time, and again for the
+  rest. Each key signs once, whatever it spends. Change
   goes to address 0; change below the dust goes to the fee. The fee is the
   pool's floor (`--min-fee`) unless one is given.
 - **Replaced by fee:** `bump ROW [FEE]` pays the same with more fee,

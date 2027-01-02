@@ -42,6 +42,7 @@
 //! nobody waits for them: while a node proves a block, another it applies
 //! may take as long as it would without them.
 
+use crate::panic_log::STACK;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
@@ -84,7 +85,8 @@ pub fn start(workers: usize) -> usize {
 	let pool = POOL.get_or_init(|| {
 		let spawn = |at: usize| {
 			let name = format!("prover {at}");
-			let begun = thread::Builder::new().name(name).spawn(move || work(at));
+			let begun = thread::Builder::new().name(name).stack_size(STACK);
+			let begun = begun.spawn(move || work(at));
 			begun
 				.expect("a prover's thread could not be started")
 				.thread()

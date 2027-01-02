@@ -29,7 +29,7 @@
 //!
 //! [`Wallet::plan`] chooses what to spend: as few outputs as pay it, the
 //! largest first, so the rest stay spendable while it waits for a block
-//! (`send all` to oneself gathers them). The fee is so much a byte of the
+//! (`send all` to oneself gathers them, some 4,150 at a time). The fee is so much a byte of the
 //! whole transaction. Change less than dust is left to the fee. Whoever
 //! holds the keys signs the plan ([`Keys::sign`]), which takes about a
 //! quarter of a second a key: not on the wallet's thread. What's spent is held
@@ -91,10 +91,6 @@ use std::path::Path;
 
 /// The wallet's file, in the data directory.
 pub const FILE: &str = "wallet.dat";
-/// The most bytes of a transaction it makes, where the rules let one be more:
-/// room for some 3,300 outputs gathered together. (More is for policies of
-/// many signatures, which it has none of.)
-const LONGEST: usize = 64 << 10;
 /// How many addresses a wallet has, unless `--max-addresses` says.
 pub const DEFAULT_ADDRESSES: u32 = 20;
 /// The most `--max-addresses` can be: each is a key made as the node starts.
@@ -1056,7 +1052,7 @@ impl Wallet {
 		for (number, owned) in free {
 			let new_signer = chosen.iter().all(|(n, _)| *n != number);
 			let more = signers + usize::from(new_signer);
-			if bytes(more, chosen.len() + 1, 2) > rules.max_tx.min(LONGEST) {
+			if bytes(more, chosen.len() + 1, 2) > rules.max_tx {
 				continue;
 			}
 			signers = more;
@@ -1179,7 +1175,7 @@ impl Wallet {
 			// (Its length is the same whatever the change.)
 			let draft = self.draft(chosen, &[change(1)], does);
 			let length = draft.as_bytes().len();
-			match length <= rules.max_tx.min(LONGEST) {
+			match length <= rules.max_tx {
 				true => Ok(rate.saturating_mul(length as u64)),
 				false => Err(Unpaid::TooMany),
 			}
@@ -2526,8 +2522,12 @@ mod tests {
 		assert!(matches!(short, Unpaid::Short { .. }));
 		// More inputs than a transaction holds.
 		let mut world = World::new("wallet-many");
+		// (One of 1 MB has room for 4,096 inputs.)
+		world.pool = Pool::new(DEV, RULES, 1 << 21);
 		let a = world.address(0);
-		let room = (LONGEST - bytes(1, 0, 2)) / INPUT;
+		let room = (RULES.max_tx - bytes(1, 0, 2)) / INPUT;
+		// (So many as the documents say.)
+		assert_eq!(room, 4_156);
 		let many = vec![transaction::output(&a, RULES.dust, &[0; 16]); room + 10];
 		world.block(&[], &many);
 		let need = RULES.dust * (room as u64 + 5);
@@ -2543,8 +2543,15 @@ mod tests {
 				.len(),
 			room
 		);
-		assert!(all.draft.as_bytes().len() <= LONGEST);
+		assert!(all.draft.as_bytes().len() <= RULES.max_tx);
 		world.send(&all).unwrap();
+		// The rest meanwhile, as those are held back: in the same block, if it comes to it.
+		let rest = world
+			.wallet
+			.plan(&TO, &[0; 16], Amount::All, 30, &RULES)
+			.unwrap();
+		let rest = Transaction::read(rest.draft.as_bytes()).unwrap();
+		assert_eq!(rest.positions().len(), 10);
 	}
 
 	/// A record of `name`, owned by and standing for `owner`.

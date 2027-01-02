@@ -26,10 +26,19 @@ pub fn install(path: PathBuf) {
 	}));
 }
 
+/// How long a thread's stack is: a little less than the 2 MiB it would be. Linux may back
+/// 2 MiB with one page of that size ("huge pages"), if as much is free for it in one piece:
+/// then a thread has all of its stack in memory, and not just what it uses of it. That was
+/// 59 MB for a node's threads, on Linux on arm64.
+pub const STACK: usize = (2 << 20) - (64 << 10);
+
 /// Starts a thread with a name, so a panic says which it was. Panics if the
 /// OS can't start one, as `thread::spawn` does: only at startup.
 pub fn named_thread(name: &str, run: impl FnOnce() + Send + 'static) -> thread::JoinHandle<()> {
-	let thread = thread::Builder::new().name(name.to_string()).spawn(run);
+	let thread = thread::Builder::new()
+		.name(name.to_string())
+		.stack_size(STACK);
+	let thread = thread.spawn(run);
 	thread.expect("the OS can't start a thread")
 }
 

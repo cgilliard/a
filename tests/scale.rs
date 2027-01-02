@@ -33,9 +33,10 @@
 //! says how many: 10 if not set. Each node takes about 75 bytes of disk an
 //! output, and 2 MB a block.
 //!
-//! `TABMINER_SCALE_MEMORY_MOST` is the most the new node may use, in MB: 1,000
-//! if not set. `TABMINER_SCALE_PORT` is the first of the six ports the nodes
-//! listen on, two for each test, at 127.0.0.1: 62090 if not set.
+//! `TABMINER_SCALE_MEMORY_MOST` is the most the new node may use, in MB: 488
+//! if not set, the 512 million bytes we say one needs. `TABMINER_SCALE_PORT` is
+//! the first of the six ports the nodes listen on, two for each test, at
+//! 127.0.0.1: 62090 if not set.
 //! `TABMINER_SCALE_MINUTES` is how long a test may take in all: 300 if not set.
 //!
 //! Every result is a line `SCALE <what>: <value>`. Times differ from machine
@@ -56,6 +57,9 @@ use std::time::{Duration, Instant};
 use tabminer::platform::{memory_by_kind, memory_of};
 use tabminer::state::MAX_BODY;
 
+/// What we say a node needs that doesn't mine (docs/protocol.md, "Memory"): 512 MB, in
+/// MB of 2^20 bytes, as all of them here.
+const NEEDS: u64 = 512_000_000 >> 20;
 /// The most a node may take after its start, in MB: its threads' stacks, as they go deeper.
 const GROWN: u64 = 8;
 /// Sync points this many blocks apart.
@@ -160,7 +164,7 @@ fn after<'a>(line: &'a str, before: &str) -> &'a str {
 fn a_fresh_node_takes_a_large_state() {
 	let outputs = setting("TABMINER_SCALE_OUTPUTS", 2_000_000);
 	let spacing = setting("TABMINER_SCALE_SPACING", 5);
-	let most = setting("TABMINER_SCALE_MEMORY_MOST", 1_000);
+	let most = setting("TABMINER_SCALE_MEMORY_MOST", NEEDS);
 	let port = setting("TABMINER_SCALE_PORT", 62_090);
 	let minutes = setting("TABMINER_SCALE_MINUTES", 300);
 	let began = Instant::now();
@@ -285,7 +289,7 @@ fn a_fresh_node_takes_a_large_state() {
 #[ignore = "slow, and needs a lot of disk"]
 fn a_new_node_syncs_a_year_of_headers() {
 	let headers = setting("TABMINER_SCALE_HEADERS", 365 * 144);
-	let most = setting("TABMINER_SCALE_MEMORY_MOST", 1_000);
+	let most = setting("TABMINER_SCALE_MEMORY_MOST", NEEDS);
 	let port = setting("TABMINER_SCALE_PORT", 62_090) + 2;
 	let minutes = setting("TABMINER_SCALE_MINUTES", 300);
 	let began = Instant::now();
@@ -370,7 +374,7 @@ fn full_blocks_are_applied_on_a_large_state() {
 	let outputs = setting("TABMINER_SCALE_OUTPUTS", 2_000_000);
 	let spacing = setting("TABMINER_SCALE_SPACING", 5);
 	let blocks = setting("TABMINER_SCALE_BLOCKS", 10);
-	let most = setting("TABMINER_SCALE_MEMORY_MOST", 1_000);
+	let most = setting("TABMINER_SCALE_MEMORY_MOST", NEEDS);
 	let port = setting("TABMINER_SCALE_PORT", 62_090) + 4;
 	let minutes = setting("TABMINER_SCALE_MINUTES", 300);
 	let began = Instant::now();

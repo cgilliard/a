@@ -1616,7 +1616,7 @@ its own.
 
 | Rule | Default | |
 |---|---|---|
-| Size | at most 128 KiB (`--max-tx`, which may lower it, not raise it: 128 KiB is what `GET_TX` carries, 96 parts) | one signer and about 2,220 outputs, or about 4,150 inputs, or 20 signatures. Bitcoin's is 100 kvB, about 500 typical payments; ours is about twenty. Our own wallet makes none over 64 KiB. |
+| Size | at most 128 KiB (`--max-tx`, which may lower it, not raise it: 128 KiB is what `GET_TX` carries, 96 parts) | one signer and about 2,220 outputs, or about 4,150 inputs, or 20 signatures. Bitcoin's is 100 kvB, about 500 typical payments; ours is about twenty. |
 | Floor | 25 units a byte of the transaction (`--min-fee`), counted as 6,344 bytes at the least | a payment of one input and two outputs, 6,400 bytes, pays 160,000 units (0.000016 coin) |
 | Dust | each output at least 160,000 units (`--dust`) | about what spending it alone costs at the floor: 12 + 6,246 + 30 bytes |
 | Inputs | at least one, and they come to at least the outputs | |
@@ -2324,7 +2324,7 @@ outputs and mines 6 blocks, its sync points 2 apart; then a new node, with
 only the root, takes the state at 4 from it, by the chain's proof, and the
 blocks 5 and 6. It fails if the new node takes another state, or a block
 below the point, or doesn't reach the tip, or goes over a memory bound
-(`TABMINER_SCALE_MEMORY_MOST`, 1,000 MB). It reports, as `SCALE` lines, how
+(`TABMINER_SCALE_MEMORY_MOST`, 488 MB of 2^20 bytes: the 512 MB we say one needs). It reports, as `SCALE` lines, how
 long writing the state, the root, mining, taking the state and syncing took,
 each node's disk, and the most memory each had (`platform::memory_of`). CI
 runs it at 2 million outputs for every push, and every night on every
@@ -3301,7 +3301,14 @@ floods; see [Per-transfer budgets](#per-transfer-budgets)).
 
 **[agreed 2027-01-01]** A node that doesn't mine takes all its memory as it starts, and no
 more after that, whatever comes: so if a machine has enough for a node to start, it has
-enough for it to run. Measured on Linux, idle, 3 seconds and 15 seconds after the start:
+enough for it to run.
+
+**[agreed 2027-01-02] What we say a node needs is 512 MB,** on every system, if it doesn't
+mine and has the default settings. That's the node alone: the system needs its own, and
+what it keeps of the node's files in memory isn't in it. That's what's free anyway, and the
+more there is, the quicker a large state.
+
+Measured on Linux x64, idle, 3 seconds and 15 seconds after the start:
 
 | | |
 |---|---:|
@@ -3310,9 +3317,24 @@ enough for it to run. Measured on Linux, idle, 3 seconds and 15 seconds after th
 | `--pool-size 32MiB` | 256 MB |
 | A seed: `--max-peers 1024 --max-outbound-peers 64` | 455 MB |
 
-So **a node that doesn't mine needs 400 MB,** and 1 MB more for each GB of state (below).
-What the system keeps of the node's files in memory isn't in that: it's what's free anyway,
-and the more there is, the quicker a large state.
+And the most a node had that took a state of 180 million outputs, about what Bitcoin has,
+and the blocks after it, without a wallet (the full sync, `scale.yml`):
+
+| | |
+|---|---:|
+| Linux x64 | 403 MB |
+| Windows x64 | 396 MB |
+| Windows arm64 | 386 MB |
+| Linux arm64 | 465 MB |
+
+Linux on arm64 had some 60 MB more from the start, as it backed each thread's stack of 2 MiB
+with one page of that size, so all of it was there and not just what's used. Since then the
+stacks are a little shorter, so that no such page fits (`panic_log::STACK`); what it has now
+is to be measured. The tests print where a node's memory is, and fail if a node that doesn't
+mine has over 512 MB.
+
+**What needs more than that** is a state several times Bitcoin's, as it takes 1 MB for each
+GB (below).
 
 Nearly half of it is for the payments that wait for a block: `--pool-size` is what to lower
 on a small machine.

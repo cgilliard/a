@@ -32,9 +32,10 @@ in `/proc/net/udp`. The port is in hexadecimal there: 3737 is `0E99`.
 
 ## Memory
 
-A node takes its memory as it starts, 394 MB by default, and no more as it gets busy. With
-room for 1,024 peers it's 455 MB. What the machine has beside that is used by the system to
-keep the node's files at hand, which makes a node with a large state quicker.
+A node that doesn't mine needs 512 MB, beside what the system takes. It has what it needs
+from the start, some 400 MB on most systems, and takes no more as it gets busy. With room
+for 1,024 peers it's some 60 MB more. What the machine has beside that is used by the system
+to keep the node's files at hand, which makes a node with a large state quicker.
 
 ## Upload
 
