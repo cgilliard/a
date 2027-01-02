@@ -179,7 +179,7 @@ impl<D: Disk> Mempool<D> {
 				spent,
 				done: None,
 			},
-			block: vec![0; block_bytes::MOST],
+			block: touch::zeros(block_bytes::MOST),
 			expired: 0,
 		};
 		// It begins at the tip, as it holds nothing.

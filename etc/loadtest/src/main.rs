@@ -35,6 +35,8 @@ to nobody: --no-mine --no-wallet --seed none --max-outbound-peers 0
                              were in the log, or more files and leaves (0 if not given)
       --unanswered <n>       more asks than this weren't answered whole
       --ended <n>            the node ended more connections than this
+      --grown <MB>           it had more memory than it began with, by more than this
+                             (if it's on this machine, and that's Linux)
 ";
 
 struct Options {
@@ -76,6 +78,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 			"--lost" => limits.lost = count()?,
 			"--unanswered" => limits.unanswered = Some(count()?),
 			"--ended" => limits.ended = Some(count()?),
+			"--grown" => limits.grown = Some(count()?),
 			_ => return Err(format!("{arg}: no such option")),
 		}
 	}
@@ -162,7 +165,7 @@ mod tests {
 	#[test]
 	fn options_are_read() {
 		let line = "--speed 2.5 --save c 127.0.0.1:5 a.log --longest-wait 50ms --small-wait 20ms --block-told 1.5s --tx-told 1m \
-		            b.log --lost 2 --unanswered 0 --ended 3 --file-told 20s --waits d";
+		            b.log --lost 2 --unanswered 0 --ended 3 --grown 8 --file-told 20s --waits d";
 		let options = read(line).unwrap();
 		assert_eq!(options.node.port(), 5);
 		assert_eq!(options.logs, ["a.log", "b.log"]);
@@ -178,6 +181,7 @@ mod tests {
 			lost: 2,
 			unanswered: Some(0),
 			ended: Some(3),
+			grown: Some(8),
 		};
 		assert_eq!(options.limits, limits);
 	}

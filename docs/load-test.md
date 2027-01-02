@@ -224,6 +224,7 @@ limit that's given:
 | `--lost 0` | more transactions than this weren't passed on, or more files and parts of leaves (0 if not given) |
 | `--unanswered 0` | more requests than this weren't answered whole |
 | `--ended 0` | the node ended more connections |
+| `--grown 8` | the node had more memory than it began with, by more than 8 MB: it's to take what it needs as it starts |
 
 In a recorded log one host alone may tell of a payment. If a packet of it is lost, so is
 the payment, as nobody else is asked. That's what `--lost` is for. In a made log three

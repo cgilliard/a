@@ -616,6 +616,27 @@ or block of ours still needs.
 
 `aux list` shows everything held, what each takes and when it goes.
 
+### In memory
+
+**[built, 2027-01-01]** Nothing is allocated as blocks' leaves and files are fetched, held,
+served and let go of. All the room it takes is made as the node starts, about 4 MB:
+
+- **What's held:** an index of 4,096 blocks and 32,768 answers, and of 4,096 files. The
+  rules followed by default need about 1,000 blocks of 18 answers and some 1,600 files.
+- **One fetch of leaves and one of a file,** the rules': each uses the room of the last. That
+  of leaves has room for 1,024 answers and 1.25 MiB, more than a default rule takes of a
+  block.
+
+More than that is held as well, as by rules that keep for good: the index then grows, twice
+as large each time, and a fetch that needs more room gives it back once it's over. Memory is
+also taken, and given back, for what the operator does: a command at the prompt, `aux get`
+and `file get`, and leaves, stamps and files of their own.
+
+A tree can be made of very many small answers: 512 bytes of hashes and a leaf under each,
+over and over, would be some 15,000 answers in 1 MiB, each with its place in the index. So
+an answer that's only leaves counts for at least 1 KiB of a rule's budget, and a block has no
+more than about 1,000 of them under a rule of 1 MiB.
+
 ## Commands
 
 At the prompt **[agreed]**:

@@ -5,16 +5,17 @@
 //! peer follows. Leaves and files are fetched as the blocks are, by
 //! [`crate::fetch`], and served as they are, by [`crate::serve`].
 
-use crate::aux_file::{FileGet, Files, Whole};
+use crate::aux_file::{self, FileGet, Files, Whole};
 use crate::aux_follow::{Follows, MOST, Rule, Rules};
 use crate::aux_get::{self, Get};
 use crate::aux_kept::Kept;
 use crate::aux_own::Mine;
-use crate::aux_tree::Position;
+use crate::aux_tree::{Answer, Position};
 use crate::domain::Hash;
 use crate::error::Error;
 use crate::fetch::{Fetch, Micros};
 use crate::stamp::Stamps;
+use crate::touch;
 use crate::wallet::StampsSent;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -349,6 +350,12 @@ pub struct Aux {
 	pub rules: Rules,
 	/// The fetch under the rules going on, and what it's for.
 	pub follow: Option<(Get, LeavesWanted)>,
+	/// What the next fetch under the rules is in, of leaves and of a file, while none goes
+	/// on. (What the operator asks for is in rooms of its own.)
+	leaves_room: Option<aux_get::Room>,
+	file_room: Option<aux_file::Room>,
+	/// Room for an answer, as it's looked at.
+	pub answer: Answer,
 	/// A file fetched under a rule couldn't be written; and when the next may be begun.
 	pub file_failed: bool,
 	pub files_at: Micros,
@@ -403,12 +410,25 @@ impl Aux {
 		peers: usize,
 		(given, defaults): (&[Rule], bool),
 	) -> Result<Self, Error> {
+		let files = Files::open(dir)?;
+		let wanted = FileWanted {
+			hash: [0; 32],
+			block: ([0; 32], 0),
+			rule: Position::ROOT,
+			nth: 0,
+			until: 0,
+			max: 0,
+			tries: Tries::default(),
+		};
 		Ok(Self {
 			kept: Kept::open(dir)?,
-			files: Files::open(dir)?,
 			file_get: None,
 			file_follow: None,
-			file_queue: Vec::with_capacity(FILE_QUEUE),
+			leaves_room: Some(aux_get::Room::new()),
+			file_room: Some(aux_file::Room::new(files.dir())),
+			answer: Answer::with_room(),
+			files,
+			file_queue: touch::room(FILE_QUEUE, wanted),
 			whole: Vec::with_capacity(2),
 			mine: Mine::open(dir)?,
 			mines: true,
@@ -424,17 +444,17 @@ impl Aux {
 			follow: None,
 			file_failed: false,
 			files_at: 0,
-			queue: Vec::with_capacity(QUEUE),
-			queued: VecDeque::with_capacity(QUEUED),
+			queue: touch::room(QUEUE, LeavesWanted::new(([0; 32], 0), 0)),
+			queued: touch::deque(QUEUED, ([0; 32], [None; MOST])),
 			followed: None,
 			tell: false,
 			follows: vec![[None; MOST]; peers],
 			said: Sayings::new(peers),
 			mined: None,
-			untold: Vec::with_capacity(UNTOLD),
+			untold: touch::room(UNTOLD, ([0; 32], Position::ROOT, false)),
 			changed: false,
-			to_come: Vec::with_capacity(FILE_QUEUE + 1),
-			over: Vec::with_capacity(UNTOLD),
+			to_come: touch::room(FILE_QUEUE + 1, ([0; 32], Position::ROOT)),
+			over: touch::room(UNTOLD, ([0; 32], Position::ROOT)),
 			followers_at: vec![None; peers],
 			reached: 0,
 			back: None,
@@ -447,10 +467,38 @@ impl Aux {
 	/// The fetch `get` came to nothing: what there is of it is to be removed.
 	pub fn let_go(&mut self, get: FileGet) {
 		self.changed = true;
-		if let Some((data, tree)) = get.over() {
-			self.files.go(&data);
-			self.files.go(&tree);
+		let hash = get.hash;
+		let (room, some) = get.over();
+		if some {
+			self.files.remove_part(&hash);
 		}
+		self.file_room = Some(room);
+	}
+
+	/// The fetch `get` is done, and what its file was named by is back.
+	pub fn is_named(&mut self, get: FileGet, names: aux_file::Names) {
+		self.changed = true;
+		let (mut room, _) = get.over();
+		room.named(names);
+		self.file_room = Some(room);
+	}
+
+	/// What a fetch of leaves is to be in, under the rules, which is given back once it's
+	/// over.
+	pub fn room_for_leaves(&mut self) -> aux_get::Room {
+		self.leaves_room.take().unwrap_or_default()
+	}
+
+	pub fn leaves_over(&mut self, get: Get) {
+		self.leaves_room = Some(get.into_room());
+	}
+
+	/// The same for a file's: [`Aux::let_go`] and [`Aux::is_named`] give it back.
+	pub fn room_for_a_file(&mut self) -> aux_file::Room {
+		let dir = self.files.dir();
+		self.file_room
+			.take()
+			.unwrap_or_else(|| aux_file::Room::new(dir))
 	}
 
 	/// Queues the subtree `at` of the block `id` at `height` to be fetched

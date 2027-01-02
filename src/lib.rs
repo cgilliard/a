@@ -81,6 +81,7 @@ pub mod panic_log;
 pub mod par;
 pub mod part;
 pub mod past;
+pub mod paths;
 pub mod peers;
 pub mod phrase;
 pub mod platform;

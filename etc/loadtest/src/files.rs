@@ -50,7 +50,7 @@ impl Files {
 		let mut files = aux_file::Files::open(&self.dir.0).map_err(said)?;
 		let (hash, _) = aux_file::import(files.dir(), &source).map_err(said)?;
 		files.adopt(&hash, Why::Added, 0).map_err(said)?;
-		let reader = files.reader();
+		let mut reader = files.reader();
 		let mut out = vec![0; state_unit::MOST];
 		let mut parts = Vec::new();
 		// (The first ask doesn't say how long it is, as who asks doesn't know.)

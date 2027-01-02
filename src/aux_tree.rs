@@ -33,6 +33,7 @@
 //! `aux`, with nothing fetched.
 
 use crate::domain::{Domain, Hash, hash};
+use crate::touch;
 
 /// How deep a leaf can be: an index is 4 bytes.
 pub const MAX_DEPTH: u8 = 32;
@@ -114,16 +115,22 @@ impl Position {
 		}
 	}
 
-	/// `all`, but that the one above two beside each other is in their place. They
-	/// don't overlap.
-	pub fn joined(mut all: Vec<Self>) -> Vec<Self> {
+	/// `all`, but that the one above two beside each other is in their place: the first
+	/// of `all`, as many as are left. They don't overlap.
+	pub fn joined(all: &mut [Self]) -> &[Self] {
+		let mut len = all.len();
 		loop {
-			let has_both = |at: &&Self| at.depth > 0 && all.contains(&at.sibling());
-			let Some(&one) = all.iter().find(has_both) else {
-				return all;
+			let here = &all[..len];
+			let two = here.iter().enumerate().find_map(|(k, at)| {
+				let beside = (at.depth > 0).then(|| at.sibling())?;
+				Some((k, here.iter().position(|other| *other == beside)?))
+			});
+			let Some((one, other)) = two else {
+				return &all[..len];
 			};
-			all.retain(|&at| at != one && at != one.sibling());
-			all.push(one.above(one.depth - 1));
+			all[one] = all[one].above(all[one].depth - 1);
+			len -= 1;
+			all.swap(other, len);
 		}
 	}
 
@@ -203,6 +210,38 @@ pub fn within(leaves: &[Leaf], at: Position) -> &[Leaf] {
 	&rest[..count]
 }
 
+/// The bytes of the answer for `at` of `list`, those of one that's leaves alone, for a
+/// position above `at`: into `out`, and how many. `None` if `list` isn't one.
+pub fn narrow(list: &[u8], at: Position, out: &mut [u8]) -> Option<usize> {
+	let (head, leaves) = list.split_first_chunk::<ANSWER_HEAD>()?;
+	let (leaves, rest) = leaves.as_chunks::<LEAF_BYTES>();
+	let count = usize::from(u16::from_le_bytes([head[1], head[2]]));
+	if head[0] != 0 || count != leaves.len() || count > LIST || !rest.is_empty() {
+		return None;
+	}
+	let mut to = ANSWER_HEAD;
+	for bytes in leaves {
+		if at.contains(Leaf::from_bytes(bytes)?.at) {
+			out[to..to + LEAF_BYTES].copy_from_slice(bytes);
+			to += LEAF_BYTES;
+		}
+	}
+	let count = (to - ANSWER_HEAD) / LEAF_BYTES;
+	out[0] = 0;
+	out[1..ANSWER_HEAD].copy_from_slice(&(count as u16).to_le_bytes());
+	Some(to)
+}
+
+/// The leaves in the bytes of an answer that holds: each as it's laid out.
+pub fn leaves_of(answer: &[u8]) -> &[[u8; LEAF_BYTES]] {
+	let hashes = match answer.first() {
+		Some(1) => 32 * HASHES,
+		_ => 0,
+	};
+	let leaves = answer.get(ANSWER_HEAD + hashes..).unwrap_or(&[]);
+	leaves.as_chunks().0
+}
+
 /// The hash of the subtree at `at` of `leaves` (a tree, all under `at`).
 pub fn hash_under(leaves: &[Leaf], at: Position) -> Hash {
 	match leaves {
@@ -227,13 +266,21 @@ pub fn root(leaves: &[Leaf]) -> Hash {
 /// An answer for a position (see the module's docs): its leaves, if it has
 /// at most [`LIST`]; else the hashes [`STEP`] levels down, and the leaves
 /// above them. Allocates its leaves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Answer {
 	pub hashes: Option<[Hash; HASHES]>,
 	leaves: Vec<Leaf>,
 }
 
 impl Answer {
+	/// None yet, with room for any ([`Answer::take`]).
+	pub fn with_room() -> Self {
+		Self {
+			hashes: None,
+			leaves: touch::room(LIST, Leaf::NONE),
+		}
+	}
+
 	/// The answer for `at` of `leaves`, a tree.
 	pub fn of(leaves: &[Leaf], at: Position) -> Self {
 		let under = within(leaves, at);
@@ -324,8 +371,13 @@ impl Answer {
 		ANSWER_HEAD + leaves * LEAF_BYTES
 	}
 
-	/// Into `out`, its bytes: how many. `out` has room for
-	/// [`ANSWER_BYTES`].
+	/// How many bytes it is.
+	pub fn bytes(&self) -> usize {
+		Self::list_bytes(self.leaves.len()) + self.hashes.map_or(0, |_| 32 * HASHES)
+	}
+
+	/// Into `out`, its bytes: how many. `out` has room for them
+	/// ([`ANSWER_BYTES`] at the most).
 	pub fn write(&self, out: &mut [u8]) -> usize {
 		out[0] = u8::from(self.hashes.is_some());
 		out[1..ANSWER_HEAD].copy_from_slice(&(self.leaves.len() as u16).to_le_bytes());
@@ -346,6 +398,22 @@ impl Answer {
 	/// The answer `bytes` are, all of them, if they're one: as they're laid
 	/// out, not yet checked against anything.
 	pub fn read(bytes: &[u8]) -> Option<Self> {
+		let mut answer = Self::default();
+		answer.take(bytes).then_some(answer)
+	}
+
+	/// It's what `bytes` are, as [`Answer::read`] would have it, in the room it has: whether
+	/// they're one. If not, it's none. Allocates nothing if it was made with room.
+	pub fn take(&mut self, bytes: &[u8]) -> bool {
+		let took = self.take_all(bytes).is_some();
+		if !took {
+			self.hashes = None;
+			self.leaves.clear();
+		}
+		took
+	}
+
+	fn take_all(&mut self, bytes: &[u8]) -> Option<()> {
 		let (&form, rest) = bytes.split_first()?;
 		let (count, mut rest) = rest.split_first_chunk::<2>()?;
 		let count = usize::from(u16::from_le_bytes(*count));
@@ -367,11 +435,12 @@ impl Answer {
 			return None;
 		}
 		let (whole, _) = rest.as_chunks::<LEAF_BYTES>();
-		let leaves: Option<Vec<Leaf>> = whole.iter().map(Leaf::from_bytes).collect();
-		Some(Self {
-			hashes: found,
-			leaves: leaves?,
-		})
+		self.hashes = found;
+		self.leaves.clear();
+		for leaf in whole {
+			self.leaves.push(Leaf::from_bytes(leaf)?);
+		}
+		Some(())
 	}
 }
 
@@ -435,6 +504,7 @@ pub fn proof(leaves: &[Leaf], at: Position) -> Vec<Hash> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_support::allocations_during;
 
 	fn at(depth: u8, index: u32) -> Position {
 		Position::new(depth, index).unwrap()
@@ -463,7 +533,8 @@ mod tests {
 		let at = |depth, index| Position::new(depth, index).unwrap();
 		let slots = |without: &[u32]| {
 			let slots = (0..16).filter(|k| !without.contains(k));
-			let mut joined = Position::joined(slots.map(|k| at(4, k)).collect());
+			let mut slots: Vec<Position> = slots.map(|k| at(4, k)).collect();
+			let mut joined = Position::joined(&mut slots).to_vec();
 			joined.sort_by_key(|&at| order(at));
 			joined
 		};
@@ -471,9 +542,9 @@ mod tests {
 		assert_eq!(slots(&[15]), [at(1, 0), at(2, 2), at(3, 6), at(4, 14)]);
 		assert_eq!(slots(&[3, 4]).len(), 5);
 		// Beside each other, but not under one: as they were.
-		assert_eq!(Position::joined(vec![at(4, 1), at(4, 2)]).len(), 2);
-		assert_eq!(Position::joined(vec![Position::ROOT]), [Position::ROOT]);
-		assert!(Position::joined(Vec::new()).is_empty());
+		assert_eq!(Position::joined(&mut [at(4, 1), at(4, 2)]).len(), 2);
+		assert_eq!(Position::joined(&mut [Position::ROOT]), [Position::ROOT]);
+		assert!(Position::joined(&mut []).is_empty());
 	}
 
 	#[test]
@@ -559,6 +630,27 @@ mod tests {
 		leaves
 	}
 
+	/// Read in one room, one after another, they're what each is read as by itself; and what
+	/// isn't one is none.
+	#[test]
+	fn an_answer_is_read_in_the_room_of_the_last() {
+		let leaves = many(LIST as u32 + 40);
+		let mut room = Answer::with_room();
+		for at in [at(0, 0), at(4, 3), at(8, 48), at(1, 1), at(0, 0)] {
+			let right = Answer::of(&leaves, at);
+			let mut bytes = bytes_of_most();
+			let len = right.write(&mut bytes);
+			assert_eq!(len, right.bytes());
+			let used = allocations_during(|| {
+				assert!(room.take(&bytes[..len]) && room == right);
+				assert!(!room.take(&bytes[..len - 1]) && room == Answer::default());
+				assert!(room.take(&bytes[..len]) && room == right);
+			});
+			assert_eq!(used, 0);
+			assert_eq!(Answer::read(&bytes[..len]), Some(right));
+		}
+	}
+
 	#[test]
 	fn an_answer_is_the_leaves_or_the_hashes_below_and_rebuilds() {
 		let leaves = many(LIST as u32 + 40);
@@ -634,6 +726,30 @@ mod tests {
 		// A list of nothing for something.
 		let none = Answer::of(&[], Position::ROOT);
 		assert!(none.check(Position::ROOT, &[0; 32]) && !none.check(Position::ROOT, &top));
+	}
+
+	#[test]
+	fn an_answer_is_cut_from_a_list_above_it_as_it_would_be_made() {
+		let leaves: Vec<Leaf> = (0..40).map(|k| leaf(9, 3 * k, k as u8)).collect();
+		let (mut list, mut out, mut made) =
+			([0; ANSWER_BYTES], [7; ANSWER_BYTES], [0; ANSWER_BYTES]);
+		let len = Answer::of(&leaves, Position::ROOT).write(&mut list);
+		for depth in 0..=10 {
+			for index in 0..1 << depth {
+				let at = at(depth, index);
+				let cut = narrow(&list[..len], at, &mut out).unwrap();
+				let whole = Answer::of(&leaves, at).write(&mut made);
+				assert!(out[..cut] == made[..whole], "{at:?}");
+			}
+		}
+		// What isn't a list, whole, isn't taken for one.
+		let of = |bytes: &[u8]| narrow(bytes, Position::ROOT, &mut [0; ANSWER_BYTES]);
+		assert!(of(&list[..len - 1]).is_none() && of(&list[..len + LEAF_BYTES]).is_none());
+		assert!(of(&list[..2]).is_none());
+		list[0] = 1;
+		assert!(of(&list[..len]).is_none());
+		(list[0], list[ANSWER_HEAD]) = (0, 255);
+		assert!(of(&list[..len]).is_none());
 	}
 
 	#[test]

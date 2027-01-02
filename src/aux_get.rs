@@ -15,10 +15,13 @@
 //! passed over, and it's over once there's nothing else to fetch, so it holds
 //! up no other block. It's for whoever began it to begin it again.
 
+use crate::aux_follow::{MOST, PerRule};
+use crate::aux_kept::Answers;
 use crate::aux_tree::{Answer, HASHES, LEAF_BYTES, Position};
 use crate::domain::Hash;
 use crate::fetch::{Fetch, Micros};
 use crate::packet::Asked;
+use crate::touch;
 
 /// How long after every peer said it hasn't a piece they're asked again.
 pub const LATER: Micros = 10_000_000;
@@ -30,6 +33,14 @@ pub const ROUNDS: u32 = 8;
 /// How many of a tree's positions are fetched at once: so what comes past a
 /// budget is bounded too.
 pub const FLIGHT: usize = 16;
+/// The pieces there's room for that wait to be fetched: those of a file of 16 MiB, or of the
+/// most leaves the default rules take, many times over.
+const PIECES: usize = 256;
+/// What an answer that's only leaves counts for in a budget, at the least. A tree can be made of
+/// very many of one leaf each: they'd be nearly nothing of it, and take as long as any
+/// others to ask for, to check and to write. (Of a tree that's spread evenly each has over a
+/// hundred, or it's the only one.)
+pub const LEAST: usize = 1024;
 
 /// A piece to fetch: what's asked, its bytes (0 if not known), and the hash
 /// it's to have.
@@ -43,7 +54,7 @@ struct Piece {
 }
 
 /// The pieces of one thing (a block's leaves, a file) being fetched.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Pieces {
 	id: Hash,
 	/// Those to be fetched next, the last first; and those being fetched.
@@ -75,21 +86,38 @@ pub enum Step {
 }
 
 impl Pieces {
-	/// Those of `id`, so many at once, every peer asked `rounds` times.
-	pub fn new(id: &Hash, flight: usize, rounds: u32) -> Self {
+	/// None, with room for [`PIECES`], so many at once at the most.
+	pub fn with_room(flight: usize) -> Self {
+		let none = Piece {
+			asked: Asked::Block,
+			len: 0,
+			hash: [0; 32],
+			looked: false,
+		};
 		Self {
-			id: *id,
-			wants: Vec::new(),
-			out: Vec::with_capacity(flight),
-			flight,
-			rounds: 0,
-			most_rounds: rounds,
-			later: None,
-			heard: None,
-			came: false,
-			brief: None,
-			missing: Vec::new(),
+			wants: touch::room(PIECES, none),
+			out: touch::room(flight, none),
+			missing: touch::room(PIECES, none),
+			..Self::default()
 		}
+	}
+
+	/// Those of `id` from now on, so many at once, every peer asked `rounds` times; none is
+	/// wanted yet. In the room there is: what was needed beyond that at first isn't kept.
+	pub fn begin(&mut self, id: &Hash, flight: usize, rounds: u32) {
+		for pieces in [&mut self.wants, &mut self.out, &mut self.missing] {
+			pieces.clear();
+			pieces.shrink_to(PIECES);
+		}
+		*self = Self {
+			id: *id,
+			wants: std::mem::take(&mut self.wants),
+			out: std::mem::take(&mut self.out),
+			missing: std::mem::take(&mut self.missing),
+			flight,
+			most_rounds: rounds,
+			..Self::default()
+		};
 	}
 
 	/// Whether those no peer has are to be passed over, and it's given up once
@@ -246,34 +274,41 @@ impl Pieces {
 	}
 }
 
-/// An answer taken: for the position, whose hash is this.
-pub type Taken = (Position, Hash, Answer);
-
 /// A subtree a block is fetched under, and how far that's come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Under {
 	pub at: Position,
 	/// The leaves found in it.
 	pub leaves: usize,
-	/// The bytes of it that were taken: 37 a leaf, and 32 a hash between them; and the
-	/// most that are. (The hashes above it aren't its: how many there are is up to what
-	/// else the block has, which is others'.)
+	/// The bytes of it that were taken: 37 a leaf, and 32 a hash between them. (The hashes
+	/// above it aren't its: how many there are is up to what else the block has, which is
+	/// others'.)
 	pub spent: u64,
+	/// The same, but [`LEAST`] at the least for each answer that's only leaves: no more's
+	/// fetched once that's as much as the budget.
+	cost: u64,
 	budget: u64,
 	/// It stopped at the budget, with more to fetch: what came is kept.
 	pub over: bool,
 }
 
 impl Under {
+	pub const NONE: Self = Self {
+		at: Position::ROOT,
+		leaves: 0,
+		spent: 0,
+		cost: 0,
+		budget: 0,
+		over: false,
+	};
+
 	/// The subtree `at`; once `budget` bytes of it are taken, no more of it is
 	/// fetched.
 	pub fn new(at: Position, budget: u64) -> Self {
 		Self {
 			at,
-			leaves: 0,
-			spent: 0,
 			budget,
-			over: false,
+			..Self::NONE
 		}
 	}
 }
@@ -288,8 +323,29 @@ pub struct Get {
 	ended: Vec<Under>,
 	pieces: Pieces,
 	/// The answers taken, to be held; and whether any came from a peer.
-	pub taken: Vec<Taken>,
+	pub taken: Answers,
 	pub is_fetched: bool,
+}
+
+/// What a fetch has all it has in, one after another.
+#[derive(Debug, Default)]
+pub struct Room {
+	pieces: Pieces,
+	taken: Answers,
+	unders: Vec<Under>,
+	ended: Vec<Under>,
+}
+
+impl Room {
+	/// For a block that's as full as the default rules take it. Allocates: made once.
+	pub fn new() -> Self {
+		Self {
+			pieces: Pieces::with_room(FLIGHT),
+			taken: Answers::with_room(),
+			unders: Vec::with_capacity(MOST),
+			ended: Vec::with_capacity(MOST),
+		}
+	}
 }
 
 /// What a fetch does next.
@@ -307,30 +363,51 @@ impl Get {
 	/// A fetch of `target` of the block `id` at `height`, whose header's
 	/// `aux` is `aux`. Allocates.
 	pub fn new(block: (Hash, u32), aux: Hash, target: Position) -> Self {
-		Self::of(block, aux, vec![Under::new(target, u64::MAX)])
+		Self::of(Room::default(), block, aux, &[Under::new(target, u64::MAX)])
 	}
 
-	/// The same of `unders`, for the rules: what none of `most` peers has is passed
-	/// over ([`Pieces::brief`]). Allocates.
-	pub fn under(block: (Hash, u32), aux: Hash, unders: Vec<Under>, most: usize) -> Self {
-		let mut get = Self::of(block, aux, unders);
+	/// The same of `unders`, for the rules, in `room`: what none of `most` peers has is
+	/// passed over ([`Pieces::brief`]). Allocates nothing, if the block's no fuller than
+	/// there's room for.
+	pub fn under(room: Room, block: (Hash, u32), aux: Hash, unders: &[Under], most: usize) -> Self {
+		let mut get = Self::of(room, block, aux, unders);
 		get.pieces.brief(Some(most));
 		get
 	}
 
-	fn of((id, height): (Hash, u32), aux: Hash, unders: Vec<Under>) -> Self {
-		let mut pieces = Pieces::new(&id, FLIGHT, ROUNDS);
+	fn of(room: Room, (id, height): (Hash, u32), aux: Hash, unders: &[Under]) -> Self {
+		let Room {
+			mut pieces,
+			mut taken,
+			unders: mut all,
+			mut ended,
+		} = room;
+		pieces.begin(&id, FLIGHT, ROUNDS);
+		taken.clear();
+		all.clear();
+		all.extend_from_slice(unders);
+		ended.clear();
 		if aux != [0; 32] && !unders.is_empty() {
 			pieces.want(Asked::Leaves(Position::ROOT), 0, aux);
 		}
 		Self {
 			id,
 			height,
-			unders,
-			ended: Vec::new(),
+			unders: all,
+			ended,
 			pieces,
-			taken: Vec::new(),
+			taken,
 			is_fetched: false,
+		}
+	}
+
+	/// It's over: what it was in, for the next.
+	pub fn into_room(self) -> Room {
+		Room {
+			pieces: self.pieces,
+			taken: self.taken,
+			unders: self.unders,
+			ended: self.ended,
 		}
 	}
 
@@ -348,8 +425,10 @@ impl Get {
 	}
 
 	/// Those done since this was last called, once [`Get::next`] was.
-	pub fn ended(&mut self) -> Vec<Under> {
-		std::mem::take(&mut self.ended)
+	pub fn ended(&mut self) -> PerRule<Under> {
+		let mut ended = PerRule::new(Under::NONE);
+		(self.ended.drain(..)).for_each(|under| ended.push(under));
+		ended
 	}
 
 	/// `peer` says it holds what's wanted: it's asked, at once.
@@ -371,8 +450,14 @@ impl Get {
 		// What only those past their budgets wanted, and was being fetched.
 		let (pieces, unders) = (&mut self.pieces, &mut self.unders);
 		pieces.keep(|asked| is_needed(unders, asked), fetch);
-		let done = |under: &mut Under| under.over || !pieces.all().any(|p| is_of(p, under.at));
-		self.ended.extend(unders.extract_if(.., done));
+		let ended = &mut self.ended;
+		unders.retain(|under| {
+			let more = !under.over && pieces.all().any(|piece| is_of(piece, under.at));
+			if !more {
+				ended.push(*under);
+			}
+			more
+		});
 		match self.pieces.step(now, fetch) {
 			Step::Wait(at) => Next::Wait(at),
 			Step::Done => Next::Done,
@@ -389,12 +474,12 @@ impl Get {
 		}
 		self.pieces.took(Asked::Leaves(at));
 		self.is_fetched = true;
-		self.add(at, hash, answer.clone());
+		self.add(at, hash, answer);
 		Some(true)
 	}
 
 	/// `answer`, checked, for the position `at` that's wanted: held already.
-	pub fn had(&mut self, at: Position, hash: Hash, answer: Answer) {
+	pub fn had(&mut self, at: Position, hash: Hash, answer: &Answer) {
 		self.pieces.had(Asked::Leaves(at), true);
 		self.add(at, hash, answer);
 	}
@@ -406,29 +491,37 @@ impl Get {
 
 	/// `answer`, for `at`: its positions that overlap the subtrees are wanted,
 	/// and its leaves in each counted. None's taken that no subtree needs any more.
-	fn add(&mut self, at: Position, hash: Hash, answer: Answer) {
+	fn add(&mut self, at: Position, hash: Hash, answer: &Answer) {
 		if !is_needed(&self.unders, Asked::Leaves(at)) {
 			return;
 		}
-		let hashes = answer.hashes.map_or(0, |_| HASHES * 32);
+		let (hashes, least) = match answer.hashes {
+			Some(_) => (HASHES * 32, 0),
+			None => (0, LEAST),
+		};
 		let to = |under: &&mut Under| !under.over && under.at.overlaps(at);
 		for under in self.unders.iter_mut().filter(to) {
 			let leaves = (answer.leaves().iter())
 				.filter(|leaf| leaf.at.overlaps(under.at))
 				.count();
 			under.leaves += leaves;
-			let hashes = if under.at.contains(at) { hashes } else { 0 };
-			under.spent += (hashes + leaves * LEAF_BYTES) as u64;
+			let (hashes, least) = match under.at.contains(at) {
+				true => (hashes, least),
+				false => (0, 0),
+			};
+			let bytes = hashes + leaves * LEAF_BYTES;
+			under.spent += bytes as u64;
+			under.cost += bytes.max(least) as u64;
 		}
 		for (pos, hash) in answer.below(at) {
 			if is_needed(&self.unders, Asked::Leaves(pos)) {
 				self.pieces.want(Asked::Leaves(pos), 0, hash);
 			}
 		}
-		self.taken.push((at, hash, answer));
-		for under in &mut self.unders {
+		self.taken.push(at, hash, answer);
+		for under in self.unders.iter_mut() {
 			let more = self.pieces.all().any(|piece| is_of(piece, under.at));
-			under.over |= under.spent >= under.budget && more;
+			under.over |= under.cost >= under.budget && more;
 		}
 		let unders = &self.unders;
 		(self.pieces.wants).retain(|piece| is_needed(unders, piece.asked));
@@ -532,17 +625,10 @@ mod tests {
 			(under.at, under.leaves, under.over),
 			(target, 40_000, false)
 		);
-		let taken: usize = get
-			.taken
-			.iter()
-			.map(|(_, _, answer)| answer.leaves().len())
-			.sum();
+		let all = get.taken.all();
+		let taken: usize = all.iter().map(|(_, _, answer)| answer.leaves().len()).sum();
 		assert_eq!(taken, 40_000);
-		assert!(
-			get.taken
-				.iter()
-				.all(|(at, hash, answer)| answer.check(*at, hash))
-		);
+		assert!(all.iter().all(|(at, hash, answer)| answer.check(*at, hash)));
 	}
 
 	#[test]
@@ -604,12 +690,47 @@ mod tests {
 
 	/// A rule's fetch of `tree` under `at`, of `budget` bytes.
 	fn under(at: Position, budget: u64) -> Get {
-		Get::under(
-			(ID, 5),
-			aux_tree::root(&tree()),
-			vec![Under::new(at, budget)],
-			8,
-		)
+		let aux = aux_tree::root(&tree());
+		Get::under(Room::default(), (ID, 5), aux, &[Under::new(at, budget)], 8)
+	}
+
+	/// A tree may have very many leaves that are answered for one by one. They don't come to
+	/// much of a budget, but there's an end to them: each counts for [`LEAST`].
+	#[test]
+	fn a_tree_of_lone_leaves_stops_at_its_budget_too() {
+		// Beside each of a path's positions there's one leaf; and at its end as many as
+		// aren't answered for at once.
+		let leaf = |at, n: u32| Leaf {
+			at,
+			value: crate::blake3::hash(&n.to_le_bytes()),
+		};
+		let mut leaves: Vec<Leaf> = (0..16 * 16)
+			.map(|n| leaf(Position::new(8, n).unwrap(), n))
+			.collect();
+		for under in 0..16 {
+			let at = Position::new(8, 16 * under).unwrap();
+			leaves.retain(|leaf| leaf.at != at);
+			let many = (0..3_000).map(|n| Position::new(24, (at.index << 16) | n).unwrap());
+			leaves.extend(many.map(|at| leaf(at, at.index)));
+		}
+		aux_tree::sort(&mut leaves);
+		let fetched = |budget: u64| {
+			let mut fetch = fetch(1);
+			let aux = aux_tree::root(&leaves);
+			let unders = [Under::new(Position::ROOT, budget)];
+			let mut get = Get::under(Room::default(), (ID, 5), aux, &unders, 8);
+			while get.next(0, &mut fetch) != Next::Done {
+				for at in out(&get) {
+					get.came(at, &Answer::of(&leaves, at));
+				}
+			}
+			let ended = get.ended();
+			(ended[0], get.taken.len())
+		};
+		let budget = 64 << 10;
+		let (under, answers) = fetched(budget);
+		assert!(under.over && under.spent < budget && answers < 2 * budget as usize / LEAST);
+		assert!(!fetched(u64::MAX).0.over);
 	}
 
 	#[test]
@@ -677,7 +798,13 @@ mod tests {
 		let unders = [(3, 3_000), (9, 3_000), (12, 3_000)];
 		let unders = unders.map(|(index, budget)| Under::new(at(index), budget));
 		let mut fetch = fetch(1);
-		let mut get = Get::under((ID, 5), aux_tree::root(&leaves), unders.to_vec(), 8);
+		let mut get = Get::under(
+			Room::default(),
+			(ID, 5),
+			aux_tree::root(&leaves),
+			&unders,
+			8,
+		);
 		get.next(0, &mut fetch);
 		assert_eq!(out(&get), [Position::ROOT]);
 		assert_eq!((get.ended().len(), get.left().len()), (0, 3));
@@ -720,7 +847,7 @@ mod tests {
 			let mut fetch = fetch(1);
 			let unders = [0, 1, 15].map(|index| Under::new(at(index), 1 << 20));
 			let aux = aux_tree::root(&leaves);
-			let mut get = Get::under((ID, 5), aux, unders.to_vec(), 8);
+			let mut get = Get::under(Room::default(), (ID, 5), aux, &unders, 8);
 			while get.next(0, &mut fetch) != Next::Done {
 				for at in out(&get) {
 					get.came(at, &Answer::of(&leaves, at));
@@ -747,7 +874,7 @@ mod tests {
 		let begun = || {
 			let mut fetch = fetch(1);
 			let unders = [3, 9].map(|index| Under::new(at(index), u64::MAX));
-			let mut get = Get::under((ID, 5), aux, unders.to_vec(), 8);
+			let mut get = Get::under(Room::default(), (ID, 5), aux, &unders, 8);
 			get.next(0, &mut fetch);
 			get.came(Position::ROOT, &Answer::of(&leaves, Position::ROOT));
 			get.next(1, &mut fetch);
@@ -789,12 +916,12 @@ mod tests {
 		let mut fetch = fetch(1);
 		let mut get = under(Position::ROOT, u64::MAX);
 		let (root, hash) = get.want().unwrap();
-		get.had(root, hash, Answer::of(&leaves, root));
+		get.had(root, hash, &Answer::of(&leaves, root));
 		let (first, _) = get.want().unwrap();
 		get.hasnt(first);
 		let (second, hash) = get.want().unwrap();
 		assert_ne!(first, second);
-		get.had(second, hash, Answer::of(&leaves, second));
+		get.had(second, hash, &Answer::of(&leaves, second));
 		while let Some((at, _)) = get.want() {
 			get.hasnt(at);
 		}

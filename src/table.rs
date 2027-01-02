@@ -98,6 +98,15 @@ impl<K: Copy + Eq + Hash, V: Copy> Table<K, V> {
 		self.len == 0
 	}
 
+	/// Room for twice as many keys. Allocates.
+	pub fn grow(&mut self) {
+		let mut larger = Self::new(2 * self.most);
+		for (key, value) in self.iter() {
+			larger.insert(*key, *value);
+		}
+		*self = larger;
+	}
+
 	/// Each key there is, with what's there, in no order.
 	pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
 		self.slots.iter().flatten().map(|(key, value)| (key, value))
@@ -142,6 +151,15 @@ mod tests {
 		assert!(table.insert(2, 'e'));
 		table.clear();
 		assert!(table.is_empty() && table.get(&5).is_none());
+	}
+
+	#[test]
+	fn a_full_one_may_be_made_larger() {
+		let mut table = Table::new(3);
+		assert!((0..3).all(|key| table.insert(key, 10 * key)) && !table.insert(3, 30));
+		table.grow();
+		assert!((3..6).all(|key| table.insert(key, 10 * key)) && table.is_full());
+		assert!((0..6).all(|key| table.get(&key) == Some(10 * key)) && table.len() == 6);
 	}
 
 	#[test]

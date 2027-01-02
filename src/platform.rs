@@ -198,6 +198,15 @@ pub const FILE_BLOCK: usize = if cfg!(target_os = "macos") {
 	4096
 };
 
+/// Opens the file at `path` for reading, like `File::open`, without allocating.
+pub fn open_read(path: &Path) -> io::Result<File> {
+	#[cfg(windows)]
+	if let Some(file) = windows::open_read(path) {
+		return Ok(file);
+	}
+	File::open(path)
+}
+
 /// Opens the file at `path`, which must exist, for reading and writing.
 pub fn open_read_write(path: &Path) -> io::Result<File> {
 	#[cfg(windows)]
@@ -704,6 +713,10 @@ mod windows {
 
 	pub fn create(path: &Path) -> Option<File> {
 		create_file(path, GENERIC_WRITE, CREATE_ALWAYS)
+	}
+
+	pub fn open_read(path: &Path) -> Option<File> {
+		create_file(path, GENERIC_READ, OPEN_EXISTING)
 	}
 
 	pub fn open_read_write(path: &Path) -> Option<File> {

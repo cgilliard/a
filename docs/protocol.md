@@ -3282,7 +3282,7 @@ types implemented (fragments are dropped until implemented).
 | Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). Measured: an x86-64 laptop answers about 250,000 introductions a second. A riscv64 server, where a send takes about 0.25 ms, would manage about 4,000 (calculated), roughly 2 Mbit/s of them. **Decided: no cap on answers to strangers.** It would protect the peers we have by shutting out new ones, and floods are for the network level. |
 | Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 15 lines a minute per connection, about 4 KB/s or 350 MB a day with every slot taken by bots; reconnecting over and over can roughly double that, for now), and main-log errors are throttled. |
 | Crowding out the others' messages | Not possible from a few peers: each may have 20,000 messages a second passed on to the other threads, a third of what those take with everybody still answered. See [Reader](#reader). |
-| Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. The memory is used at startup too, not just reserved, so it stays flat (measured: the same with an empty or a full address book, and through a flood). |
+| Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing that peers send allocates after that, blocks, payments, files and stamps included. The memory is used at startup too, not just reserved, so it stays flat. [What a node takes](#memory) has the figures, and what keeps it so. |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` per 12 seconds, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection or restart, and restarts counted once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
 | Poisoning the address book | Limited: an outbound peer we asked can add 228 untried addresses an hour (`PEERS`), or by reconnecting, and any connected peer 10 at once and then one per 10 seconds (`ANNOUNCE`). Untried addresses are kept apart from tried ones, so they neither push them out nor hide them, aren't shared in `PEERS`, and are forgotten after 3 failed dials. A connected peer can get its own address in tried by vouching for it, but only the one it's connected from, and only 2 per IP and 32 per /16, however often it reconnects. Fixed peers and anchors keep their slots. Buckets are still to come. |
@@ -3296,6 +3296,36 @@ source addresses, where every peer could appear to come from one public IP
 and hit the per-IP limit (a deployment caveat); and the future types:
 block and transaction fragments (data
 floods; see [Per-transfer budgets](#per-transfer-budgets)).
+
+### Memory
+
+**[agreed 2027-01-01]** A node that doesn't mine takes all its memory as it starts, and no
+more after that, whatever comes: so if a machine has enough for a node to start, it has
+enough for it to run. Measured on Linux, idle, 2 seconds and 17 seconds after the start:
+
+| | |
+|---|---:|
+| By default | 414 MB |
+| `--pool-size 32MiB` | 259 MB |
+| A seed: `--max-peers 1024 --max-outbound-peers 64` | 473 MB |
+
+About half of it is for the payments that wait for a block: `--pool-size` is what to lower
+on a small machine.
+
+Asking the system for memory only sets addresses aside: it gives a page when something's
+first written to it. So large rooms are written once as they're made (`src/touch.rs`), or the
+node would grow as they fill, by 6.4 KB a payment. CI's load tests fail if a node has over
+8 MB more at its peak than as the load began (`--grown`, [load test](load-test.md)). And
+tests count what's allocated while blocks, payments, a state, files and stamps come: nothing.
+
+What does take more, by design:
+
+- **The state's index,** about 1 MB for each GB of state.
+- **Mining:** the prover's rooms.
+- **What the operator does:** a command at the prompt, and leaves, stamps and files of
+  their own. It's given back.
+- **More leaves and files than the default rules take**
+  ([aux leaves](aux-leaves.md#in-memory)).
 
 ### Inbound eviction
 

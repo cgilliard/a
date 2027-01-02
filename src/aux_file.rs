@@ -40,10 +40,12 @@ use crate::blake3::{chunk_value, parent_value};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::fetch::{Fetch, Micros};
-use crate::filing::{Page, Small, io_error};
+use crate::filing::{Gone, Page, Small, io_error};
 use crate::mining::Hex;
 use crate::packet::Asked;
+use crate::paths::Paths;
 use crate::platform;
+use crate::touch;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -55,6 +57,16 @@ pub const DIR: &str = "files";
 pub const INDEX: &str = "files.dat";
 const VERSION: u8 = 1;
 const ENTRY: usize = 32 + 8 + 1 + 4 + 4;
+/// What's after the hash in the name of a held file, and of its tree.
+const DATA: &str = "";
+const TREE: &str = ".tree";
+/// And while it's fetched.
+const PART: &str = ".part";
+const TREE_PART: &str = ".tree.part";
+
+/// The files there's room for from the start: the default rules hold at most 15 of a block,
+/// of some 100 blocks.
+const FILES: usize = if cfg!(test) { 32 } else { 4096 };
 
 pub const CHUNK: usize = crate::blake3::CHUNK_LEN;
 /// The chunks of a section: what's fetched, and checked, at once.
@@ -63,9 +75,10 @@ pub const SECTION: u64 = 64;
 pub const SECTION_BYTES: usize = SECTION as usize * CHUNK;
 /// The most values an answer has.
 pub const VALUES: usize = 1024;
-/// The most values beside the path down to the last chunk: a level each.
-const EDGE: usize = 64;
-const _: () = assert!(8 + (VALUES + EDGE) * 32 + CHUNK <= crate::state_unit::MOST);
+/// The most levels a tree has: a file has fewer than 2^64 chunks.
+const LEVELS: usize = 64;
+/// (There's a value beside the path down to the last chunk for each.)
+const _: () = assert!(8 + (VALUES + LEVELS) * 32 + CHUNK <= crate::state_unit::MOST);
 const _: () = assert!(8 + SECTION_BYTES <= crate::state_unit::MOST);
 
 /// How many pieces of a file are fetched at once.
@@ -166,19 +179,32 @@ impl Part {
 	}
 
 	/// The parts an answer for it gives the values of, left to right.
-	pub fn below(self) -> Vec<Part> {
-		fn into(part: Part, grain: u64, out: &mut Vec<Part>) {
-			match part.children() {
-				Some((left, right)) if part.count > grain => {
-					into(left, grain, out);
-					into(right, grain, out);
-				}
-				_ => out.push(part),
-			}
+	pub fn below(self) -> Below {
+		Below::of(self, false)
+	}
+
+	/// The same, right to left.
+	fn below_back(self) -> Below {
+		Below::of(self, true)
+	}
+
+	/// The parts beside the path from it, on a file's right edge, down to the file's last
+	/// chunk, from the top.
+	fn beside(self) -> impl Iterator<Item = Part> {
+		let mut at = self;
+		std::iter::from_fn(move || {
+			let (left, right) = at.children()?;
+			at = right;
+			Some(left)
+		})
+	}
+
+	/// That chunk.
+	fn last_chunk(self) -> Part {
+		Part {
+			start: self.start + self.count - 1,
+			count: 1,
 		}
-		let mut out = Vec::new();
-		into(self, self.grain(), &mut out);
-		out
 	}
 
 	/// Its bytes, of a file of `len` bytes: from where, and how many.
@@ -186,6 +212,49 @@ impl Part {
 		let begin = self.start.saturating_mul(CHUNK as u64);
 		let most = self.count.saturating_mul(CHUNK as u64);
 		(begin, len.saturating_sub(begin).min(most))
+	}
+}
+
+/// The parts below one ([`Part::below`]).
+pub struct Below {
+	grain: u64,
+	back: bool,
+	/// Those yet to be gone through, the next last: one for each level at the most.
+	rest: [Part; LEVELS],
+	len: usize,
+}
+
+impl Below {
+	fn of(part: Part, back: bool) -> Self {
+		let mut rest = [Part::ROOT; LEVELS];
+		rest[0] = part;
+		Self {
+			grain: part.grain(),
+			back,
+			rest,
+			len: 1,
+		}
+	}
+}
+
+impl Iterator for Below {
+	type Item = Part;
+
+	fn next(&mut self) -> Option<Part> {
+		self.len = self.len.checked_sub(1)?;
+		let mut part = self.rest[self.len];
+		while part.count > self.grain
+			&& let Some((left, right)) = part.children()
+		{
+			let (first, then) = match self.back {
+				true => (right, left),
+				false => (left, right),
+			};
+			self.rest[self.len] = then;
+			self.len += 1;
+			part = first;
+		}
+		Some(part)
 	}
 }
 
@@ -226,12 +295,14 @@ pub fn value_of_bytes(part: Part, bytes: &[u8], root: bool) -> Hash {
 /// The nodes `values`, of the parts below `part` of a file of `len` bytes,
 /// make on the way up, those given too, but not the root: if they make
 /// `expected`, `part`'s value or, at the root, the file's hash.
+/// They're put in `nodes`, which is emptied first.
 pub fn check_values(
 	part: Part,
 	len: u64,
 	values: &[Hash],
 	expected: &Hash,
-) -> Option<Vec<(Part, Hash)>> {
+	nodes: &mut Vec<(Part, Hash)>,
+) -> bool {
 	fn up(
 		(part, grain, root): (Part, u64, bool),
 		values: &mut std::slice::Iter<Hash>,
@@ -250,39 +321,29 @@ pub fn check_values(
 		}
 		Some(value)
 	}
+	nodes.clear();
 	if part.is_section() {
-		return None;
+		return false;
 	}
 	let mut values = values.iter();
-	let mut nodes = Vec::with_capacity(2 * values.len());
-	let made = up(
-		(part, part.grain(), part == Part::root(len)),
-		&mut values,
-		&mut nodes,
-	)?;
-	(values.next().is_none() && made == *expected).then_some(nodes)
-}
-
-/// The parts beside the path from `part`, on a file's right edge, down to the
-/// file's last chunk, from the top; and that chunk.
-fn edge(part: Part) -> (Vec<Part>, Part) {
-	let (mut beside, mut at) = (Vec::new(), part);
-	while let Some((left, right)) = at.children() {
-		beside.push(left);
-		at = right;
-	}
-	(beside, at)
+	let root = part == Part::root(len);
+	let made = up((part, part.grain(), root), &mut values, nodes);
+	values.next().is_none() && made == Some(*expected)
 }
 
 /// What the answer for the root says: the file's length, shown to be so by
 /// `expected`, its hash; and all its bytes, if it's a section, or else the
-/// values below, and the nodes they make.
+/// values below, which make `nodes`.
 enum Root<'a> {
 	Bytes(&'a [u8]),
-	Values(Vec<Hash>, Vec<(Part, Hash)>),
+	Values(&'a [Hash]),
 }
 
-fn read_root<'a>(answer: &'a [u8], expected: &Hash) -> Option<(u64, Root<'a>)> {
+fn read_root<'a>(
+	answer: &'a [u8],
+	expected: &Hash,
+	nodes: &mut Vec<(Part, Hash)>,
+) -> Option<(u64, Root<'a>)> {
 	let (len, rest) = answer.split_first_chunk::<8>()?;
 	let len = u64::from_le_bytes(*len);
 	let root = Part::root(len);
@@ -290,24 +351,25 @@ fn read_root<'a>(answer: &'a [u8], expected: &Hash) -> Option<(u64, Root<'a>)> {
 		let holds = rest.len() as u64 == len && value_of_bytes(root, rest, true) == *expected;
 		return holds.then_some((len, Root::Bytes(rest)));
 	}
-	let below = root.below();
-	let last = *below.last().expect("one");
-	let (beside, chunk) = edge(last);
-	let hashes = below.len() + beside.len();
-	let (hashes, bytes) = rest.split_at_checked(32 * hashes)?;
+	let below = root.below().count();
+	let last = root.below_back().next().expect("one");
+	let chunk = last.last_chunk();
+	let (hashes, bytes) = rest.split_at_checked(32 * (below + last.beside().count()))?;
 	if bytes.len() as u64 != chunk.bytes(len).1 {
 		return None;
 	}
 	let (hashes, _) = hashes.as_chunks::<32>();
-	let (values, beside) = hashes.split_at(below.len());
-	let nodes = check_values(root, len, values, expected)?;
+	let (values, beside) = hashes.split_at(below);
+	if !check_values(root, len, values, expected, nodes) {
+		return None;
+	}
 	let up = beside
 		.iter()
 		.rev()
 		.fold(chunk_value(bytes, chunk.start, false), |value, left| {
 			parent_value(left, &value, false)
 		});
-	(up == values[below.len() - 1]).then(|| (len, Root::Values(values.to_vec(), nodes)))
+	(up == values[below - 1]).then_some((len, Root::Values(values)))
 }
 
 fn name(hash: &Hash) -> String {
@@ -343,7 +405,7 @@ fn make_tree(data: &Path, tree: &Path, len: u64) -> io::Result<Hash> {
 	let made = platform::create(tree)?;
 	made.set_len(tree_bytes(len))?;
 	let mut buffer = vec![0; SECTION_BYTES];
-	let of = (&mut File::open(data)?, &made, len);
+	let of = (&mut platform::open_read(data)?, &made, len);
 	let hash = value(of, Part::root(len), &mut buffer)?;
 	platform::sync(&made)?;
 	Ok(hash)
@@ -353,7 +415,7 @@ fn make_tree(data: &Path, tree: &Path, len: u64) -> io::Result<Hash> {
 /// its hash and length. On the prompt's thread, so the network thread never
 /// waits on it. Allocates.
 pub fn import(dir: &Path, from: &Path) -> Result<(Hash, u64), Error> {
-	let mut source = File::open(from).map_err(|e| io_error(&e))?;
+	let mut source = platform::open_read(from).map_err(|e| io_error(&e))?;
 	let len = source.metadata().map_err(|e| io_error(&e))?.len();
 	let stem = format!(
 		"import-{}-{}",
@@ -378,12 +440,15 @@ pub fn import(dir: &Path, from: &Path) -> Result<(Hash, u64), Error> {
 	match made {
 		Ok(hash) => Ok((hash, len)),
 		Err(e) => {
-			let _ = fs::remove_file(&data_path);
-			let _ = fs::remove_file(&tree_path);
+			let _ = platform::remove_file(&data_path);
+			let _ = platform::remove_file(&tree_path);
 			Err(io_error(&e))
 		}
 	}
 }
+
+/// How many files the default rules let go of at once, at the most: those of a block.
+const FILES_AT_ONCE: usize = 32;
 
 /// A file held, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,14 +465,24 @@ pub struct Held {
 }
 
 impl Held {
+	const NONE: Self = Self {
+		hash: [0; 32],
+		len: 0,
+		whys: 0,
+		until: 0,
+		ours_until: 0,
+	};
+
 	pub fn is(&self, why: Why) -> bool {
 		self.whys & why as u8 != 0
 	}
 }
 
-/// The files held. Allocates as files come and go.
+/// The files held. Nothing allocates as they come and go, as long as there's room for them
+/// ([`FILES`]); but what the operator asks for does.
 pub struct Files {
-	dir: PathBuf,
+	dir: Arc<Path>,
+	names: Names,
 	/// Those that aren't to be held.
 	pub refused: Refused,
 	page: Page,
@@ -416,19 +491,35 @@ pub struct Files {
 	served: Served,
 	/// Those that are to be removed, each by a name of its own; and how many there have
 	/// been.
-	gone: Vec<Arc<Path>>,
+	gone: Vec<Gone>,
 	went: u64,
+}
+
+/// Room for two paths in the files' directory: a file's, and the one it's given.
+pub struct Names {
+	from: Paths,
+	to: Paths,
+}
+
+impl Names {
+	fn new(dir: &Path) -> Self {
+		Self {
+			from: Paths::new(dir),
+			to: Paths::new(dir),
+		}
+	}
 }
 
 /// Each file held, in order, and how long it is: for who serves them.
 type Served = Arc<Mutex<Vec<(Hash, u64)>>>;
 
-/// What any thread reads the files held by, to serve them, while they come and
-/// go. Allocates to open one (its path).
-#[derive(Clone)]
+/// What a thread reads the files held by, to serve them, while they come and go.
+/// Allocates nothing as it does.
 pub struct Reader {
-	dir: PathBuf,
+	paths: Paths,
 	served: Served,
+	/// Room for a section.
+	section: Vec<u8>,
 }
 
 impl Reader {
@@ -447,14 +538,19 @@ impl Reader {
 	/// The answer for `part` of the file `hash`, into `out` (room for a
 	/// piece): how many bytes; `None` if it isn't held, or `part` isn't one
 	/// of its.
-	pub fn answer(&self, hash: &Hash, part: Part, out: &mut [u8]) -> Result<Option<usize>, Error> {
+	pub fn answer(
+		&mut self,
+		hash: &Hash,
+		part: Part,
+		out: &mut [u8],
+	) -> Result<Option<usize>, Error> {
 		let Some(len) = self.len_of(hash).filter(|len| part.is_of(*len)) else {
 			return Ok(None);
 		};
-		let (data, tree) = paths(&self.dir, hash);
-		let made = File::open(&data)
-			.and_then(|data| Ok((data, File::open(&tree)?)))
-			.and_then(|(data, tree)| write_answer((&data, &tree, len), part, out));
+		let (paths, section) = (&mut self.paths, &mut self.section);
+		let made = platform::open_read(paths.of(hash, DATA))
+			.and_then(|data| Ok((data, platform::open_read(paths.of(hash, TREE))?)))
+			.and_then(|(data, tree)| write_answer((&data, &tree, len), part, section, out));
 		match made {
 			// It was let go of meanwhile.
 			Err(_) if self.len_of(hash).is_none() => Ok(None),
@@ -466,7 +562,7 @@ impl Reader {
 /// Where the file `hash` is in `dir`, and its tree.
 fn paths(dir: &Path, hash: &Hash) -> (PathBuf, PathBuf) {
 	let named = name(hash);
-	(dir.join(&named), dir.join(format!("{named}.tree")))
+	(dir.join(&named), dir.join(format!("{named}{TREE}")))
 }
 
 impl Files {
@@ -477,18 +573,20 @@ impl Files {
 		let dir = data_dir.join(DIR);
 		fs::create_dir_all(&dir).map_err(|e| io_error(&e))?;
 		let mut files = Self {
-			page: Page::new(&data_dir.join(INDEX)),
+			page: Page::with_room(&data_dir.join(INDEX), 1 + 4 + FILES * ENTRY),
 			refused: Refused::open(data_dir)?,
-			dir,
-			held: Vec::new(),
-			served: Arc::default(),
-			gone: Vec::new(),
+			names: Names::new(&dir),
+			dir: dir.into(),
+			held: touch::room(FILES, Held::NONE),
+			served: Arc::new(Mutex::new(touch::room(FILES, ([0; 32], 0)))),
+			gone: Vec::with_capacity(2 * FILES_AT_ONCE),
 			went: 0,
 		};
 		let index = data_dir.join(INDEX);
 		if platform::exists(&index) {
 			let bytes = fs::read(&index).map_err(|e| io_error(&e))?;
-			files.held = decode(&bytes).ok_or(Error::new(Code::FilesIndexCorrupt))?;
+			let held = decode(&bytes).ok_or(Error::new(Code::FilesIndexCorrupt))?;
+			files.held.extend(held);
 		}
 		let whole = |held: &Held| {
 			// (The node stopped as it was being let go of.)
@@ -506,7 +604,8 @@ impl Files {
 		};
 		let before = files.held.len();
 		let kept: Vec<Held> = files.held.iter().copied().filter(whole).collect();
-		files.held = kept;
+		files.held.clear();
+		files.held.extend(kept);
 		for entry in fs::read_dir(&files.dir).map_err(|e| io_error(&e))? {
 			let entry = entry.map_err(|e| io_error(&e))?;
 			let file_name = entry.file_name();
@@ -514,7 +613,7 @@ impl Files {
 			let stem = text.strip_suffix(".tree").unwrap_or(&text);
 			let held = crate::aux_console::hex(stem).is_some_and(|hash| files.find(&hash).is_ok());
 			if !held {
-				let _ = fs::remove_file(entry.path());
+				let _ = platform::remove_file(&entry.path());
 			}
 		}
 		if files.held.len() != before {
@@ -527,16 +626,18 @@ impl Files {
 	/// What any thread serves the files by.
 	pub fn reader(&self) -> Reader {
 		Reader {
-			dir: self.dir.clone(),
+			paths: Paths::new(&self.dir),
 			served: Arc::clone(&self.served),
+			section: touch::zeros(SECTION_BYTES),
 		}
 	}
 
-	/// Tells who serves the files of those held now.
+	/// Tells who serves the files of those held now: for anything.
 	fn tell(&self) {
 		let mut served = self.served.lock().unwrap();
 		served.clear();
-		served.extend(self.held.iter().map(|held| (held.hash, held.len)));
+		let held = self.held.iter().filter(|held| held.whys != 0);
+		served.extend(held.map(|held| (held.hash, held.len)));
 	}
 
 	pub fn dir(&self) -> &Path {
@@ -581,7 +682,7 @@ impl Files {
 	}
 
 	/// The file `hash`, now whole in `files/` with its tree, held for
-	/// `why`; or removed, if it's refused. Allocates.
+	/// `why`; or removed, if it's refused.
 	pub fn adopt(&mut self, hash: &Hash, why: Why, until: u32) -> Result<(), Error> {
 		if self.refused.has(hash) {
 			self.remove(hash);
@@ -590,9 +691,12 @@ impl Files {
 		if self.hold(hash, why, until) {
 			return Ok(());
 		}
-		let (data, tree) = self.paths(hash);
-		let len = fs::metadata(&data).map_err(|e| io_error(&e))?.len();
-		let tree_len = fs::metadata(&tree).map_err(|e| io_error(&e))?.len();
+		let mut len_of = |end| {
+			let there = platform::open_read(self.names.from.of(hash, end))?;
+			there.metadata().map(|there| there.len())
+		};
+		let len = len_of(DATA).map_err(|e| io_error(&e))?;
+		let tree_len = len_of(TREE).map_err(|e| io_error(&e))?;
 		if tree_len != tree_bytes(len) {
 			return Err(Error::new(Code::FilesIndexCorrupt));
 		}
@@ -672,38 +776,45 @@ impl Files {
 				Why::Added | Why::Fetched => {}
 			}
 		}
-		let over: Vec<Hash> = (self.held.iter().filter(|held| held.whys == 0))
-			.map(|held| held.hash)
-			.collect();
-		self.held.retain(|held| held.whys != 0);
 		self.page.change();
+		// (They're served no more, and then they go.)
 		self.tell();
-		for hash in over {
-			self.remove(&hash);
+		for k in 0..self.held.len() {
+			let Held { hash, whys, .. } = self.held[k];
+			if whys == 0 {
+				self.remove(&hash);
+			}
 		}
+		self.held.retain(|held| held.whys != 0);
 		cleared
 	}
 
 	/// The file `hash`, that isn't held, is to be removed, and its tree.
 	fn remove(&mut self, hash: &Hash) {
-		let (data, tree) = self.paths(hash);
-		self.go(&data);
-		self.go(&tree);
+		self.go(hash, DATA);
+		self.go(hash, TREE);
 	}
 
-	/// The file at `path`, in `files/`, is to be removed ([`Files::gone`]). At once it
+	/// What came of the file `hash`, that isn't fetched any more, is to be removed.
+	pub fn remove_part(&mut self, hash: &Hash) {
+		self.go(hash, PART);
+		self.go(hash, TREE_PART);
+	}
+
+	/// The file named so, in `files/`, is to be removed ([`Files::gone`]). At once it
 	/// has another name, so its own is free for one that comes. (One that can't be named
 	/// so goes as the node starts again.)
-	pub fn go(&mut self, path: &Path) {
+	fn go(&mut self, hash: &Hash, end: &str) {
 		self.went += 1;
-		let gone = self.dir.join(format!("gone.{}", self.went));
-		if platform::rename(path, &gone).is_ok() {
-			self.gone.push(gone.into());
+		let Names { from, to } = &mut self.names;
+		let gone = to.named(format_args!("{}", Gone::name(self.went)));
+		if platform::rename(from.of(hash, end), gone).is_ok() {
+			self.gone.push(Gone::In(Arc::clone(&self.dir), self.went));
 		}
 	}
 
 	/// What's to be removed that wasn't given out yet, onto `out`.
-	pub fn gone(&mut self, out: &mut Vec<Arc<Path>>) {
+	pub fn gone(&mut self, out: &mut Vec<Gone>) {
 		out.append(&mut self.gone);
 	}
 }
@@ -723,10 +834,11 @@ impl Small for Files {
 }
 
 /// The answer for `part` of a file of `len` bytes, with its tree file, into
-/// `out`: how many bytes.
+/// `out`: how many bytes. `section` is room for one.
 fn write_answer(
 	(data, tree, len): (&File, &File, u64),
 	part: Part,
+	section: &mut [u8],
 	out: &mut [u8],
 ) -> io::Result<usize> {
 	let (first, part) = match part == Part::ROOT {
@@ -746,24 +858,26 @@ fn write_answer(
 	if part.is_section() {
 		return bytes_of(part, at, out);
 	}
-	let below = part.below();
-	let (beside, chunk) = match first {
-		true => edge(*below.last().expect("one")),
-		false => (Vec::new(), Part::ROOT),
-	};
-	for part in below.iter().chain(&beside) {
-		out[at..at + 32].copy_from_slice(&value_of((data, tree, len), *part)?);
+	let last = part.below_back().next().filter(|_| first);
+	let beside = last.into_iter().flat_map(Part::beside);
+	for part in part.below().chain(beside) {
+		out[at..at + 32].copy_from_slice(&value_of((data, tree, len), part, section)?);
 		at += 32;
 	}
-	match first {
-		true => bytes_of(chunk, at, out),
-		false => Ok(at),
+	match last {
+		Some(last) => bytes_of(last.last_chunk(), at, out),
+		None => Ok(at),
 	}
 }
 
 /// The value of `part`, not the root, of a file of `len` bytes: from its tree
-/// file; or, if it's on the right edge, made of its children, or its bytes.
-fn value_of((data, tree, len): (&File, &File, u64), part: Part) -> io::Result<Hash> {
+/// file; or, if it's on the right edge, made of its children, or its bytes, which
+/// `section` is room for.
+fn value_of(
+	(data, tree, len): (&File, &File, u64),
+	part: Part,
+	section: &mut [u8],
+) -> io::Result<Hash> {
 	if let Some(at) = slot(len, part) {
 		let mut value = [0; 32];
 		platform::read_exact_at(tree, &mut value, at * 32)?;
@@ -771,15 +885,15 @@ fn value_of((data, tree, len): (&File, &File, u64), part: Part) -> io::Result<Ha
 	}
 	match part.children() {
 		Some((left, right)) if !part.is_section() => Ok(parent_value(
-			&value_of((data, tree, len), left)?,
-			&value_of((data, tree, len), right)?,
+			&value_of((data, tree, len), left, section)?,
+			&value_of((data, tree, len), right, section)?,
 			false,
 		)),
 		_ => {
 			let (from, count) = part.bytes(len);
-			let mut bytes = vec![0; count as usize];
-			platform::read_exact_at(data, &mut bytes, from)?;
-			Ok(value_of_bytes(part, &bytes, false))
+			let bytes = &mut section[..count as usize];
+			platform::read_exact_at(data, bytes, from)?;
+			Ok(value_of_bytes(part, bytes, false))
 		}
 	}
 }
@@ -844,9 +958,8 @@ pub struct FileGet {
 	/// The most bytes it may be.
 	pub max: u64,
 	pub len: Option<u64>,
-	pieces: Pieces,
+	room: Room,
 	too_big: Option<u64>,
-	dir: PathBuf,
 	files: Option<(File, File)>,
 	/// It's all here, and being named.
 	naming: bool,
@@ -859,54 +972,88 @@ pub struct FileGet {
 pub struct Whole {
 	pub hash: Hash,
 	files: (File, File),
-	dir: PathBuf,
+	names: Names,
 }
 
 impl Whole {
-	/// Does it. If that fails, nothing's left of them. Waits for the disk: a long file's
-	/// bytes may take a while to get there.
-	pub fn name_it(self) -> Result<(), Error> {
-		let (data_path, tree_path) = part_paths(&self.dir, &self.hash);
-		let (data, tree) = self.files;
-		let (named, its_tree) = paths(&self.dir, &self.hash);
+	/// Does it; and what it was named by. If that fails, nothing's left of them. Waits for
+	/// the disk: a long file's bytes may take a while to get there.
+	pub fn name_it(self) -> (Names, Result<(), Error>) {
+		let Self {
+			hash,
+			files: (data, tree),
+			mut names,
+		} = self;
 		let done = (|| {
 			platform::sync(&data)?;
 			platform::sync(&tree)?;
 			drop((data, tree));
-			platform::rename(&data_path, &named)?;
-			platform::rename(&tree_path, &its_tree)?;
-			platform::sync_dir(&self.dir)
+			let Names { from, to } = &mut names;
+			for (part, whole) in [(PART, DATA), (TREE_PART, TREE)] {
+				platform::rename(from.of(&hash, part), to.of(&hash, whole))?;
+			}
+			platform::sync_name(to.of(&hash, DATA))
 		})();
-		done.map_err(|e| {
-			let _ = fs::remove_file(data_path);
-			let _ = fs::remove_file(tree_path);
+		let done = done.map_err(|e| {
+			names.remove_part(&hash);
 			io_error(&e)
-		})
+		});
+		(names, done)
 	}
 }
 
-/// Where the file `hash` is in `dir`, and its tree, while it's fetched.
-fn part_paths(dir: &Path, hash: &Hash) -> (PathBuf, PathBuf) {
-	let named = name(hash);
-	(
-		dir.join(format!("{named}.part")),
-		dir.join(format!("{named}.tree.part")),
-	)
+impl Names {
+	/// Nothing's left of what came of the file `hash`.
+	fn remove_part(&mut self, hash: &Hash) {
+		for end in [PART, TREE_PART] {
+			let _ = platform::remove_file(self.from.of(hash, end));
+		}
+	}
+}
+
+/// What a fetch has its pieces in and names its files by, one after another.
+pub struct Room {
+	pieces: Pieces,
+	/// The nodes the last answer's values make.
+	nodes: Vec<(Part, Hash)>,
+	/// None while it's with the files thread ([`Whole`]).
+	names: Option<Names>,
+}
+
+impl Room {
+	/// For a file of up to 16 MiB, fetched into `dir`. Allocates: made once.
+	pub fn new(dir: &Path) -> Self {
+		Self {
+			pieces: Pieces::with_room(FLIGHT),
+			nodes: touch::room(2 * VALUES, (Part::ROOT, [0; 32])),
+			names: Some(Names::new(dir)),
+		}
+	}
+
+	/// It has its names again.
+	pub fn named(&mut self, names: Names) {
+		self.names = Some(names);
+	}
 }
 
 impl FileGet {
 	/// A fetch of the file `hash`, of at most `max` bytes, into `dir`, every
 	/// peer asked `rounds` times before it's given up. Allocates.
 	pub fn new(dir: &Path, hash: &Hash, max: u64, rounds: u32) -> Self {
-		let mut pieces = Pieces::new(hash, FLIGHT, rounds);
-		pieces.want(Asked::File(Part::ROOT), 0, *hash);
+		Self::within(Room::new(dir), hash, max, rounds)
+	}
+
+	/// The same in `room`, and its directory. Allocates nothing, unless the file's larger
+	/// than there's room for.
+	pub fn within(mut room: Room, hash: &Hash, max: u64, rounds: u32) -> Self {
+		room.pieces.begin(hash, FLIGHT, rounds);
+		room.pieces.want(Asked::File(Part::ROOT), 0, *hash);
 		Self {
 			hash: *hash,
 			max,
 			len: None,
-			pieces,
+			room,
 			too_big: None,
-			dir: dir.to_path_buf(),
 			files: None,
 			naming: false,
 			got: 0,
@@ -917,13 +1064,13 @@ impl FileGet {
 	/// of it came: it's for whoever began it to begin it again. Once some has, it's
 	/// waited for as any is.
 	pub fn brief(mut self, most: usize) -> Self {
-		self.pieces.brief(Some(most));
+		self.room.pieces.brief(Some(most));
 		self
 	}
 
 	/// `peer` says it has it: it's asked, at once.
 	pub fn hint(&mut self, peer: usize, fetch: &mut Fetch) {
-		self.pieces.hint(peer, fetch);
+		self.room.pieces.hint(peer, fetch);
 	}
 
 	/// The parts being fetched.
@@ -933,7 +1080,7 @@ impl FileGet {
 			Asked::File(part) => *part,
 			_ => panic!("{asked:?}"),
 		};
-		self.pieces.out().iter().map(part).collect()
+		self.room.pieces.out().iter().map(part).collect()
 	}
 
 	/// Whether it's all here, and being named: until that's done, or can't be.
@@ -948,14 +1095,20 @@ impl FileGet {
 		Whole {
 			hash: self.hash,
 			files: self.files.take().expect("begun"),
-			dir: self.dir.clone(),
+			names: self.room.names.take().expect("not being named"),
 		}
 	}
 
-	/// It's over, with nothing to be had of it: where what came of it is, to be removed.
-	pub fn over(mut self) -> Option<(PathBuf, PathBuf)> {
-		self.files.take()?;
-		Some(part_paths(&self.dir, &self.hash))
+	/// It's over: what it was in, for the next; and whether something came of it that's
+	/// there, to be removed ([`Files::remove_part`]).
+	pub fn over(mut self) -> (Room, bool) {
+		let some = self.files.take().is_some();
+		let none = Room {
+			pieces: Pieces::default(),
+			nodes: Vec::new(),
+			names: None,
+		};
+		(std::mem::replace(&mut self.room, none), some)
 	}
 
 	/// What to do at `now`.
@@ -966,7 +1119,7 @@ impl FileGet {
 		if let Some(len) = self.too_big.take() {
 			return Next::TooBig(len);
 		}
-		match self.pieces.step(now, fetch) {
+		match self.room.pieces.step(now, fetch) {
 			Step::Wait(at) => Next::Wait(at),
 			Step::Done if self.len.is_some() => Next::Done,
 			Step::Done | Step::GivenUp => Next::GivenUp,
@@ -977,15 +1130,16 @@ impl FileGet {
 	/// `None` if it isn't being fetched.
 	pub fn came(&mut self, part: Part, answer: &[u8]) -> Result<Option<bool>, Error> {
 		let asked = Asked::File(part);
-		let Some(expected) = self.pieces.expects(asked) else {
+		let Room { pieces, nodes, .. } = &mut self.room;
+		let Some(expected) = pieces.expects(asked) else {
 			return Ok(None);
 		};
 		let Some(len) = self.len else {
-			let Some((len, root)) = read_root(answer, &expected) else {
+			let Some((len, root)) = read_root(answer, &expected, nodes) else {
 				return Ok(Some(false));
 			};
-			self.pieces.took(asked);
-			self.pieces.brief(None);
+			pieces.took(asked);
+			pieces.brief(None);
 			if len > self.max {
 				self.too_big = Some(len);
 				return Ok(Some(true));
@@ -994,7 +1148,7 @@ impl FileGet {
 			self.begin(len)?;
 			match root {
 				Root::Bytes(bytes) => self.write(Part::root(len), bytes)?,
-				Root::Values(values, nodes) => self.take(Part::root(len), &values, &nodes)?,
+				Root::Values(values) => self.take(Part::root(len), values)?,
 			}
 			return Ok(Some(true));
 		};
@@ -1002,18 +1156,18 @@ impl FileGet {
 			let holds = answer.len() as u64 == part.bytes(len).1
 				&& value_of_bytes(part, answer, false) == expected;
 			if holds {
-				self.pieces.took(asked);
+				pieces.took(asked);
 				self.write(part, answer)?;
 			}
 			return Ok(Some(holds));
 		}
 		let (values, rest) = answer.as_chunks::<32>();
-		let nodes = check_values(part, len, values, &expected).filter(|_| rest.is_empty());
-		if let Some(nodes) = &nodes {
-			self.pieces.took(asked);
-			self.take(part, values, nodes)?;
+		let holds = rest.is_empty() && check_values(part, len, values, &expected, nodes);
+		if holds {
+			pieces.took(asked);
+			self.take(part, values)?;
 		}
-		Ok(Some(nodes.is_some()))
+		Ok(Some(holds))
 	}
 
 	/// The bytes of the section `part`, written.
@@ -1025,18 +1179,19 @@ impl FileGet {
 	}
 
 	/// The values below `part`, checked: those parts are wanted, and the
-	/// nodes they make written.
-	fn take(&mut self, part: Part, values: &[Hash], nodes: &[(Part, Hash)]) -> Result<(), Error> {
+	/// nodes they made written.
+	fn take(&mut self, part: Part, values: &[Hash]) -> Result<(), Error> {
 		let len = self.len.expect("known");
-		for (part, value) in part.below().iter().zip(values).rev() {
+		let Room { pieces, nodes, .. } = &mut self.room;
+		for (part, value) in part.below_back().zip(values.iter().rev()) {
 			let bytes = match part.is_section() {
 				true => part.bytes(len).1 as usize,
 				false => 0,
 			};
-			self.pieces.want(Asked::File(*part), bytes, *value);
+			pieces.want(Asked::File(part), bytes, *value);
 		}
 		let (_, tree) = self.files.as_ref().expect("begun");
-		for (part, value) in nodes {
+		for (part, value) in nodes.iter() {
 			if let Some(at) = slot(len, *part) {
 				platform::write_all_at(tree, value, at * 32).map_err(|e| io_error(&e))?;
 			}
@@ -1045,11 +1200,11 @@ impl FileGet {
 	}
 
 	fn begin(&mut self, len: u64) -> Result<(), Error> {
-		let (data_path, tree_path) = part_paths(&self.dir, &self.hash);
+		let names = self.room.names.as_mut().expect("not being named");
 		let made = (|| {
-			let data = platform::create(&data_path)?;
+			let data = platform::create(names.from.of(&self.hash, PART))?;
 			data.set_len(len)?;
-			let tree = platform::create(&tree_path)?;
+			let tree = platform::create(names.from.of(&self.hash, TREE_PART))?;
 			tree.set_len(tree_bytes(len))?;
 			Ok((data, tree))
 		})();
@@ -1063,9 +1218,9 @@ impl Drop for FileGet {
 	fn drop(&mut self) {
 		if let Some(files) = self.files.take() {
 			drop(files);
-			let (data, tree) = part_paths(&self.dir, &self.hash);
-			let _ = fs::remove_file(data);
-			let _ = fs::remove_file(tree);
+			if let Some(names) = &mut self.room.names {
+				names.remove_part(&self.hash);
+			}
 		}
 	}
 }
@@ -1073,6 +1228,7 @@ impl Drop for FileGet {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_support::allocations_during;
 
 	fn encoded(held: &[Held]) -> Vec<u8> {
 		let mut out = Vec::new();
@@ -1119,6 +1275,27 @@ mod tests {
 	}
 
 	#[test]
+	fn serving_a_file_allocates_nothing() {
+		for len in [0, 1_000, 65 * 1024, 200 * 1024 + 1, 3_000_005] {
+			let dir = dir("aux-file-serving");
+			let (files, hash) = holding(&dir, &bytes(len));
+			let mut reader = files.reader();
+			let mut out = vec![0; crate::state_unit::MOST];
+			let root = Part::root(len as u64);
+			let below = root.below().filter(|_| !root.is_section());
+			for part in [Part::ROOT, root].into_iter().chain(below) {
+				let mut size = None;
+				let used = allocations_during(|| {
+					assert!(reader.serves(&hash, part));
+					size = reader.answer(&hash, part, &mut out).unwrap();
+				});
+				assert!(size.is_some() && used == 0, "{len} {part:?}: {used}");
+			}
+			fs::remove_dir_all(&dir).unwrap();
+		}
+	}
+
+	#[test]
 	fn another_thread_reads_a_file_until_it_s_let_go_of() {
 		use std::sync::atomic::{AtomicUsize, Ordering};
 		// (It goes just as it's opened in some of them.)
@@ -1128,7 +1305,7 @@ mod tests {
 		let (mut files, hash) = holding(&dir, &bytes);
 		let whole = Part::root(bytes.len() as u64);
 		let expected = answer(&mut files, &hash, whole);
-		let reader = files.reader();
+		let mut reader = files.reader();
 		// Goes as it's read, and is there again.
 		let [going, gone, seen, back, reads] = [(); 5].map(|()| AtomicUsize::new(0));
 		std::thread::scope(|scope| {
@@ -1210,15 +1387,27 @@ mod tests {
 		// Below: to sections, or parts whose own are 1,024 sections each.
 		let file = 200 * 1024 + 1;
 		let sections = [part(0, 64), part(64, 64), part(128, 64), part(192, 9)];
-		assert_eq!(Part::root(file).below(), sections);
-		assert_eq!(Part::root(65 * 1024).below(), [part(0, 64), part(64, 1)]);
-		let big = Part::root(1 << 30).below();
+		let below = |len| {
+			let below: Vec<Part> = Part::root(len).below().collect();
+			let mut back: Vec<Part> = Part::root(len).below_back().collect();
+			back.reverse();
+			assert_eq!(below, back);
+			below
+		};
+		assert_eq!(below(file), sections);
+		assert_eq!(below(65 * 1024), [part(0, 64), part(64, 1)]);
+		let big = below(1 << 30);
 		assert_eq!((big.len(), big[1]), (16, part(65_536, 65_536)));
-		let over = Part::root((1 << 26) + 1).below();
+		let over = below((1 << 26) + 1);
 		assert_eq!(over, [part(0, 65_536), part(65_536, 1)]);
 		// However long a file's said to be.
-		assert!((1..=VALUES).contains(&Part::root(u64::MAX).below().len()));
-		assert_eq!(Part::root(1 << 26).below()[1023], part(65_536 - 64, 64));
+		assert!((1..=VALUES).contains(&below(u64::MAX).len()));
+		assert_eq!(below(1 << 26)[1023], part(65_536 - 64, 64));
+		// Beside the way down to the last chunk, and that.
+		let beside: Vec<Part> = sections[3].beside().collect();
+		assert_eq!(beside, [part(192, 8)]);
+		assert_eq!(sections[3].last_chunk(), part(200, 1));
+		assert!(Part::root(u64::MAX).beside().count() < LEVELS);
 		// Slots: whole and aligned, of a section or more, and not the root.
 		assert_eq!(slot(file, sections[2]), Some(2));
 		assert_eq!(slot(file, part(0, 128)), Some(3));
@@ -1299,8 +1488,9 @@ mod tests {
 			// (What comes again meanwhile is no more taken than before.)
 			let again = answer(&mut files, &hash, Part::ROOT);
 			assert_eq!(get.came(Part::ROOT, &again).unwrap(), None);
-			whole.name_it().unwrap();
-			assert_eq!(get.over(), None);
+			let (_, named) = whole.name_it();
+			named.unwrap();
+			assert!(!get.over().1);
 			theirs.adopt(&hash, Why::Fetched, 0).unwrap();
 			// The same bytes, and the same tree; and served as well.
 			let (_, tree) = files.paths(&hash);
@@ -1330,6 +1520,7 @@ mod tests {
 	#[test]
 	fn a_files_length_is_shown_and_not_just_said() {
 		let dir = dir("aux-file-length");
+		let mut nodes = Vec::new();
 		for len in [
 			100,
 			CHUNK,
@@ -1338,7 +1529,9 @@ mod tests {
 		] {
 			let (mut files, hash) = holding(&dir.join(len.to_string()), &bytes(len));
 			let truth = answer(&mut files, &hash, Part::ROOT);
-			assert!(read_root(&truth, &hash).is_some_and(|(said, _)| said == len as u64));
+			assert!(
+				read_root(&truth, &hash, &mut nodes).is_some_and(|(said, _)| said == len as u64)
+			);
 			for other in [
 				0,
 				len - 1,
@@ -1350,20 +1543,26 @@ mod tests {
 			] {
 				let mut lie = truth.clone();
 				lie[..8].copy_from_slice(&(other as u64).to_le_bytes());
-				assert!(read_root(&lie, &hash).is_none(), "{len} as {other}");
+				assert!(
+					read_root(&lie, &hash, &mut nodes).is_none(),
+					"{len} as {other}"
+				);
 				// Nor with as many bytes as that would have.
 				for size in [lie.len() - 1, lie.len() + 1, lie.len() + 32] {
 					lie.resize(size, 0);
-					assert!(read_root(&lie, &hash).is_none());
+					assert!(read_root(&lie, &hash, &mut nodes).is_none());
 				}
 			}
 			for at in (8..truth.len()).step_by(31).chain([truth.len() - 1]) {
 				let mut lie = truth.clone();
 				lie[at] ^= 1;
-				assert!(read_root(&lie, &hash).is_none(), "{len} at {at}");
+				assert!(
+					read_root(&lie, &hash, &mut nodes).is_none(),
+					"{len} at {at}"
+				);
 			}
-			assert!(read_root(&truth[..7], &hash).is_none());
-			assert!(read_root(&truth, &[1; 32]).is_none());
+			assert!(read_root(&truth[..7], &hash, &mut nodes).is_none());
+			assert!(read_root(&truth, &[1; 32], &mut nodes).is_none());
 		}
 		// The two chunks a file's hash is made of, said to be deeper nodes:
 		// the last chunk's place shows it isn't so.
@@ -1377,8 +1576,14 @@ mod tests {
 		lie.extend(values.as_flattened());
 		lie.extend(&file[CHUNK..]);
 		let said = Part::root((SECTION_BYTES + CHUNK) as u64);
-		assert!(check_values(said, (SECTION_BYTES + CHUNK) as u64, &values, &hash).is_some());
-		assert!(read_root(&lie, &hash).is_none());
+		assert!(check_values(
+			said,
+			(SECTION_BYTES + CHUNK) as u64,
+			&values,
+			&hash,
+			&mut nodes
+		));
+		assert!(read_root(&lie, &hash, &mut nodes).is_none());
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
@@ -1423,9 +1628,10 @@ mod tests {
 		assert_eq!(seen, [true; 3]);
 		assert!(fs::read_dir(&other).unwrap().count() > 0);
 		// Over, it says what's to be removed; and let go of, it leaves nothing.
-		let (data, tree) = get.over().unwrap();
-		assert!(data.exists() && tree.exists());
-		(fs::remove_file(data).and_then(|()| fs::remove_file(tree))).unwrap();
+		let (mut room, some) = get.over();
+		assert!(some && fs::read_dir(&other).unwrap().count() == 2);
+		room.names.as_mut().unwrap().remove_part(&hash);
+		assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
 		let mut get = FileGet::new(&other, &hash, len as u64, 3);
 		assert!(matches!(get.next(0, &mut fetch), Next::Wait(_)));
 		let first = answer(&mut files, &hash, Part::ROOT);
@@ -1558,8 +1764,12 @@ mod tests {
 		assert_eq!(files.expire(10), 1);
 		files.gone(&mut gone);
 		assert_eq!(gone.len(), 4);
-		for (k, path) in gone.iter().enumerate() {
-			assert!(path.exists() && !gone[..k].contains(path));
+		for (k, file) in gone.iter().enumerate() {
+			let Gone::In(at, n) = file else {
+				panic!("{file:?}");
+			};
+			let path = at.join(Gone::name(*n).to_string());
+			assert!(path.exists() && !gone[..k].contains(file));
 		}
 		let there = || fs::read_dir(dir.join(DIR)).unwrap().count();
 		assert_eq!(there(), 2 + 4);

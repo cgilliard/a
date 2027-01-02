@@ -41,6 +41,7 @@ use crate::packet::{self, BATCH, Tip};
 use crate::reach::Reach;
 use crate::state::MAX_CHANGES;
 use crate::target::Work;
+use crate::touch;
 
 /// What headers are held to, kept and taken from: the store's.
 pub trait Chain {
@@ -236,7 +237,7 @@ impl HeaderSync {
 			refused: [[0; 32]; REFUSED],
 			refusals: 0,
 			newly_refused: None,
-			spent: Vec::with_capacity(MAX_CHANGES),
+			spent: touch::room(MAX_CHANGES, 0),
 		}
 	}
 

@@ -26,14 +26,18 @@ pub struct Limits {
 	pub lost: usize,
 	pub unanswered: Option<usize>,
 	pub ended: Option<usize>,
+	/// How many megabytes more than it began with the node may have at the most: it's to
+	/// take all it needs as it starts.
+	pub grown: Option<usize>,
 }
 
 impl Limits {
-	/// These, but as slow as it likes.
+	/// These, but as slow as it likes, and as large as it grows to.
 	pub fn untimed(&self) -> Self {
 		Self {
 			longest_wait: None,
 			small_wait: None,
+			grown: None,
 			block_told: None,
 			transaction_told: None,
 			file_told: None,
@@ -333,9 +337,16 @@ pub fn faults(traffic: &Traffic, played: &Played, limits: &Limits) -> Vec<String
 		.values()
 		.map(|kind| kind.unanswered + kind.partly)
 		.sum();
+	let grown = (played.memory).map_or(0, |memory| memory.peak.saturating_sub(memory.before));
+	let grown = (grown / 1_000_000) as usize;
 	for (what, value, limit) in [
 		("asks weren't answered whole", unanswered, limits.unanswered),
 		("connections were ended", played.ended, limits.ended),
+		(
+			"MB of memory were taken after the start",
+			grown,
+			limits.grown,
+		),
 	] {
 		if let Some(limit) = limit.filter(|limit| value > *limit) {
 			faults.push(format!("{value} {what}, over {limit}"));
@@ -404,6 +415,7 @@ mod tests {
 			lost: 0,
 			unanswered: Some(1),
 			ended: Some(2),
+			grown: None,
 		};
 		assert_eq!(faults(&traffic, &played, &limits), [""; 0]);
 		limits = Limits {
@@ -415,6 +427,7 @@ mod tests {
 			lost: 0,
 			unanswered: Some(0),
 			ended: Some(1),
+			grown: None,
 		};
 		limits.unanswered = Some(1);
 		limits.ended = Some(2);
@@ -468,6 +481,27 @@ mod tests {
 		let said = report(&traffic, &played);
 		let memory = "The node's memory: 511 MB at its peak; 90 MB as this began, and 501 MB at";
 		assert!(said.contains(memory), "{said}");
+		let grown = |most| {
+			let limits = Limits {
+				grown: most,
+				..Limits::default()
+			};
+			let faults = faults(&traffic, &played, &limits);
+			faults
+				.iter()
+				.any(|fault| fault == "421 MB of memory were taken after the start, over 420")
+		};
+		assert_eq!(
+			(grown(None), grown(Some(421)), grown(Some(420))),
+			(false, false, true)
+		);
+		// (That's no reason not to compare how fast it was.)
+		let limits = Limits {
+			grown: Some(420),
+			..Limits::default()
+		};
+		assert!(!faults(&traffic, &played, &limits).is_empty());
+		assert!(faults(&traffic, &played, &limits.untimed()).is_empty());
 		assert!(
 			said.contains("The longest wait of all: 30.00 ms, for a PING;"),
 			"{said}"

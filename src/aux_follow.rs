@@ -19,6 +19,7 @@ use crate::platform;
 use crate::stamp::BRANCH;
 use crate::units::parse_size;
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 /// The file's name, in the data dir.
@@ -50,6 +51,47 @@ pub struct Rule {
 	pub max: u64,
 	/// How many blocks after its own a block's are kept: 0 for good.
 	pub keep: u32,
+}
+
+/// One for each of some rules, in order: as many as there can be, at the most.
+#[derive(Clone, Copy, Debug)]
+pub struct PerRule<T> {
+	all: [T; MOST],
+	len: usize,
+}
+
+impl<T: Copy> PerRule<T> {
+	/// None. (`none` is only what's in the places that are free.)
+	pub fn new(none: T) -> Self {
+		Self {
+			all: [none; MOST],
+			len: 0,
+		}
+	}
+
+	/// One more.
+	pub fn push(&mut self, one: T) {
+		self.all[self.len] = one;
+		self.len += 1;
+	}
+
+	pub fn clear(&mut self) {
+		self.len = 0;
+	}
+}
+
+impl<T> Deref for PerRule<T> {
+	type Target = [T];
+
+	fn deref(&self) -> &[T] {
+		&self.all[..self.len]
+	}
+}
+
+impl<T> DerefMut for PerRule<T> {
+	fn deref_mut(&mut self) -> &mut [T] {
+		&mut self.all[..self.len]
+	}
 }
 
 /// Blocks' stamps: followed so that a proof can get from the block's miner to whoever

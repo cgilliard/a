@@ -22,13 +22,14 @@
 //! A small file that can't be written is told of, and tried again each minute, or as soon
 //! as it changes. What was to be in it stands meanwhile, for as long as the node runs.
 
-use crate::aux_file::Whole;
+use crate::aux_file::{Names, Whole};
 use crate::domain::Hash;
 use crate::error::{Code, Error};
 use crate::panic_log::named_thread;
 use crate::platform;
 use crate::stamp::{Batch, Stamp};
-use std::fmt;
+use crate::touch;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -128,10 +129,15 @@ pub struct Page {
 impl Page {
 	/// That of the file at `path`, taken to have all there is.
 	pub fn new(path: &Path) -> Self {
+		Self::with_room(path, 0)
+	}
+
+	/// The same, with room for so many bytes of it from the start.
+	pub fn with_room(path: &Path, bytes: usize) -> Self {
 		let sheet = Sheet {
 			path: path.into(),
 			tmp: beside(path),
-			bytes: Vec::new(),
+			bytes: touch::room(bytes, 0),
 		};
 		Self {
 			sheet: Some(sheet),
@@ -240,12 +246,67 @@ pub trait Small {
 	}
 }
 
+/// A file that's to go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+	At(Arc<Path>),
+	/// The one of this number in a directory ([`Gone::name`]).
+	In(Arc<Path>, u64),
+}
+
+impl Gone {
+	/// The name of the one of the number `n`.
+	pub fn name(n: u64) -> impl fmt::Display {
+		fmt::from_fn(move |f| write!(f, "gone.{n}"))
+	}
+}
+
+/// Files that are to go, and room for the path of one. It's used again and again.
+pub struct Going {
+	pub files: Vec<Gone>,
+	path: PathBuf,
+}
+
+impl Going {
+	/// None, with room for as many as go at once: those of a block, and their trees.
+	pub fn new() -> Self {
+		const FILES: usize = 64;
+		const PATH: usize = 1024;
+		Self {
+			files: Vec::with_capacity(FILES),
+			path: PathBuf::with_capacity(PATH),
+		}
+	}
+
+	/// They're removed: none is left. (If one can't be, it goes as the node starts again.)
+	fn remove(&mut self) {
+		for file in self.files.drain(..) {
+			self.path.clear();
+			match file {
+				Gone::At(path) => self.path.push(path),
+				Gone::In(dir, n) => {
+					self.path.push(dir);
+					self.path.push("");
+					let _ = write!(self.path.as_mut_os_string(), "{}", Gone::name(n));
+				}
+			}
+			let _ = platform::remove_file(&self.path);
+		}
+	}
+}
+
+impl Default for Going {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 /// Something that waits for the disk.
 pub enum Job {
 	Write(Which, Sheet),
 	Stamps(Batch),
 	Name(Whole),
-	Remove(Vec<Arc<Path>>),
+	Remove(Going),
 }
 
 /// What came of it.
@@ -253,11 +314,10 @@ pub enum Filed {
 	Wrote(Which, Sheet, Result<(), Error>),
 	/// Each stamp, and whether it's written.
 	Stamped(Vec<(Stamp, Result<(), Error>)>),
-	/// The file of this hash is named as one held, or isn't.
-	Named(Hash, Result<(), Error>),
-	/// The list is empty, to be filled again. (If one couldn't be, it goes as the node
-	/// starts again.)
-	Removed(Vec<Arc<Path>>),
+	/// The file of this hash is named as one held, or isn't; and what it was named by.
+	Named(Hash, Names, Result<(), Error>),
+	/// The list is empty, to be filled again.
+	Removed(Going),
 }
 
 impl Job {
@@ -271,13 +331,12 @@ impl Job {
 			Self::Stamps(batch) => Filed::Stamped(batch.write()),
 			Self::Name(whole) => {
 				let hash = whole.hash;
-				Filed::Named(hash, whole.name_it())
+				let (names, named) = whole.name_it();
+				Filed::Named(hash, names, named)
 			}
-			Self::Remove(mut paths) => {
-				for path in paths.drain(..) {
-					let _ = platform::remove_file(&path);
-				}
-				Filed::Removed(paths)
+			Self::Remove(mut going) => {
+				going.remove();
+				Filed::Removed(going)
 			}
 		}
 	}
@@ -443,8 +502,12 @@ mod tests {
 		jobs.try_send(Job::Write(Which::Leaves, note.sheet(0).unwrap()))
 			.ok()
 			.unwrap();
-		let paths = gone.iter().map(|path| Arc::from(path.as_path()));
-		jobs.try_send(Job::Remove(paths.collect())).ok().unwrap();
+		let mut going = Going::new();
+		let [first, never, _] = &gone;
+		going.files.push(Gone::At(first.as_path().into()));
+		going.files.push(Gone::At(never.as_path().into()));
+		going.files.push(Gone::In(dir.as_path().into(), 2));
+		jobs.try_send(Job::Remove(going)).ok().unwrap();
 		drop(jobs);
 		let thread = spawn(orders, move |filed| told.send(filed).unwrap());
 		thread.join().unwrap();

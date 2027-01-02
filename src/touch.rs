@@ -8,7 +8,7 @@
 //! (Asking for zeroed memory isn't enough: the OS knows new pages are zero,
 //! so nobody writes them.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::hint::black_box;
 
@@ -26,6 +26,19 @@ pub fn vec<T: Clone>(vec: &mut Vec<T>, value: T) {
 	// So the compiler can't leave out writes nothing reads.
 	black_box(vec.as_mut_slice());
 	vec.clear();
+}
+
+/// Room for `len` of them, written once all over with `value`, and empty.
+pub fn room<T: Clone>(len: usize, value: T) -> Vec<T> {
+	let mut room = Vec::with_capacity(len);
+	vec(&mut room, value);
+	room
+}
+
+/// The same, to take from either end.
+pub fn deque<T: Clone>(len: usize, value: T) -> VecDeque<T> {
+	// (It's the same room: nothing is copied.)
+	VecDeque::from(room(len, value))
 }
 
 /// `len` bytes of zeros, written once so they're there (but in the crate's
@@ -75,6 +88,20 @@ pub fn map<K: Hash + Eq, V>(
 mod tests {
 	use super::*;
 	use crate::test_support::allocations_during;
+
+	#[test]
+	fn rooms_are_empty_and_have_what_was_asked_for() {
+		let mut room = room(5, 7u32);
+		let mut deque = deque(9, [1u8; 3]);
+		assert!(room.is_empty() && deque.is_empty());
+		let used = allocations_during(|| {
+			(0..5).for_each(|n| room.push(n));
+			(0..9).for_each(|n| deque.push_back([n; 3]));
+			deque.pop_front();
+			deque.push_front([9; 3]);
+		});
+		assert_eq!((used, room.len(), deque.len()), (0, 5, 9));
+	}
 
 	#[test]
 	fn everything_is_left_empty_with_the_same_room() {

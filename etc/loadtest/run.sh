@@ -42,8 +42,10 @@ scenario=mempool
 has=()
 #
 # What's small (a payment, a ping) is answered within 15 ms, whatever else goes on. The
-# limit is what docs/threads.md asks for on shared machines.
-all_limits=(--small-wait 250ms --lost 0 --ended 0 --unanswered 50)
+# limit is what docs/threads.md asks for on shared machines. And the node takes its memory
+# as it starts: the payments of two minutes are 23 MB, which it would grow by otherwise. (It
+# grows by 0 to 2 MB.)
+all_limits=(--small-wait 250ms --lost 0 --ended 0 --unanswered 50 --grown 8)
 limits=(--longest-wait 3s --block-told 2s --tx-told 2s "${all_limits[@]}")
 
 # With full blocks, 24 hosts take 2 MB each, 8 at a time, a second or two each. The
@@ -238,8 +240,8 @@ mkdir -p target/older
 git -C ../.. archive "$commit" | tar -x -m -C target/older
 older=target/older-node/release/tabminer
 # In turn, so what else the machine does is as likely to slow either. (How slow
-# the older one is doesn't matter here. If anything else was wrong with it, it has
-# no numbers.)
+# the older one is doesn't matter here, nor how much it grows. If anything else was wrong
+# with it, it has no numbers.)
 if grep -qs -- '"--no-proofs"' target/older/src/config.rs; then
 	build target/older target/older-node
 	play "$older" older-1 || true

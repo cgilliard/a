@@ -957,14 +957,19 @@ mod tests {
 			}
 		}
 
-		/// The next packet, which is to be `kind`, from the host `ours`.
+		/// The next packet that's `kind`, from the host `ours`. What else comes before it
+		/// is for later: what a host does at a time of its own may come between the
+		/// answers it gives, if this machine is slow.
 		fn expect(&mut self, ours: u8, kind: Type) -> (Header, Vec<u8>) {
-			while self.kept.is_empty() {
+			let is =
+				|(from, header, _): &(u8, Header, Vec<u8>)| (*from, header.kind) == (ours, kind);
+			loop {
+				if let Some(at) = self.kept.iter().position(is) {
+					let (_, header, bytes) = self.kept.remove(at).expect("there");
+					return (header, bytes);
+				}
 				self.take();
 			}
-			let (from, header, bytes) = self.kept.pop_front().unwrap();
-			assert_eq!((from, header.kind), (ours, kind));
-			(header, bytes)
 		}
 
 		fn send(&self, ours: u8, packet: &[u8]) {

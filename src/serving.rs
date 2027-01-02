@@ -96,7 +96,7 @@ impl<D: Disk> Reads<D> {
 			Asked::Leaves(_) | Asked::File(_) => {
 				let read = self
 					.aux
-					.as_ref()
+					.as_mut()
 					.map_or(Ok(None), |(leaves, files)| match what.asked {
 						Asked::Leaves(at) => leaves.answer(&what.id, at, bytes),
 						Asked::File(part) => files.answer(&what.id, part, bytes),

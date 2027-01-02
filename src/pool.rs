@@ -78,9 +78,11 @@ use crate::sphincs::{self, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
 use crate::state::Reading;
 use crate::state_tree::{OUTPUT, Output, Pages};
 use crate::table::Table;
+use crate::touch;
 use crate::transaction::{self, Address, COUNTS, INPUT, POLICY, SIGNER, Transaction};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// What a node relays and keeps: none of it a rule of blocks.
@@ -293,7 +295,7 @@ impl Seen {
 	fn new(most: usize) -> Self {
 		Self {
 			table: Table::new(most),
-			order: VecDeque::with_capacity(most),
+			order: touch::deque(most, [0; 32]),
 			most,
 		}
 	}
@@ -336,12 +338,22 @@ struct Shelved {
 	state: u64,
 }
 
+impl Shelved {
+	/// None: what a room is first written with.
+	const NONE: Self = Self {
+		id: [0; 32],
+		at: 0,
+		len: 0,
+		state: 0,
+	};
+}
+
 impl Shelf {
 	fn new(size: usize) -> Self {
 		Self {
-			bytes: vec![0; size],
+			bytes: touch::zeros(size),
 			size,
-			kept: VecDeque::with_capacity(size / PAYMENT + 1),
+			kept: touch::deque(size / PAYMENT + 1, Shelved::NONE),
 			end: 0,
 		}
 	}
@@ -402,15 +414,23 @@ struct Waiting {
 	from: Host,
 }
 
+impl Waiting {
+	/// None: what a room is first written with.
+	const NONE: Self = Self {
+		shelved: Shelved::NONE,
+		from: (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+	};
+}
+
 impl Early {
 	fn new(size: usize) -> Self {
 		let most = size / PAYMENT + 1;
 		Self {
-			bytes: vec![0; 2 * size],
+			bytes: touch::zeros(2 * size),
 			size,
-			kept: Vec::with_capacity(most),
+			kept: touch::room(most, Waiting::NONE),
 			end: 0,
-			shares: Vec::with_capacity(most),
+			shares: touch::room(most, (Waiting::NONE.from, 0)),
 		}
 	}
 
@@ -555,7 +575,7 @@ impl Room {
 		Self {
 			size,
 			held: 0,
-			cells: vec![0; cells * CELL],
+			cells: touch::zeros(cells * CELL),
 			next: (1..=cells as u32).collect(),
 			free: 0,
 			places: Table::new(most),
@@ -805,15 +825,16 @@ impl<H: sphincs::Params<Signature = [u8; SIGNATURE_SIZE]>> Pool<H> {
 			named: Table::new(names_most),
 			names: 0,
 			names_most,
-			heap: Vec::with_capacity(most),
+			heap: touch::room(most, 0),
 			seen: Seen::new((size / BYTES_AN_ID_SEEN).max(1024)),
 			shelf: Shelf::new(size / SHELF_PART),
 			early: Early::new((size / EARLY_PART).max(rules.max_tx)),
-			replaced: Vec::with_capacity(
+			replaced: touch::room(
 				(spent_most + rules.max_tx / name::UPDATE_BYTES).min(most),
+				0,
 			),
-			evicted: Vec::with_capacity(most),
-			text: vec![0; rules.max_tx],
+			evicted: touch::room(most, 0),
+			text: touch::zeros(rules.max_tx),
 			signatures: PhantomData,
 		}
 	}

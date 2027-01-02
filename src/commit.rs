@@ -124,6 +124,7 @@ use crate::field::F;
 use crate::merkle::{self, LEAF_MOST, Tree};
 use crate::multilinear::{eq_table, fold, halve};
 use crate::par::{self, LEAST};
+use crate::touch;
 use crate::transcript::Transcript;
 
 /// What a query is worth, in millionths of a bit, when a codeword is
@@ -352,10 +353,12 @@ impl Opening {
 			nonces: Vec::with_capacity(params.rounds() + 2),
 			roots: Vec::with_capacity(trees - 1),
 			last: Vec::with_capacity(1 << (params.variables - params.rounds())),
-			leaves: (0..trees).map(|t| Vec::with_capacity(leaves(t))).collect(),
-			paths: (0..trees).map(|t| Vec::with_capacity(path(t))).collect(),
-			joined: Vec::with_capacity(joined),
-			joined_path: Vec::with_capacity(joined_path),
+			leaves: (0..trees)
+				.map(|t| touch::room(leaves(t), F::ZERO))
+				.collect(),
+			paths: (0..trees).map(|t| touch::room(path(t), [0; 32])).collect(),
+			joined: touch::room(joined, F::ZERO),
+			joined_path: touch::room(joined_path, [0; 32]),
 		}
 	}
 

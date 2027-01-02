@@ -212,13 +212,13 @@ impl Relay {
 			waits: vec![Wait::NONE; WAITING],
 			free_waits: (0..WAITING as u16).rev().collect(),
 			index: Table::new(WAITING),
-			queue: VecDeque::with_capacity(WAITING),
+			queue: touch::deque(WAITING, 0),
 			rooms: vec![None; ROOMS],
 			bytes,
 			asks: 0,
 			// (Not the one others make their ids with, if they have it too.)
 			key: blake3::derive_key("tabminer 2026-12-29 ids of asks for transactions", key),
-			fresh: VecDeque::with_capacity(FRESH),
+			fresh: touch::deque(FRESH, ([0; 32], 0)),
 			have_at: 0,
 			entries: Vec::with_capacity(HAVE_MOST),
 		}

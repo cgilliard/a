@@ -4343,7 +4343,8 @@ mod tests {
 		let over = sim
 			.run_until(begun + 120 * SECOND, |world| world.over)
 			.expect("it came");
-		sim.world.file.take().unwrap().whole().name_it().unwrap();
+		let (_, named) = sim.world.file.take().unwrap().whole().name_it();
+		named.unwrap();
 		let hex = crate::mining::Hex(&kept.hash).to_string();
 		assert!(std::fs::read(dir.join(hex)).unwrap() == kept.file);
 		std::fs::remove_dir_all(&dir).unwrap();
