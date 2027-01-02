@@ -9,6 +9,10 @@
 //! `TABMINER_BENCH_OUTPUTS` says how many unspent outputs there are: 2 million
 //! if not set, and 180 million in CI, about as many as Bitcoin has. Each takes
 //! about 70 bytes of disk, under `target/tmp`, removed after.
+//! `TABMINER_BENCH_EVER` says how many outputs there have been for each that's
+//! unspent, so how far apart they are: 18 if not set, as Bitcoin has after 17 years.
+//! After 1,000 years of full blocks it's 7,500 with as many unspent: each is then in a
+//! piece of the state of its own.
 //! `TABMINER_BENCH_READERS` says how many threads read pages ahead (see
 //! `read_ahead`); 0 is without. `TABMINER_BENCH_PASTS` says how many pasts
 //! (see `past`) are kept while the blocks are taken, as a node that serves
@@ -36,14 +40,14 @@ use std::time::{Duration, Instant};
 use tabminer::page_file::Disk;
 use tabminer::past::PASTS;
 use tabminer::state::{self, MAX_BODY, READERS, Reader, State, StateChange, Verified};
-use tabminer::state_tree::{OUTPUT, Output};
+use tabminer::state_tree::{HEIGHT, OUTPUT, Output};
 
 /// What a block has room for besides its proof, in bytes: the most a body
 /// may be, so the most changes a block may have.
 const BLOCK: usize = MAX_BODY;
 const INPUT: usize = 6;
-/// How many outputs there have been for each that's unspent.
-const EVER: u64 = 18;
+/// How many outputs there have been for each that's unspent, if it isn't told.
+const EVER: usize = 18;
 
 /// The bytes of the file a block reads and writes, for `hard_disk`: offsets
 /// and lengths.
@@ -237,6 +241,8 @@ struct Chain {
 	/// How many outputs there were at first. The first blocks' are the
 	/// farthest apart, as most of them have been spent since.
 	first: u64,
+	/// How many there have been for each of those.
+	ever: u64,
 	/// How many have been added in all, and a bit for each that's spent.
 	outputs: u64,
 	gone: Vec<u64>,
@@ -248,14 +254,16 @@ struct Chain {
 	spent: Vec<u64>,
 }
 
-/// Where the `i`th of the `first` outputs is: between `EVER` * 2 positions on
-/// from the one before, at first, and the next one, at the end.
-fn position(i: u64, first: u64) -> u64 {
-	i + 2 * (EVER - 1) * i - (EVER - 1) * i * i / first
+/// Where the `i`th of the `first` outputs is, when there have been `ever` for each:
+/// between `ever` * 2 positions on from the one before, at first, and the next one, at
+/// the end.
+fn position(i: u64, (first, ever): (u64, u64)) -> u64 {
+	let less = u128::from(ever - 1) * u128::from(i) * u128::from(i) / u128::from(first);
+	i + 2 * (ever - 1) * i - less as u64
 }
 
 impl Chain {
-	fn new(first: u64, most_new: usize, blocks: usize) -> Self {
+	fn new((first, ever): (u64, u64), most_new: usize, blocks: usize) -> Self {
 		let mut rng = Rng(2);
 		let output = |_| std::array::from_fn(|_| rng.below(256) as u8);
 		let new = (0..most_new).map(output).collect();
@@ -263,6 +271,7 @@ impl Chain {
 		Self {
 			rng,
 			first,
+			ever,
 			outputs: first,
 			gone: vec![0; outputs.div_ceil(64)],
 			unspent: first,
@@ -293,11 +302,12 @@ impl Chain {
 				self.last.push(i);
 			}
 		}
-		let after_first = position(self.first - 1, self.first) + 1;
+		let of = (self.first, self.ever);
+		let after_first = position(self.first - 1, of) + 1;
 		self.spent.clear();
 		self.spent
 			.extend(self.last.iter().map(|i| match i.checked_sub(self.first) {
-				None => position(*i, self.first),
+				None => position(*i, of),
 				Some(later) => after_first + later,
 			}));
 		// As in a block: in order already.
@@ -477,6 +487,7 @@ fn setting(name: &str, default: usize) -> usize {
 #[ignore = "slow, and needs a lot of disk"]
 fn store_at_scale() {
 	let outputs = setting("TABMINER_BENCH_OUTPUTS", 2_000_000) as u64;
+	let ever = setting("TABMINER_BENCH_EVER", EVER) as u64;
 	let readers = setting("TABMINER_BENCH_READERS", READERS);
 	let pasts = setting("TABMINER_BENCH_PASTS", PASTS);
 	assert!(pasts <= PASTS);
@@ -488,6 +499,8 @@ fn store_at_scale() {
 	let spends = (Spent::Any, (BLOCK - OUTPUT) / INPUT, 1);
 	// Enough for the blocks below.
 	assert!(outputs >= 2_000_000);
+	// And room in the state for so many.
+	assert!(ever > 0 && ever * outputs < 1 << HEIGHT);
 
 	// On the disk the project is on: the temp directory may be in memory.
 	let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -495,17 +508,18 @@ fn store_at_scale() {
 	let path = TestFile(path);
 	let path = path.0.as_path();
 	report("outputs", outputs);
+	report("outputs there have been for each", ever);
 	report("threads reading ahead", readers);
 	report("pasts", pasts);
 
-	let mut chain = Chain::new(outputs, payments.2, 50);
+	let mut chain = Chain::new((outputs, ever), payments.2, 50);
 	state::create(path).unwrap();
 	let mut state = open(path, readers);
 	let start = Instant::now();
 	state
 		.fill(
 			outputs,
-			|i| position(i, outputs),
+			|i| position(i, (outputs, ever)),
 			|i| chain.new[i as usize % chain.new.len()],
 		)
 		.unwrap();

@@ -10,8 +10,10 @@ use crate::chain::Block;
 use crate::files::Named;
 use crate::log::{Line, Log, Way};
 use crate::traffic::Id;
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ops::RangeInclusive;
+use std::slice;
 use tabminer::aux_follow::{DEFAULTS, Follows};
 use tabminer::aux_tree::Position;
 use tabminer::domain::Hash;
@@ -27,6 +29,9 @@ const AWAY: RangeInclusive<u64> = 5..=100;
 /// the node has it.
 const TELLS_EVERY: u64 = 250;
 const TELLS_AT_ONCE: usize = 8;
+/// How long a new transaction takes to get to all the hosts that aren't to have it from
+/// the node, in milliseconds.
+const SPREADS: u64 = 2_000;
 /// How fast a block and a transaction are asked for, in bytes a second, and how
 /// many packets back to back.
 const BLOCK_PACE: (u32, u16) = (1 << 20, 4);
@@ -88,6 +93,9 @@ pub struct Stage {
 	log: Log,
 	pub dice: Dice,
 	hosts: Vec<Host>,
+	/// What the hosts are to tell the node of having: when, which host, and the
+	/// transactions' ids and lengths.
+	haves: BTreeMap<(u64, usize), Vec<(Hash, u32)>>,
 }
 
 impl Stage {
@@ -96,6 +104,7 @@ impl Stage {
 			log: Log::default(),
 			dice: Dice::new(seed),
 			hosts: Vec::new(),
+			haves: BTreeMap::new(),
 		}
 	}
 
@@ -143,13 +152,32 @@ impl Stage {
 	/// The `tellers` tell the node of `block`, and it takes it from the first of
 	/// them, and tells of it. When.
 	pub fn gives_block(&mut self, at: u64, tellers: &[usize], block: &Block) -> u64 {
+		self.gives_blocks(at, tellers, slice::from_ref(block))
+	}
+
+	/// The same of the chain that ends with `blocks`, one after the other: they tell of the
+	/// last, and the node, when it has them all.
+	pub fn gives_blocks(&mut self, at: u64, tellers: &[usize], blocks: &[Block]) -> u64 {
+		let last = blocks.last().expect("a block");
 		for (n, &host) in tellers.iter().enumerate() {
 			let to = self.hosts[host].node;
 			let after = if n == 0 { 0 } else { self.dice.of(0..=500) };
-			self.came(at + after, host, &block.tip(to));
+			self.came(at + after, host, &last.tip(to));
 		}
-		let mut out = [0; MAX_PACKET_SIZE];
 		let host = tellers[0];
+		let mut now = at;
+		for block in blocks {
+			now = self.fetches(now, host, block);
+		}
+		// (One host's enough: what the tool goes by is when it first did.)
+		let told = now + 1;
+		self.sent(told, host, &last.tip(self.hosts[host].ours));
+		told
+	}
+
+	/// The node takes `block` from `host`, from `at` on. When it has it.
+	fn fetches(&mut self, at: u64, host: usize, block: &Block) -> u64 {
+		let mut out = [0; MAX_PACKET_SIZE];
 		let mut now = at + 1;
 		for runs in runs(packet::parts_of(block.bytes.len())) {
 			let (id, to) = (self.dice.bytes(), self.hosts[host].ours);
@@ -162,10 +190,7 @@ impl Stage {
 				self.came(now, host, &out[..len]);
 			}
 		}
-		// (One host's enough: what the tool goes by is when it first did.)
-		let told = now + 1;
-		self.sent(told, host, &block.tip(self.hosts[host].ours));
-		told
+		now
 	}
 
 	/// The `takers` ask for all of `block`, which the node told of at `told`.
@@ -281,16 +306,20 @@ impl Stage {
 		self.came(at, host, &ask(id, to, asked, (of, 0), FILE_PACE, run));
 	}
 
-	/// The `tellers` tell the node of the transaction `tx`, whose id is `id`. It
-	/// takes it from the first of them, and tells of it. When.
+	/// The `tellers` tell the node of the transaction `tx`, whose id is `id`: the first at
+	/// `at`, and the others as it gets to them, each with what else is new to it then. The
+	/// node takes it from the first of them, and tells of it. When.
 	pub fn gives_tx(&mut self, at: u64, tellers: &[usize], (id, tx): (Hash, &[u8])) -> u64 {
 		let mut out = [0; MAX_PACKET_SIZE];
-		for (n, &host) in tellers.iter().enumerate() {
-			let len = packet::have(self.hosts[host].node, &[(id, tx.len() as u32)], &mut out);
-			let after = if n == 0 { 0 } else { self.dice.of(0..=500) };
-			self.came(at + after, host, &out[..len]);
-		}
 		let host = tellers[0];
+		let len = packet::have(self.hosts[host].node, &[(id, tx.len() as u32)], &mut out);
+		self.came(at, host, &out[..len]);
+		for &host in &tellers[1..] {
+			let after = self.dice.of(0..=SPREADS);
+			let when = (at + after).next_multiple_of(TELLS_EVERY) + host as u64 % TELLS_EVERY;
+			let haves = self.haves.entry((when, host)).or_default();
+			haves.push((id, tx.len() as u32));
+		}
 		let asked = self.dice.bytes();
 		let packet = ask(
 			asked,
@@ -339,6 +368,13 @@ impl Stage {
 
 	/// The log, which ends at `at` with every host still there.
 	pub fn ends(mut self, at: u64) -> Log {
+		let mut out = [0; MAX_PACKET_SIZE];
+		for ((when, host), held) in std::mem::take(&mut self.haves) {
+			for held in held.chunks(HAVE_MOST) {
+				let len = packet::have(self.hosts[host].node, held, &mut out);
+				self.came(when, host, &out[..len]);
+			}
+		}
 		for host in 0..self.hosts.len() {
 			let nonce = self.dice.bytes();
 			self.came(at, host, &packet::ping(self.hosts[host].node, nonce));

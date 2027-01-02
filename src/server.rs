@@ -13,7 +13,7 @@ use crate::networking::{NetworkThread, Parts, Queue};
 use crate::packet::{self, GET_PEERS_SIZE, Header, MAX_PACKET_SIZE, MAX_PEERS, NO_ECHO, Type};
 #[cfg(not(test))]
 use crate::panic_log;
-use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply, State};
+use crate::peers::{Cookie, HelloEvent, OurAddress, Peers, PingReply};
 use crate::platform;
 use crate::rand::Rng;
 use crate::request::Request;
@@ -759,9 +759,12 @@ impl Server {
 				self.reply(request, &reset, Type::Reset);
 				return Err(reason);
 			}
-			HelloEvent::Connected if self.debug => {
-				self.logger.log_all(format_args!("connected to {from}"));
-			}
+			HelloEvent::Connected if self.debug => match outcome.let_go {
+				None => self.logger.log_all(format_args!("connected to {from}")),
+				Some(gone) => (self.logger).log_all(format_args!(
+					"connected to {from}, and let {gone} go for it"
+				)),
+			},
 			_ => {}
 		}
 		if let Some((our_id, echo)) = outcome.reply {
@@ -932,7 +935,8 @@ impl Server {
 		Ok(Handled::Logged)
 	}
 
-	/// Of blocks and headers, from a connected peer: to the network thread.
+	/// For another thread, from a connected peer: to its queue, unless the peer sends more
+	/// than it may (see `Peers::on_message`).
 	///
 	/// A `TIP` from an address we have no entry for (we restarted, say) is
 	/// answered as a stranger's `PING` is: with a header-only `RESET`
@@ -943,16 +947,18 @@ impl Server {
 	/// without amplification; and anyone can forge a `TIP`, so it isn't
 	/// request-logged.
 	fn on_chain_packet(&mut self, request: &mut Request) -> Result<Handled, &'static str> {
-		let state = self.peers.lock().unwrap().state(&request.from);
-		match state {
-			Some(State::Connected) => {}
-			None if request.header.kind == Type::Tip => {
-				let reset = Header::single(Type::Reset, request.header.id).to_bytes();
-				self.reply(request, &reset, Type::Reset);
-				return Ok(Handled::Unlogged);
-			}
-			_ => return Err("not connected"),
+		let challenge = packet::challenge_in(&request.header, request.packet);
+		let (passed, state) = {
+			let mut peers = self.peers.lock().unwrap();
+			let passed = peers.on_message(&request.from, challenge, request.start);
+			(passed, peers.state(&request.from))
+		};
+		if state.is_none() && request.header.kind == Type::Tip {
+			let reset = Header::single(Type::Reset, request.header.id).to_bytes();
+			self.reply(request, &reset, Type::Reset);
+			return Ok(Handled::Unlogged);
 		}
+		passed?;
 		self.chain.packet(request.packet, request.from)?;
 		Ok(Handled::Queued)
 	}
@@ -2538,6 +2544,36 @@ mod tests {
 		// Neither is answered: the next it gets is what's sent after.
 		server.socket.send_to(b"no more", peer_addr).unwrap();
 		assert_eq!(next_packet(&peer).0, b"no more");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// What a peer sends for other threads goes to their queues, which all peers share: no
+	/// more of it than it may send, and nothing that someone else may have sent.
+	#[test]
+	fn a_peer_cant_fill_the_queues() {
+		let dir = temp_dir("allowance");
+		let mut server = bind(&dir, true);
+		let (peer, now) = (client(), Instant::now());
+		let addr = address_of(&peer);
+		let hello = packet::hello([9; 16], NO_ECHO);
+		server.on_packet(&hello, addr, now);
+		let ours = next_reply(&peer).0.id;
+		server.on_packet(&packet::hello([9; 16], ours), addr, now);
+		assert!(server.peers.lock().unwrap().is_connected(&addr));
+		server.on_packet(&packet(Type::Tip, [7; 16]), addr, now);
+		server.on_packet(&packet(Type::GetBlock, ours), addr, now);
+		for _ in 0..600 {
+			server.on_packet(&packet(Type::Tip, ours), addr, now);
+		}
+		drop(server);
+		let logged = logged(&dir);
+		let count = |kind: &str, why: &str| {
+			let line = format!("dropped {kind} from {addr}: {why}");
+			logged.iter().filter(|logged| **logged == line).count()
+		};
+		assert_eq!(count("TIP", "not carrying our challenge"), 1);
+		assert_eq!(count("GET_BLOCK", "not carrying our challenge"), 1);
+		assert_eq!(count("TIP", "over its allowance"), 600 - 512);
 		let _ = fs::remove_dir_all(dir);
 	}
 

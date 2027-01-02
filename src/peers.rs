@@ -3,7 +3,9 @@
 //!
 //! The reader and the timer thread share it behind one `Mutex`. Everything
 //! here is bookkeeping that takes nanoseconds: no system calls, allocation,
-//! logging, random numbers or hashing, so the lock is never held for long.
+//! logging, random numbers or hashing, so the lock is never held for long. (But
+//! for a stranger there's no place for: who's to go is looked for among all there
+//! are, which takes about 45 microseconds for 240 inbound peers. See `evict`.)
 //! Callers send whatever a call returns after unlocking. The current time
 //! is passed in, so tests can use a made-up clock.
 //!
@@ -38,12 +40,14 @@
 
 use crate::address_book::{AddressBook, MAX_ADDRESSES};
 use crate::bans::Bans;
+use crate::evict::{self, Rival};
 use crate::ip::{is_local, is_unusable, slash_16};
 use crate::packet::{MAX_ANNOUNCED, MAX_PEERS, NO_ECHO, NONCE_SIZE};
 use crate::seeds::MAX_SEED_ADDRESSES;
 use crate::stats::Counters;
 use crate::touch;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -98,6 +102,20 @@ pub const RESTART_GAP: Duration = Duration::from_secs(60);
 /// outage of a few minutes don't drop it. Bitcoin Core's timeout is also 20
 /// minutes.
 pub const DEAD_AFTER: Duration = Duration::from_secs(20 * 60);
+
+/// Messages for the other threads, but for what was asked for, are passed on from one peer
+/// no faster than this, 20,000 a second: the threads' queues are shared by all peers, and
+/// one that sends ever more would fill them. They take 60,000 a second of any kind and
+/// still answer everybody; and the busiest a peer has been, taking a whole state from a
+/// node on the same machine, is about 4,600 asks a second.
+pub const MESSAGE_RATE: Duration = Duration::from_micros(50);
+
+/// As many at once: half the shortest of those queues ([`crate::mempool::QUEUE`]).
+pub const MESSAGE_BURST: u32 = 512;
+
+/// If nobody could be let go for a stranger, whoever comes next in so long and would need
+/// the same isn't looked for: looking takes time, and it would be in vain.
+const NO_ROOM_FOR: Duration = Duration::from_secs(1);
 
 /// Our address, if we advertise it, goes to each outbound peer once
 /// connected (and again, see `ADVERTISE_AGAIN`), to each inbound one this
@@ -268,6 +286,12 @@ struct Peer {
 	their_id: [u8; 16],
 	/// When we last heard from the peer in a way that proved it was the peer.
 	last_heard: Instant,
+	/// Connected: when it last pinged us, or answered our `PING`, whichever it's to do; or
+	/// it connected. What else it sends doesn't show that it takes part.
+	last_beat: Instant,
+	/// Connected: when it last gave us a block, or a payment, that was new to us.
+	gave_block: Option<Instant>,
+	gave_payment: Option<Instant>,
 	/// Since when it's been in its state: connected, or being introduced to.
 	since: Instant,
 	/// The last introduction sent while introducing, or once connected, the
@@ -324,6 +348,8 @@ struct Peer {
 	/// "generic cell rate" token bucket in one field). An address is taken if
 	/// that's no more than `ANNOUNCE_BURST - 1` addresses ahead of now.
 	announce_at: Instant,
+	/// Its allowance of messages for the other threads, likewise: see `MESSAGE_RATE`.
+	message_at: Instant,
 }
 
 impl Peer {
@@ -349,6 +375,9 @@ impl Peer {
 			our_id,
 			their_id,
 			last_heard: now,
+			last_beat: now,
+			gave_block: None,
+			gave_payment: None,
 			since: now,
 			// A new connection's PING schedule starts now; an introduction is
 			// due at once.
@@ -366,6 +395,7 @@ impl Peer {
 			advertise_at: None,
 			advertised: 0,
 			announce_at: now + ANNOUNCE_RATE * (ANNOUNCE_BURST - ANNOUNCE_START),
+			message_at: now,
 		}
 	}
 
@@ -453,6 +483,15 @@ pub struct HelloOutcome {
 	/// A HELLO to send back: our challenge, and the echo.
 	pub reply: Option<([u8; 16], [u8; 16])>,
 	pub event: HelloEvent,
+	/// Who was let go to make room for it (see [`crate::evict`]).
+	pub let_go: Option<SocketAddrV4>,
+}
+
+/// Something a peer gave us that was new to us, and hard to make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gave {
+	Block,
+	Payment,
 }
 
 /// A connected peer, as the network thread knows it: its address; our
@@ -691,6 +730,30 @@ pub struct Peers {
 	/// each peer and its challenge, to be told with a `GOODBYE` at the
 	/// timer's next pass (`due`). At most `max_entries`.
 	goodbyes: Vec<(SocketAddrV4, [u8; 16])>,
+	/// Who may be let go for a stranger (kept only so it doesn't allocate), and by what
+	/// some networks' peers are safe then: nobody else knows which.
+	rivals: Vec<Rival>,
+	nets: RandomState,
+	/// When nobody was found last, by a hash of what there was no room for.
+	no_room: [Option<Instant>; 64],
+}
+
+/// Which limit there's no more room in for a stranger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Full {
+	Ip,
+	Net,
+	All,
+}
+
+impl Full {
+	fn reason(self) -> &'static str {
+		match self {
+			Self::Ip => "too many from this IP",
+			Self::Net => "too many from this network",
+			Self::All => "too many inbound peers",
+		}
+	}
 }
 
 /// Inbound connections per IP address and per /16 network, kept up to date
@@ -804,6 +867,9 @@ impl Peers {
 			announce: Vec::with_capacity(ANNOUNCE_QUEUE),
 			bans: Bans::new(),
 			goodbyes: Vec::with_capacity(max_entries),
+			rivals: Vec::with_capacity(limits.max_inbound()),
+			nets: RandomState::new(),
+			no_room: [None; 64],
 		}
 	}
 
@@ -832,8 +898,10 @@ impl Peers {
 	/// Handles a `GOODBYE`: a connected peer dropped us on purpose. It must
 	/// carry our challenge, which nobody off the path knows, so a forged one
 	/// changes nothing. The connection is dropped at once, as a `RESET` drops
-	/// it (a fixed peer is introduced to again). Never answered. Returns
-	/// whether it was a fixed peer, or why it's dropped.
+	/// it; but it didn't want us, so it isn't asked again at once: a fixed peer
+	/// is introduced to again at the slowest pace, and an address that was dialed
+	/// waits like one that's full. Never answered. Returns whether it was a fixed
+	/// peer, or why it's dropped.
 	pub fn on_goodbye(
 		&mut self,
 		from: &SocketAddrV4,
@@ -847,8 +915,13 @@ impl Peers {
 		if id != peer.our_id {
 			return Err("not carrying our challenge");
 		}
-		let fixed = peer.kind == Kind::Fixed;
+		let (fixed, dialed) = (peer.kind == Kind::Fixed, peer.kind == Kind::Dialed);
 		self.drop_entry(from, now);
+		if dialed {
+			self.book.refused(from, now);
+		} else if let Some(peer) = self.map.get_mut(from) {
+			(peer.attempts, peer.last_sent) = (SLOWEST_RETRY, Some(now));
+		}
 		Ok(fixed)
 	}
 
@@ -918,6 +991,32 @@ impl Peers {
 
 	pub fn state(&self, addr: &SocketAddrV4) -> Option<State> {
 		self.map.get(addr).map(|p| p.state)
+	}
+
+	/// A message for another thread came from `from`, with `challenge` if its kind carries
+	/// one: whether it's to be passed on, or why not. It must be from a connected peer. One
+	/// that carries a challenge must carry ours to it, so nobody can send it in its name;
+	/// and it uses up some of its allowance (`MESSAGE_RATE`). The others answer what was
+	/// asked for: who asked tells whether they do.
+	pub fn on_message(
+		&mut self,
+		from: &SocketAddrV4,
+		challenge: Option<[u8; 16]>,
+		now: Instant,
+	) -> Result<(), &'static str> {
+		let peer = connected(&mut self.map, from)?;
+		let Some(challenge) = challenge else {
+			return Ok(());
+		};
+		if challenge != peer.our_id {
+			return Err("not carrying our challenge");
+		}
+		let due = peer.message_at.max(now);
+		if due.saturating_duration_since(now) > MESSAGE_RATE * (MESSAGE_BURST - 1) {
+			return Err("over its allowance");
+		}
+		peer.message_at = due + MESSAGE_RATE;
+		Ok(())
 	}
 
 	/// Handles a HELLO from `from` carrying `id` and `echo`, with the reader's
@@ -1000,7 +1099,7 @@ impl Peers {
 			// rest of its GET_PEERS_TRIES answers.)
 			State::Connected => {
 				peer.their_id = id;
-				peer.last_heard = now;
+				(peer.last_heard, peer.last_beat) = (now, now);
 				peer.intro_answered = None;
 				took_us(peer, from, now, &self.stats, &mut self.book);
 				if matches!(peer.kind, Kind::Fixed | Kind::Dialed) {
@@ -1044,8 +1143,9 @@ impl Peers {
 	}
 
 	/// A stranger echoed a good cookie (`our_id`): it becomes an inbound
-	/// connection, if there's room and neither its IP nor its /16 is over
-	/// its limit.
+	/// connection. If there's no room, or its IP or its /16 has all it may have,
+	/// another is let go for it, unless all of those are worth more
+	/// ([`crate::evict`]).
 	fn connect_stranger(
 		&mut self,
 		from: SocketAddrV4,
@@ -1053,25 +1153,94 @@ impl Peers {
 		our_id: [u8; 16],
 		now: Instant,
 	) -> HelloOutcome {
-		if self.stats.connections().inbound >= self.limits.max_inbound() {
-			return refused("too many inbound peers");
-		}
 		let ip = *from.ip();
-		if !is_local(ip) {
-			let (same_ip, same_16) = self.inbound_counts.get(ip);
-			if same_ip >= self.limits.max_inbound_per_ip {
-				return refused("too many from this IP");
-			}
-			if same_16 >= self.limits.max_inbound_per_16 {
-				return refused("too many from this network");
-			}
-		}
+		let let_go = match self.full_for(ip) {
+			None => None,
+			Some(full) => match self.make_room(ip, full, now) {
+				None => return refused(full.reason()),
+				gone => gone,
+			},
+		};
 		let mut peer = Peer::new(State::Connected, Kind::Inbound, our_id, their_id, now);
 		peer.start_advertising(now);
 		self.map.insert(from, peer);
 		self.stats.inbound_connected();
 		self.inbound_counts.add(ip);
-		outcome(None, HelloEvent::Connected)
+		HelloOutcome {
+			let_go,
+			..outcome(None, HelloEvent::Connected)
+		}
+	}
+
+	/// Which limit a stranger at `ip` would be over, if any: the narrowest first, as one
+	/// let go for it makes room in the others too.
+	fn full_for(&self, ip: Ipv4Addr) -> Option<Full> {
+		let limits = &self.limits;
+		if !is_local(ip) {
+			let (same_ip, same_16) = self.inbound_counts.get(ip);
+			if same_ip >= limits.max_inbound_per_ip {
+				return Some(Full::Ip);
+			}
+			if same_16 >= limits.max_inbound_per_16 {
+				return Some(Full::Net);
+			}
+		}
+		let all = self.stats.connections().inbound >= limits.max_inbound();
+		all.then_some(Full::All)
+	}
+
+	/// Lets an inbound peer go, for a stranger at `ip`: of those that count toward `full`.
+	/// It's told so with a `GOODBYE`. Who it was; `None` if none of them is to go.
+	fn make_room(&mut self, ip: Ipv4Addr, full: Full, now: Instant) -> Option<SocketAddrV4> {
+		let counts = |addr: &SocketAddrV4| match full {
+			Full::Ip => *addr.ip() == ip,
+			Full::Net => !is_local(*addr.ip()) && slash_16(*addr.ip()) == slash_16(ip),
+			Full::All => true,
+		};
+		let whose = match full {
+			Full::Ip => ip.octets(),
+			Full::Net => {
+				let [a, b] = slash_16(ip);
+				[a, b, 0, 0]
+			}
+			Full::All => [0; 4],
+		};
+		let at = self.nets.hash_one((full, whose)) as usize % self.no_room.len();
+		if too_soon(self.no_room[at], now, NO_ROOM_FOR) {
+			return None;
+		}
+		self.no_room[at] = Some(now);
+		let (limits, rivals) = (&self.limits, &mut self.rivals);
+		rivals.clear();
+		for (addr, peer) in &self.map {
+			if peer.kind == Kind::Inbound && counts(addr) && rivals.len() < rivals.capacity() {
+				let mut rival = Rival::new(*addr, peer.since);
+				rival.beat = peer.last_beat;
+				rival.rtt = peer.round_trip.map(|r| r.get().min);
+				(rival.block, rival.payment) = (peer.gave_block, peer.gave_payment);
+				rivals.push(rival);
+			}
+		}
+		let places = match full {
+			Full::Ip => limits.max_inbound_per_ip,
+			Full::Net => limits.max_inbound_per_16,
+			Full::All => limits.max_inbound(),
+		};
+		let gone = evict::let_go(rivals, (full == Full::All, places), &self.nets, now)?;
+		self.no_room[at] = None;
+		self.say_goodbye(&gone);
+		self.drop_entry(&gone, now);
+		Some(gone)
+	}
+
+	/// The peer at `addr` gave us `what`, which was new to us.
+	pub fn gave(&mut self, addr: &SocketAddrV4, what: Gave, now: Instant) {
+		if let Ok(peer) = connected(&mut self.map, addr) {
+			match what {
+				Gave::Block => peer.gave_block = Some(now),
+				Gave::Payment => peer.gave_payment = Some(now),
+			}
+		}
 	}
 
 	/// Handles a `PING`, returning the answer, which carries the same ID, or
@@ -1110,7 +1279,7 @@ impl Peers {
 		if too_soon(peer.last_ping_in, now, MIN_PING_GAP) {
 			return Err("too soon");
 		}
-		peer.last_heard = now;
+		(peer.last_heard, peer.last_beat) = (now, now);
 		peer.last_ping_in = Some(now);
 		// The pinger is there and knows us, so a probe of ours is moot.
 		peer.waiting_ping = None;
@@ -1144,7 +1313,7 @@ impl Peers {
 		}
 		peer.waiting_ping = None;
 		let rtt = now.saturating_duration_since(ping.at);
-		peer.last_heard = now;
+		(peer.last_heard, peer.last_beat) = (now, now);
 		let micros = StoredRoundTrip::micros(rtt);
 		peer.round_trip = Some(StoredRoundTrip {
 			last: micros,
@@ -1209,8 +1378,8 @@ impl Peers {
 
 	/// The timer's work, once a second: adds to `out` the introductions,
 	/// `PING`s, `GET_PEERS` and advertisements of our address that are
-	/// due, drops connected peers not heard
-	/// from in `DEAD_AFTER` (introducing to fixed peers again), and gives up on
+	/// due, drops connected peers that haven't pinged us, or answered our
+	/// `PING`s, in `DEAD_AFTER` (introducing to fixed peers again), and gives up on
 	/// dialed addresses that didn't answer, adding those events too. Adds at
 	/// most `max_due` items, so `out` never grows if it has that capacity.
 	///
@@ -1276,8 +1445,8 @@ impl Peers {
 				true
 			}
 			State::Connected => {
-				let quiet = now.saturating_duration_since(peer.last_heard);
-				if quiet >= DEAD_AFTER {
+				// (Whatever else it sends: it has the place to take part.)
+				if !too_soon(Some(peer.last_beat), now, DEAD_AFTER) {
 					out.push(Due::Dropped {
 						peer: to,
 						fixed: peer.kind == Kind::Fixed,
@@ -2169,7 +2338,11 @@ fn drop_inbound(stats: &Counters, counts: &mut InboundCounts, ip: Ipv4Addr) {
 }
 
 fn outcome(reply: Option<([u8; 16], [u8; 16])>, event: HelloEvent) -> HelloOutcome {
-	HelloOutcome { reply, event }
+	HelloOutcome {
+		reply,
+		event,
+		let_go: None,
+	}
 }
 
 fn refused(reason: &'static str) -> HelloOutcome {
@@ -2249,6 +2422,13 @@ mod tests {
 
 	fn answered(reply: ([u8; 16], [u8; 16])) -> HelloOutcome {
 		outcome(Some(reply), HelloEvent::Answered)
+	}
+
+	/// All that are connected answer our `PING`s, or ping us, as of `now`.
+	fn all_answer(a: &mut Peers, now: Instant) {
+		for peer in a.map.values_mut() {
+			(peer.last_heard, peer.last_beat) = (now, now);
+		}
 	}
 
 	/// Connects `a` (with B as a fixed peer, challenge `A_ID`) and `b` (to which A
@@ -3727,7 +3907,11 @@ mod tests {
 			assert_eq!(a.on_goodbye(&B, A_ID, now), Ok(true));
 			assert_eq!(a.state(&B), Some(State::Introducing));
 			assert_eq!(a.on_goodbye(&B, A_ID, now), Err("not connected"));
-			assert_eq!(due(&mut a, now), [Due::Hello { to: B, id: A_ID }]);
+			// It's introduced to again, but not at once: it didn't want us.
+			let soon = now + MAX_RETRY_INTERVAL - secs(1);
+			assert_eq!(due(&mut a, soon), []);
+			let later = now + MAX_RETRY_INTERVAL;
+			assert_eq!(due(&mut a, later), [Due::Hello { to: B, id: A_ID }]);
 		}
 
 		#[test]
@@ -5110,11 +5294,11 @@ mod tests {
 
 		#[test]
 		fn each_peer_is_told_our_address_three_times_then_daily() {
-			/// Whom `due` tells our address at `t`, every peer heard from
+			/// Whom `due` tells our address at `t`, every peer having answered
 			/// just now (so none is dropped for silence).
 			fn told(a: &mut Peers, t: Instant) -> Vec<(SocketAddrV4, SocketAddrV4)> {
 				for peer in a.map.values_mut() {
-					peer.last_heard = t;
+					(peer.last_heard, peer.last_beat) = (t, t);
 				}
 				advertised(a, t)
 			}
@@ -5191,9 +5375,7 @@ mod tests {
 	}
 
 	/// Holes the peer-to-peer security audit found, one test each, saying
-	/// what should happen. An ignored one still fails: its hole is open. Run
-	/// them with `cargo test audit -- --ignored`; a fix removes the
-	/// `ignore`.
+	/// what should happen. All are closed.
 	mod audit {
 		use super::*;
 
@@ -5355,8 +5537,8 @@ mod tests {
 					let none = std::iter::empty();
 					a.on_peers(addr, challenge(1), ELSEWHERE, none, now)
 						.unwrap();
-					a.map.get_mut(addr).unwrap().last_heard = t;
 				}
+				all_answer(&mut a, t);
 				let due = due_all(&mut a, t, NONCE);
 				due.contains(&Due::GetPeers {
 					to: honest(0),
@@ -5402,7 +5584,7 @@ mod tests {
 				for s in (60..24 * 3600).step_by(10) {
 					let now = start + secs(s);
 					if online && let Some(peer) = a.map.get_mut(&other) {
-						peer.last_heard = now;
+						(peer.last_heard, peer.last_beat) = (now, now);
 					}
 					a.dial(&[0], OUR_ID, now);
 					due_all(&mut a, now, NONCE);
@@ -5738,8 +5920,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11: deferred until there are blocks (inbound eviction)"]
-		#[cfg(not(coverage))]
 		fn neighbours_holding_connections_do_not_lock_a_node_out() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -5751,11 +5931,16 @@ mod tests {
 					HelloEvent::Connected
 				);
 			}
+			let later = now + secs(600);
+			all_answer(&mut a, later);
+			// One of theirs goes for it; who's from elsewhere, whoever's newest, doesn't.
+			connect_stranger(&mut a, honest(1), now + secs(500));
 			let victim = public(203, 0, 7, 7, 3737);
-			assert_eq!(
-				connect_stranger(&mut a, victim, now + secs(600)).event,
-				HelloEvent::Connected
-			);
+			let got = connect_stranger(&mut a, victim, later);
+			assert_eq!(got.event, HelloEvent::Connected);
+			assert_eq!(got.let_go.map(|gone| slash_16(*gone.ip())), Some([203, 0]));
+			assert_eq!(a.inbound_counts.get(*victim.ip()), (1, 8));
+			assert!(a.is_connected(&honest(1)) && a.is_connected(&victim));
 		}
 
 		#[test]
@@ -6109,8 +6294,6 @@ mod tests {
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11b: deferred until there are blocks (inbound eviction)"]
-		#[cfg(not(coverage))]
 		fn someone_behind_the_same_nat_does_not_lock_a_node_out() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
@@ -6118,26 +6301,312 @@ mod tests {
 				connect_stranger(&mut a, evil(port), now);
 			}
 			// The victim shares the attacker's public IP address.
-			let got = connect_stranger(&mut a, evil(3737), now + secs(600));
+			let later = now + secs(600);
+			all_answer(&mut a, later);
+			// (Who shares its /16 isn't of its IP.)
+			let neighbour = public(203, 0, 7, 7, 3737);
+			connect_stranger(&mut a, neighbour, now + secs(500));
+			let got = connect_stranger(&mut a, evil(3737), later);
 			assert_eq!(got.event, HelloEvent::Connected);
+			assert!([1, 2].map(evil).contains(&got.let_go.unwrap()));
+			assert_eq!(a.inbound_counts.get(*evil(1).ip()), (2, 3));
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11c: deferred until there are blocks (inbound eviction)"]
-		#[cfg(not(coverage))]
 		fn full_inbound_slots_do_not_lock_everyone_out() {
 			let now = Instant::now();
 			let mut a = node(&[], now);
 			for n in 0..DEFAULTS.max_inbound() as u8 {
 				connect_stranger(&mut a, public(9, n, 1, 1, 3737), now);
 			}
-			let got = connect_stranger(&mut a, honest(1), now + secs(600));
+			let later = now + secs(600);
+			all_answer(&mut a, later);
+			let got = connect_stranger(&mut a, honest(1), later);
 			assert_eq!(got.event, HelloEvent::Connected);
+			// It took the place of one of them, which is told so.
+			let gone = got.let_go.unwrap();
+			assert!(!a.is_connected(&gone) && a.is_connected(&honest(1)));
+			assert_eq!(a.stats.connections().inbound, DEFAULTS.max_inbound());
+			let told = due_all(&mut a, later, NONCE);
+			assert_eq!(told[0], Due::Goodbye { to: gone, id: A_ID });
+			let byes = told.iter().filter(|due| matches!(due, Due::Goodbye { .. }));
+			assert_eq!(byes.count(), 1);
+		}
+
+		/// Someone with addresses in as many networks as he likes connects from one after
+		/// the other, for a day, and all of them stay as long as they may. Who was here
+		/// before stays; and so does who came meanwhile and gives us blocks, or payments, or
+		/// is nearest.
+		#[test]
+		fn someone_with_many_addresses_pushes_out_only_himself() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			let before: Vec<_> = (1..=100).map(honest).collect();
+			for &addr in &before {
+				connect_stranger(&mut a, addr, start);
+			}
+			let (miner, payer, near) = (honest(200), honest(201), honest(202));
+			let mut count = 0;
+			for minute in 1..=24 * 60 {
+				let now = start + secs(60 * minute);
+				all_answer(&mut a, now);
+				for _ in 0..8 {
+					let got = connect_stranger(&mut a, spread(count), now);
+					let room = count < 140 || got.let_go.is_some();
+					assert!(got.event == HelloEvent::Connected && room, "{minute}");
+					count += 1;
+				}
+				if minute == 600 {
+					for addr in [miner, payer, near] {
+						assert_eq!(
+							connect_stranger(&mut a, addr, now).event,
+							HelloEvent::Connected
+						);
+					}
+					// It answers a PING in 5 ms.
+					let (nonce, at) = ([7; NONCE_SIZE], now);
+					let peer = a.map.get_mut(&near).unwrap();
+					peer.waiting_ping = Some(SentPing { at, nonce });
+					let id = peer.their_id;
+					let rtt = Duration::from_millis(5);
+					assert_eq!(a.on_pong(&near, id, nonce, now + rtt), Ok(rtt));
+				}
+				if minute >= 600 && minute % 5 == 0 {
+					a.gave(&miner, Gave::Block, now);
+					a.gave(&payer, Gave::Payment, now);
+				}
+				assert!(a.stats.connections().inbound <= DEFAULTS.max_inbound());
+			}
+			assert_eq!(a.stats.connections().inbound, DEFAULTS.max_inbound());
+			assert!(before.iter().all(|addr| a.is_connected(addr)));
+			assert!(a.is_connected(&miner), "who gives blocks");
+			assert!(a.is_connected(&payer), "who gives payments");
+			assert!(a.is_connected(&near), "who's nearest");
+			let gave = |addr| {
+				let peer = &a.map[addr];
+				(peer.gave_block.is_some(), peer.gave_payment.is_some())
+			};
+			assert_eq!((gave(&miner), gave(&payer)), ((true, false), (false, true)));
+			assert_eq!(gave(&near), (false, false));
+		}
+
+		/// Who's been let go may come again at once, from another port; but whoever came
+		/// stays a minute at least. So one host can't have us let go and take on peers as
+		/// fast as it can connect.
+		#[test]
+		fn one_host_makes_room_for_itself_once_a_minute() {
+			let start = Instant::now();
+			let mut a = node(&[], start);
+			let mut took = 0;
+			for second in 0..600 {
+				let now = start + secs(second);
+				all_answer(&mut a, now);
+				for n in 0..10 {
+					let got = connect_stranger(&mut a, evil(1 + 10 * second as u16 + n), now);
+					took += u32::from(got.event == HelloEvent::Connected);
+				}
+			}
+			assert!((10..=20).contains(&took), "{took}");
+		}
+
+		/// A peer that vanished keeps its place only as long as nobody needs it, if it was
+		/// here first, and gave blocks, too.
+		#[test]
+		fn who_vanished_makes_room_first() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			for n in 0..DEFAULTS.max_inbound() as u8 {
+				connect_stranger(&mut a, public(9, n, 1, 1, 3737), now + secs(u64::from(n)));
+			}
+			let vanished = public(9, 0, 1, 1, 3737);
+			a.gave(&vanished, Gave::Block, now);
+			let later = now + secs(600);
+			all_answer(&mut a, later);
+			a.map.get_mut(&vanished).unwrap().last_beat = later - secs(90);
+			let got = connect_stranger(&mut a, honest(1), later);
+			assert_eq!(got.let_go, Some(vanished));
+		}
+
+		/// Who pings us, answers our `PING` or restarts is there. Who's only heard of, which
+		/// anyone can see to who knows its address, may have vanished.
+		#[test]
+		fn a_ping_an_answer_and_a_restart_keep_a_place() {
+			let now = Instant::now();
+			let limits = Limits {
+				max_peers: 4,
+				max_outbound: 0,
+				..DEFAULTS
+			};
+			let mut a = Peers::new(limits, [].into_iter(), now, &Arc::default());
+			let [pings, answers, restarts, vanished] = [1, 2, 3, 4].map(honest);
+			for (n, addr) in [pings, answers, restarts, vanished].into_iter().enumerate() {
+				connect_stranger(&mut a, addr, now + secs(n as u64));
+			}
+			let later = now + secs(100);
+			assert_eq!(a.on_ping(&pings, B_ID, later), Ok(PingReply::Pong));
+			let (at, nonce) = (later, [7; NONCE_SIZE]);
+			a.map.get_mut(&answers).unwrap().waiting_ping = Some(SentPing { at, nonce });
+			assert!(a.on_pong(&answers, A_ID, nonce, later).is_ok());
+			a.on_hello(restarts, [9; 16], NO_ECHO, NO_COOKIE, later);
+			let got = a.on_hello(restarts, [9; 16], B_ID, NO_COOKIE, later);
+			assert_eq!(got.event, HelloEvent::Restarted { log: true });
+			a.map.get_mut(&vanished).unwrap().last_heard = later;
+			let got = connect_stranger(&mut a, honest(5), later);
+			assert_eq!(got.let_go, Some(vanished));
+		}
+
+		/// Of an IP's few places one is safe for blocks, and not as many as of all: or an IP
+		/// that gave some would keep them all, and the next node there have none.
+		#[test]
+		fn few_of_an_ips_places_are_safe() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let most = DEFAULTS.max_inbound_per_ip as u16;
+			for port in 1..=most {
+				connect_stranger(&mut a, evil(port), now);
+				a.gave(&evil(port), Gave::Block, now + secs(u64::from(port)));
+			}
+			let got = connect_stranger(&mut a, evil(most + 1), now + secs(60));
+			assert_eq!(got.event, HelloEvent::Connected);
+			assert!(a.is_connected(&evil(most)), "who gave the last");
+		}
+
+		/// Peers we dialed, and fixed ones, have places of their own: nobody's let go for a
+		/// stranger but another stranger.
+		#[test]
+		fn only_who_came_by_himself_is_let_go() {
+			let now = Instant::now();
+			let limits = Limits {
+				max_peers: 4,
+				max_outbound: 2,
+				..DEFAULTS
+			};
+			let fixed = public(9, 1, 1, 1, 3737);
+			let mut a = Peers::new(limits, [(fixed, OUR_ID)].into_iter(), now, &Arc::default());
+			a.on_hello(fixed, challenge(1), OUR_ID, NO_COOKIE, now);
+			a.address_book_mut().learned(honest(9), now);
+			a.dial(&[0], OUR_ID, now).unwrap();
+			a.on_hello(honest(9), challenge(1), OUR_ID, NO_COOKIE, now);
+			for addr in [honest(9), fixed] {
+				a.settle(&addr, now);
+				assert!(a.is_connected(&addr));
+			}
+			for n in 1..=5 {
+				let now = now + secs(600 * u64::from(n));
+				connect_stranger(&mut a, honest(n), now);
+				all_answer(&mut a, now);
+				assert!(a.is_connected(&honest(n)));
+				assert!(a.is_connected(&fixed) && a.is_connected(&honest(9)));
+			}
+			assert_eq!(a.stats.connections().inbound, 2);
+		}
+
+		/// Who's let go by a node that's full isn't back at once: it dials others first.
+		#[test]
+		fn who_was_let_go_goes_elsewhere() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			a.address_book_mut().learned(honest(1), now);
+			a.dial(&[0], OUR_ID, now).unwrap();
+			a.on_hello(honest(1), challenge(1), OUR_ID, NO_COOKIE, now);
+			a.settle(&honest(1), now);
+			let later = now + secs(600);
+			assert_eq!(a.on_goodbye(&honest(1), OUR_ID, later), Ok(false));
+			assert_eq!(a.stats.accepted(), 0);
+			let entry = a.address_book().get(&honest(1)).unwrap();
+			assert!(!entry.anchor && entry.tried && entry.attempts == 1);
+			let (soon, then) = (later + secs(599), later + secs(600));
+			assert_eq!(a.dial(&[0], OUR_ID, soon), None);
+			assert_eq!(a.dial(&[0], OUR_ID, then), Some(honest(1)));
+		}
+
+		/// If nobody is found who could go, nobody's looked for again for a second: not for
+		/// that IP, or network, or anybody if it's all places; but for others.
+		#[test]
+		fn who_could_go_is_looked_for_once_a_second() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let looked = |a: &mut Peers, addr: SocketAddrV4, now: Instant| {
+				a.rivals.clear();
+				let got = connect_stranger(a, addr, now);
+				assert_eq!(got.let_go, None);
+				!a.rivals.is_empty()
+			};
+			for n in 0..8 {
+				connect_stranger(&mut a, public(203, 0, n / 2, 1, u16::from(n)), now);
+			}
+			let (ip, net) = (public(203, 0, 1, 1, 99), public(203, 0, 77, 1, 99));
+			assert!(looked(&mut a, ip, now) && looked(&mut a, net, now));
+			assert!(!looked(&mut a, ip, now + Duration::from_millis(999)));
+			assert!(!looked(&mut a, net, now + Duration::from_millis(999)));
+			assert!(looked(&mut a, ip, now + secs(1)) && looked(&mut a, net, now + secs(1)));
+			assert!(looked(&mut a, public(203, 0, 2, 1, 99), now + secs(1)));
+			// One that came in the place of another is no reason to wait.
+			let later = now + secs(70);
+			for port in [99, 98] {
+				let addr = public(203, 0, 1, 1, port);
+				assert!(connect_stranger(&mut a, addr, later).let_go.is_some());
+			}
+		}
+
+		/// However fast a peer sends what other threads are to do, they get no more of it
+		/// than they can take beside all else: 512 at once, and then 20,000 a second.
+		#[test]
+		fn a_peer_has_so_many_messages_passed_on() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			let (flooder, other) = (honest(1), honest(2));
+			for addr in [flooder, other] {
+				connect_stranger(&mut a, addr, now);
+			}
+			let ours = Some(a.our_id(&flooder).unwrap());
+			let over = Err("over its allowance");
+			// Others can't use it up, nor those it didn't prove it sent.
+			for _ in 0..1_000 {
+				assert!(a.on_message(&flooder, Some([7; 16]), now).is_err());
+			}
+			for _ in 0..512 {
+				assert_eq!(a.on_message(&flooder, ours, now), Ok(()));
+			}
+			assert_eq!(a.on_message(&flooder, ours, now), over);
+			// What answers asks isn't counted; and the others have their own.
+			assert_eq!(a.on_message(&flooder, None, now), Ok(()));
+			assert_eq!(
+				a.on_message(&other, Some(a.our_id(&other).unwrap()), now),
+				Ok(())
+			);
+			// 100,000 a second, for a second.
+			let passed = (1..=100_000).filter(|n| {
+				let now = now + Duration::from_micros(10) * *n;
+				a.on_message(&flooder, ours, now).is_ok()
+			});
+			assert_eq!(passed.count(), 20_000);
+			// After a pause it has all it may have at once again, and no more.
+			let later = now + secs(60);
+			let passed = (0..1_000).filter(|_| a.on_message(&flooder, ours, later).is_ok());
+			assert_eq!(passed.count(), 512);
+			assert_eq!(a.on_message(&honest(3), ours, now), Err("not connected"));
 		}
 
 		#[test]
-		#[ignore = "audit P2P-11d: deferred until there are blocks (inbound eviction)"]
-		#[cfg(not(coverage))]
+		fn letting_go_allocates_nothing() {
+			let now = Instant::now();
+			let mut a = node(&[], now);
+			for n in 0..DEFAULTS.max_inbound() as u8 {
+				connect_stranger(&mut a, public(9, n, 1, 1, 3737), now);
+			}
+			let later = now + secs(600);
+			let strangers: Vec<_> = (1..=50).map(honest).collect();
+			let allocated = allocations_during(|| {
+				for &addr in &strangers {
+					let got = connect_stranger(&mut a, addr, later);
+					assert!(got.let_go.is_some());
+				}
+			});
+			assert_eq!(allocated, 0);
+		}
+
+		#[test]
 		fn a_peer_that_never_answers_a_ping_does_not_keep_its_slot() {
 			let start = Instant::now();
 			let mut a = node(&[], start);
@@ -6341,26 +6810,64 @@ mod tests {
 			p
 		}
 
-		fn round(seed: u64, steps: usize) {
+		/// How many were let go for a stranger.
+		fn round(seed: u64, steps: usize) -> usize {
+			let mut let_go = 0;
 			let mut r = FuzzRng::new(seed);
 			let mut now = Instant::now();
 			let mut p = any_table(&mut r, now);
 			let mut due = Vec::with_capacity(p.max_due());
+			// In half of them peers stay, so the table is full; in the others it's hardly
+			// ever, as they're gone again so soon.
+			let busy = r.one_in(2);
 			for _ in 0..steps {
 				now += match r.below(40) {
+					0 if busy => secs(r.next() % 100),
 					0 => Duration::from_secs(r.next() % 100_000),
 					1..=5 => secs(r.next() % 30),
 					6..=20 => Duration::from_millis(r.next() % 1500),
 					_ => Duration::ZERO,
 				};
-				step(&mut p, &mut r, now, &mut due);
+				let_go += usize::from(step(&mut p, (&mut r, busy), now, &mut due));
 				check(&p);
 			}
 			p.book.check_networks();
+			let_go
 		}
 
-		/// One message, or one of the timer's jobs.
-		fn step(p: &mut Peers, r: &mut FuzzRng, now: Instant, due: &mut Vec<Due>) {
+		/// A HELLO. Whether someone was let go for who sent it: who is makes room for one
+		/// stranger, and never is one we dialed, nor who just came.
+		fn says_hello(
+			p: &mut Peers,
+			from: SocketAddrV4,
+			(id, echo, cookie): ([u8; 16], [u8; 16], Cookie),
+			now: Instant,
+		) -> bool {
+			let was: Vec<_> = (p.map.iter())
+				.map(|(addr, x)| (*addr, x.kind, x.since, x.last_beat))
+				.collect();
+			let inbound = p.stats.connections().inbound;
+			let got = p.on_hello(from, id, echo, cookie, now);
+			let Some(gone) = got.let_go else {
+				return false;
+			};
+			let (_, kind, since, beat) = *was.iter().find(|was| was.0 == gone).unwrap();
+			assert_eq!((got.event, kind), (HelloEvent::Connected, Kind::Inbound));
+			assert!(now - since >= evict::LEAST_STAY || now - beat >= evict::SILENT_AFTER);
+			assert!(!p.map.contains_key(&gone) && p.map.contains_key(&from));
+			assert_eq!(p.stats.connections().inbound, inbound);
+			true
+		}
+
+		/// One message, or one of the timer's jobs. Whether someone was let go for a
+		/// stranger.
+		fn step(
+			p: &mut Peers,
+			(r, busy): (&mut FuzzRng, bool),
+			now: Instant,
+			due: &mut Vec<Due>,
+		) -> bool {
+			let mut let_go = false;
 			let mut buf = [0u8; MAX_PACKET_SIZE];
 			// Mostly from an address in the table, and mostly with what that
 			// peer would know.
@@ -6371,6 +6878,11 @@ mod tests {
 			} else {
 				known[r.below(known.len())]
 			};
+			// (Who's not in it comes more often, if it's to be full.)
+			if busy && r.one_in(4) {
+				let (from, id) = (any_addr(r), any_id(r));
+				return says_hello(p, from, (id, [7; 16], Cookie::Echoed(true)), now);
+			}
 			let entry = p.map.get(&from);
 			let (ours, theirs) = entry.map_or(([7; 16], [8; 16]), |x| (x.our_id, x.their_id));
 			let nonce = entry
@@ -6391,10 +6903,15 @@ mod tests {
 					} else {
 						Cookie::Echoed(!r.one_in(4))
 					};
-					p.on_hello(from, id, echo, cookie, now);
+					let_go = says_hello(p, from, (id, echo, cookie), now);
+				}
+				5 if r.one_in(3) => {
+					let what = [Gave::Block, Gave::Payment][r.below(2)];
+					p.gave(&from, what, now);
 				}
 				5 => drop(p.on_ping(&from, some_id(r), now)),
 				6 => drop(p.on_pong(&from, theirs, nonce, now)),
+				7 if busy && !r.one_in(20) => all_answer(p, now),
 				7 => drop(p.on_reset(&from, theirs, now)),
 				8 => {
 					let mut out = [from; MAX_PEERS];
@@ -6456,21 +6973,23 @@ mod tests {
 					loaded.check();
 				}
 			}
+			let_go
 		}
 
 		/// A taste of `fuzz_the_table` in every test run.
 		#[test]
 		fn the_table_agrees_with_itself_whatever_happens() {
-			for seed in 0..20 {
-				round(seed, 250);
-			}
+			let let_go: usize = (0..20).map(|seed| round(seed, 250)).sum();
+			assert!(let_go > 20, "{let_go} let go");
 		}
 
 		#[test]
 		#[ignore = "fuzz: slow, has its own CI job"]
 		#[cfg(not(coverage))]
 		fn fuzz_the_table() {
-			fuzz("peer table", |seed| round(seed, 1500));
+			fuzz("peer table", |seed| {
+				round(seed, 1500);
+			});
 		}
 	}
 }

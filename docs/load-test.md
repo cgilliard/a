@@ -258,8 +258,11 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 1. **Coins.** The first two blocks come before the load. The second splits the first's
    reward into a coin for each payment.
 2. **Payments** come at an even rate, 30 a second if not told otherwise. Each is told of
-   by 3 hosts and asked for by 15 others, once the node has told them of it. (A node
-   dials 16 of 240, so about as many ask a well-connected one.)
+   by half of the hosts, 120: of two nodes that are connected, whichever has it first
+   tells the other. One has it first, and the node takes it from that one; the others
+   follow within 2 s, each telling every quarter second of all that's new to it, as nodes
+   do. 15 more ask for it, once the node has told them of it. (A node dials 16 of 240, so
+   about as many ask a well-connected one.)
 3. **Blocks** come every 15 s, each with its reward and 8 of the payments that have
    waited longest. 24 hosts ask for each. Payments come far faster than blocks can take
    them, so the pool only grows, as it's to do under this load.
@@ -273,6 +276,7 @@ target/release/make mempool --rate 30 --for 3m --signatures kept.sigs mempool.lo
 | `--for 3m` | how long they come for |
 | `--blocks-every 15s` | how often a block comes |
 | `--mined 8` | payments in each block; 0 is a reward alone |
+| `--reorg 0` | how many blocks [a reorg](#a-long-reorg) undoes |
 | `--outputs 0` | how many outputs the chain begins with: the size of the state |
 | `--hosts 240` | how many are connected |
 | `--files 0` | new files of 1 MiB that each block names, up to 15 |
@@ -335,16 +339,40 @@ target/release/make blocks --files 15 --stamps 28326 --signatures kept.sigs file
 - All else is as in the log without, so the two can be compared. Each block adds 37 MB to
   the log.
 
+### A long reorg
+
+**[done]** `--reorg 30`, with either of the two: a longer chain comes, and the node has to
+undo 30 blocks and take 45 others, while payments go on as ever.
+
+```
+target/release/make blocks --reorg 30 --for 8m --signatures kept.sigs reorg.log
+```
+
+1. **10 s after the first payment** 30 blocks come at once. 8 hosts tell of the last, and
+   have them all: the node is that far behind, and takes them.
+2. **93 s later** a chain of 45 comes that goes on from before those 30. So the node has
+   3 s for each block before, and one more: too few would only mean that fewer are undone,
+   and `run.sh` fails then.
+3. **Blocks by themselves** come every 30 s from then on, and go on from the longer chain:
+   the first while the node is still going over to it. Only these have files and stamps.
+4. **Of the payments in the 30 blocks** every other one is in the 45. The rest have to be
+   among those the node has at the end: undone, they wait again.
+5. **Hosts behind:** 4 take both chains from the node, two blocks a second each.
+
+**New nodes sync meanwhile** (`run.sh --reorg`): two real ones, which have only the first
+state's root. They take the headers, the state and the blocks from the node under load, and
+have to come to its tip. The node's sync points are 8 blocks apart for that, not 144. The
+chains part below the point they begin with, so each may take the state again, from the new
+chain's.
+
 ### Others
 
 **[proposed]** Each is for one thing:
 
 | Scenario | Has |
 |---|---|
-| Reorgs | Full blocks, with a reorg of 3, 10 or 100 of them |
 | Larger files | More than 1 MiB each, as an operator may ask for |
 | Peers | Hosts coming, going, and vanishing |
-| Sync | Two new nodes taking the headers and the state |
 | Abuse | Floods, garbage, false blocks and transactions |
 | Steady | Three hosts that each ask for one small part, 50 times a second: their longest wait is anyone's |
 
@@ -361,6 +389,7 @@ what fails there can be run here.
 | Every push (`ci.yml`, "full pool") | two minutes of `make mempool` | a payment is lost, an answer is wrong, the pool isn't what it was to be, a connection is ended, or a limit in `run.sh` is passed |
 | Every push (`ci.yml`, "full blocks") | two minutes of `make blocks`, on a state of 2 million outputs, each block with 15 files and a full slot of stamps (`run.sh --full-blocks`) | the same, with limits of its own |
 | Every night (`scale.yml`, "full blocks, a large state") | ten minutes of the same on a state of 180 million outputs, by a node with 3 GB of memory (`run.sh --full-blocks --outputs 180000000 --memory 3G --for 10m`) | the same |
+| Every night (`scale.yml`, "a long reorg") | a reorg that undoes 30 full blocks for 45 others, on a state of 10 million outputs, with two new nodes that sync meanwhile (`run.sh --reorg 30 --outputs 10000000`) | the same; or the reorg takes over 5 minutes, or didn't undo 30 blocks; or a new node doesn't come to the same tip |
 | Every night (`scale.yml`, "full pool") | five minutes, twice each at today's node and at the one of a week ago, in turn | that, or today's is clearly slower or has clearly more memory |
 
 - **The limits** are in `run.sh`, above what's measured now: 3 s for the longest wait,
@@ -551,4 +580,6 @@ to wait for the disk. These spend what the log's first blocks made.
 6. **[done]** `make blocks`. It shows the node [stopping](#what-it-found) for each full
    block: that's the target for [threads](threads.md).
 7. **[done]** Files and stamps with the blocks.
-8. **[proposed]** The others, one at a time.
+8. **[done]** A long reorg, with new nodes that sync meanwhile. A test makes a small one,
+   of 2 blocks for 3, in CI.
+9. **[proposed]** The others, one at a time.

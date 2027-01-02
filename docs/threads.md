@@ -60,7 +60,8 @@ not what the rest of the node does meanwhile.
 4. **No lock is held during work.** A short mutex, held to copy a few hundred
    bytes, is the only kind there is, as for the peer table.
 5. **Every queue has a fixed size,** and one kind of work filling its queue never
-   drops another's.
+   drops another's. Nor does one peer: the reader passes on no more than 20,000 messages
+   a second of each (see [Reader](protocol.md#reader)).
 6. **No heap after startup** on these paths, as now.
 
 ## The threads

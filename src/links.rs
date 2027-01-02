@@ -9,7 +9,7 @@
 use crate::fetch::Micros;
 use crate::logger::{ERROR_INTERVAL, Logger, Throttle};
 use crate::packet::MAX_PACKET_SIZE;
-use crate::peers::{Link, Peers};
+use crate::peers::{Gave, Link, Peers};
 use crate::request_log::PacketLog;
 use crate::serve;
 use crate::touch;
@@ -204,6 +204,13 @@ impl Wire {
 			"Banned {addr} for {n} {unit}: it sent what isn't"
 		));
 	}
+
+	/// The peer at `slot` gave us `what`, which was new to us: `peers` is told.
+	pub fn gave(&mut self, slot: usize, what: Gave, peers: &Weak<Mutex<Peers>>) {
+		if let (Some(addr), Some(peers)) = (self.addrs[slot], peers.upgrade()) {
+			peers.lock().unwrap().gave(&addr, what, Instant::now());
+		}
+	}
 }
 
 impl serve::Out for Wire {
@@ -235,9 +242,55 @@ fn length(ban: Duration) -> (u64, &'static str) {
 	}
 }
 
+/// Whether it counts that the peer at slot 0 of the wire gave something, as `give` has it
+/// told: of two inbound peers, the newer then isn't the one let go for the next.
+#[cfg(test)]
+pub fn counts(give: impl FnOnce(Wire, Weak<Mutex<Peers>>)) -> bool {
+	use crate::peers::{Cookie, Limits};
+	use std::sync::Arc;
+	let limits = Limits {
+		max_peers: 3,
+		max_outbound: 0,
+		// (They're of one IP: then it's as told, whatever networks are safe.)
+		max_inbound_per_ip: 2,
+		max_inbound_per_16: 8,
+		enough_peers: 1,
+	};
+	let now = Instant::now();
+	let after = |secs| now + Duration::from_secs(secs);
+	let addr = |port| SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 1), port);
+	let peers = Peers::new(limits, [].into_iter(), now, &Default::default());
+	let peers = Arc::new(Mutex::new(peers));
+	let connect = |port: u16, at: Instant| {
+		let cookie = Cookie::Echoed(true);
+		let mut peers = peers.lock().unwrap();
+		peers.on_hello(addr(port), [port as u8; 16], [9; 16], cookie, at)
+	};
+	connect(1, now);
+	connect(2, after(5));
+	let logger = Logger::without_stderr(crate::logger::LogConfig::default()).unwrap();
+	let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+	let mut wire = Wire::new(2, socket, logger, None);
+	wire.addrs[0] = Some(addr(2));
+	give(wire, Arc::downgrade(&peers));
+	let gone = connect(3, after(70)).let_go;
+	assert!(gone == Some(addr(1)) || gone == Some(addr(2)));
+	gone == Some(addr(1))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn what_a_peer_gave_counts_at_the_table() {
+		assert!(!counts(|_, _| ()));
+		for what in [Gave::Block, Gave::Payment] {
+			assert!(counts(|mut wire, peers| wire.gave(0, what, &peers)));
+			// (Nobody's at that slot.)
+			assert!(!counts(|mut wire, peers| wire.gave(1, what, &peers)));
+		}
+	}
 
 	fn link(n: u8, theirs: u8) -> Link {
 		Link {

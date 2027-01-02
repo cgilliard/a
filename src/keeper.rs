@@ -58,7 +58,7 @@ use crate::header_sync::{self, Chain, HeaderSync, Told};
 use crate::mempool::{self, Mempool};
 use crate::mining::{Hex, Made, Post};
 use crate::packet::{self, MAX_PACKET_SIZE, MAX_SECTIONS, SectionHash, Tip, Type};
-use crate::peers::Link;
+use crate::peers::{Gave, Link};
 use crate::pool::{self, Pool, Texts};
 use crate::serving::Reads;
 use crate::stamp::{BRANCH, Stamp};
@@ -278,6 +278,10 @@ pub struct Keeper<P> {
 	world: World<P>,
 }
 
+/// Where the chain we go by ends: which it is of those synced, or begun after the store's
+/// tip, and its height there. The store's tip goes on only along one of those.
+type End = (u64, Option<u32>);
+
 /// All but fetching: what fetching acts on.
 struct World<P> {
 	rules: Rules,
@@ -326,6 +330,9 @@ struct World<P> {
 	moves: u64,
 	/// When our tip was last told to all; `None` if it's to be told now.
 	told_at: Option<Micros>,
+	/// The end of our chain ([`World::end`]) as the fetcher was last told which of the
+	/// peers' tips are of it.
+	told_to: End,
 	now: Micros,
 	/// The time, in seconds since the start of 1970.
 	secs: u64,
@@ -466,6 +473,7 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 			mines: false,
 			moves: 0,
 			told_at: None,
+			told_to: End::default(),
 			now: 0,
 			secs: 0,
 			failed: None,
@@ -807,6 +815,14 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> Keeper<P> {
 		}
 		world.go_on(out);
 		world.tidy(out);
+		let end = world.end();
+		if world.told_to != end {
+			world.told_to = end;
+			fetch.chain_moved(|tip, height| {
+				let ours = world.ours(height);
+				ours.is_some_and(|ours| ours.id() == *tip)
+			});
+		}
 		world.want_blocks(fetch);
 		let aux_wake = world.aux_poll(now, fetch, out);
 		let mut wake = fetch.poll(now, &mut Acting { world, out });
@@ -1688,6 +1704,11 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool> World<P> {
 		}
 	}
 
+	/// Where the chain we go by ends: another whenever it goes on, or goes another way.
+	fn end(&self) -> End {
+		(self.sync.which(), self.sync.tip())
+	}
+
 	/// The header of the chain we go by at `height`, if it's that high.
 	fn ours(&mut self, height: u32) -> Option<Header> {
 		let header = match self.sync.from() {
@@ -2437,6 +2458,10 @@ impl<P: FnMut(&[u8], &Hash, &Hash) -> bool, O: Out> fetch::Net for Acting<'_, P,
 		self.world.whole(id, block, self.out)
 	}
 
+	fn gave_block(&mut self, peer: usize) {
+		self.out.gave(peer, Gave::Block);
+	}
+
 	fn batch(&mut self, tip: &Hash, first: u32, headers: &[u8]) -> Batch {
 		if self.world.taking.is_swapping() {
 			// (They may be the last of a chain, which goes in `sync.dat` then.)
@@ -3144,6 +3169,7 @@ mod tests {
 		told: Option<StampsSent>,
 		packets: Vec<(usize, usize, [u8; MAX_PACKET_SIZE])>,
 		bans: Vec<usize>,
+		gave: Vec<(usize, Gave)>,
 		dials: Vec<SocketAddrV4>,
 		lines: Vec<String>,
 		quiet: bool,
@@ -3162,6 +3188,7 @@ mod tests {
 				told: None,
 				packets,
 				bans: Vec::with_capacity(16),
+				gave: Vec::with_capacity(4_096),
 				dials: Vec::with_capacity(64),
 				lines: Vec::new(),
 				quiet: false,
@@ -3192,6 +3219,10 @@ mod tests {
 	impl mempool::Out for Sent {
 		fn ban(&mut self, peer: usize) {
 			self.bans.push(peer);
+		}
+
+		fn gave(&mut self, peer: usize, what: Gave) {
+			self.gave.push((peer, what));
 		}
 	}
 
@@ -3538,7 +3569,19 @@ mod tests {
 		fn poll(&mut self, at: (Micros, u64)) -> Micros {
 			self.file(at);
 			let applied = self.apply(at);
+			let end = |keeper: &Keeper<Proof>| (keeper.world.sync.which(), keeper.world.sync.tip());
+			let before = end(&self.keeper);
 			let wake = self.keeper.poll(at, &mut self.sent).unwrap().min(applied);
+			// It's known of which peers the tips are of our chain: those are asked first.
+			// (If it went on meanwhile, they're looked at the next time.)
+			let after = end(&self.keeper);
+			let (world, fetch) = (&mut self.keeper.world, &self.keeper.fetch);
+			if before == after {
+				for (tip, height, ours) in fetch.tips() {
+					let header = world.ours(height).map(|header| header.id());
+					assert_eq!(header == Some(tip), ours, "at {height}");
+				}
+			}
 			let filing = !self.sent.stuck && !self.sent.jobs.is_empty();
 			self.file(at);
 			let wake = if filing { at.0 } else { wake };
@@ -3795,6 +3838,11 @@ mod tests {
 		assert_eq!(b.chain(), a.chain());
 		// Nor does the one that mines take anything back.
 		assert!(!a.logged("Took block"), "{:?}", a.sent.lines);
+		// It's told of who gave them, each time (one may come twice, if there was no room).
+		assert!(b.sent.gave.len() >= 9, "{:?}", b.sent.gave);
+		let of_a = |gave: &(usize, Gave)| *gave == (0, Gave::Block);
+		assert!(b.sent.gave.iter().all(of_a), "{:?}", b.sent.gave);
+		assert_eq!(a.sent.gave, []);
 	}
 
 	/// A new node far behind takes the state at a sync point, not every
@@ -10025,6 +10073,39 @@ mod tests {
 		net.run(|net| net.synced(1, 0));
 		assert!(net.nodes[1].job(&mut job));
 		assert_eq!(job.header, *net.nodes[0].keeper.tip());
+	}
+
+	/// Anybody can connect and answer nothing, and as many as a crew has places did, before
+	/// the one peer that has a longer chain: it's gone over to all the same. At once if they
+	/// told of nothing; and if they told of that chain as well, once each has been asked.
+	#[test]
+	fn peers_that_give_nothing_dont_keep_a_longer_chain_away() {
+		for they_told in [false, true] {
+			let mut nodes: Vec<Node> = (0..4)
+				.map(|n| Node::new(&format!("keeper-mute-{they_told}-{n}")))
+				.collect();
+			nodes[2].mine(9);
+			let own = nodes[3].mine(2);
+			let mut net = Net::new(nodes);
+			if they_told {
+				for mute in [0, 1] {
+					net.connect(mute, 2);
+					net.run(|net| net.synced(mute, 2));
+				}
+			}
+			net.mute = vec![0, 1];
+			assert_eq!(SIZES.crew, net.mute.len());
+			for peer in [0, 1, 2] {
+				net.connect(peer, 3);
+			}
+			let took = net.run(|net| net.synced(3, 2));
+			let most = if they_told { 20 } else { 2 };
+			assert!(took < most * SECOND, "they told {they_told}: {took}");
+			let it = &net.nodes[3];
+			assert!(it.logged("Undid 2 blocks"), "{:?}", it.sent.lines);
+			assert!(it.chain().iter().all(|header| !own.contains(&header.id())));
+			assert!(it.sent.bans.is_empty());
+		}
 	}
 
 	/// A chain synced is gone over to however far it goes: taking more of

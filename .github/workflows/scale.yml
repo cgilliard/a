@@ -22,6 +22,9 @@ name: Scale
 # And ten minutes of that with full blocks on a state of 180 million outputs, by a
 # node that has too little memory to keep it there.
 #
+# And a long reorg under that load: 30 full blocks undone for 45 others, while two new
+# nodes sync.
+#
 # The first four run on macOS in macos.yml: its runners are often not to be
 # had, and this run then failed for that alone.
 on:
@@ -277,10 +280,23 @@ jobs:
   # the state is 11 GB. Ten minutes of full blocks, each with all the files and
   # stamps nodes take, and of 30 payments a second. It fails as CI's "full blocks"
   # does, past the limits in run.sh.
+  #
+  # And one that undoes 30 full blocks for 45 others under the same load, while two new
+  # nodes take the state and the chain from it.
   large-load:
-    name: full blocks, a large state
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: full blocks, a large state
+            file: large-load
+            args: --full-blocks --outputs 180000000 --memory 3G --for 10m
+          - name: a long reorg
+            file: long-reorg
+            args: --reorg 30 --outputs 10000000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
@@ -305,17 +321,18 @@ jobs:
         id: signatures
         with:
           path: etc/loadtest/target/signatures
-          key: large-load-signatures-newest
-          restore-keys: large-load-signatures-
-      - run: etc/loadtest/run.sh --full-blocks --outputs 180000000 --memory 3G --for 10m
+          key: ${{ matrix.file }}-signatures-newest
+          restore-keys: ${{ matrix.file }}-signatures-
+      - run: etc/loadtest/run.sh ${{ matrix.args }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: >-
           always() && hashFiles('etc/loadtest/target/signatures') != ''
           && steps.signatures.outputs.cache-matched-key
-          != format('large-load-signatures-{0}', hashFiles('etc/loadtest/target/signatures'))
+          != format('{0}-signatures-{1}', matrix.file,
+          hashFiles('etc/loadtest/target/signatures'))
         with:
           path: etc/loadtest/target/signatures
-          key: large-load-signatures-${{ hashFiles('etc/loadtest/target/signatures') }}
+          key: ${{ matrix.file }}-signatures-${{ hashFiles('etc/loadtest/target/signatures') }}
       - name: Summary
         if: always()
         run: |
@@ -327,7 +344,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: large-load
+          name: ${{ matrix.file }}
           # Not the log it sent: run.sh makes the same again.
           path: |
             etc/loadtest/target/run/*.txt

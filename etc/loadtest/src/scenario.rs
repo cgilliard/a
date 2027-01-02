@@ -19,10 +19,10 @@ use tabminer::state::MAX_BODY;
 use tabminer::state_tree::{OUTPUT, Output};
 use tabminer::transaction::{Draft, Input, output};
 
-/// How many hosts tell the node of each block and transaction, one after
-/// another; and how many of the rest ask it for each. A node dials 16 of about
-/// as many as there are, so 15 of 240 ask a well-connected one for what's new.
-/// Blocks are tested with some margin.
+/// How many hosts tell the node of each block, one after another; and how many of the
+/// rest ask it for each block and transaction. A node dials 16 of about as many as there
+/// are, so 15 of 240 ask a well-connected one for what's new. Blocks are tested with some
+/// margin. (Of each transaction half of all hosts tell it: [`Load::tell_tx`].)
 const TELL: usize = 3;
 const TAKE_TX: usize = 15;
 const TAKE_BLOCK: usize = 24;
@@ -30,6 +30,16 @@ const TAKE_BLOCK: usize = 24;
 /// each, and hosts have them before it does, as it applies the block first.
 const TELL_FILES: usize = 8;
 const TAKE_FILES: usize = TAKE_BLOCK;
+
+/// How many tell of a chain of many blocks that come at once, and how many then take it
+/// from the node: those that are behind too, each a block every so many milliseconds.
+const TELL_CHAIN: usize = 8;
+const TAKE_CHAIN: usize = 4;
+const TAKES_EVERY: u64 = 500;
+/// A reorg: when the chain comes that's undone, after the first payment, in
+/// milliseconds; and how long a node has for each block it takes or undoes.
+const CHAIN_AFTER: u64 = 10_000;
+const EACH: u64 = 3_000;
 
 /// The most coins a block splits a reward into: it has room for them, and for what it
 /// spends and its own reward.
@@ -64,6 +74,10 @@ pub struct Load {
 	pub files: usize,
 	/// How many stamps each block has.
 	pub stamps: usize,
+	/// How many blocks a reorg undoes, if there's one: so many come at once, and then a
+	/// chain that's half as long again and goes on from before them. The blocks after go
+	/// on from that, and only they have files and stamps.
+	pub reorg: usize,
 	/// How many outputs the chain begins with: the size of the state.
 	pub outputs: u64,
 	pub seed: u64,
@@ -81,6 +95,7 @@ impl Load {
 			full: false,
 			files: 0,
 			stamps: 0,
+			reorg: 0,
 			outputs: 0,
 			seed: 1,
 		}
@@ -104,7 +119,7 @@ impl Load {
 	/// What it is, in a line.
 	pub fn about(&self) -> String {
 		format!(
-			"{}: {} payments, {} a second; a block every {} s, with {} of them{}{}{}; \
+			"{}: {} payments, {} a second; a block every {} s, with {} of them{}{}{}{}; \
 			 {} hosts; {} outputs before; seed {}",
 			if self.full { "blocks" } else { "mempool" },
 			self.payments(),
@@ -120,10 +135,36 @@ impl Load {
 				0 => String::new(),
 				stamps => format!(", and {stamps} stamps"),
 			},
+			match self.reorg {
+				0 => String::new(),
+				undone => format!(
+					"; a reorg that undoes {undone} and brings {}",
+					self.branch()
+				),
+			},
 			self.hosts,
 			self.outputs,
 			self.seed
 		)
+	}
+
+	/// How many hosts tell of each transaction: half of them, as of two that are connected
+	/// one tells the other. But for those that are to ask for it.
+	fn tell_tx(&self) -> usize {
+		self.hosts.div_ceil(2)
+	}
+
+	/// How many blocks the chain has that a reorg goes over to, from where they part.
+	pub fn branch(&self) -> usize {
+		self.reorg + self.reorg.div_ceil(2)
+	}
+
+	/// When a reorg's two chains come, after the first payment, and when it's over.
+	fn reorg_at(&self) -> Option<([u64; 2], u64)> {
+		let each = |blocks: usize| blocks as u64 * EACH;
+		let then = CHAIN_AFTER + each(self.reorg + 1);
+		let over = then + each(self.reorg + self.branch());
+		(self.reorg > 0).then_some(([CHAIN_AFTER, then], over))
 	}
 
 	/// The log:
@@ -131,7 +172,7 @@ impl Load {
 	/// 1. The hosts connect.
 	/// 2. Blocks whose rewards are split into a coin for each payment.
 	/// 3. The payments, given and taken at their rate, and blocks meanwhile,
-	///    each with a few of those that wait.
+	///    each with a few of those that wait; and a reorg, if it has one.
 	/// 4. A host that connects at the end, and is told of all that still wait.
 	///
 	/// And the files that the blocks meanwhile name, and their stamps, given and taken
@@ -143,7 +184,14 @@ impl Load {
 			stage.joins(at);
 		}
 		let count = self.payments();
-		let blocks = self.length / self.blocks_every;
+		let reorg = self.reorg_at();
+		if let Some((_, over)) = reorg.filter(|(_, over)| *over > self.length) {
+			let over = over.div_ceil(1000);
+			return Err(format!("a reorg of {} takes {over} s", self.reorg));
+		}
+		// (By themselves they come only once the reorg's have.)
+		let alone = (self.length - reorg.map_or(0, |([_, then], _)| then)) / self.blocks_every;
+		let blocks = alone + (self.reorg + self.branch()) as u64;
 		let least = if self.full { blocks * Chain::FULL } else { 0 };
 		if self.outputs < least {
 			let outputs = self.outputs;
@@ -164,55 +212,46 @@ impl Load {
 		let payments = signer.sign(drafts).map_err(|error| error.to_string())?;
 
 		// Of their own too, as they're made.
-		let mut shares = Shares {
+		let shares = Shares {
 			made: Files::new()?,
 			dice: Dice::new(self.seed.rotate_left(32) ^ !self.seed),
 			given: Vec::new(),
 		};
 		let begins = now + 3_000;
-		let mut block_at = begins + self.blocks_every;
-		// Those no block has yet, and when each was given.
-		let mut waiting: VecDeque<(u64, Hash, &[u8])> = VecDeque::new();
+		let chains = reorg.map_or([None; 2], |(at, _)| at.map(|at| Some(begins + at)));
+		let mut blocks = Blocks {
+			chain,
+			next: chains[1].unwrap_or(begins) + self.blocks_every,
+			chains,
+			waiting: VecDeque::new(),
+			undone: Vec::new(),
+			shares,
+		};
 		let apart = 1000.0 / self.rate;
 		for (n, tx) in payments.iter().enumerate() {
 			let jitter = stage.dice.of(0..=apart as u64);
 			let at = begins + (n as f64 * apart) as u64 + jitter;
-			while block_at <= at {
-				self.block(
-					(&mut stage, &mut chain),
-					block_at,
-					&mut waiting,
-					&mut shares,
-				)?;
-				block_at += self.blocks_every;
-			}
+			self.blocks_until(&mut stage, &mut blocks, at)?;
 			let id = read(tx).commitment(&MAIN);
-			let some = stage.dice.some(TELL + TAKE_TX, self.hosts);
-			let (tell, take) = some.split_at(TELL.min(some.len()));
+			let some = stage.dice.some(self.tell_tx() + TAKE_TX, self.hosts);
+			let (tell, take) = some.split_at(self.tell_tx());
 			let told = stage.gives_tx(at, tell, (id, tx));
 			stage.takes_tx(told, take, id);
-			waiting.push_back((at, id, tx));
+			blocks.waiting.push_back((at, id, tx));
 		}
 		let ends = begins + self.length;
-		while block_at <= ends {
-			self.block(
-				(&mut stage, &mut chain),
-				block_at,
-				&mut waiting,
-				&mut shares,
-			)?;
-			block_at += self.blocks_every;
-		}
+		self.blocks_until(&mut stage, &mut blocks, ends)?;
 
-		let last = stage.joins(ends + 2_000);
-		let held = waiting.iter().map(|(_, id, tx)| (*id, tx.len() as u32));
-		let held: Vec<_> = held.collect();
-		let told = stage.tells_txs(ends + 2_500, last, &held);
+		// (Once the hosts have told of the last payment, all of them.)
+		let last = stage.joins(ends + 3_000);
+		let held = blocks.waiting.iter();
+		let held: Vec<_> = held.map(|(_, id, tx)| (*id, tx.len() as u32)).collect();
+		let told = stage.tells_txs(ends + 3_500, last, &held);
 		// (Last, so a log without files and stamps is the same but for them.)
 		if self.files + self.stamps > 0 {
 			(0..self.hosts).for_each(|host| stage.follows(5_000, host));
 		}
-		for (when, id, named) in &shares.given {
+		for (when, id, named) in &blocks.shares.given {
 			let tell = stage.dice.some(TELL_FILES, self.hosts);
 			let (leaves, had) = stage.gives_named(*when, &tell, *id, named);
 			let (take, parts) = ((TAKE_FILES, self.hosts), named.parts());
@@ -260,33 +299,103 @@ impl Load {
 		Ok(coins)
 	}
 
-	/// The next block, at `at`, with the first of the payments `waiting`, files and stamps.
-	fn block(
+	/// All that come until `at`.
+	fn blocks_until(&self, stage: &mut Stage, blocks: &mut Blocks, at: u64) -> Result<(), String> {
+		loop {
+			let (first, second) = (blocks.chains[0], blocks.chains[1]);
+			let now = first.or(second).unwrap_or(blocks.next).min(blocks.next);
+			if now > at {
+				return Ok(());
+			}
+			if first == Some(now) {
+				blocks.chains[0] = None;
+				self.chain(stage, blocks, now, self.reorg)?;
+			} else if second == Some(now) {
+				blocks.chains[1] = None;
+				self.goes_over(stage, blocks, now)?;
+			} else {
+				self.block(stage, blocks, now)?;
+				blocks.next += self.blocks_every;
+			}
+		}
+	}
+
+	/// The next `count` blocks, which come together at `at`. What they took of the
+	/// payments is kept in `undone`.
+	fn chain(
 		&self,
-		(stage, chain): (&mut Stage, &mut Chain),
+		stage: &mut Stage,
+		blocks: &mut Blocks,
 		at: u64,
-		waiting: &mut VecDeque<(u64, Hash, &[u8])>,
-		shares: &mut Shares,
+		count: usize,
 	) -> Result<(), String> {
+		blocks.chain.aux = [0; 32];
+		let mut made = Vec::with_capacity(count);
+		for _ in 0..count {
+			let (block, mined) = self.next_block(stage, blocks, at)?;
+			made.push(block);
+			blocks.undone.extend(mined);
+		}
+		let some = stage.dice.some(TELL_CHAIN + TAKE_CHAIN, self.hosts);
+		let (tell, take) = some.split_at(TELL_CHAIN.min(some.len()));
+		let told = stage.gives_blocks(at, tell, &made);
+		for (n, block) in made.iter().enumerate() {
+			stage.takes_block(told + n as u64 * TAKES_EVERY, take, block);
+		}
+		Ok(())
+	}
+
+	/// At `at` comes a chain that goes on from before the last one ([`Self::chain`]), which
+	/// is undone. Of each two payments that one had, this has the first. The other waits
+	/// again, and is the last to be mined: so the node has to have it at the end.
+	fn goes_over(&self, stage: &mut Stage, blocks: &mut Blocks, at: u64) -> Result<(), String> {
+		for _ in 0..self.reorg {
+			blocks.chain.undo()?;
+		}
+		let undone = std::mem::take(&mut blocks.undone);
+		for (n, payment) in undone.into_iter().enumerate().rev() {
+			match n % 2 {
+				0 => blocks.waiting.push_front(payment),
+				_ => blocks.waiting.push_back(payment),
+			}
+		}
+		self.chain(stage, blocks, at, self.branch())
+	}
+
+	/// The next block, at `at`, with files and stamps.
+	fn block(&self, stage: &mut Stage, blocks: &mut Blocks, at: u64) -> Result<(), String> {
+		let shares = &mut blocks.shares;
 		let make = |_| shares.made.make(&mut shares.dice, files::BYTES);
 		let files = (0..self.files).map(make).collect::<Result<_, _>>()?;
 		let stamps: Vec<Hash> = (0..self.stamps).map(|_| shares.dice.bytes()).collect();
 		let named = Named::new(files, &stamps);
-		chain.aux = named.root();
-		let heard = waiting.iter().take(self.mined);
+		blocks.chain.aux = named.root();
+		let (block, _) = self.next_block(stage, blocks, at)?;
+		let told = self.pass_on(stage, at, &block);
+		if !named.leaves.is_empty() {
+			(blocks.shares.given).push(((at, told), block.id(), named));
+		}
+		Ok(())
+	}
+
+	/// The next block, which comes at `at`, and the payments it has: the first of those
+	/// that wait.
+	fn next_block<'a>(
+		&self,
+		stage: &mut Stage,
+		blocks: &mut Blocks<'a>,
+		at: u64,
+	) -> Result<(Block, Vec<Given<'a>>), String> {
+		let heard = blocks.waiting.iter().take(self.mined);
 		let heard = heard.take_while(|(given, ..)| given + HEARD <= at).count();
-		let mined: Vec<_> = waiting.drain(..heard).collect();
+		let mined: Vec<_> = blocks.waiting.drain(..heard).collect();
 		let signed = mined.iter().map(|(_, _, tx)| read(tx).verify(&MAIN));
 		let signed: Vec<_> = signed.map(|tx| tx.expect("signed by us")).collect();
 		let block = match self.full {
-			true => chain.full_block(&signed, &mut stage.dice)?,
-			false => chain.block(&signed)?,
+			true => blocks.chain.full_block(&signed, &mut stage.dice)?,
+			false => blocks.chain.block(&signed)?,
 		};
-		let told = self.pass_on(stage, at, &block);
-		if !named.leaves.is_empty() {
-			shares.given.push(((at, told), block.id(), named));
-		}
-		Ok(())
+		Ok((block, mined))
 	}
 
 	/// Some hosts give the node `block` at `at`, and others take it. When it told of it.
@@ -297,6 +406,23 @@ impl Load {
 		stage.takes_block(told, take, block);
 		told
 	}
+}
+
+/// A payment: when it was given, its id and its bytes.
+type Given<'a> = (u64, Hash, &'a [u8]);
+
+/// The blocks of a log, as they're made.
+struct Blocks<'a> {
+	chain: Chain,
+	/// When the next comes by itself.
+	next: u64,
+	/// When a reorg's two chains come, if they haven't.
+	chains: [Option<u64>; 2],
+	/// The payments no block has yet.
+	waiting: VecDeque<Given<'a>>,
+	/// Those of the chain that's undone.
+	undone: Vec<Given<'a>>,
+	shares: Shares,
 }
 
 /// The files and stamps of a log: of each block, when it came and when the node told of
@@ -341,6 +467,7 @@ mod tests {
 		full: false,
 		files: 0,
 		stamps: 0,
+		reorg: 0,
 		outputs: 0,
 		seed: 3,
 	};
@@ -371,7 +498,14 @@ mod tests {
 				.filter(|line| line.way == way && line.kind() == Some(kind))
 				.count()
 		};
-		assert_eq!(count(Way::Came, Type::Have), 24 * TELL);
+		// Half of the hosts tell of each payment, in fewer packets than that.
+		let haves = log.lines.iter().filter(|line| line.way == Way::Came);
+		let haves = haves.filter_map(|line| Some((line.host, packet::read_have(&line.bytes)?)));
+		let haves = haves.flat_map(|(host, have)| have.map(move |(id, _)| (host, id)));
+		let all: Vec<_> = haves.collect();
+		assert_eq!(all.len(), 24 * 20);
+		assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
+		assert!(count(Way::Came, Type::Have) < all.len());
 		assert_eq!(count(Way::Came, Type::GetTx), 24 * TAKE_TX);
 		// Two to begin with, and two more; in two asks each, all but those of the
 		// tellers.
@@ -437,6 +571,81 @@ mod tests {
 		let ids = traffic.store.transactions();
 		assert_eq!(ids.len(), 24);
 		assert!(pool.ids.iter().all(|id| ids.contains(id)));
+	}
+
+	/// Two blocks come at once, and then three that go on from before them; and one more
+	/// after. Half the payments of the first two are in those, and the others wait again.
+	#[test]
+	fn a_reorg_undoes_a_chain_that_came() {
+		let reorg = Load {
+			length: 34_000,
+			blocks_every: 15_000,
+			reorg: 2,
+			..SMALL
+		};
+		let log = reorg.log(&mut Signer::new(SMALL.seed, 8)).unwrap();
+		let mut told = Vec::new();
+		for line in log.lines.iter().filter(|line| line.way == Way::Sent) {
+			if let Some(tip) = packet::read_tip(&line.bytes) {
+				told.push((line.at, tip.header.height, tip.header.id()));
+			}
+		}
+		let heights: Vec<_> = told.iter().map(|&(_, height, _)| height).collect();
+		assert_eq!(heights, [1, 2, 4, 5, 6]);
+		// It has 3 s for each block it's to take, and one more, before the other comes.
+		let came = |id: Hash| {
+			let lines = log.lines.iter().filter(|line| line.way == Way::Came);
+			let tips = lines.filter_map(|line| Some((line.at, packet::read_tip(&line.bytes)?)));
+			let mut its = tips.filter(move |(_, tip)| tip.header.id() == id);
+			let first = its.next().unwrap().0;
+			(first, 1 + its.count())
+		};
+		let ((first, tellers), (second, _)) = (came(told[2].2), came(told[3].2));
+		assert_eq!((second - first, tellers), (9_000, TELL_CHAIN));
+
+		let mut traffic = Traffic::default();
+		traffic.add(&log);
+		// Whoever tells of a chain has all its blocks.
+		assert_eq!((traffic.left_out, traffic.ended), (0, 0));
+		assert_eq!(traffic.tip.map(|tip| tip.id), Some(told[4].2));
+		let back = |id| traffic.store.back(id).collect::<HashSet<_>>();
+		let (undone, stays) = (back(told[2].2), back(told[4].2));
+		// (And the first header, before the six.)
+		assert_eq!((undone.difference(&stays).count(), stays.len()), (2, 7));
+		assert!(stays.contains(&told[1].2) && stays.contains(&told[3].2));
+		// Three in each block: of the six undone, three are in the new chain, and three wait.
+		let pool = traffic.pool.as_ref().unwrap();
+		assert_eq!((pool.ids.len(), pool.going.len()), (68 - 4 * 3, 3));
+		// Those behind take each block of both chains, one after the other.
+		let asks = |id: Hash| {
+			let lines = log.lines.iter().filter(|line| line.way == Way::Came);
+			let asks = lines.filter_map(|line| packet::read_get_block(&line.bytes));
+			asks.filter(|ask| ask.block == id).count()
+		};
+		for id in undone.symmetric_difference(&stays) {
+			let takers = if *id == told[4].2 {
+				TAKE_BLOCK
+			} else {
+				TAKE_CHAIN
+			};
+			assert_eq!(asks(*id), 2 * takers);
+		}
+
+		// It has to be over before the payments are.
+		let short = Load {
+			length: 33_999,
+			..reorg
+		};
+		let said = short.log(&mut Signer::new(SMALL.seed, 8)).unwrap_err();
+		assert_eq!(said, "a reorg of 2 takes 34 s");
+		// And full blocks need outputs to spend: six of them here.
+		let full = Load {
+			full: true,
+			outputs: 6 * Chain::FULL - 1,
+			..reorg
+		};
+		let said = full.log(&mut Signer::new(SMALL.seed, 8)).unwrap_err();
+		assert!(said.starts_with("6 full blocks spend "), "{said}");
 	}
 
 	#[test]

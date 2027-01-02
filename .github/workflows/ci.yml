@@ -313,6 +313,8 @@ jobs:
   # Three nodes of the dev network that mine and pay one another, while each in
   # turn is cut off from the others, and they're killed and started again: in the
   # end they have to agree on every block, payment and coin (docs/threads.md).
+  # And a node with 20 peers that answer nothing, which has to take a longer chain from
+  # another all the same (docs/protocol.md, "Fetching").
   three-nodes:
     name: three nodes
     runs-on: ubuntu-latest

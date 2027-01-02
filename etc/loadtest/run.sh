@@ -14,6 +14,10 @@
 #   --full-blocks                           blocks as full as they may be, on a state
 #     of 2 million outputs, instead of nearly empty ones; and with each as many
 #     files and stamps as nodes take by default
+#   --reorg <n>                             full blocks, and a reorg that undoes n of
+#     them while payments come, for a chain half as long again. Two new nodes, which
+#     have only the first state's root, take the state and the chain from the node
+#     meanwhile, and have to come to its tip
 #   --outputs <n>                           a state of so many outputs instead. 180
 #     million, about what Bitcoin has, take 11 GB of disk, and as much before that to
 #     make the log
@@ -24,7 +28,8 @@
 # What it made and measured is in etc/loadtest/target/run/, and what there is to
 # read in summary.txt there. The payments' signatures are kept in
 # target/signatures: they take most of the time, but only once. The nodes listen
-# on 127.0.0.1, port TABMINER_LOAD_PORT or 62075.
+# on 127.0.0.1, port TABMINER_LOAD_PORT or 62075; and new ones on the 11th and 12th
+# below it.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -50,7 +55,15 @@ full_has=(--files 15 --stamps 28326)
 full_limits=(--longest-wait 15s --block-told 2s --tx-told 4s --file-told 10s
 	"${all_limits[@]}")
 
-against="" length="" memory=""
+# A reorg of 30 takes the node most of a minute, and only then does it tell of its new
+# tip: so here that's the limit of how long a reorg may take. What's small is still
+# answered as ever.
+reorg_limits=(--longest-wait 60s --block-told 5m --tx-told 4s --file-told 5m
+	"${all_limits[@]}")
+# How many blocks apart its sync points are: so there's one to take the state at.
+sync_every=8
+
+against="" length="" memory="" reorg=""
 while [ $# -gt 0 ]; do
 	case "$1 ${2:-}" in
 		"--full-blocks "*)
@@ -60,11 +73,15 @@ while [ $# -gt 0 ]; do
 			;;
 		"--against "?*) against=$2 ;;
 		"--for "?*) length=$2 ;;
+		"--reorg "?*)
+			scenario=blocks reorg=$2 limits=("${reorg_limits[@]}")
+			has+=("${full_has[@]}" --reorg "$2")
+			;;
 		"--outputs "?*) has+=(--outputs "$2") ;;
 		"--memory "?*) memory=$2 ;;
 		*)
-			echo "usage: run.sh [--full-blocks] [--against <commit>] [--for <time>]" \
-				"[--outputs <n>] [--memory <size>]" >&2
+			echo "usage: run.sh [--full-blocks | --reorg <n>] [--against <commit>]" \
+				"[--for <time>] [--outputs <n>] [--memory <size>]" >&2
 			exit 1
 			;;
 	esac
@@ -73,6 +90,8 @@ done
 if [ -z "$length" ]; then
 	length=2m
 	[ -z "$against" ] || length=5m
+	# As long as it takes at the least, and two minutes more.
+	[ -z "$reorg" ] || length=$((13 + 21 * reorg / 2 + 120))s
 fi
 
 # What the node is run by: what it's held to is its own and the system's for its files.
@@ -86,8 +105,8 @@ port=${TABMINER_LOAD_PORT:-62075}
 out=target/run
 rm -rf "$out"
 mkdir -p "$out"
-node=""
-trap '[ -z "$node" ] || kill "$node" 2> /dev/null || true' EXIT
+node="" new=()
+trap 'kill $node "${new[@]}" 2> /dev/null || true' EXIT
 
 say() {
 	printf '%s\n' "$*" | tee -a "$out/summary.txt"
@@ -97,6 +116,58 @@ say() {
 build() {
 	cargo build --release --locked --features dev --bin tabminer \
 		--manifest-path "$1/Cargo.toml" --target-dir "$2"
+}
+
+# syncs <program> <name>: starts two new nodes, which take all from the node that <name>
+# is of.
+syncs() {
+	local n dir
+	for n in 1 2; do
+		dir=$out/$2.new-$n
+		mkdir -p "$dir"
+		"$1" "${options[@]/--debug-fill-outputs/--debug-genesis-outputs}" \
+			--max-outbound-peers 1 --peer "127.0.0.1:$port" \
+			--listener "127.0.0.1:$((port - 10 - n))" --data-dir "$dir" \
+			< /dev/null > "$out/$2.new-$n.out" 2>&1 &
+		new+=($!)
+	done
+}
+
+# tip <log>: the last block a node says that it took.
+tip() {
+	sed -n 's/^.* Took block \([0-9]* [0-9a-f]*\) .*/\1/p' "$1" | tail -n 1
+}
+
+# synced <name>: whether the node <name> undid as many blocks as it was to, and the new
+# ones come to its tip: in a minute, now that nothing else goes on.
+synced() {
+	local n at dir result=0
+	if ! grep -q "Undid $reorg blocks" "$out/$1.node/main.log"; then
+		echo "FAILED: the node didn't undo $reorg blocks."
+		result=1
+	fi
+	at=$(tip "$out/$1.node/main.log")
+	for n in 1 2; do
+		dir=$out/$1.new-$n
+		for _ in {1..60}; do
+			[ "$(tip "$dir/main.log")" != "$at" ] || break
+			sleep 1
+		done
+		if [ "$(tip "$dir/main.log")" = "$at" ]; then
+			echo "New node $n took the state at block" \
+				"$(sed -n 's/^.* Took the state at \([0-9]*\) .*/\1/p' "$dir/main.log" |
+					paste -sd ,), and came to the same tip."
+		else
+			echo "FAILED: new node $n is at block $(tip "$dir/main.log"), not at $at."
+			result=1
+		fi
+		kill "${new[n - 1]}" 2> /dev/null || true
+		wait "${new[n - 1]}" || true
+		mv "$dir/main.log" "$out/$1.new-$n.main.log"
+		rm -rf "$dir"
+	done
+	new=()
+	return "$result"
 }
 
 # play <program> <name>: sends the log to a new node of that program. Its report,
@@ -115,12 +186,14 @@ play() {
 		fi
 		sleep 0.1
 	done
+	[ -z "$reorg" ] || syncs "$1" "$2"
 	target/release/replay "${limits[@]}" --save "$out/$2.numbers" \
 		"127.0.0.1:$port" "$log" > "$out/$2.txt" || result=$?
 	if ! kill -0 "$node" 2> /dev/null; then
 		echo "FAILED: the node stopped by itself." >> "$out/$2.txt"
 		result=1
 	fi
+	[ -z "$reorg" ] || synced "$2" >> "$out/$2.txt" || result=1
 	kill "$node" 2> /dev/null || true
 	wait "$node" || true
 	node=""
@@ -142,6 +215,7 @@ target/release/make "$scenario" "${has[@]}" --for "$length" \
 # What the node is started with is the log's first line: "# tabminer --network ..."
 read -r _ _ first < "$log"
 read -ra options <<< "$first"
+[ -z "$reorg" ] || options+=(--debug-sync-every "$sync_every")
 
 failed=0
 if [ -z "$against" ]; then

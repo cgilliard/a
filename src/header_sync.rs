@@ -1370,6 +1370,10 @@ pub(crate) mod tests {
 			unreachable!("no block comes");
 		}
 
+		fn gave_block(&mut self, _: usize) {
+			unreachable!("no block comes");
+		}
+
 		fn batch(&mut self, _: &Hash, _: u32, _: &[u8]) -> Batch {
 			unreachable!("no batch comes whole");
 		}

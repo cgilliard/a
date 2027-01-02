@@ -138,6 +138,12 @@ impl Chain {
 		self.store.tip().height
 	}
 
+	/// The last block is none of the chain's: the next goes on from the one before. (And
+	/// no later one is the same as it: their times go on.)
+	pub fn undo(&mut self) -> Result<(), String> {
+		self.store.undo().map_err(said)
+	}
+
 	/// The next block, of `transactions` and the reward: checked, and the
 	/// chain's from now on.
 	pub fn block(&mut self, transactions: &[Signed]) -> Result<Block, String> {
@@ -271,7 +277,15 @@ mod tests {
 		}
 		// There aren't enough for another; but one of a reward goes on from it.
 		assert!(chain.full_block(&[], &mut dice).is_err());
-		assert_eq!(chain.block(&[]).unwrap().header.before, block.id());
+		let second = chain.block(&[]).unwrap();
+		assert_eq!(second.header.before, block.id());
+		assert_eq!(chain.height(), 2);
+		// And another in its place, once that's undone, which is another block.
+		chain.undo().unwrap();
+		assert_eq!((chain.height(), chain.next()), (1, block.next));
+		let other = chain.block(&[]).unwrap();
+		assert_eq!(other.header.before, block.id());
+		assert!(other.id() != second.id());
 		assert_eq!(chain.height(), 2);
 	}
 }

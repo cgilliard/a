@@ -42,7 +42,7 @@ use crate::mempool;
 use crate::mining::{self, Exchange, Mining};
 use crate::packet::Type;
 use crate::panic_log::named_thread;
-use crate::peers::Peers;
+use crate::peers::{Gave, Peers};
 use crate::request_log::PacketLog;
 use crate::serve;
 use crate::serving;
@@ -582,6 +582,10 @@ impl mempool::Out for Wire {
 	fn ban(&mut self, peer: usize) {
 		self.to.ban(peer, &self.peers);
 	}
+
+	fn gave(&mut self, peer: usize, what: Gave) {
+		self.to.gave(peer, what, &self.peers);
+	}
 }
 
 impl keeper::Out for Wire {
@@ -649,6 +653,21 @@ mod tests {
 		drop(asks);
 		let stopped = Err("serving has stopped");
 		assert_eq!(queue.packet(&packet(Type::GetTx), from), stopped);
+	}
+
+	#[test]
+	fn who_gave_a_block_is_told_of_to_the_table() {
+		let counts = links::counts(|to, peers| {
+			let (orders, jobs) = (sync_channel(1).0, sync_channel(1).0);
+			let mut wire = Wire {
+				to,
+				peers,
+				orders,
+				jobs,
+			};
+			mempool::Out::gave(&mut wire, 0, Gave::Block);
+		});
+		assert!(counts);
 	}
 
 	#[test]

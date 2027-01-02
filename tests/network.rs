@@ -22,6 +22,9 @@
 //!    every coin there is, to the unit. And a new node that knows nothing takes
 //!    the same chain from one of them.
 //!
+//! Beside that, one with a longer chain meets one whose other peers answer nothing, as
+//! many as anybody can connect.
+//!
 //! Blocks aren't proven (`--no-proofs`): three that prove at once need more
 //! memory than most machines have. `tests/channels.rs` has nodes that do.
 //!
@@ -34,7 +37,7 @@
 //! `TABMINER_NETWORK_SEED` says when what happens and to whom; it's printed, so a
 //! run that fails can be had again, as far as nodes do the same twice.
 //! `TABMINER_NETWORK_PORT` is the first of the four ports the nodes listen on, at
-//! 127.0.0.1: 62086 if not set. `TABMINER_NETWORK_MINUTES` is how long it may
+//! 127.0.0.1: 62086 if not set; and those of the second test are 10 and 11 above it. `TABMINER_NETWORK_MINUTES` is how long it may
 //! take: 15 if not set.
 
 mod nodes;
@@ -51,7 +54,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tabminer::coins::{COIN, new_coins};
 use tabminer::console::{coins, units};
-use tabminer::packet::MAX_PACKET_SIZE;
+use tabminer::packet::{self, Header, MAX_PACKET_SIZE, Type};
 
 const NAMES: [&str; 3] = ["first", "second", "third"];
 /// How soon after the last block each mines the next: so they don't all mine the
@@ -658,4 +661,121 @@ fn three_nodes_that_are_cut_off_and_killed_agree() {
 		}
 	}
 	report("in all, in s", began.elapsed().as_secs());
+}
+
+// ---- Peers that answer nothing.
+
+/// Peers of a node that do no more than stay connected, until it's dropped: they answer
+/// its `PING`s, and nothing else.
+struct Silent {
+	stop: Arc<AtomicBool>,
+	them: Option<JoinHandle<()>>,
+}
+
+impl Silent {
+	/// So many, once all of them are connected to `node`, and it has told each what it
+	/// follows: so each has its place there before whoever connects next.
+	fn connect(count: usize, node: SocketAddr, deadline: Instant) -> Self {
+		let mut them = Vec::new();
+		for n in 0..count {
+			let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+			socket.connect(node).unwrap();
+			let wait = Some(Duration::from_millis(200));
+			socket.set_read_timeout(wait).unwrap();
+			let ours = [n as u8 + 1; 16];
+			let theirs = loop {
+				assert!(Instant::now() < deadline, "peer {n} isn't connected");
+				let _ = socket.send(&packet::hello(ours, [0; 16]));
+				let mut bytes = [0; MAX_PACKET_SIZE + 1];
+				let Ok(len) = socket.recv(&mut bytes) else {
+					continue;
+				};
+				let hello = Header::parse(&bytes[..len]).unwrap();
+				if hello.kind == Type::Hello && packet::hello_echo(&bytes[..len]) == Some(ours) {
+					break hello.id;
+				}
+			};
+			socket.send(&packet::hello(ours, theirs)).unwrap();
+			them.push((socket, ours));
+		}
+		for (n, (socket, _)) in them.iter().enumerate() {
+			loop {
+				assert!(Instant::now() < deadline, "peer {n} isn't told anything");
+				let mut bytes = [0; MAX_PACKET_SIZE + 1];
+				let Ok(len) = socket.recv(&mut bytes) else {
+					continue;
+				};
+				if Header::parse(&bytes[..len]).unwrap().kind == Type::Follows {
+					break;
+				}
+			}
+			socket.set_nonblocking(true).unwrap();
+		}
+		let stop = Arc::new(AtomicBool::new(false));
+		let stopped = stop.clone();
+		let them = thread::spawn(move || {
+			let mut bytes = [0; MAX_PACKET_SIZE + 1];
+			while !stopped.load(Relaxed) {
+				for (socket, ours) in &them {
+					while let Ok(len) = socket.recv(&mut bytes) {
+						let kind = Header::parse(&bytes[..len]).map(|header| header.kind);
+						if kind == Ok(Type::Ping) {
+							let nonce = packet::nonce(&bytes[..len]).unwrap();
+							let _ = socket.send(&packet::pong(*ours, nonce));
+						}
+					}
+				}
+				thread::sleep(Duration::from_millis(20));
+			}
+		});
+		let them = Some(them);
+		Self { stop, them }
+	}
+}
+
+impl Drop for Silent {
+	fn drop(&mut self) {
+		self.stop.store(true, Relaxed);
+		let _ = self.them.take().map(JoinHandle::join);
+	}
+}
+
+/// More peers that answer nothing than a node asks at once for a thing, each connected
+/// before the one that has a longer chain: it's taken all the same. (Until 2027-01-01 the
+/// node never asked that one for its headers.)
+#[test]
+#[ignore = "slow: has its own CI job"]
+fn silent_peers_dont_keep_a_node_from_a_longer_chain() {
+	const SILENT: usize = 20;
+	const BLOCKS: u32 = 12;
+	let deadline = Instant::now() + Duration::from_secs(120);
+	let port = setting("TABMINER_NETWORK_PORT", 62_086) + 10;
+	let at = |n: u64| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, (port + n) as u16));
+	let dir = TestDir::new("silent");
+	let args = |n: u64, more: &[&str]| -> Vec<String> {
+		let listener = at(n).to_string();
+		let all = [
+			"--network",
+			"dev",
+			"--no-proofs",
+			"--no-mine",
+			"--no-wallet",
+		];
+		let its = ["--debug-fill-outputs", "1000", "--listener", &listener];
+		let all = all.iter().chain(&its).chain(more);
+		all.map(ToString::to_string).collect()
+	};
+	let most = SILENT.to_string() + "0";
+	let alone = ["--max-outbound-peers", "0", "--max-peers", &most];
+	let from_one = ["--max-inbound-per-ip", &most, "--max-inbound-per-16", &most];
+	let alone = [&alone[..], &from_one[..]].concat();
+	let mut node = Node::start("node", dir.path().join("node"), &args(0, &alone));
+	node.wait("Server is ready!", deadline);
+	let silent = Silent::connect(SILENT, at(0), deadline);
+	let (blocks, to) = (BLOCKS.to_string(), at(0).to_string());
+	let longer = ["--debug-fill-blocks", &blocks, "--peer", &to];
+	let _longer = Node::start("longer", dir.path().join("longer"), &args(1, &longer));
+	let (line, _) = node.wait(&format!("Took block {BLOCKS} "), deadline);
+	report("beside silent peers", line);
+	drop(silent);
 }

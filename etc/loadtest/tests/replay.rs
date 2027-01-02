@@ -9,7 +9,7 @@
 //!
 //! The node is built here first, in a target directory of its own. The nodes
 //! listen on 127.0.0.1, on ports from `TABMINER_REPLAY_PORT`, or 62070: that and
-//! the four after it, and the one two after those.
+//! the four after it, and the 6th to the 9th.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -237,6 +237,52 @@ fn a_node_takes_full_blocks_that_were_made() {
 	// (The first came too soon to have any of them.)
 	assert!(said.contains("19 transactions. Of the log's 19, 0 missing; and 0 others."));
 	assert!(node.tip().starts_with("Block 4 "));
+	node.quit();
+}
+
+/// A chain of full blocks is undone for a longer one while payments come. The node gives
+/// those of the undone blocks that the new ones haven't to whoever asks what it has; and a
+/// new node, which has only the first state's root, takes the state and the chain from it
+/// meanwhile.
+#[test]
+fn a_node_goes_over_to_a_longer_chain_that_was_made() {
+	let program = program();
+	let dir = TestDir(std::env::temp_dir().join(format!("tabminer-reorg-{}", std::process::id())));
+	let (outputs, every) = ("200000", ["--debug-sync-every", "2"]);
+	let port = port() + 8;
+	let start = |name: &str, port, args: &[&str]| {
+		let args = [&every[..], args].concat();
+		Node::start(&program, dir.0.join(name), port, &args)
+	};
+	let args = [&QUIET[..], &["--debug-fill-outputs", outputs]].concat();
+	let mut node = start("node", port, &args);
+	let log = dir.0.join("reorg.log");
+	let made = Command::new(env!("CARGO_BIN_EXE_make"))
+		.args(["blocks", "--outputs", outputs, "--rate", "3"])
+		.args(["--for", "34s", "--blocks-every", "15s", "--reorg", "2"])
+		.args(["--mined", "2", "--hosts", "20"])
+		.arg(&log)
+		.status();
+	assert!(made.unwrap().success());
+	let peer = format!("127.0.0.1:{port}");
+	let args = ["--no-mine", "--no-wallet", "--peer", &peer];
+	let args = [&args[..], &["--debug-genesis-outputs", outputs]].concat();
+	let mut new = start("new", port + 1, &args);
+	let said = replay(&log, port, &["--ended", "0"]);
+	assert!(said.contains("102 told of; the node passed on 102,"));
+	// Two blocks undone had four, two of which are in the new chain. That and the block
+	// after have eight.
+	assert!(said.contains("94 transactions. Of the log's 94, 0 missing; and 0 others."));
+	let tip = node.tip();
+	assert!(tip.starts_with("Block 6 "), "{tip}");
+	let main = std::fs::read_to_string(dir.0.join("node/main.log")).unwrap();
+	assert!(main.contains("Undid 2 blocks"), "{main}");
+	wait("the new node to have the chain", || {
+		(new.tip() == tip).then_some(())
+	});
+	let main = std::fs::read_to_string(dir.0.join("new/main.log")).unwrap();
+	assert!(main.contains("Took the state at "), "{main}");
+	new.quit();
 	node.quit();
 }
 

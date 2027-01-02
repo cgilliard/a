@@ -325,9 +325,10 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     a public node behind something that hides peers' addresses** (Docker's
     userland proxy, or any NAT that rewrites the source): every peer then
     looks local, and there are no per-address limits.
-  - **Later**, with block and transaction relay:
-    - when inbound is full, evict an existing peer to make room: see
-      [Inbound eviction](#inbound-eviction-planned).
+  - **When there's no room** for a stranger (all inbound places are taken, or its IP or
+    its /16 has all it may have), another is let go for it: see
+    [Inbound eviction](#inbound-eviction). Only if all of those are worth more is it
+    refused, with a `RESET`.
 - **Timing** (**Decided**; constants in `src/peers.rs` and `src/cookie.rs`):
   - Introductions are resent after 1, 2, 4, ... seconds, up to once a minute.
   - Answers are **never resent**, so a forged introduction gets exactly one
@@ -344,7 +345,10 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
 
 **Decided, implemented** (`src/peers.rs`). A `PING` every **25 seconds**
 (`PING_AFTER`), and a peer not heard from for **20 minutes** is dropped
-(`DEAD_AFTER`, Bitcoin Core's timeout).
+(`DEAD_AFTER`, Bitcoin Core's timeout). Only its `PING`s, or its `PONG`s to ours, count
+for that, not whatever else it sends (until 2027-01-01 an `ANNOUNCE` every 19 minutes
+kept a place). If its place is needed, 90 seconds are enough (`SILENT_AFTER`): see
+[Inbound eviction](#inbound-eviction).
 
 - **Why 25 seconds: NAT.** A NAT forgets a quiet UDP mapping, often after 30
   seconds to 2 minutes (RFC 4787 asks for at least 2 minutes; Linux-based
@@ -399,7 +403,7 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   lines. Dropped packets will be counted per peer for bans later.
 - **`RESET`: "I don't know you"** (**Decided, implemented**). UDP has no
   connection reset: when a process dies, the OS doesn't tell its peers, as
-  it does for TCP. So a peer that restarts (or, later, evicts us) forgets
+  it does for TCP. So a peer that restarts forgets
   the connection, while we think it's still there.
   - **Sent** in reply to a `PING` from an address we have no entry for, or
     from a connected peer but without our challenge: the sender's view of
@@ -436,18 +440,18 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
     seconds, and the others at their probe, within 40; and any that sends
     it a `TIP` meanwhile, at once.
 - **`GOODBYE`: "I dropped you"** (**Decided, implemented** 2026-12-25).
-  A connection we drop on purpose (a seed let go, a peer banned) is told
-  so with a header-only `GOODBYE` carrying its challenge, once, at the
-  timer's next pass, so its slot is freed at once and not when it next
-  hears nothing from us. It's never answered; one that's lost leaves the
-  other side to find out as before (a `RESET` to its next `PING` or probe,
-  within about 40 seconds). It's accepted only from a connected peer, and
-  only carrying our challenge, so a forged one changes nothing; and acted
-  on as a `RESET` is (a fixed peer is introduced to again; an inbound
-  peer's place in the limits is freed). Not sent for a peer dropped for
-  silence (it's gone), or one that never took us (it doesn't hold us).
-  A node doesn't say goodbye when it stops: it's killed (see
-  [Shutdown](#shutdown)).
+  A connection we drop on purpose (a seed let go, a peer banned, one let go for a
+  stranger) is told so with a header-only `GOODBYE` carrying its challenge, once, at the
+  timer's next pass, so its slot is freed at once and not when it next hears nothing from
+  us. It's never answered; one that's lost leaves the other side to find out as before (a
+  `RESET` to its next `PING` or probe, within about 40 seconds). It's accepted only from a
+  connected peer, and only carrying our challenge, so a forged one changes nothing; and
+  acted on as a `RESET` is (a fixed peer is introduced to again; an inbound peer's place
+  in the limits is freed), but not as soon: it didn't want us. A fixed peer is introduced
+  to again after a minute, and an address the dialer picked waits 10 minutes, as one
+  that's full does, while others are dialed. Not sent for a peer dropped for silence (it's
+  gone), or one that never took us (it doesn't hold us). A node doesn't say goodbye when
+  it stops: it's killed (see [Shutdown](#shutdown)).
 - **The ponger's probe** (**Decided, implemented**). A `RESET` only answers
   a `PING`, and the ponger normally sends none, so when the side that forgot
   the connection is the pinger (or the pinger never got our final HELLO),
@@ -479,16 +483,16 @@ A → B   HELLO(id = a, echo = b)   final: B now knows A's address is real
   `PONG`'s round trip, from the tick that sent its `PING`, keeping the
   latest and the smallest since connecting (the nearest to the path's own
   delay), as Bitcoin Core does. The table keeps them as whole microseconds
-  in 32 bits (8 bytes per peer, rather than 32 for two `Duration`s). Logged
-  in debug mode; nothing uses them yet.
+  in 32 bits (8 bytes per peer, rather than 32 for two `Duration`s). Fetching starts from
+  them, and [inbound eviction](#inbound-eviction) keeps those nearest.
   They can't be faked low: without the nonce, a `PONG` would carry only the
   ponger's own challenge, which it knows, so a far-away peer could time
   `PONG`s to arrive just after our `PING` leaves (the schedule is
   predictable) and seem a few milliseconds away.
 - **The ponger measures no round trips:** its probes are only ever
-  answered with a `RESET`. Eviction will want round trips for every inbound peer, and a peer chooses
-  which side pings by choosing its challenge, so it could avoid being
-  measured. A likely source is the handshake: our cookie to the final HELLO
+  answered with a `RESET`. So a peer of which we're the ponger isn't kept for being near
+  ([inbound eviction](#inbound-eviction)): it loses a chance at 8 places of 240, and
+  nobody gains by it. If it's ever to be measured: our cookie to the final HELLO
   is a round trip that can't be faked, but the cookie would need a precise
   time in it.
 
@@ -1314,7 +1318,24 @@ lately) is gone over to by taking the state at a point of it (see
   a block away for good, for the price of repeating its header.)
 - **The crew:** a room's block is asked of up to `--fetch-peers` peers
   that back its list (**implemented**, default 8 or `--max-peers` if
-  that's less; at least 1, at most `--max-peers`), outbound first.
+  that's less; at least 1, at most `--max-peers`). Anybody can connect and then
+  answer nothing, so who's in it goes by what peers have done, in this order:
+  1. who isn't quiet, and hasn't had a turn at this block yet;
+  2. who told of a chain that has what's asked for; then who told of any; and who told
+     of none is asked only if nobody else is left;
+  3. who hasn't been slow, and hasn't gone quiet lately; then outbound first.
+
+  Those of the first sort are asked by themselves, before any of the next: a silent peer
+  given a share beside a good one would only hold that share up.
+- **A crew has turns too.** If others have the same list and the crew's turn is over, its
+  peers count as slow, and the next are asked; what the last were asked for may still
+  come, but no longer keeps others from being asked for it. Who then sends a fair share of
+  something whole isn't slow any more. Once all have had a turn, all may have another.
+  (Until 2027-01-01 a crew was the first eight by their place in the table, and nobody in
+  it gave way. So eight inbound peers that answered nothing kept the headers of a
+  longer chain away for good, and with them every block; and 60 that told of a block
+  held it up for 10 seconds. Tested with up to 60, in the simulator, and 20 beside a real
+  node: `silent_peers_…` in `src/fetch.rs` and `tests/network.rs`.)
 - **The first asks** share what nobody has been asked for out evenly, a
   run of whole sections to each peer where it fits, at most 256 parts (8
   sections) to an ask. So a 420 KB block of 10 sections, from a crew of 3,
@@ -1359,9 +1380,12 @@ lately) is gone over to by taking the state at a point of it (see
   [Following a chain](#following-a-chain)).
 - **Blocks without a `TIP`**, a branch's earlier blocks fetched back through
   `before`, have no list: each is asked of one peer, and one that doesn't
-  hold bans that peer for a while and is asked of another. The peer is the
-  least busy one (fewest asks out, and not one gone quiet), so with several
-  rooms, as in sync, the blocks come from several peers at once.
+  hold bans that peer for a while and is asked of another. The peer is one that told of
+  a chain that has the block, if there's any: that's its tip, or the tip is of our own
+  chain (of its headers), and the block is no higher. Of those it's the least busy one
+  (fewest asks out, and not one gone quiet or slow), so with several
+  rooms, as in sync, the blocks come from several peers at once. (Until 2027-01-01 what
+  they told of wasn't looked at, so each silent peer was waited for in turn.)
 - **A block with no list is spoilt once.** If a second peer sent some of it (the first
   went quiet, or gave way) and it doesn't hold, nothing says whose part was false. So
   from then on it's asked whole of one peer: first of the one most of it came from; and
@@ -2507,12 +2531,14 @@ it. (The reference doesn't answer, and
 lists that as open.)
 
 - The crew: each unit is asked of one connected peer at a time, the least
-  busy, as a block with no list is (`src/fetch.rs`). So a bad unit is all
-  of one peer, and that peer is banned. A peer that answers `NO_STATE` isn't
-  asked again for that unit; one that goes quiet is let go, and another
-  asked.
-  *Differs:* the reference picks peers by their tips; ours asks any, since
-  `NO_STATE` answers at once.
+  busy, as a block with no list is (`src/fetch.rs`): first of those whose tips are of our
+  chain of headers. So a bad unit is all of one peer, and that peer is banned. A peer that
+  answers `NO_STATE` isn't asked again for any unit of that point, till it tells of
+  another tip of our chain: it may have it by then. One that goes quiet is let go, and
+  another asked.
+  (Until 2027-01-01 any peer was asked, and each again for each unit. Beside 60 that
+  hadn't the state, one that had took 9.8 s in the simulator to give what it gives
+  alone in 1.3; now it takes no longer.)
 - Top-down: the top, then, depth-first, each part where what's taken
   differs from its list. Up to 256 units at once, in rooms for units of
   their own (`fetch::UNIT_ROOMS`), beside the blocks'. Any but one of
@@ -3002,8 +3028,22 @@ state.
 2. **Check the header** without keeping any state: length ≥ 22, known
    `version` and `type`, `count ≥ 1`, `seq < count`, and `count` within the
    limit for the type.
-3. **Count per source IP** for flood control, in fixed-size tables allocated
-   at startup that evict old entries (details **Open**).
+3. **Count what a peer sends for other threads** (**Implemented** 2027-01-01,
+   `Peers::on_message`): their queues are shared by all peers, so one that sends ever more
+   would crowd the others out. Each connected peer may send 20,000 messages a second, and
+   512 at once (half the shortest queue); what's beyond that is dropped here, and isn't a
+   reason for a ban.
+   - Counted are those that carry our challenge: `TIP`, `HAVE`, all the `GET_…`,
+     `FOLLOWS`, `FOLLOWERS`, `HAVE_LEAVES`. One that carries another is dropped here too,
+     so nobody can use up a peer's allowance by sending in its name.
+   - What answers an ask (parts, `NO_BLOCK`) carries that ask's ID, which only the thread
+     that asked can check, so it isn't counted: a peer gives parts as fast as it can.
+   - The rate is far above what's needed. The most measured is about 4,600 asks a second,
+     of a node taking a whole state from one on the same machine; and the threads behind
+     the queues still answer everybody at 60,000 a second of any kind. From one peer at
+     100,000 they didn't always (up to 1 answer in 16 was lost).
+   - Strangers have nothing passed on; what the reader answers itself is limited by kind
+     (see [Liveness](#liveness-ping-and-pong)). There's no count by IP.
 4. **Answer by itself** only requests that meet all of these (**Decided**):
    - fixed, small cost (no allocation, no waiting);
    - no shared state beyond fixed-size tables, such as the peer table under
@@ -3211,7 +3251,7 @@ types implemented (fragments are dropped until implemented).
 | A forged introduction "from" a connected peer, to knock it offline | Changes nothing. The real peer gets our answer and drops it; hijacking would need the peer's challenge. |
 | Using `PING` for reflection | Same as introductions: a stranger's 30-byte `PING` gets a 22-byte `RESET`, so reflection without amplification. Nothing is stored. |
 | Using `GET_PEERS` for amplification | Not possible: it's only answered for a connected peer carrying our challenge, up to 3 times per connection, and padded to 1,400 bytes, so the `PEERS` is never bigger. |
-| Faking a short round trip (to win eviction's protection, later) | Not possible: a `PONG` must repeat its `PING`'s random nonce, so it can't be sent ahead of the `PING`. |
+| Faking a short round trip (to be kept when others are let go) | Not possible: a `PONG` must repeat its `PING`'s random nonce, so it can't be sent ahead of the `PING`. |
 | Forged local addresses (`10.x`, `127.x`) to dodge the per-address limits | Can't complete a handshake: the cookie goes to the forged address, which the attacker can't receive. |
 | Hash flooding our tables | std's `HashMap` uses SipHash with a random key per process. |
 
@@ -3219,9 +3259,10 @@ types implemented (fragments are dropped until implemented).
 
 | Attack | Result |
 |---|---|
-| **Filling the inbound slots** | **Possible**; see below. |
+| Filling the inbound slots | Of little use: one of them goes for each that comes; see [Inbound eviction](#inbound-eviction). |
 | Loading the reader's CPU | Possible, as with any flood. An introduction costs us about 4 µs (cookie, lock, `sendto`) against about 1.5 µs for a packet we drop, so it's the most effective packet to send, but this is still a bandwidth-scale attack, for the network level (firewall rate limits, XDP, upstream protection). Measured: an x86-64 laptop answers about 250,000 introductions a second. A riscv64 server, where a send takes about 0.25 ms, would manage about 4,000 (calculated), roughly 2 Mbit/s of them. **Decided: no cap on answers to strangers.** It would protect the peers we have by shutting out new ones, and floods are for the network level. |
 | Writing to disk | Bounded: only proven, rate-limited packets are request-logged (at most about 15 lines a minute per connection, about 4 KB/s or 350 MB a day with every slot taken by bots; reconnecting over and over can roughly double that, for now), and main-log errors are throttled. |
+| Crowding out the others' messages | Not possible from a few peers: each may have 20,000 messages a second passed on to the other threads, a third of what those take with everybody still answered. See [Reader](#reader). |
 | Exhausting memory | Not possible: every table and queue is fixed at startup, and nothing allocates after that. The memory is used at startup too, not just reserved, so it stays flat (measured: the same with an empty or a full address book, and through a flood). |
 | Filling the request-log queue | Not possible at a few entries a second. |
 | Getting more than its share of answers | Not possible: per-peer limits (one `PING` per 12 seconds, one `PONG` per `PING` of ours, up to 3 `PEERS` per connection or restart, and restarts counted once a minute); the rest is dropped unanswered, or answered with a `RESET` no bigger than what it answers. |
@@ -3230,16 +3271,6 @@ types implemented (fragments are dropped until implemented).
 | Spreading made-up addresses through gossip | Bounded: each node passes an address on at most once a day, only if it's new to its book, and only within the sender's allowance; made-up addresses then die after 3 failed dials at each node that tries them. |
 | Cutting us off from the network (eclipse) | Hard: fixed peers have reserved slots, anchors are reconnected first after a restart, the dialer prefers addresses we've connected to (or that were vouched for), and connects to one per /16, so taking every slot needs machines in as many networks as there are slots, and most of what's in our book. |
 
-**The remaining gap: inbound slot exhaustion.** A bot that completes the
-handshake from a real address keeps its slot by showing minimal life: one
-`PING` every 25 seconds if it's the pinger, answering ours if we are, or
-reconnecting after being dropped for 20 minutes of silence. The per-address
-limits (2 per IP, 8 per /16) mean filling the 240 inbound slots takes
-addresses in at least 30 /16 networks, which any real botnet has. The
-effect: no new inbound peers, while existing and outbound connections keep
-working. Done to every public node at once, it would leave newly joining
-nodes nowhere to connect. The fix is eviction, below.
-
 **Out of scope or later:** attackers on the path (no transport
 cryptography, by decision); nodes behind a load balancer that rewrites
 source addresses, where every peer could appear to come from one public IP
@@ -3247,31 +3278,53 @@ and hit the per-IP limit (a deployment caveat); and the future types:
 block and transaction fragments (data
 floods; see [Per-transfer budgets](#per-transfer-budgets)).
 
-### Inbound eviction (planned)
+### Inbound eviction
 
-**Deferred until block and transaction relay exist** (**Decided**). We
-shouldn't just refuse newcomers, but choosing whom to drop needs a good
-measure of who is a good peer, and relaying valid blocks is the best one.
-Until then, whoever holds the inbound slots keeps them: all of them, a
-/16's 8, or an IP's 2, even without ever answering a `PING`. Four ignored
-tests say what should happen instead (`cargo test audit -- --ignored`).
-The plan: When inbound is full and a stranger completes a handshake, evict an
-existing inbound peer to make room, rather than refusing the newcomer.
-Bitcoin Core does this; its rules change between versions, but the shape is
-stable:
+**Implemented** 2027-01-01 (`src/evict.rs`). A bot that completes the handshake from a
+real address could keep its place by showing minimal life: a `PING` every 25 seconds, or
+an answer to ours. The limits per address (2 per IP, 8 per /16) mean that filling the 240
+inbound places takes addresses in at least 30 /16 networks, which any real botnet has. Done
+to every public node at once, it would leave new nodes nowhere to connect. And a
+neighbour in the same /16, or behind the same NAT, could do it to one node with 8
+connections, or 2.
 
-1. **Protect peers whose value is expensive to fake:**
-   - peers that recently relayed a **valid block** new to us (it takes
-     proof of work) or a **valid transaction** new to us (it takes valid
-     signatures and fees);
-   - the **lowest-latency** peers, which can't be faked from far away;
-   - the **longest-connected** peers (about half of those left), so a
-     botnet has to hold its connections a long time to compete;
-   - a few peers from each **/16**, picked with a secret key so attackers
-     can't predict which.
-2. **Then evict the newest peer from the most-represented /16** among those
-   left unprotected. Crowding in from one network mostly costs the crowder
-   its own slots.
+So when a stranger completes a handshake and there's no place for it, another is let go,
+rather than the newcomer refused. Bitcoin Core does this too; its rules change between
+versions, but the shape is stable. Of what's full it's the narrowest that counts: if the
+stranger's IP has all it may have, one of its own goes; or of its /16; or else of all. Only
+inbound peers are let go, never one that we dialed, or a fixed one.
+
+1. **Who's gone silent goes first:** no `PING` of its, nor a `PONG` to ours, for 90
+   seconds (three in a row lost). The longest silent, if there are several.
+2. **Who came less than a minute ago stays** (`LEAST_STAY`). Else each that comes at a busy
+   node would push out the last, before it has had as much as a list of peers; and one host
+   could have us let go and take on peers as fast as it can connect.
+3. **Those whose worth is expensive to fake stay,** one in 30 of the places for each of
+   these (8 of 240; 1 of a /16's 8 or an IP's 2):
+   - who last gave its share of a **block** that held and was new to us, and who last gave
+     a **payment** new to us. They can't be made up (a block takes proof of work, a
+     payment coins and signatures), and who passes on others' is of use to us, whoever
+     it is;
+   - who answers our `PING`s **soonest**, which can't be faked from far away;
+   - who's been here longest of each of **a few /16 networks**, picked by a hash with a key
+     made at the start, so attackers can't know which.
+
+   (The last two only if all places are taken: those of one /16, or one IP, hardly differ
+   in them.)
+4. **Of those left, the half that's been here longest stays,** so a botnet has to hold its
+   connections for a long time to compete.
+5. **The newest goes, of the /16 that most of the rest are from.** Crowding in from one
+   network mostly costs the crowder its own places.
+
+Who's let go is told with a [`GOODBYE`](#liveness-ping-and-pong), so it dials another at
+once. If all are safe (an IP's two both gave us something, say), the stranger is refused.
+
+Choosing looks at every inbound peer and sorts them, under the peer table's lock, and
+allocates nothing: about 45 µs for 240 of them, and 190 µs for 960 (measured). That's at
+most once a minute for each place; and if nobody could go, nobody's looked for again for
+a second. Tests in `src/peers.rs` have someone with a new address in another /16
+eight times a minute for a day: none of the 100 that were there before is let go, nor
+who came later and gives blocks or payments; and every one that comes gets a place.
 
 **Not protected: peer lists.** A `PEERS` message is cheap to fabricate, and
 rewarding it would let a botnet earn protection by spamming addresses,
@@ -3755,7 +3808,7 @@ and correctness comes from always being able to recover from that.
 | Header sync: down from a proven tip, `GET_HEADERS` and `HEADERS`; see [Header sync](#header-sync) | done (`header_sync`, through `fetch`), kept in `sync.dat` (`sync_file`), served from the store (`serve`), in the network thread |
 | Workers, routing | later |
 | Bans: temporary, escalating, of an IP, in the peer table; see [Bans](#bans) | done (`bans`, `peers`) |
-| Flood counters, budgets, retransmission | later |
+| Budgets, retransmission | later |
 | Per-chunk checks, streaming to disk | deferred |
 
 ## Open questions
@@ -3769,9 +3822,8 @@ and correctness comes from always being able to recover from that.
    transactions [proposed](#transactions-between-nodes).)
 4. **Connections**: a peer that forgets us now tells us with a `RESET`,
    prompted by our `PING` or, if we're the ponger, our probe (decided,
-   implemented). Still open: the details of
-   [inbound eviction](#inbound-eviction-planned).
-   (Decided: stateless handshakes with cookies, the connection limits, and
+   implemented).
+   (Decided: [inbound eviction](#inbound-eviction), stateless handshakes with cookies, the connection limits, and
    the timing in [Connecting](#connecting-hello).)
    - **Peer exchange**: how many addresses `PEERS` sends and which ones, and
      how the address book resists poisoning.
@@ -3787,12 +3839,12 @@ and correctness comes from always being able to recover from that.
      leave the process, since load tests run nodes as separate processes and
      can't read in-process memory. Options include a periodic stats log line
      or a stats message. Until then, counters exist only in unit tests.
-8. **Flood control**: what is counted per IP, the limits, and table sizes.
+8. **Flood control**: decided and implemented for each peer (see
+   [Reader](#reader)); nothing is counted by IP.
 9. **Bans**: decided and implemented (see [Bans](#bans)). Still open:
    banning by hand.
 10. **Pong handling**: the reader counts a `PONG` as hearing from the peer,
     checks its nonce, and records its round trip (decided, implemented).
-    Open, for eviction: round trips for the peers we're the ponger for.
 11. **NAT traversal**: not discussed yet. Peers behind NAT can't receive
     unsolicited packets. Notes so far:
     - **Restarts behind NAT keep their address**, normally: a NAT's mapping

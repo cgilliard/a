@@ -843,6 +843,30 @@ pub fn get_block(id: [u8; 16], ask: &GetBlock, out: &mut [u8; MAX_PACKET_SIZE]) 
 	at
 }
 
+/// The receiver's challenge in `packet`, whose header is `header`: proof of who sent it.
+/// `None` if its kind carries none, as an answer to something asked for, which repeats the
+/// ask's ID. Of one too short for it it's all zeros, which is nobody's ([`NO_ECHO`]).
+pub fn challenge_in(header: &Header, packet: &[u8]) -> Option<[u8; ECHO_SIZE]> {
+	match header.kind {
+		Type::Tip
+		| Type::Have
+		| Type::HaveLeaves
+		| Type::Follows
+		| Type::GetFollowers
+		| Type::Followers => Some(header.id),
+		Type::GetBlock
+		| Type::GetHeaders
+		| Type::GetState
+		| Type::GetTx
+		| Type::GetLeaves
+		| Type::GetFile => {
+			let rest = packet.get(HEADER_SIZE..).unwrap_or_default();
+			Some(rest.first_chunk().copied().unwrap_or(NO_ECHO))
+		}
+		_ => None,
+	}
+}
+
 /// What a `GET_BLOCK`, `GET_HEADERS` or `GET_STATE` asks for, or `None` if
 /// it isn't one: its length isn't that of its runs, or they or the pace
 /// aren't ones to send ([`GetBlock::holds`]). Check the header first.
@@ -1248,6 +1272,66 @@ mod tests {
 		expected.extend_from_slice(&ID);
 		expected.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
 		assert_eq!(bytes.to_vec(), expected);
+	}
+
+	/// Whatever a peer sends unasked says who sent it, by the challenge only it knows; and
+	/// what answers an ask doesn't, but by that ask's ID.
+	#[test]
+	fn what_isnt_an_answer_carries_a_challenge() {
+		const OURS: [u8; 16] = [0xC5; 16];
+		let carries = |packet: &[u8]| challenge_in(&Header::parse(packet).unwrap(), packet);
+		let mut out = [0; MAX_PACKET_SIZE];
+		let root = aux_tree::Position::new(0, 0).unwrap();
+		let run = Run { first: 0, count: 1 };
+		let asks = [
+			Asked::Block,
+			Asked::Headers,
+			Asked::State(Unit::TOP),
+			Asked::Tx,
+			Asked::Leaves(root),
+			Asked::File(Part { start: 0, count: 1 }),
+		];
+		for asked in asks {
+			let ask = GetBlock {
+				asked,
+				challenge: OURS,
+				block: [7; 32],
+				height: 0,
+				rate: 1_000,
+				burst: 1,
+				runs: [run; MAX_RUNS],
+				len: 1,
+			};
+			let len = get_block([1; 16], &ask, &mut out);
+			assert_eq!(carries(&out[..len]), Some(OURS), "{asked:?}");
+			// Too short for one: nobody's.
+			assert_eq!(carries(&out[..HEADER_SIZE + 15]), Some(NO_ECHO));
+			assert_eq!(carries(&out[..HEADER_SIZE]), Some(NO_ECHO));
+		}
+		let len = have(OURS, &[([1; 32], 200)], &mut out);
+		assert_eq!(carries(&out[..len]), Some(OURS));
+		let len = have_leaves(OURS, (&[1; 32], root, false), &mut out);
+		assert_eq!(carries(&out[..len]), Some(OURS));
+		let len = get_followers(OURS, root, &mut out);
+		assert_eq!(carries(&out[..len]), Some(OURS));
+		let len = followers(OURS, root, &[], &mut out);
+		assert_eq!(carries(&out[..len]), Some(OURS));
+		for kind in [Type::Tip, Type::Follows] {
+			let packet = Header::single(kind, OURS).to_bytes();
+			assert_eq!(carries(&packet), Some(OURS), "{kind}");
+		}
+		for kind in [
+			Type::BlockFragment,
+			Type::Headers,
+			Type::State,
+			Type::TxFragment,
+			Type::Leaves,
+			Type::File,
+			Type::NoBlock,
+		] {
+			let packet = Header::single(kind, OURS).to_bytes();
+			assert_eq!(carries(&packet), None, "{kind}");
+		}
 	}
 
 	#[test]

@@ -40,7 +40,7 @@ use crate::mining;
 use crate::packet::{self, Type};
 use crate::page_file::Disk;
 use crate::panic_log::named_thread;
-use crate::peers::{Link, Peers};
+use crate::peers::{Gave, Link, Peers};
 use crate::pool::{AtTip, Pool, Refusal, Unspent};
 use crate::relay::{Came, Relay};
 use crate::serve::{self, Host, host_of};
@@ -74,6 +74,8 @@ const AGAIN: usize = if cfg!(test) { 2 } else { 32 };
 pub trait Out: serve::Out {
 	/// The peer `peer` sent what isn't: it's let go for a while.
 	fn ban(&mut self, peer: usize);
+	/// The peer `peer` gave us `what`, which was new to us: it's worth its place.
+	fn gave(&mut self, peer: usize, what: Gave);
 }
 
 /// A peer, as the mempool knows it.
@@ -270,7 +272,10 @@ impl<D: Disk> Mempool<D> {
 		let stamped = Transaction::read(bytes).is_ok_and(|tx| tx.stamp().is_some());
 		let another = offered.is_err_and(|refused| refused.is_of_this_copy(stamped));
 		match offered {
-			Ok(id) => self.relay.taken(&id, len),
+			Ok(id) => {
+				self.relay.taken(&id, len);
+				out.gave(peer, Gave::Payment);
+			}
 			Err(refused) if refused.bans() => self.ban(peer, out),
 			Err(_) => {}
 		}
@@ -693,6 +698,10 @@ impl Out for Sends {
 	fn ban(&mut self, peer: usize) {
 		self.to.ban(peer, &self.peers);
 	}
+
+	fn gave(&mut self, peer: usize, what: Gave) {
+		self.to.gave(peer, what, &self.peers);
+	}
 }
 
 #[cfg(test)]
@@ -1037,6 +1046,7 @@ mod tests {
 	struct Told {
 		sent: Vec<(usize, Vec<u8>)>,
 		bans: Vec<usize>,
+		gave: Vec<(usize, Gave)>,
 	}
 
 	impl serve::Out for Told {
@@ -1048,6 +1058,10 @@ mod tests {
 	impl Out for Told {
 		fn ban(&mut self, peer: usize) {
 			self.bans.push(peer);
+		}
+
+		fn gave(&mut self, peer: usize, what: Gave) {
+			self.gave.push((peer, what));
 		}
 	}
 
@@ -1125,6 +1139,47 @@ mod tests {
 		mempool.packet(second, &another, AT, &mut told).unwrap();
 		mempool.poll(AT, &mut told).unwrap();
 		assert_eq!(told.asked(&ids[1]).len(), 1);
+	}
+
+	/// Who gives us a payment new to us is worth his place; but not who gives one that's
+	/// refused, nor one we had.
+	#[test]
+	fn who_gives_a_payment_is_told_of() {
+		const AT: (Micros, u64) = (0, 0);
+		let mut world = World::new("mempool-gave", 1 << 20);
+		let coin = world.coin(0);
+		let (good, cheap) = (paying(&[coin], FEE), paying(&[world.coin(1)], 1));
+		let mut told = Told::default();
+		let mempool = &mut world.mempool;
+		let link = |peer: u8| Link {
+			addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9),
+			ours: [peer + 1; 16],
+			theirs: [peer + 101; 16],
+			outbound: false,
+			rtt: None,
+		};
+		for peer in 0..2 {
+			mempool.connect(peer, &link(peer as u8), HOST);
+		}
+		for (peer, payment) in [(1, &cheap), (1, &good), (0, &good)] {
+			let (id, len) = (id_of(payment), payment.len());
+			let mut packet = [0; packet::MAX_PACKET_SIZE];
+			let have = packet::have(link(peer as u8).ours, &[(id, len as u32)], &mut packet);
+			mempool
+				.packet(peer, &packet[..have], AT, &mut told)
+				.unwrap();
+			mempool.poll(AT, &mut told).unwrap();
+			for (peer, ask) in told.asked(&id) {
+				let len = packet::tx_fragment(ask, payment, 0, &mut packet);
+				mempool.packet(peer, &packet[..len], AT, &mut told).unwrap();
+			}
+		}
+		assert!(mempool.pool.knows(&id_of(&good)) && told.bans.is_empty());
+		assert_eq!(told.gave, [(1, Gave::Payment)]);
+		let counts = crate::links::counts(|to, peers| {
+			Out::gave(&mut Sends { to, peers }, 0, Gave::Payment);
+		});
+		assert!(counts);
 	}
 
 	#[test]

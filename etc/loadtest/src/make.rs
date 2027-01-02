@@ -30,6 +30,10 @@ all over the state, which has many.
                              nodes that fetch them by default (default 0)
       --stamps <n>           stamps in each block, up to 28326: as many as nodes take
                              by default (default 0)
+      --reorg <n>            n blocks come at once, soon after the first payment, and some
+                             time later a chain half as long again that goes on from
+                             before them: so they're undone. The others come after that.
+                             It takes at least 13 s and 10.5 s more for each (default 0)
       --outputs <n>          the state's size: how many outputs the chain begins with
                              (default 0, or 2000000 for blocks). 180000000 is about
                              what Bitcoin has, and takes 13 GB of disk here too
@@ -92,6 +96,8 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 			"--mined" => load.mined = number(0, 5000)?,
 			"--files" => load.files = number(0, files::MOST)?,
 			"--stamps" => load.stamps = number(0, files::STAMPS)?,
+			// (It can't go back further than 1,008.)
+			"--reorg" => load.reorg = number(0, 1_000)?,
 			"--outputs" => load.outputs = number(0, OUTPUTS as usize)? as u64,
 			// (A node has room for 256, and one more comes at the end.)
 			"--hosts" => load.hosts = number(1, 255)?,
@@ -166,7 +172,8 @@ mod tests {
 	#[test]
 	fn options_are_read() {
 		let line = "mempool --rate 45.5 --for 2m --blocks-every 500ms --mined 0 a.log --hosts 9 \
-		            --seed 77 --signatures b --threads 3 --outputs 1000 --files 2 --stamps 28326";
+		            --seed 77 --signatures b --threads 3 --outputs 1000 --files 2 --stamps 28326 \
+		            --reorg 30";
 		let options = read(line).unwrap();
 		let load = Load {
 			hosts: 9,
@@ -177,6 +184,7 @@ mod tests {
 			full: false,
 			files: 2,
 			stamps: 28_326,
+			reorg: 30,
 			outputs: 1000,
 			seed: 77,
 		};
@@ -204,6 +212,7 @@ mod tests {
 			("mempool --for 13h a.log", "--for 13h"),
 			("mempool --files 16 a.log", "--files 16"),
 			("mempool --stamps 28327 a.log", "--stamps 28327"),
+			("mempool --reorg 1001 a.log", "--reorg 1001"),
 			("mempool --blocks-every 0s a.log", "--blocks-every 0s"),
 			("mempool a.log --seed", "--seed"),
 			("blocks a.log --outputs 1000000001", "--outputs 1000000001"),
