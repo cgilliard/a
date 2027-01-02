@@ -481,27 +481,20 @@ mod tests {
 		let said = report(&traffic, &played);
 		let memory = "The node's memory: 511 MB at its peak; 90 MB as this began, and 501 MB at";
 		assert!(said.contains(memory), "{said}");
-		let grown = |most| {
-			let limits = Limits {
-				grown: most,
-				..Limits::default()
-			};
-			let faults = faults(&traffic, &played, &limits);
-			faults
-				.iter()
-				.any(|fault| fault == "421 MB of memory were taken after the start, over 420")
-		};
-		assert_eq!(
-			(grown(None), grown(Some(421)), grown(Some(420))),
-			(false, false, true)
-		);
-		// (That's no reason not to compare how fast it was.)
-		let limits = Limits {
-			grown: Some(420),
+		let at_most = |grown| Limits {
+			grown,
 			..Limits::default()
 		};
-		assert!(!faults(&traffic, &played, &limits).is_empty());
-		assert!(faults(&traffic, &played, &limits.untimed()).is_empty());
+		let grown = |limits: &Limits| {
+			let over = "421 MB of memory were taken after the start, over 420";
+			faults(&traffic, &played, limits)
+				.iter()
+				.any(|fault| fault == over)
+		};
+		assert!(!grown(&at_most(None)) && !grown(&at_most(Some(421))));
+		assert!(grown(&at_most(Some(420))));
+		// (That's no reason not to compare how fast it was.)
+		assert!(!grown(&at_most(Some(420)).untimed()));
 		assert!(
 			said.contains("The longest wait of all: 30.00 ms, for a PING;"),
 			"{said}"

@@ -1469,6 +1469,19 @@ mod tests {
 		(buf[..len].to_vec(), from)
 	}
 
+	/// The next packet that answers `client`, connected: past what the network
+	/// thread sends a peer by itself once it's connected, whenever it gets to it.
+	/// What the reader answers comes in the order it was asked.
+	fn next_answer(client: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+		const UNASKED: [Type; 3] = [Type::Tip, Type::Follows, Type::GetFollowers];
+		loop {
+			let (packet, from) = next_packet(client);
+			if !UNASKED.contains(&Header::parse(&packet).unwrap().kind) {
+				return (packet, from);
+			}
+		}
+	}
+
 	/// The next packet of the type `kind` that `client` receives: past what
 	/// else a connected peer gets, of which there's a little at the most.
 	fn next_of(client: &UdpSocket, kind: Type) -> (Vec<u8>, SocketAddr) {
@@ -1650,7 +1663,7 @@ mod tests {
 		assert_eq!(next_reply(&client).0.kind, Type::Reset);
 		let server_id = connect(&client, &server);
 		client.send_to(&ping(server_id), addr).unwrap();
-		next_reply(&client);
+		next_answer(&client);
 		// Just over the limit, and far over it (9,000 bytes still fits macOS's
 		// default maximum UDP send size of 9,216).
 		client.send_to(&[0u8; MAX_PACKET_SIZE + 1], addr).unwrap();
@@ -1707,8 +1720,10 @@ mod tests {
 			.unwrap();
 		client.send_to(&ping([7; 16]), addr).unwrap();
 		client.send_to(&ping(server_id), addr).unwrap();
-		assert_eq!(next_reply(&client).0.kind, Type::Reset);
-		assert_eq!(next_reply(&client).0.kind, Type::Pong);
+		for kind in [Type::Reset, Type::Pong] {
+			let (answer, _) = next_answer(&client);
+			assert_eq!(Header::parse(&answer).unwrap().kind, kind);
+		}
 		let path = dir.join("request.log");
 		let lines = || {
 			let log = fs::read_to_string(&path).unwrap_or_default();
@@ -2378,7 +2393,7 @@ mod tests {
 		// in order, so had either of those been answered, that would come
 		// first.
 		client.send_to(&ping(id), server.addr).unwrap();
-		let (pong, from) = next_packet(&client);
+		let (pong, from) = next_answer(&client);
 		assert_eq!(pong, packet::pong(id, NONCE));
 		assert_eq!(from, SocketAddr::V4(server.addr));
 		server.stop();
@@ -2407,13 +2422,17 @@ mod tests {
 		// The reader handles packets in order, so if any of the above had been
 		// answered, that reply would arrive before this PING's PONG.
 		client.send_to(&ping(server_id), server.addr).unwrap();
-		let (reply, _, _) = next_reply(&client);
+		let reply = Header::parse(&next_answer(&client).0).unwrap();
 		assert_eq!((reply.kind, reply.id), (Type::Pong, server_id));
 		// A PING without the server's challenge means our view of the
 		// connection is out of date: a RESET, repeating the PING's ID.
 		client.send_to(&ping([3; 16]), server.addr).unwrap();
-		let (reply, len, _) = next_reply(&client);
-		assert_eq!((reply.kind, reply.id, len), (Type::Reset, [3; 16], 22));
+		let (answer, _) = next_answer(&client);
+		let reply = Header::parse(&answer).unwrap();
+		assert_eq!(
+			(reply.kind, reply.id, answer.len()),
+			(Type::Reset, [3; 16], 22)
+		);
 		let counters = Arc::clone(&server.counters);
 		assert_eq!(counters.invalid(), 2);
 		server.stop();
@@ -2773,7 +2792,7 @@ mod tests {
 		client.send_to(b"hello", server.addr).unwrap();
 		let server_id = connect(&client, &server);
 		client.send_to(&ping(server_id), server.addr).unwrap();
-		next_reply(&client);
+		next_answer(&client);
 		// The reader counts a request after sending its reply, so the PONG
 		// can arrive first. Each packet is counted before its request.
 		let stats = Arc::clone(&server.stats);
